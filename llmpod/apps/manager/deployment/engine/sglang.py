@@ -14,7 +14,9 @@ from llmpod.apps.manager.deployment.engine.base import (
     ParamSuggestion,
     fill_absent_args,
     hf_nccl_env,
+    hip_visible_devices_env,
     nvidia_device_config,
+    rocm_device_config,
 )
 from llmpod.apps.manager.deployment.image_catalog import engine_vocab
 from llmpod.apps.manager.deployment.schemas import DeviceConfig, EngineConfig, InstanceSpec, Topology
@@ -23,14 +25,16 @@ from llmpod.core.exceptions import LLMPodValidationError
 
 
 class SGLangAdapter(EngineAdapter):
-    """SGLang 适配器（nvidia）。"""
+    """SGLang 适配器（nvidia / rocm）。"""
 
     supported_formats = ["safetensors"]
-    supported_gpu_archs = ["nvidia"]
+    supported_gpu_archs = ["nvidia", "rocm"]
     supported_categories = [ModelType.LLM, ModelType.MULTIMODAL, ModelType.EMBEDDING, ModelType.RERANK]
     supported_operations = ["chat.completions", "embeddings", "rerank"]
     supported_parallel = ["tp", "pp"]  # ep 未测不声明
     supports_multinode = True  # --nnodes/--node-rank/--dist-init-addr（词表按版本再判）
+    # rocm 的 pp>1 与多机都不支持（判据与文案由基类统一出，与 vLLM 同口径）
+    single_node_arch_labels = {"rocm": "AMD(rocm)"}
     trust_remote_code_flag = "--trust-remote-code"
     supported_features = []
     deployable = True
@@ -209,6 +213,8 @@ class SGLangAdapter(EngineAdapter):
     def build_device_config(cls, instance: InstanceSpec, gpu_arch: str) -> DeviceConfig:
         if gpu_arch == "nvidia":
             return nvidia_device_config(instance)
+        if gpu_arch == "rocm":
+            return rocm_device_config(instance)
         raise NotImplementedError(f"SGLang 适配器不支持该 GPU 架构: {gpu_arch}")
 
     @classmethod
@@ -219,7 +225,9 @@ class SGLangAdapter(EngineAdapter):
         engine_config: EngineConfig,
         health_timeout_s: int = 600,
     ) -> dict:
-        return hf_nccl_env(engine_config, instance, cls.default_nccl_ifname)
+        env = hf_nccl_env(engine_config, instance, cls.default_nccl_ifname)
+        env.update(hip_visible_devices_env(instance))
+        return env
 
     def generate_start_args(
         self,

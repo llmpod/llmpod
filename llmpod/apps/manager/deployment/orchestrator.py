@@ -182,6 +182,8 @@ async def _stamp_assigned_instances(
     # 故路径 = 该目录 / mmproj 相对路径；用户覆盖 model_path 时按覆盖值的目录算。
     # 仅为**预估**——staging 期由节点回报的 local_dir 覆盖成权威值
     mmproj_base = canonical_dir if not config.model_path else str(PurePosixPath(config.model_path).parent)
+    # uuid → 卡：在循环外建一次（gpu_pool 是集群级在线卡池，逐实例重建就是 I×P 的重复）
+    pool_by_uuid = {g.uuid: g for g in gpu_pool}
     for inst in instances:
         inst.model_path = default_model_path
         inst.model_architecture = model.architecture
@@ -203,11 +205,21 @@ async def _stamp_assigned_instances(
         # 靠「有卡就发 999」的兜底——那样换「全量」的表示法要同时改 resource 与适配器
         inst.offload_layers = 0 if arch == "cpu" else resource.NGL_ALL
         uuids = inst.assigned_gpu_uuids or []
-        tgt = next((g for g in gpu_pool if g.uuid == uuids[0]), None) if uuids else None
+        tgt = pool_by_uuid.get(uuids[0]) if uuids else None
         inst.gpu_arch = inst.gpu_arch or arch
         if tgt is not None:
             inst.target_gpu_model = tgt.name
             inst.target_driver_version = tgt.driver_version
+        # AMD：按分配到的卡 UUID 取渲染节点与 HIP 序号（顺序与 assigned_gpus 一致，
+        # 引擎侧据 HIP 序号注入可见性变量）。任一卡缺值就整体留 None——按卡过滤会让
+        # 列表悄悄变短、与分配卡数错位，而引擎侧的 fail-closed 正是靠「列表为空」触发；
+        # 宁可在创建期拒绝，也不静默部署一个少挂设备的实例。
+        if uuids and inst.gpu_arch == "rocm" and all(u in pool_by_uuid for u in uuids):
+            cards = [pool_by_uuid[u] for u in uuids]
+            if all(c.render_node for c in cards):
+                inst.render_nodes = [c.render_node for c in cards]
+            if all(c.hip_index is not None for c in cards):
+                inst.hip_indices = [c.hip_index for c in cards]
     # 多机实例盖章所在节点的网卡名（持有 Node.ip，SOCKET_IFNAME 注入用）：单机不盖（注入
     # 门槛同 nnodes>1，查询也省）；节点未上报（未升级）盖章为 None → 注入回落兜底
     if any(max(1, int(inst.nnodes or 1)) > 1 for inst in instances):

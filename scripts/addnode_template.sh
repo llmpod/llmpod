@@ -547,6 +547,46 @@ elif [ -n "$ASCEND_SKIP_REASON" ] && [ "$DEVICE_SUMMARY" = "CPU-only（未检测
     DEVICE_SUMMARY="CPU-only（$ASCEND_SKIP_REASON）"
 fi
 
+# AMD 需要设备节点（计算队列 /dev/kfd + 渲染节点 /dev/dri），ROCm 用户态目录按需挂载。
+#
+# 为什么条件挂载 ROCm 目录：AMD 的 ROCm 用户态是随推理镜像分发的，宿主可能根本没装
+# （云主机、精简宿主常见）。宿主没有该目录时挂载会让 docker 在容器里造出一个空目录，
+# 后续排查会误以为用户态存在。采集器也因此只读内核 ABI，不依赖这里挂进来的东西。
+
+amd_devices_present() {
+    local drm_dir="${1:-/sys/class/drm}" vendor_file vendor_id
+    for vendor_file in "$drm_dir"/card*/device/vendor; do
+        [ -f "$vendor_file" ] || continue
+        # 内建 read 而非 $(cat ...)：每张 DRM 卡起一个子进程纯属浪费。
+        # 不判 read 的退出码：文件末行无换行时 read 返回非零但变量已赋值，按退出码
+        # 跳过会漏掉真卡（$? 在这里不可靠，变量才是事实）
+        vendor_id=""
+        read -r vendor_id < "$vendor_file" 2>/dev/null || true
+        [ "$vendor_id" = "0x1002" ] && return 0
+    done
+    return 1
+}
+
+# 追加 AMD 的容器参数（设备直通 + ROCm 目录条件挂载）。单独成函数以便单测直接调用，
+# 否则条件挂载的真假两支都验不到。
+amd_run_flags() {
+    local rocm_dir="${1:-/opt/rocm}"
+    RUN_FLAGS+=(--device /dev/kfd --device /dev/dri)
+    if [ -d "$rocm_dir" ]; then
+        RUN_FLAGS+=(-v "$rocm_dir:$rocm_dir:ro")
+        ENV_FLAGS+=(-e "LD_LIBRARY_PATH=$rocm_dir/lib:$rocm_dir/lib64")
+    fi
+}
+
+if amd_devices_present; then
+    echo "检测到 AMD GPU（amdgpu 内核驱动）"
+    amd_run_flags
+    case "$DEVICE_SUMMARY" in
+        CPU-only*) DEVICE_SUMMARY="AMD" ;;
+        *) DEVICE_SUMMARY="$DEVICE_SUMMARY + AMD" ;;
+    esac
+fi
+
 # 互联 IP 由参数、环境变量或菜单指定；自动化安装必须传入地址。
 # 虚拟接口前缀与 collectors/system.py 保持一致。
 VIRTUAL_IFACE_PREFIXES="docker br- veth virbr kube cni flannel calico tunl cbr0"

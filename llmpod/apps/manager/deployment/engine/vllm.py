@@ -13,7 +13,9 @@ from llmpod.apps.manager.deployment.engine.base import (
     ParamSuggestion,
     fill_absent_args,
     hf_nccl_env,
+    hip_visible_devices_env,
     nvidia_device_config,
+    rocm_device_config,
 )
 from llmpod.apps.manager.deployment.command import command_needs_shell
 from llmpod.apps.manager.deployment.image_catalog import engine_vocab, version_key
@@ -45,7 +47,8 @@ class VLLMAdapter(EngineAdapter):
     """vLLM 适配器。。"""
 
     supported_formats = ["safetensors"]
-    supported_gpu_archs = ["nvidia", "cann"]  # cann = Ascend NPU（vllm-ascend；按所选 cann 卡启用）
+    # cann = Ascend NPU（vllm-ascend；按所选 cann 卡启用）；rocm = AMD GPU
+    supported_gpu_archs = ["nvidia", "cann", "rocm"]
     supported_categories = [  # vLLM 实际能 serve 的（generate/embed/classify 三类任务）
         ModelType.LLM,
         ModelType.MULTIMODAL,
@@ -53,8 +56,11 @@ class VLLMAdapter(EngineAdapter):
         ModelType.RERANK,
     ]
     supported_operations = ["chat.completions", "embeddings", "rerank"]
-    supported_parallel = ["tp", "pp"]  # ep 未测不声明；cann 的 pp 硬拒见 topology_conflict
-    supports_multinode = True  # nvidia 走 torch-elastic；cann 的多机硬拒见 topology_conflict
+    supported_parallel = ["tp", "pp"]  # ep 未测不声明；cann/rocm 的 pp 硬拒见 single_node_arch_labels
+    supports_multinode = True  # nvidia 走 torch-elastic；cann/rocm 的多机硬拒见 single_node_arch_labels
+    # 只支持单机的软件栈：cann 分支从未组装多机 rendezvous 五件套，rocm 的多机走 RCCL、未验证。
+    # 放行只会拉起互不相识的单机容器各自挂死——判定与文案由基类统一出。
+    single_node_arch_labels = {"cann": "Ascend(cann)", "rocm": "AMD(rocm)"}
     trust_remote_code_flag = "--trust-remote-code"
     supported_features = []
     # vLLM task 词汇（引擎自己的词，value 不用全局枚举）：generate→/v1/chat/completions；
@@ -359,27 +365,12 @@ class VLLMAdapter(EngineAdapter):
                 f"topology.tp×pp({tp}×{pp}) 必须能被 nnodes({nnodes}) 整除（每节点 tp×pp/nnodes 卡）"
             )
 
-    def topology_conflict(self, arch: str, topology) -> str | None:
-        """cann（vllm-ascend）的拓扑硬冲突：pp>1 与多机都不支持——与 ``_ascend_args`` 的
-        组装事实同口径（cann 分支从未组装多机 rendezvous 五件套，放行只会拉起互不相识的
-        单机容器各自挂死）。
-
-        自动回落序据此剔除 cann（否则带 pp/多机的副本被调度落上去、等容器阶段才报错）；
-        手选卡路径据此在创建期就拒，而不是占完卡、落完库再失败。
-        """
-        if arch != "cann" or topology is None:
-            return None
-        units = topology.per_copy_units()
-        if any(int(u.nnodes or 1) > 1 for u in units):
-            return "Ascend(cann) 暂不支持多机部署（多机启动参数未组装）"
-        if all(max(1, int(u.pp or 1)) <= 1 for u in units):
-            return None
-        return "Ascend(cann) 暂不支持流水线并行（pp>1）"
-
     @classmethod
     def build_device_config(cls, instance: InstanceSpec, gpu_arch: str) -> DeviceConfig:
         if gpu_arch == "nvidia":
             return nvidia_device_config(instance)
+        if gpu_arch == "rocm":
+            return rocm_device_config(instance)
         if gpu_arch == "cann":
             # Ascend：ascend-docker-runtime + /dev/davinci* + 宿主 driver/dcmi 挂载。
             # gpus=None（不走 nvidia device_requests）；NPU 由 runtime + extra_devices 注入。
@@ -432,6 +423,7 @@ class VLLMAdapter(EngineAdapter):
             }
             return env
         env = hf_nccl_env(engine_config, instance, cls.default_nccl_ifname)
+        env.update(hip_visible_devices_env(instance))
         env["VLLM_ENGINE_READY_TIMEOUT_S"] = ready_timeout
         return env
 

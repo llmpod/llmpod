@@ -24,6 +24,7 @@ from __future__ import annotations
 import logging
 import time
 
+from llmpod.apps.node.collectors.gpu.amd import AmdCollector
 from llmpod.apps.node.collectors.gpu.ascend import AscendCollector
 from llmpod.apps.node.collectors.gpu.base import GpuCollectorBase
 from llmpod.apps.node.collectors.gpu.nvidia import NvidiaCollector
@@ -35,6 +36,7 @@ log = logging.getLogger("llmpod.apps.node.collectors.gpu")
 REGISTRY: tuple[GpuCollectorBase, ...] = (
     NvidiaCollector(),
     AscendCollector(),
+    AmdCollector(),
 )
 
 __all__ = [

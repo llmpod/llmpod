@@ -69,6 +69,51 @@ async def test_sync_gpus_all_bad_does_not_raise():
     assert db.added == []
 
 
+async def test_sync_gpus_writes_amd_render_node_and_hip_index():
+    """AMD 卡：渲染节点与 HIP 序号随 soc_model 一并进扩展槽（覆盖写不丢键）。"""
+    from llmpod.services.node_service import sync_gpus
+
+    db = _FakeSession()
+    await sync_gpus(
+        "node-3",
+        [
+            GpuInfo(
+                uuid="amd-card",
+                index=0,
+                name="AMD Radeon AI PRO R9700",
+                vendor="amd",
+                arch="rocm",
+                soc_model="gfx1201",
+                render_node="/dev/dri/renderD129",
+                hip_index=0,
+                total_vram_gb=31.86,
+            )
+        ],
+        db,
+    )
+
+    assert len(db.added) == 1
+    assert db.added[0].spec == {
+        "soc_model": "gfx1201",
+        "render_node": "/dev/dri/renderD129",
+        "hip_index": 0,
+    }
+
+
+async def test_sync_gpus_skips_empty_soc_model():
+    """芯片名取不到时昇腾上报空串：扩展槽不落无意义的键（空串与 None 同待遇）。"""
+    from llmpod.services.node_service import sync_gpus
+
+    db = _FakeSession()
+    await sync_gpus(
+        "node-3",
+        [GpuInfo(uuid="npu-x", index=0, name="", vendor="ascend", arch="cann", soc_model="", total_vram_gb=64.0)],
+        db,
+    )
+
+    assert db.added[0].spec == {}
+
+
 def test_enrich_nodes_runtime_merges_buffers(monkeypatch):
     """在线节点：从 system_buffer + gpu_buffer 聚合出 runtime 摘要；离线节点为 None。"""
     from llmpod.apps.manager.buffers import GpuStatusBuffer, SystemStatusBuffer

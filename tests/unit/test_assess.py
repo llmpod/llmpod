@@ -26,11 +26,21 @@ class _Card:
 
 class TestAssessPerGpu:
     def test_arch_mismatch(self):
-        """vllm 支持 nvidia/cann，rocm 卡 → grey=arch_mismatch、不可选。"""
-        a = assess_per_gpu([_Card(uuid="g0", arch="rocm")], engine="vllm", model_size_gb=10.0, context_size=None)
+        """vllm 支持 nvidia/cann/rocm，intel 卡 → grey=arch_mismatch、不可选。"""
+        a = assess_per_gpu([_Card(uuid="g0", arch="intel")], engine="vllm", model_size_gb=10.0, context_size=None)
         assert a[0].grey_reason == "arch_mismatch"
         assert a[0].fit is False
-        assert a[0].group_key == "1:rocm:24.0"
+        assert a[0].group_key == "1:intel:24.0"
+
+    def test_rocm_is_supported_by_vllm(self):
+        """rocm 卡在 vllm 下不再是架构不匹配（灰原因来自镜像而非架构）。"""
+        a = assess_per_gpu(
+            [_Card(uuid="g0", arch="rocm", name="AMD Radeon AI PRO R9700", driver_version="7.0.2")],
+            engine="vllm",
+            model_size_gb=10.0,
+            context_size=None,
+        )
+        assert a[0].grey_reason != "arch_mismatch"
 
     def test_offline(self):
         """离线卡 → grey=offline、group_key=None。"""

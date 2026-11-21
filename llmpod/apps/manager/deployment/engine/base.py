@@ -146,6 +146,10 @@ class EngineAdapter(ABC):
     supported_categories: list[str] = []  # llm / embedding / rerank / image / stt / tts（= Model.model_type）
     supported_operations: list[str] = []  # chat.completions / embeddings / ...
     supported_parallel: list[str] = []  # tp / pp / ep
+    # 只支持单机（多机与 pp>1 都服务不了）的软件栈 → 展示名（如 ``{"rocm": "AMD(rocm)"}``）。
+    # 基类 ``topology_conflict`` 据此判定，适配器不必再逐个覆写——漏写一处会让 pp/多机的
+    # 副本被调度落上去、等容器阶段才报错。
+    single_node_arch_labels: dict[str, str] = {}
     # 是否支持多机部署（nnodes>1）。默认 False（fail-closed）：多机是拉起级能力，新引擎
     # 忘了声明不该被静默放行——与 supported_parallel 的空表默认同极性。单机引擎无需额外
     # 覆写（validate_topology 的 nnodes>1 分支按本声明拒）；引擎知识（各自分摊语义）见
@@ -271,13 +275,17 @@ class EngineAdapter(ABC):
         return [self.default_arch] + [a for a in self.supported_gpu_archs if a != self.default_arch]
 
     def topology_conflict(self, arch: str, topology) -> str | None:
-        """该架构服务不了这套拓扑时返回原因（默认无冲突，引擎按自身限制覆盖）。
+        """该架构服务不了这套拓扑时返回原因（默认按 ``single_node_arch_labels`` 判定）。
 
         两个用途同一判据：自动回落序据此剔除候选（``schedulable_archs``），手选/hand-picked
-        路径据此给出人读原因。例：vllm-ascend 的 pp>1 直接拒（见 ``_ascend_args``）——不拦
-        的话副本会被调度落上去，等容器阶段才报错（调度/账本/引擎三方口径分裂）。
+        路径据此给出人读原因。只支持单机的软件栈在类上声明 ``single_node_arch_labels``
+        即可，不必逐个覆写本方法。
+
+        例：vllm-ascend 的 pp>1 直接拒（见 ``_ascend_args``）——不拦的话副本会被调度落上去，
+        等容器阶段才报错（调度/账本/引擎三方口径分裂）。
         """
-        return None
+        label = self.single_node_arch_labels.get(arch)
+        return single_node_topology_conflict(topology, label=label) if label else None
 
     def assert_arch_serves_topology(self, arch: str, topology) -> None:
         """:meth:`topology_conflict` 的 raise 版：冲突即抛「所选卡架构不支持当前拓扑：…」。
@@ -977,6 +985,62 @@ def nvidia_device_config(instance: InstanceSpec) -> DeviceConfig:
         privileged=False,
         cap_add=[],
     )
+
+
+def rocm_device_config(instance: InstanceSpec) -> DeviceConfig:
+    """AMD ROCm DeviceConfig（vLLM/SGLang 共用）：特权 + 计算设备与逐卡渲染节点。
+
+    ROCm 不需要专门的 docker runtime（官方镜像文档就是 ``--device`` 方案），所以
+    ``runtime`` 留空、不申请 nvidia device_requests。容器要拿到两类设备：``/dev/kfd``
+    （计算队列）与本次分配到的每张卡的渲染节点（``/dev/dri/renderD*``）。
+
+    为什么走 ``privileged`` 而不加 ``group_add``：``DeploySpec`` 是 ``extra="forbid"``
+    的跨进程契约，新增字段会让新 manager 向旧 node 下发时校验失败；特权模式用既有
+    字段即可，代价是容器能看到宿主全部设备——按卡的收窄靠 ``HIP_VISIBLE_DEVICES``
+    （见各适配器的 ``build_env``）尽力而为，不是强隔离边界。
+
+    分配卡缺渲染节点信息时 fail-closed：宁可拒绝，也不退回「只给特权不指定设备」——
+    那会让按卡调度变成名义上的，且容器可能因此占用同机其它部署的卡。
+    """
+    render_nodes = instance.render_nodes or []
+    if not render_nodes:
+        raise LLMPodValidationError("该 AMD 卡缺少渲染节点信息，请等待节点重新上报（节点需运行新版采集器）")
+    return DeviceConfig(
+        gpus=None,  # 唯一必须显式置 None 的项：DeviceConfig 默认 [] 表示「全部 GPU」
+        privileged=True,
+        extra_devices=["/dev/kfd:/dev/kfd:rwm"] + [f"{node}:{node}:rwm" for node in render_nodes],
+    )
+
+
+def single_node_topology_conflict(topology, *, label: str) -> str | None:
+    """单机-only 软件栈的拓扑硬冲突：pp>1 与多机都不支持（rocm / cann 共用）。
+
+    vLLM 的两个软件栈与 SGLang 的 rocm 分支共用同一判据与文案（适配器只在
+    ``single_node_arch_labels`` 里声明架构 → 展示名），避免「注释里写同口径、代码
+    各存一份」式的漂移。判据按 **本实例**形状（``per_copy_units``）而非整拓扑——
+    异构副本里兄弟份用 pp>1 不该把 pp=1 的本份连带拒掉。
+    """
+    if topology is None:
+        return None
+    units = topology.per_copy_units()
+    if any(int(u.nnodes or 1) > 1 for u in units):
+        return f"{label} 暂不支持多机部署（多机启动参数未组装）"
+    if any(max(1, int(u.pp or 1)) > 1 for u in units):
+        return f"{label} 暂不支持流水线并行（pp>1）"
+    return None
+
+
+def hip_visible_devices_env(instance: InstanceSpec) -> dict[str, str]:
+    """rocm 的 HIP 可见性增量（vLLM/SGLang 共用，调用方直接 ``env.update(...)``）。
+
+    HIP 序号 ≠ 内核 card 号（多卡机上会错位，见采集器注释），只能由节点侧按 KFD
+    拓扑算好随实例带下来。这是「尽力而为的收窄」——容器是特权模式，物理上仍能看到
+    全部卡，不是强隔离边界。非 AMD 卡上 ``hip_indices`` 恒空，所以调用方无需再判
+    arch；序号缺失时不注入，让引擎按全部可见设备起、在启动期暴露卡数不符。
+    """
+    if not instance.hip_indices:
+        return {}
+    return {"HIP_VISIBLE_DEVICES": ",".join(str(i) for i in instance.hip_indices)}
 
 
 def hf_nccl_env(engine_config: EngineConfig, instance: InstanceSpec, default_nccl_ifname: str) -> dict[str, str]:

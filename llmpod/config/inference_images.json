@@ -485,6 +485,9 @@
     "sglang:0.5.20": {
       "parser_auto": true
     },
+    "sglang:0.5.21": {
+      "parser_auto": true
+    },
     "llamacpp:b10991": {},
     "llamacpp:b11243": {},
     "sglang:0.4.8": {
@@ -1007,6 +1010,21 @@
       "notes": "驱动 ≥26.0"
     },
     {
+      "id": "vllm-rocm-rdna4",
+      "engine": "vllm",
+      "arch": "rocm",
+      "gpu_model": [
+        "*R9700*",
+        "*AI PRO*"
+      ],
+      "driver": null,
+      "driver_required": false,
+      "engine_version": "0.30.0",
+      "image": "rocm/vllm:rocm7.0.2_vllm0.30.0",
+      "default": true,
+      "notes": "占位 ref（社区通用命名），RDNA4/gfx1201 的内核覆盖需真机确认后改本行；宿主 ROCm 版本不做门控"
+    },
+    {
       "id": "sglang-nvidia-cu118",
       "engine": "sglang",
       "arch": "nvidia",
@@ -1135,6 +1153,26 @@
         }
       },
       "notes": "驱动 ≥575"
+    },
+    {
+      "id": "sglang-rocm-rdna4",
+      "engine": "sglang",
+      "arch": "rocm",
+      "gpu_model": [
+        "*R9700*",
+        "*AI PRO*"
+      ],
+      "driver": null,
+      "driver_required": false,
+      "engine_version": "0.5.21",
+      "image": "lmsysorg/sglang:rocm7.0.2",
+      "default": true,
+      "params": {
+        "env": {
+          "HF_HUB_OFFLINE": "1"
+        }
+      },
+      "notes": "占位 ref（社区通用命名），RDNA4/gfx1201 的内核覆盖需真机确认后改本行；宿主 ROCm 版本不做门控"
     },
     {
       "id": "sglang-nvidia-default",

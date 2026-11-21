@@ -204,13 +204,19 @@ async def sync_gpus(node_id: str, gpus: list[GpuInfo], db: AsyncSession):
         arch = gpu_info.arch
         if not arch:
             log.warning(
-                "GPU %s missing required 'arch' field, skipping (collector must report nvidia/cann/cpu)",
+                "GPU %s missing required 'arch' field, skipping (collector must report nvidia/cann/rocm/cpu)",
                 gpu_uuid,
             )
             continue
-        # soc_model 等架构专属字段进 spec jsonb，谁关注谁读
-        soc_model = gpu_info.soc_model
-        spec = {"soc_model": soc_model} if soc_model else {}
+        # 架构专属字段进 spec jsonb，谁关注谁读。整体覆盖写：新增键必须与旧键一起写，
+        # 否则会把 soc_model 挤掉（本函数是 spec 的唯一写点，不做键级合并）。
+        # None 与空串都不落键：昇腾芯片名取不到时 soc_model 是空串，要保持「无意义的值
+        # 不落键」的原语义；hip_index 为 0 是有效值，照常保留
+        spec = {
+            key: value
+            for key in ("soc_model", "render_node", "hip_index")
+            if (value := getattr(gpu_info, key)) not in (None, "")
+        }
 
         existing = existing_by_uuid.get(gpu_uuid)
 

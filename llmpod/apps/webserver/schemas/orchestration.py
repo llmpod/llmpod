@@ -52,8 +52,11 @@ class GpuMetricOut(GpuRuntimeOut):
     index: int = Field(..., description="节点内 GPU 索引（0-based）")
     name: str = Field(..., description="GPU 型号名")
     vendor: str = Field("", description="厂商标识：nvidia / ascend / ...")
-    arch: str = Field("", description="软件栈名：nvidia / cann / cpu（驱动镜像选择/设备配置）")
-    soc_model: str | None = Field(None, description="SoC 型号（Ascend：310p/910b/a3...；NVIDIA 不填）")
+    arch: str = Field("", description="软件栈名：nvidia / cann / rocm / cpu（驱动镜像选择/设备配置）")
+    soc_model: str | None = Field(None, description="SoC/架构型号（Ascend 310p/910b；AMD gfx1201；NVIDIA 不填）")
+    # AMD 专用（其它厂商为空）：排查「容器看不到卡」时需要的两个事实
+    render_node: str | None = Field(None, description="渲染设备节点，如 /dev/dri/renderD129")
+    hip_index: int | None = Field(None, description="HIP 设备序号（≠ 内核 card 号）")
     # ---- 显存 ----
     total_vram_gb: float = Field(0.0, description="显存总量（GB）")
     # ---- 计算 ----

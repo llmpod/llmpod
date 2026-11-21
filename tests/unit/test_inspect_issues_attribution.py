@@ -325,7 +325,7 @@ class TestEmptyPlacementAttribution:
         # driver_required 缺省，驱动未知时不门控，通用 dry-run 能解析出镜像，
         # 不再附「未找到兼容镜像」那条，只留架构分流原因
         assert issues == [
-            "集群没有可用于本引擎/本拓扑的架构（`vllm` 支持 ['nvidia', 'cann']，请检查镜像 tag 与卡的在线上报）"
+            "集群没有可用于本引擎/本拓扑的架构（`vllm` 支持 ['nvidia', 'cann', 'rocm']，请检查镜像 tag 与卡的在线上报）"
         ]
         assert any("未声明支持流水线并行" in w for w in result["data"]["warnings"])
         gpus = {cg["uuid"]: cg for cg in result["data"]["cluster_gpus"]}

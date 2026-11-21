@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
+
 from llmpod.apps.manager.deployment.engine.base import EngineAdapter
 from llmpod.apps.manager.deployment import orchestrator as orch_mod
 from llmpod.apps.manager.deployment.schemas import InstanceSpec
@@ -85,6 +87,56 @@ class TestBuildRunSpecAdapterDefaults:
         assert EngineAdapter.default_network_mode is None
         assert EngineAdapter.default_ipc is None
         assert EngineAdapter.default_protocol is None
+
+
+class TestRocmDeploySpec:
+    """AMD 部署规格端到端：真 VLLMAdapter + 真 rocm 设备配置工厂，上下文只走到 DeploySpec。"""
+
+    def test_rocm_spec_carries_devices_and_visibility(self, monkeypatch):
+        from llmpod.apps.manager.deployment.engine.vllm import VLLMAdapter
+
+        monkeypatch.setattr(orch_mod, "get_adapter", lambda engine: VLLMAdapter())
+        dep = SimpleNamespace(
+            deployment_id="dep-amd", engine="vllm", spec={"topology": {"tp": 1}, "image": "rocm/vllm:placeholder"}
+        )
+        inst = InstanceSpec(
+            instance_id="i1",
+            assigned_node="n1",
+            assigned_gpus=[0],
+            gpu_arch="rocm",
+            render_nodes=["/dev/dri/renderD129"],
+            hip_indices=[0],
+            model_path="/data/m",
+            served_model_name="m",
+        )
+
+        spec = orch_mod.build_run_spec(dep, SimpleNamespace(), inst)
+
+        assert spec.privileged is True
+        assert "/dev/dri/renderD129:/dev/dri/renderD129:rwm" in (spec.extra_devices or [])
+        assert "/dev/kfd:/dev/kfd:rwm" in (spec.extra_devices or [])
+        assert (spec.env or {})["HIP_VISIBLE_DEVICES"] == "0"
+
+    def test_rocm_without_render_nodes_blocks_spec(self, monkeypatch):
+        """缺渲染节点 → 规格构建期就拒绝（fail-closed，不产出半成品规格）。"""
+        from llmpod.apps.manager.deployment.engine.vllm import VLLMAdapter
+        from llmpod.core.exceptions import LLMPodValidationError
+
+        monkeypatch.setattr(orch_mod, "get_adapter", lambda engine: VLLMAdapter())
+        dep = SimpleNamespace(
+            deployment_id="dep-amd", engine="vllm", spec={"topology": {"tp": 1}, "image": "rocm/vllm:placeholder"}
+        )
+        inst = InstanceSpec(
+            instance_id="i1",
+            assigned_node="n1",
+            assigned_gpus=[0],
+            gpu_arch="rocm",
+            model_path="/data/m",
+            served_model_name="m",
+        )
+
+        with pytest.raises(LLMPodValidationError, match="渲染节点"):
+            orch_mod.build_run_spec(dep, SimpleNamespace(), inst)
 
 
 class TestCommandOverride:

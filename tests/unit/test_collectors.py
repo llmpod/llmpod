@@ -311,7 +311,9 @@ class TestGpuCollectorBase:
         from llmpod.apps.node.collectors.gpu import REGISTRY
 
         vendors = [c.vendor for c in REGISTRY]
-        assert vendors == ["nvidia", "ascend"]
+        assert vendors == ["nvidia", "ascend", "amd"]
+        # 每个厂商对应的软件栈名也要对齐（arch 是 GPU 表必填列兼镜像选择依据）
+        assert {c.vendor: c.arch for c in REGISTRY} == {"nvidia": "nvidia", "ascend": "cann", "amd": "rocm"}
 
         for collector in REGISTRY:
             # 两个字段都是 GPU 表必填列，缺一个该厂商的卡就会静默落不了库

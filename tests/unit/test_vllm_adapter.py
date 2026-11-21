@@ -987,6 +987,15 @@ class TestBuildEnv:
         env = adapter.build_env(InstanceSpec(nnodes=1), Topology(), EngineConfig(hf_endpoint="https://modelscope.cn"))
         assert env["HF_ENDPOINT"] == "https://modelscope.cn"
 
+    def test_rocm_env_injects_hip_visible_devices(self, adapter):
+        """rocm：HIP 可见性变量与分配卡的 HIP 序号同口径。"""
+        env = adapter.build_env(
+            InstanceSpec(nnodes=1, gpu_arch="rocm", hip_indices=[0, 1]),
+            Topology(tp=2),
+            EngineConfig(),
+        )
+        assert env["HIP_VISIBLE_DEVICES"] == "0,1"
+
     def test_nccl_multinode(self, adapter):
         env = adapter.build_env(InstanceSpec(nnodes=2), Topology(), EngineConfig())
         assert "NCCL_SOCKET_IFNAME" in env

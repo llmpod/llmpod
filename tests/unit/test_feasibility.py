@@ -156,11 +156,17 @@ class TestDeployableClusters:
         engines = self._engines({"vllm": True, "sglang": True, "llamacpp": False})
         assert _deployable_clusters(groups, engines, 50.0) == [1]
 
-    def test_rocm_group_no_engine_supports(self):
-        # vllm 现支持 cann；rocm 无引擎支持 → 不可部署
-        groups = _assess_groups([_g(1, "rocm", 32.0, 0.0)], 10.0)
+    def test_unlisted_arch_group_not_deployable(self):
+        # vllm/sglang/llamacpp 都不支持 intel → 不可部署
+        groups = _assess_groups([_g(1, "intel", 32.0, 0.0)], 10.0)
         engines = self._engines({"vllm": True, "sglang": True, "llamacpp": True})
         assert _deployable_clusters(groups, engines, 10.0) == []
+
+    def test_rocm_group_deployable_with_rocm_engine(self):
+        """rocm 卡 + 声明支持 rocm 的引擎 → 集群可部署（vLLM/SGLang 已支持）。"""
+        groups = _assess_groups([_g(1, "rocm", 32.0, 0.0)], 10.0)
+        engines = self._engines({"vllm": True, "sglang": True, "llamacpp": False})
+        assert _deployable_clusters(groups, engines, 10.0) == [1]
 
     def test_cpu_group_supported_by_llamacpp(self):
         groups = _assess_groups([_g(1, "cpu", 64.0, 0.0)], 10.0)
