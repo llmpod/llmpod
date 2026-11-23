@@ -1057,7 +1057,7 @@
       "engine_version": "0.34.0",
       "image": "vllm/vllm-openai-rocm:v0.34.0",
       "default": true,
-      "notes": "镜像架构清单含 gfx1201，走通用 kernel（加速算子清单 AITER 仅覆盖 gfx942/950）；宿主 ROCm 版本不做门控"
+      "notes": "镜像架构清单含 gfx1201，走通用 kernel（加速算子清单 AITER 仅覆盖 gfx942/950）；词表已按镜像内注册表核对；宿主 ROCm 版本不做门控"
     },
     {
       "id": "sglang-nvidia-cu118",
@@ -1204,6 +1204,7 @@
       "engine_version": "0.5.23",
       "image": "lmsysorg/sglang:v0.5.23-rocm10-mi30x",
       "default": true,
+      "gpu_model_required": true,
       "params": {
         "env": {
           "HF_HUB_OFFLINE": "1"

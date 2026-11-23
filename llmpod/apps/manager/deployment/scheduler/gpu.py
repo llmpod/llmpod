@@ -25,6 +25,7 @@ from llmpod.apps.manager.deployment.scheduler.pipeline import (
     EngineRequest,
     place_engine,
 )
+from llmpod.apps.manager.deployment.constants import MISSING_RENDER_NODE_DETAIL
 from llmpod.config.constants import GpuStatus
 from llmpod.apps.manager.deployment.resource_ledger import (
     DEFAULT_GPU_MEMORY_UTILIZATION,
@@ -890,3 +891,20 @@ class GpuScheduler:
             await self.ledger.release_cards(deployment_id, picked_cards)
             raise
         return result
+
+
+def assert_render_nodes_for_selection(gpu_pool, gpu_uuids) -> None:
+    """手选卡里若有缺渲染节点的 AMD 卡 → 抛校验错误（同步 422，而非容器阶段才失败）。
+
+    ``gpu_pool`` 为任意带 ``uuid / arch / render_node`` 的对象列表。判据与预检灰化、
+    引擎侧 fail-closed 同源（文案取自同一常量），三处说法一致。只查手选集合：
+    自动路径由 ``schedulable_archs`` 的镜像闸收窄，路由器没有 catalog 维度，不该在这里判。
+    """
+    selected = {u for u in (gpu_uuids or [])}
+    for g in gpu_pool:
+        if (
+            getattr(g, "uuid", None) in selected
+            and getattr(g, "arch", "") == "rocm"
+            and not getattr(g, "render_node", None)
+        ):
+            raise LLMPodValidationError(MISSING_RENDER_NODE_DETAIL)

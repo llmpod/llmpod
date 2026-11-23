@@ -223,3 +223,32 @@ def test_undecodable_gfx_version_left_empty(fake_sysfs):
     add_kfd_node(gfx_version=0)
 
     assert amd_mod.AmdCollector().collect()[0].soc_model is None
+
+
+def test_ambiguous_log_names_readable_pci_slot(fake_sysfs, caplog):
+    """歧义告警要带可读的 PCI 槽位——运维拿它去对 lspci，整数元组在机器上对不上。"""
+    add_card, add_kfd_node = fake_sysfs
+    add_card(card="card0", slot=_PCI_SLOT)
+    add_kfd_node(node="1", location_id=1792, render_minor=129)
+    add_kfd_node(node="2", location_id=1792, render_minor=130)
+
+    with caplog.at_level("WARNING"):
+        amd_mod.AmdCollector().collect()
+
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "07:00.0" in text
+
+
+def test_missing_location_properties_does_not_trigger_ambiguity(fake_sysfs):
+    """properties 缺 location 字段（回落 (0,0)）不算歧义——否则字段不全的机器整批丢卡。"""
+    add_card, add_kfd_node = fake_sysfs
+    add_card(card="card0", slot=_PCI_SLOT)
+    add_card(card="card1", slot="0000:08:00.0", unique_id="bbbb2222")
+    # 两个 KFD 节点都缺 domain/location_id → 键都是 (0, 0)
+    add_kfd_node(node="1", domain=0, location_id=0, render_minor=129)
+    add_kfd_node(node="2", domain=0, location_id=0, render_minor=130)
+
+    gpus = amd_mod.AmdCollector().collect()
+
+    # 两张卡都上报（它们匹配不上任何 KFD 节点，渲染节点留空，但不该因「歧义」被丢）
+    assert len(gpus) == 2

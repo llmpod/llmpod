@@ -241,9 +241,16 @@ async def create_deployment(
     sel_uuids = request.spec.gpu_selector.gpu_uuids if request.spec.gpu_selector else None
     manual_pool: list | None = None
     if sel_uuids:
-        from llmpod.apps.manager.deployment.scheduler.gpu import infer_selection_arch
+        from llmpod.apps.manager.deployment.scheduler.gpu import (
+            assert_render_nodes_for_selection,
+            infer_selection_arch,
+        )
 
         manual_pool = await deployment_service.load_online_gpus(db)
+        # 手选卡缺渲染节点 → 同步 422：异步路径会一路走到容器阶段才 fail-closed，
+        # 且 inspect 侧灰化挡不住直接调 API 的人。自动调度路径不在此拦——路由器
+        # 没有 catalog 维度判断「剩下的卡够不够跑」，误拦会拒掉本可落到别的架构的部署。
+        assert_render_nodes_for_selection(manual_pool, sel_uuids)
         adapter.assert_arch_serves_topology(
             infer_selection_arch(manual_pool, sel_uuids, adapter.default_arch), request.spec.topology
         )

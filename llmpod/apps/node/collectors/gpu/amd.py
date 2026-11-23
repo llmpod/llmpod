@@ -47,6 +47,11 @@ _DRM_CLASS_DIR = Path("/sys/class/drm")
 _KFD_NODES_DIR = Path("/sys/class/kfd/kfd/topology/nodes")
 _ROCM_VERSION_FILE = Path("/opt/rocm/.info/version")
 
+# location key 的两种「无效值」：槽位地址解析失败 / KFD properties 缺字段（_to_int 回落 0）。
+# 它们不是真实的 PCI 位置，不能当同卡判据——否则一台拓扑字段不全的机器会被判成整批歧义。
+_INVALID_LOCATION = (-1, -1)
+_MISSING_LOCATION = (0, 0)
+
 # PCI 设备号 → 商用型号名。RDNA4 级别的卡不提供 product_name 属性，型号名只能
 # 靠这张表；未收录时回退「AMD GPU + 设备号」的确定性写法（不调用宿主命令行）。
 _DEVICE_NAMES: dict[str, str] = {
@@ -93,12 +98,8 @@ class AmdCollector(GpuCollectorBase):
         # 同一 PCI 位置出现多个 KFD 节点时，字典建表会静默取后写的那条：被覆盖的卡仍
         # 占一个 HIP 序号，却拿到别人的渲染节点——等于把错卡注入容器。这种情况只可能
         # 来自异常的拓扑（虚拟化 / 驱动复用），宁可整张卡不报，也不带错数据上线。
+        # 逐卡跳过时打一条告警（带可读 PCI 槽位），这里不再重复聚合播报。
         ambiguous = _ambiguous_locations(nodes)
-        if ambiguous:
-            log.warning(
-                "AMD KFD 拓扑存在重复 location：%s（值为涉及的 KFD 节点 HIP 序号），涉及这些位置的卡不上报",
-                ", ".join(f"{key}←{hips}" for key, hips in sorted(ambiguous.items())),
-            )
         by_location = {node.location_key: node for node in nodes}
         # 宿主 ROCm 用户态版本；没装就留空（catalog 对 AMD 条目不做驱动门控）
         driver_version = _read_text(_ROCM_VERSION_FILE)
@@ -120,7 +121,7 @@ class AmdCollector(GpuCollectorBase):
         self,
         card_dir: Path,
         by_location: dict[tuple[int, int], _KfdNode],
-        ambiguous: dict[tuple[int, int], list[int]],
+        ambiguous: set[tuple[int, int]],
         driver_version: str,
         index: int,
     ) -> GpuInfo | None:
@@ -221,16 +222,22 @@ def _read_kfd_nodes() -> list[_KfdNode]:
     return nodes
 
 
-def _ambiguous_locations(nodes: list[_KfdNode]) -> dict[tuple[int, int], list[int]]:
-    """出现多于一次的 location key → 占用该位置的 KFD 节点序号（HIP 序号）。
+def _ambiguous_locations(nodes: list[_KfdNode]) -> set[tuple[int, int]]:
+    """出现多于一次的 location key（同一 PCI 位置被多个 KFD 节点认领）。
 
-    同一 PCI 位置被多个 KFD 节点认领时，无法可靠判断「哪张卡是它」，所以涉及的卡
-    全部不上报。返回值带节点序号只为把现场信息写进告警，便于运维定位拓扑异常。
+    这些位置无法可靠判断「哪张卡是它」，所以涉及的卡全部不上报。
+
+    哨兵键不参与：``(-1, -1)`` 是槽位解析失败、``(0, 0)`` 是 properties 缺字段的默认值，
+    两者与「真的指向同一张卡」无关；把它们算成歧义会让一台拓扑字段不全的机器整批丢卡。
     """
-    by_key: dict[tuple[int, int], list[int]] = {}
+    seen: set[tuple[int, int]] = set()
+    ambiguous: set[tuple[int, int]] = set()
     for node in nodes:
-        by_key.setdefault(node.location_key, []).append(node.hip_index)
-    return {key: hips for key, hips in by_key.items() if len(hips) > 1}
+        key = node.location_key
+        if key in (_INVALID_LOCATION, _MISSING_LOCATION):
+            continue
+        (ambiguous if key in seen else seen).add(key)
+    return ambiguous
 
 
 def _location_key(slot: str) -> tuple[int, int]:

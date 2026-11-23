@@ -59,7 +59,13 @@ class _Card:
     """任意带 uuid/node_id/arch/name/driver_version/status 的池对象（调度候选的最小形状）。"""
 
     def __init__(
-        self, uuid, arch="nvidia", name="NVIDIA GeForce RTX 2080 Ti", driver_version="595.84", status="online"
+        self,
+        uuid,
+        arch="nvidia",
+        name="NVIDIA GeForce RTX 2080 Ti",
+        driver_version="595.84",
+        status="online",
+        render_node=None,
     ):
         self.uuid = uuid
         self.node_id = "n1"
@@ -68,6 +74,8 @@ class _Card:
         self.name = name
         self.driver_version = driver_version
         self.status = status
+        # AMD 卡的渲染节点：缺渲染节点的 rocm 卡会被架构闸门判为不可用（与预检同判据）
+        self.render_node = render_node
 
 
 def test_arch_order_drops_arch_without_image():
@@ -146,3 +154,27 @@ def test_topology_conflict_reason_is_engine_owned():
         == "Ascend(cann) 暂不支持多机部署（多机启动参数未组装）"
     )
     assert ad.topology_conflict("nvidia", Topology(tp=1, pp=2, nnodes=2)) is None
+
+
+def test_arch_order_drops_rocm_cards_missing_render_node():
+    """AMD 卡缺渲染节点 → 整架构不进回落序（与预检灰化同判据）。
+
+    这条行为是「提前灰化」的连带后果：调度侧看不到可用 rocm 卡，副本会落到别的
+    架构或直接报放不下，而不是等容器阶段 fail-closed。
+    """
+    from llmpod.apps.manager.deployment.engine.vllm import VLLMAdapter
+
+    adapter = VLLMAdapter()
+    without = [_Card("a1", arch="rocm", name="AMD Radeon AI PRO R9700", driver_version=None)]
+    assert "rocm" not in adapter.schedulable_archs(gpu_pool=without)
+
+    with_rn = [
+        _Card(
+            "a1",
+            arch="rocm",
+            name="AMD Radeon AI PRO R9700",
+            driver_version=None,
+            render_node="/dev/dri/renderD129",
+        )
+    ]
+    assert "rocm" in adapter.schedulable_archs(gpu_pool=with_rn)

@@ -865,6 +865,9 @@ class TestRocmEntries:
         """
         assert image_catalog.pick_entry(engine="sglang", arch="rocm", gpu_model="AMD Radeon AI PRO R9700") is None
         assert image_catalog.pick_entry(engine="sglang", arch="rocm", gpu_model="AMD Instinct MI300X") is not None
+        # 型号未知时也不放行：窄条目宁可判无镜像，也不要把 SGLang 落到一张不支持它的卡上
+        assert image_catalog.pick_entry(engine="sglang", arch="rocm", gpu_model=None) is None
+        assert image_catalog.pick_entry(engine="sglang", arch="rocm", gpu_model="") is None
 
     def test_rocm_entries_have_engine_vocab(self):
         """目录一致性：每个条目的引擎版本都要有参数词表（缺词表会在启动期才拒启）。"""

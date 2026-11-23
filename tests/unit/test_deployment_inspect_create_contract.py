@@ -279,3 +279,41 @@ class TestOccupiedCardAgreement:
         assert resp.recommended_placement.gpu_uuids == []
         assert not any("占用" in i or "释放" in i for i in resp.issues)
         assert resp.cluster_gpus[0].occupied_by  # 事实在卡片视图
+
+
+class TestRocmRenderNodeGate:
+    """缺渲染节点的 AMD 卡：预检灰化与 create 侧同步拒绝必须同口径。
+
+    预检拦不住直接调 API 的人；create 若不在路由层拒，会一路走到容器阶段才
+    fail-closed，且调度侧报的是「没有可用架构」——把人引向镜像/并行度。
+    """
+
+    def test_manual_selection_rejected_synchronously(self):
+        from llmpod.apps.manager.deployment.scheduler.gpu import assert_render_nodes_for_selection
+
+        pool = [GpuCandidate(uuid="a1", node_id="n1", index=0, arch="rocm", total_vram_gb=32.0, status="online")]
+        with pytest.raises(LLMPodValidationError, match="渲染节点"):
+            assert_render_nodes_for_selection(pool, ["a1"])
+
+    def test_manual_selection_passes_with_render_node(self):
+        from llmpod.apps.manager.deployment.scheduler.gpu import assert_render_nodes_for_selection
+
+        pool = [
+            GpuCandidate(
+                uuid="a1",
+                node_id="n1",
+                index=0,
+                arch="rocm",
+                total_vram_gb=32.0,
+                status="online",
+                render_node="/dev/dri/renderD129",
+            )
+        ]
+        assert_render_nodes_for_selection(pool, ["a1"])
+
+    def test_non_rocm_cards_not_affected(self):
+        """NVIDIA/昇腾没有渲染节点概念，不能被这条闸拦掉。"""
+        from llmpod.apps.manager.deployment.scheduler.gpu import assert_render_nodes_for_selection
+
+        pool = [GpuCandidate(uuid="g1", node_id="n1", index=0, arch="nvidia", total_vram_gb=24.0, status="online")]
+        assert_render_nodes_for_selection(pool, ["g1"])

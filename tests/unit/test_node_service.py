@@ -10,19 +10,23 @@ from llmpod.tunnel.schemas.system import GpuInfo, NodeReport
 
 
 class _FakeResult:
+    def __init__(self, rows=()):
+        self._rows = list(rows)
+
     def scalar_one_or_none(self):
         return None  # 全部走 insert 分支
 
     def scalars(self):
-        return []  # 批量预取无已有行（同样全走 insert）
+        return list(self._rows)  # 无既有行 → 全走 insert；传入行 → 走更新/回收分支
 
 
 class _FakeSession:
-    def __init__(self) -> None:
+    def __init__(self, rows=()) -> None:
         self.added: list = []
+        self._rows = rows
 
     async def execute(self, stmt):
-        return _FakeResult()
+        return _FakeResult(self._rows)
 
     def add(self, obj):
         self.added.append(obj)
@@ -253,3 +257,34 @@ def test_enrich_gpus_runtime_buffers_none(monkeypatch):
     ]
     enrich_gpus_runtime(gpus)
     assert gpus[0].runtime is None
+
+
+class _ExistingGpu:
+    """已落库的 GPU 行桩（sync_gpus 的更新/回收分支用）。"""
+
+    def __init__(self, uuid, node_id="node-x", status="online", spec=None):
+        self.uuid = uuid
+        self.node_id = node_id
+        self.status = status
+        self.spec = spec or {}
+        self.index = 0
+        self.arch = "rocm"
+        self.name = "AMD Radeon AI PRO R9700"
+        self.total_vram_gb = 31.86
+        self.driver_version = None
+
+
+async def test_sync_gpus_retires_card_that_stopped_reporting():
+    """本次上报里消失的卡要置离线，否则它会带着旧渲染节点继续被调度。
+
+    采集器遇到 KFD 歧义会整张卡不报；若库里那行仍是 ONLINE，调度就会拿旧的
+    render_node 注入容器——正是歧义检测要防的「错卡」换了个发生位置。
+    """
+    from llmpod.services.node_service import sync_gpus
+
+    stale = _ExistingGpu("card-dropped", spec={"render_node": "/dev/dri/renderD129", "hip_index": 0})
+    db = _FakeSession(rows=[stale])
+
+    await sync_gpus("node-x", [GpuInfo(uuid="card-kept", index=0, name="AMD", vendor="amd", arch="rocm")], db)
+
+    assert stale.status == "offline"

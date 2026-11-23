@@ -186,10 +186,16 @@ async def _audit_ip_change(node_id: str, hostname: str, old: str | None, new: st
 
 
 async def sync_gpus(node_id: str, gpus: list[GpuInfo], db: AsyncSession):
-    """根据上报的 GPU 信息对节点的 GPU 记录进行更新或插入。"""
+    """根据上报的 GPU 信息对节点的 GPU 记录进行更新或插入。
+
+    本次上报里**不再出现**的卡置为离线，不删行：采集器遇到 KFD 歧义会整张卡不报，
+    库里那行若仍是 ONLINE，调度会拿旧的渲染节点把部署落到一张已经不该用的卡上。
+    行本身要留着——``deployment_gpu_assignment`` 有逻辑外键指过来，删了会丢历史。
+    """
     # 已有行一次 in_ 预取建索引（$hello 重连 / GPU 集合变化热插拔都会全量跑本函数，
     # 逐卡点查是按卡数放的串行往返——16 卡节点一次注册即 16 次）
     valid_uuids = [g.uuid for g in gpus if g.uuid and g.arch]
+    reported = {g.uuid for g in gpus if g.uuid}
     existing_by_uuid: dict[str, Gpu] = {}
     if valid_uuids:
         rows = (await db.execute(select(Gpu).where(Gpu.uuid.in_(valid_uuids)))).scalars()
@@ -245,6 +251,22 @@ async def sync_gpus(node_id: str, gpus: list[GpuInfo], db: AsyncSession):
                 status=GpuStatus.ONLINE,
             )
             db.add(gpu)
+
+    # 本次未上报的本节点卡 → 离线。只置状态不删行（assignment 有逻辑外键指过来）。
+    # 与 mark_node_offline 的分工：那条是节点整体掉线时的全量置离线，这条管「节点
+    # 还在、卡没了」（采集器因歧义丢卡）。用 reported 而不是 valid_uuids：缺 arch 的
+    # 脏数据也算「这次报过」，不该被当成消失。
+    dropped = [
+        row
+        for row in (await db.execute(select(Gpu).where(Gpu.node_id == node_id))).scalars()
+        if row.uuid not in reported and row.status != GpuStatus.OFFLINE
+    ]
+    if dropped:
+        log.warning(
+            "节点 %s 的 GPU 本次未上报，置为离线：%s", node_id, ", ".join(r.uuid for r in dropped)
+        )
+    for row in dropped:
+        row.status = GpuStatus.OFFLINE
 
     await db.flush()
 
