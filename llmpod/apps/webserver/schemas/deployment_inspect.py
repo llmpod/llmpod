@@ -72,6 +72,9 @@ class ClusterGpuInfo(BaseModel):
     cpu_arch: str = Field("", description="所在节点 CPU 架构，如 x86_64 / aarch64（空 = 未上报）")
     name: str = Field("", description="GPU 型号（catalog gpu_model glob 匹配用）")
     driver_version: str | None = Field(None, description="驱动/CANN 版本（catalog 区间匹配用）")
+    render_node: str | None = Field(
+        None, description="AMD 专用：渲染设备节点路径（缺则部署期无法按卡注入设备，选卡阶段即灰化）"
+    )
     total_vram_gb: float
     available_vram_gb: float
     # 心跳实时已用显存（含平台外进程；None = 节点未上报）。部署形态求解（lane_candidates）
@@ -80,7 +83,10 @@ class ClusterGpuInfo(BaseModel):
     status: GpuStatus = Field(GpuStatus.ONLINE, description="online | stale | offline")
     grey_reason: str | None = Field(
         None,
-        description="灰化原因：arch_mismatch(架构不被引擎支持) | no_image(引擎/镜像对该卡型号/驱动/镜像tag无匹配) | offline(离线) | None(可选用)",
+        description=(
+            "灰化原因：arch_mismatch(架构不被引擎支持) | missing_render_node(AMD 卡缺渲染节点，"
+            "等节点重新上报可自愈) | no_image(引擎/镜像对该卡型号/驱动/镜像tag无匹配) | offline(离线) | None(可选用)"
+        ),
     )
     grey_detail: str | None = Field(
         None, description="灰化原因人读详情（前端 tooltip 用）；no_image 时必填，其余可为 None"

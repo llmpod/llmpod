@@ -140,6 +140,23 @@
       ],
       "pooling_flags": "runner_convert"
     },
+    "vllm:0.34.0": {
+      "tool_parsers": [
+        "hermes",
+        "qwen3_coder",
+        "qwen3_xml",
+        "deepseek_v3",
+        "llama3_json",
+        "mistral",
+        "pythonic"
+      ],
+      "reasoning_parsers": [
+        "deepseek_r1",
+        "granite",
+        "qwen3"
+      ],
+      "pooling_flags": "runner_convert"
+    },
     "vllm:0.32.0": {
       "tool_parsers": [
         "hermes",
@@ -483,6 +500,9 @@
       "parser_auto": true
     },
     "sglang:0.5.20": {
+      "parser_auto": true
+    },
+    "sglang:0.5.23": {
       "parser_auto": true
     },
     "sglang:0.5.21": {
@@ -1020,9 +1040,24 @@
       "driver": null,
       "driver_required": false,
       "engine_version": "0.30.0",
-      "image": "rocm/vllm:rocm7.0.2_vllm0.30.0",
+      "image": "vllm/vllm-openai-rocm:v0.30.0",
+      "default": false,
+      "notes": "回退版本（默认走 0.34.0）。宿主 ROCm 版本不做门控；镜像自带用户态"
+    },
+    {
+      "id": "vllm-rocm-rdna4-034",
+      "engine": "vllm",
+      "arch": "rocm",
+      "gpu_model": [
+        "*R9700*",
+        "*AI PRO*"
+      ],
+      "driver": null,
+      "driver_required": false,
+      "engine_version": "0.34.0",
+      "image": "vllm/vllm-openai-rocm:v0.34.0",
       "default": true,
-      "notes": "占位 ref（社区通用命名），RDNA4/gfx1201 的内核覆盖需真机确认后改本行；宿主 ROCm 版本不做门控"
+      "notes": "镜像架构清单含 gfx1201，走通用 kernel（加速算子清单 AITER 仅覆盖 gfx942/950）；宿主 ROCm 版本不做门控"
     },
     {
       "id": "sglang-nvidia-cu118",
@@ -1155,24 +1190,26 @@
       "notes": "驱动 ≥575"
     },
     {
-      "id": "sglang-rocm-rdna4",
+      "id": "sglang-rocm-mi",
       "engine": "sglang",
       "arch": "rocm",
       "gpu_model": [
-        "*R9700*",
-        "*AI PRO*"
+        "*MI300*",
+        "*MI325*",
+        "*MI350*",
+        "*MI355*"
       ],
       "driver": null,
       "driver_required": false,
-      "engine_version": "0.5.21",
-      "image": "lmsysorg/sglang:rocm7.0.2",
+      "engine_version": "0.5.23",
+      "image": "lmsysorg/sglang:v0.5.23-rocm10-mi30x",
       "default": true,
       "params": {
         "env": {
           "HF_HUB_OFFLINE": "1"
         }
       },
-      "notes": "占位 ref（社区通用命名），RDNA4/gfx1201 的内核覆盖需真机确认后改本行；宿主 ROCm 版本不做门控"
+      "notes": "仅数据中心 MI 系列：官方 ROCm 镜像的架构清单不含 gfx1201（RDNA4），该卡上必然判无匹配镜像（补型号名也无用，镜像里没有对应 kernel）；MI 卡本身还需采集器补型号名映射才能被本条目匹配到"
     },
     {
       "id": "sglang-nvidia-default",

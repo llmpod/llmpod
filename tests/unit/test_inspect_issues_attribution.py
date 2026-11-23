@@ -183,6 +183,37 @@ class TestAllGreyAttribution:
         gpus = {cg["uuid"]: cg for cg in result["data"]["cluster_gpus"]}
         assert gpus["c1"]["grey_reason"] == "arch_mismatch"
 
+    async def test_rocm_card_without_render_node_named_before_no_image(self):
+        """AMD 卡缺渲染节点 → 逐卡带出原因，且集群级归因指明原因而非笼统「无可用 GPU」。
+
+        型号刻意取 catalog 命中不了的写法，让这张卡同时满足「缺渲染节点」与「无匹配镜像」
+        两个条件；归因仍应先报可自愈的「缺渲染节点」，不让用户去改镜像配置。
+        """
+        g = _gpu(1, "a1", arch="rocm", name="AMD GPU 0xdead", drv=None, total=32.0)
+        g.spec = {}  # 采集器没上报渲染节点
+        s = _seed(Model(id=1, name="m", model_type="llm", size_gb=1.0, format="safetensors"), g)
+
+        result = await _inspect(s, engine="vllm")
+
+        assert result["data"]["deployable"] is False
+        gpus = {cg["uuid"]: cg for cg in result["data"]["cluster_gpus"]}
+        assert gpus["a1"]["grey_reason"] == "missing_render_node"
+        assert "渲染节点" in (gpus["a1"]["grey_detail"] or "")
+        # 集群级归因直接用逐卡详情（同源文案），同一句话不出现两遍
+        assert result["data"]["issues"] == [gpus["a1"]["grey_detail"]]
+
+    async def test_rocm_card_with_render_node_selectable(self):
+        """扩展参数槽里有渲染节点时该卡可选——证明新判据不误伤正常卡。"""
+        g = _gpu(1, "a1", arch="rocm", name="AMD Radeon AI PRO R9700", drv=None, total=32.0)
+        g.spec = {"render_node": "/dev/dri/renderD129", "hip_index": 0, "soc_model": "gfx1201"}
+        s = _seed(Model(id=1, name="m", model_type="llm", size_gb=1.0, format="safetensors"), g)
+
+        result = await _inspect(s, engine="vllm")
+
+        gpus = {cg["uuid"]: cg for cg in result["data"]["cluster_gpus"]}
+        assert gpus["a1"]["grey_reason"] is None
+        assert gpus["a1"]["render_node"] == "/dev/dri/renderD129"
+
 
 class TestEngineCapabilityGates:
     """引擎能力闸（判据与 create 同源；级别按角色）：类别不符是确定性硬伤 → 预检

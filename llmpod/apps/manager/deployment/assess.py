@@ -17,10 +17,14 @@ from dataclasses import dataclass
 from llmpod.apps.manager.deployment import image_catalog
 from llmpod.apps.manager.deployment import resource
 from llmpod.apps.manager.deployment.engine import get_adapter
+from llmpod.apps.manager.deployment.constants import MISSING_RENDER_NODE_DETAIL
 from llmpod.apps.manager.deployment.engine.base import estimate_required_vram
 from llmpod.apps.manager.deployment.scheduler.gpu import card_reserve, reserve_fits
 from llmpod.config.constants import GpuStatus
 from llmpod.config.enums import ModelType
+
+# AMD 软件栈标识（与各适配器 supported_gpu_archs 里的值同源；此处只需判断"是不是 AMD 卡"）
+_ROCM_ARCH = "rocm"
 
 
 @dataclass
@@ -28,7 +32,7 @@ class GpuAssessment:
     """单卡匹配评估结果。"""
 
     uuid: str
-    grey_reason: str | None = None  # "arch_mismatch" | "no_image" | "offline" | None(=可选用)
+    grey_reason: str | None = None  # "arch_mismatch" | "missing_render_node" | "no_image" | "offline" | None(=可选用)
     grey_detail: str | None = None  # 灰化原因人读详情（no_image 时必填，前端 tooltip 用）；可选用为 None
     fit: bool = False  # 单卡(tp=1)即可承载：整卡默认预留装得下所需、且实时可用装得下预留；size 未知乐观 True
     group_key: str | None = None  # f"{cluster_id}:{arch}:{total_vram_gb}"；离线卡为 None
@@ -54,10 +58,13 @@ def assess_per_gpu(
 
     入参 ``gpus`` 为任意带下列属性的对象列表：``uuid / node_id / cluster_id(可选) /
     index / arch / total_vram_gb / available_vram_gb / status``；镜像判定还会读
-    ``name``（catalog gpu_model glob 匹配）与 ``driver_version``（catalog 驱动区间），缺省 None。
+    ``name``（catalog gpu_model glob 匹配）与 ``driver_version``（catalog 驱动区间），缺省 None；
+    AMD 卡另读 ``render_node``（缺则 grey=missing_render_node）。
 
     - 架构判定：``engine`` 的 ``supported_gpu_archs`` 不含该卡 arch → grey=arch_mismatch；
       engine 未知 → 不做架构判定。
+    - 渲染节点判定：arch 为 rocm 且 ``render_node`` 缺失 → grey=missing_render_node，
+      详情与引擎侧 fail-closed 的校验错误同源。排在镜像判定之前（等上报可自愈，优先暴露）。
     - 镜像判定：架构通过后，按 (engine, 该卡 arch, 卡型号 name, driver_version, engine_version)
       查 catalog ``pick_entry``；无命中（型号不在任何 glob / 驱动不满足 / image_tag 无条目）→
       grey=no_image + grey_detail 带人读原因。``explicit_image`` 非空则跳过（escape-hatch 覆盖
@@ -105,6 +112,23 @@ def assess_per_gpu(
         if supported_archs is not None and arch not in supported_archs:
             out.append(
                 GpuAssessment(uuid=uuid, grey_reason="arch_mismatch", group_key=group_key, required_vram_gb=required)
+            )
+            continue
+
+        # AMD 卡缺渲染节点 → 提前灰掉。部署期同一判据会 fail-closed 抛错，但那要等用户
+        # 点完创建、编排器走到容器阶段；在这里拦住，用户选卡时就看到「等一次上报就好」。
+        # 排在 no_image 之前：这个原因等节点重新上报能自愈，镜像不匹配要改配置——先暴露
+        # 可自愈的那条，用户不会改错东西。
+        if arch == _ROCM_ARCH and not getattr(g, "render_node", None):
+            out.append(
+                GpuAssessment(
+                    uuid=uuid,
+                    grey_reason="missing_render_node",
+                    grey_detail=MISSING_RENDER_NODE_DETAIL,
+                    fit=False,
+                    group_key=group_key,
+                    required_vram_gb=required,
+                )
             )
             continue
 

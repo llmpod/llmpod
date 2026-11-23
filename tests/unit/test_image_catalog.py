@@ -834,3 +834,43 @@ class TestCatalogConsistency:
             elif entry.arch not in get_adapter(entry.engine).supported_gpu_archs:
                 dead.append(f"{entry.id}: {entry.engine}+{entry.arch} 未被该引擎声明支持")
         assert dead == [], f"镜像目录与引擎能力声明不一致：{dead}"
+
+
+class TestRocmEntries:
+    """AMD 条目的镜像引用必须是真实存在且与硬件匹配的。
+
+    此前两条是占位值（Docker Hub 上不存在），任何用户选到都会在拉取阶段必然失败。
+    """
+
+    def test_vllm_rocm_defaults_to_latest_stable_with_fallback(self):
+        """vLLM 的 AMD 默认条目取最新稳定版，旧版保留为回退（同一型号 glob）。"""
+        default = image_catalog.pick_entry(engine="vllm", arch="rocm", gpu_model="AMD Radeon AI PRO R9700")
+        assert default is not None
+        assert default.image == "vllm/vllm-openai-rocm:v0.34.0"
+        assert default.engine_version == "0.34.0"
+        assert default.default is True
+
+        pinned_older = image_catalog.pick_entry(
+            engine="vllm", arch="rocm", gpu_model="AMD Radeon AI PRO R9700", engine_version="0.30.0"
+        )
+        assert pinned_older is not None
+        assert pinned_older.image == "vllm/vllm-openai-rocm:v0.30.0"
+        assert pinned_older.default is False
+
+    def test_sglang_rocm_only_matches_data_center_series(self):
+        """SGLang 条目只声明该批镜像真正支持的 MI 系列；RDNA4 卡判为无匹配镜像。
+
+        官方 ROCm 镜像的架构清单只有数据中心系列与下一代，不含 gfx1201——让 R9700
+        命中会产生一个「选完必然起不来」的死条目。
+        """
+        assert image_catalog.pick_entry(engine="sglang", arch="rocm", gpu_model="AMD Radeon AI PRO R9700") is None
+        assert image_catalog.pick_entry(engine="sglang", arch="rocm", gpu_model="AMD Instinct MI300X") is not None
+
+    def test_rocm_entries_have_engine_vocab(self):
+        """目录一致性：每个条目的引擎版本都要有参数词表（缺词表会在启动期才拒启）。"""
+        missing = [
+            f"{e.engine}:{e.engine_version}"
+            for e in list_entries()
+            if e.engine_version and image_catalog.engine_vocab(e.engine, e.engine_version) is None
+        ]
+        assert missing == []

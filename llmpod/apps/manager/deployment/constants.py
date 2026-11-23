@@ -297,6 +297,10 @@ MAX_AUTO_ATTEMPTS = 3
 # 重试耗尽类失败的编排行文案（reconciler fail 调用点统一；实例 FAILED 行已带崩溃详情，不重复）
 RETRY_EXHAUSTED_MESSAGE = "部署异常终止（已达最大重试次数）"
 
+# 缺渲染节点的唯一文案：引擎侧 fail-closed（部署期）与预检灰化（选卡期）共用。
+# 两处说法漂移会让用户以为是两件事——预检说「等上报」、部署时说别的，就会去改配置。
+MISSING_RENDER_NODE_DETAIL = "该 AMD 卡缺少渲染节点信息，请等待节点重新上报（节点需运行新版采集器）"
+
 
 def runtime_restart_backoff_sec(trailing_failures: int) -> float:
     """运行期自愈重试的指数退避间隔：10s 起、每次翻倍、5min 封顶。

@@ -148,6 +148,23 @@ class TestNodeSupport:
         order = [ns["node_id"] for ns in result["data"]["node_support"]]
         assert order == ["n2", "n1", "nogpu"]
 
+    async def test_node_reason_for_amd_card_missing_render_node(self):
+        """AMD 卡缺渲染节点的节点不可选，且原因指明「渲染节点」而非笼统「无可用 GPU」。
+
+        这条原因优先于「无匹配镜像」——前者等节点重新上报可自愈，后者要改配置。
+        """
+        g = _gpu(1, "a1", arch="rocm", total=32.0)
+        g.name = "AMD Radeon AI PRO R9700"  # 型号能在 catalog 命中镜像，确保不是 no_image 兜底
+        g.driver_version = None
+        g.spec = {}
+        s = _seed(_M, _node("n1"), g)
+
+        result = await _inspect(s, engine="vllm")
+
+        ns = {n["node_id"]: n for n in result["data"]["node_support"]}["n1"]
+        assert ns["selectable"] is False
+        assert "渲染节点" in (ns["reason"] or "")
+
 
 class TestManualSelectionValidation:
     """手选 gpu_uuids / node_ids 的结构校验与文案。"""

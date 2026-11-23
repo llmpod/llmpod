@@ -22,6 +22,7 @@ class _Card:
     status: str = "online"
     name: str = ""  # GPU 型号（catalog gpu_model glob 匹配用）
     driver_version: str | None = None  # 驱动/CANN 版本（catalog 驱动区间匹配用）
+    render_node: str | None = None  # AMD 专用：渲染设备节点（缺则引擎侧无法注入设备）
 
 
 class TestAssessPerGpu:
@@ -33,14 +34,56 @@ class TestAssessPerGpu:
         assert a[0].group_key == "1:intel:24.0"
 
     def test_rocm_is_supported_by_vllm(self):
-        """rocm 卡在 vllm 下不再是架构不匹配（灰原因来自镜像而非架构）。"""
+        """rocm 卡在 vllm 下有匹配镜像、且带渲染节点 → 完全不灰（架构与设备都过关）。"""
+        a = assess_per_gpu(
+            [
+                _Card(
+                    uuid="g0",
+                    arch="rocm",
+                    name="AMD Radeon AI PRO R9700",
+                    driver_version="7.0.2",
+                    render_node="/dev/dri/renderD129",
+                )
+            ],
+            engine="vllm",
+            model_size_gb=10.0,
+            context_size=None,
+        )
+        assert a[0].grey_reason is None
+
+    def test_rocm_without_render_node_is_greyed(self):
+        """AMD 卡缺渲染节点 → 选卡阶段就灰化，不等用户点创建。
+
+        文案与引擎侧校验错误同句，用户在两处看到的是同一件事。
+        """
         a = assess_per_gpu(
             [_Card(uuid="g0", arch="rocm", name="AMD Radeon AI PRO R9700", driver_version="7.0.2")],
             engine="vllm",
             model_size_gb=10.0,
             context_size=None,
         )
-        assert a[0].grey_reason != "arch_mismatch"
+        assert a[0].grey_reason == "missing_render_node"
+        assert a[0].grey_detail and "渲染节点" in a[0].grey_detail
+        assert a[0].fit is False
+
+    def test_missing_render_node_precedes_no_image(self):
+        """同时缺渲染节点又没有匹配镜像时，先报缺渲染节点。
+
+        前者等一次节点上报自愈，后者要改配置；先暴露可自愈的那条，用户不会改错东西。
+        """
+        a = assess_per_gpu(
+            [_Card(uuid="g0", arch="rocm", name="完全不匹配的型号")],
+            engine="vllm",
+            model_size_gb=10.0,
+            context_size=None,
+            engine_version="0.34.0",
+        )
+        assert a[0].grey_reason == "missing_render_node"
+
+    def test_non_rocm_card_ignores_render_node(self):
+        """非 AMD 卡不受渲染节点判据影响（架构不支持仍报架构不匹配）。"""
+        a = assess_per_gpu([_Card(uuid="g0", arch="cann")], engine="llamacpp", model_size_gb=10.0, context_size=None)
+        assert a[0].grey_reason == "arch_mismatch"
 
     def test_offline(self):
         """离线卡 → grey=offline、group_key=None。"""

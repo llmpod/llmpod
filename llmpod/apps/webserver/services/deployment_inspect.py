@@ -523,6 +523,10 @@ async def _load_gpu_pool(db: AsyncSession, c: InspectState) -> None:
                 cpu_arch=node_cpu_archs.get(g.node_id, ""),
                 name=g.name or "",
                 driver_version=g.driver_version,
+                # AMD 卡的渲染节点在扩展参数槽里（与 soc_model / hip_index 同处）。装配时
+                # 读出，灰化判据据此在选卡阶段就拦住缺设备的卡——此前要等用户点创建、
+                # 编排器走到容器阶段才报错。
+                render_node=(g.spec or {}).get("render_node"),
                 total_vram_gb=g.total_vram_gb or 0.0,
                 available_vram_gb=round(max(0.0, (g.total_vram_gb or 0.0) - used), 2),
                 # 心跳原始已用（None = 未上报）：部署形态求解叠物理闸用（见
@@ -967,6 +971,8 @@ def _build_node_support(c: InspectState) -> None:
                 reason = "该节点无 GPU"
             elif greyed <= {"offline"}:
                 reason = "节点 GPU 全部离线"
+            elif "missing_render_node" in greyed:
+                reason = "节点 AMD 卡缺少渲染节点信息（等待节点重新上报）"
             elif "no_image" in greyed:
                 reason = "节点 GPU 无匹配镜像（当前引擎/镜像 tag）"
             elif "arch_mismatch" in greyed:
@@ -1146,7 +1152,9 @@ def _dry_run_resolve(c: InspectState) -> None:
 def _attribute_all_grey(c: InspectState) -> None:
     """集群有卡但无任何可选卡 → 给明确原因（前端据此提示，避免「推荐为空」无解释）。
 
-    可能追加 issue（阻断级）：no_image（带人读详情优先）/ 全离线 / 全架构不符 / 兜底。
+    可能追加 issue（阻断级）：缺渲染节点 / no_image（带人读详情优先）/ 全离线 / 全架构不符 / 兜底。
+    缺渲染节点排在 no_image 之前——它等节点重新上报能自愈，镜像不匹配要改配置，先暴露
+    可自愈的那条，用户不会去改错东西。
     dry-run 已因 resolved.image=None 报镜像缺失时不重复；按灰化原因全集归因——覆盖
     「通用解析成功但真实卡型号/驱动不满足」（如 nvidia 驱动 <590 配 image_tag=0.27.1）
     与全 arch_mismatch / 全离线集群，三场景语义一致。
@@ -1157,6 +1165,13 @@ def _attribute_all_grey(c: InspectState) -> None:
         and not any(cg.grey_reason is None for cg in c.cluster_gpus)
         and not (c.cpu_only or cpu_only_intent)
     ):
+        missing_render_cards = [cg for cg in c.cluster_gpus if cg.grey_reason == "missing_render_node"]
+        if missing_render_cards:
+            # 详情本身就是完整的一句（与引擎侧校验同源），不再套一层前缀，避免同一句话
+            # 在一条 issue 里出现两遍
+            detail = next((cg.grey_detail for cg in missing_render_cards if cg.grey_detail), None)
+            c.fail(detail or "集群 AMD 卡缺少渲染节点信息，暂不可部署")
+            return
         no_image_cards = [cg for cg in c.cluster_gpus if cg.grey_reason == "no_image"]
         if no_image_cards and (c.resolved is None or c.resolved.image is not None):
             detail = next((cg.grey_detail for cg in no_image_cards if cg.grey_detail), None)

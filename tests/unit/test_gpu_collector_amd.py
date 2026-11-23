@@ -160,6 +160,30 @@ def test_render_node_comes_from_kfd_not_card_number(fake_sysfs):
     assert gpu.render_node == "/dev/dri/renderD130"
 
 
+def test_ambiguous_kfd_location_drops_involved_cards(fake_sysfs):
+    """两条 KFD 节点指向同一 PCI 位置时，涉及该位置的卡整张不上报。
+
+    不排除的话，字典建表会静默取后写的那条：被覆盖的卡仍占一个 HIP 序号，却拿到
+    另一张卡的渲染节点 —— 等于往容器里注入错卡。
+    """
+    add_card, add_kfd_node = fake_sysfs
+    # 两张卡：0000:07:00.0（location 1792）与 0000:08:00.0（location 2048）
+    add_card(card="card0", slot=_PCI_SLOT)
+    add_card(card="card1", slot="0000:08:00.0", unique_id="aaaa1111")
+    # KFD 侧：两个节点都报 location 1792（歧义），另有一个正常的 2048
+    add_kfd_node(node="1", location_id=1792, render_minor=129)
+    add_kfd_node(node="2", location_id=1792, render_minor=130)
+    add_kfd_node(node="3", location_id=2048, render_minor=131, unique_id=2)
+
+    gpus = amd_mod.AmdCollector().collect()
+
+    # 歧义位置涉及的卡不上报；另一张正常上报
+    assert [g.uuid for g in gpus] == ["aaaa1111"]
+    # HIP 序号不因丢卡而重排：它按 KFD 节点枚举顺序分配，重排会让可见性变量指错
+    assert gpus[0].hip_index == 2
+    assert gpus[0].render_node == "/dev/dri/renderD131"
+
+
 def test_single_field_failure_degrades_only_that_field(fake_sysfs):
     """温度文件损坏时只丢温度，显存与渲染节点照常上报（字段级降级）。"""
     add_card, add_kfd_node = fake_sysfs

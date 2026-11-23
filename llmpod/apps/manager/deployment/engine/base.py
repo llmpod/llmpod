@@ -21,6 +21,7 @@ from llmpod.apps.manager.deployment.schemas import (
 )
 from llmpod.apps.manager.deployment.command import command_argv, command_needs_shell, join_command
 from llmpod.apps.manager.deployment import parallel
+from llmpod.apps.manager.deployment.constants import MISSING_RENDER_NODE_DETAIL
 from llmpod.apps.manager.deployment import resource
 from llmpod.apps.manager.deployment.resource_ledger import DEFAULT_GPU_MEMORY_UTILIZATION
 from llmpod.config.enums import ModelType
@@ -999,12 +1000,17 @@ def rocm_device_config(instance: InstanceSpec) -> DeviceConfig:
     字段即可，代价是容器能看到宿主全部设备——按卡的收窄靠 ``HIP_VISIBLE_DEVICES``
     （见各适配器的 ``build_env``）尽力而为，不是强隔离边界。
 
+    去特权是待办而非终态：容器内进程要能打开 ``root:render 660`` 的设备节点，方案是
+    节点侧按设备实际属组补容器组、并从渲染节点反查同卡的显卡节点一并挂入。但这条路径
+    依赖宿主 AppArmor 正常——profile 加载不了时任何非特权容器都起不来（实测宿主故障
+    现场即如此），环境修好前不要改这一行。
+
     分配卡缺渲染节点信息时 fail-closed：宁可拒绝，也不退回「只给特权不指定设备」——
     那会让按卡调度变成名义上的，且容器可能因此占用同机其它部署的卡。
     """
     render_nodes = instance.render_nodes or []
     if not render_nodes:
-        raise LLMPodValidationError("该 AMD 卡缺少渲染节点信息，请等待节点重新上报（节点需运行新版采集器）")
+        raise LLMPodValidationError(MISSING_RENDER_NODE_DETAIL)
     return DeviceConfig(
         gpus=None,  # 唯一必须显式置 None 的项：DeviceConfig 默认 [] 表示「全部 GPU」
         privileged=True,

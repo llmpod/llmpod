@@ -89,14 +89,24 @@ class AmdCollector(GpuCollectorBase):
         if not cards:
             return []
 
-        by_location = {node.location_key: node for node in _read_kfd_nodes()}
+        nodes = _read_kfd_nodes()
+        # 同一 PCI 位置出现多个 KFD 节点时，字典建表会静默取后写的那条：被覆盖的卡仍
+        # 占一个 HIP 序号，却拿到别人的渲染节点——等于把错卡注入容器。这种情况只可能
+        # 来自异常的拓扑（虚拟化 / 驱动复用），宁可整张卡不报，也不带错数据上线。
+        ambiguous = _ambiguous_locations(nodes)
+        if ambiguous:
+            log.warning(
+                "AMD KFD 拓扑存在重复 location：%s（值为涉及的 KFD 节点 HIP 序号），涉及这些位置的卡不上报",
+                ", ".join(f"{key}←{hips}" for key, hips in sorted(ambiguous.items())),
+            )
+        by_location = {node.location_key: node for node in nodes}
         # 宿主 ROCm 用户态版本；没装就留空（catalog 对 AMD 条目不做驱动门控）
         driver_version = _read_text(_ROCM_VERSION_FILE)
 
         gpus: list[GpuInfo] = []
         for card_dir in cards:
             try:
-                gpu = self._collect_card(card_dir, by_location, driver_version, len(gpus))
+                gpu = self._collect_card(card_dir, by_location, ambiguous, driver_version, len(gpus))
             except Exception as error:  # 单卡失败不影响同机其它卡
                 log.warning("AMD card %s collection failed: %s", card_dir.name, error)
                 continue
@@ -107,9 +117,14 @@ class AmdCollector(GpuCollectorBase):
     # ---- 内部辅助 ----
 
     def _collect_card(
-        self, card_dir: Path, by_location: dict[tuple[int, int], _KfdNode], driver_version: str, index: int
+        self,
+        card_dir: Path,
+        by_location: dict[tuple[int, int], _KfdNode],
+        ambiguous: dict[tuple[int, int], list[int]],
+        driver_version: str,
+        index: int,
     ) -> GpuInfo | None:
-        """采集一块卡；专用显存为零（核显/APU）时返回 None，不上报。"""
+        """采集一块卡；专用显存为零（核显/APU）或拓扑位置有歧义时返回 None，不上报。"""
         dev = card_dir / "device"
         total_bytes = _read_int(dev / "mem_info_vram_total")
         if total_bytes <= 0:
@@ -120,7 +135,12 @@ class AmdCollector(GpuCollectorBase):
         device_id = _read_text(dev / "device").lower()
         slot = _read_pci_slot(dev)
 
-        node = by_location.get(_location_key(slot)) if slot else None
+        location = _location_key(slot) if slot else None
+        if location is not None and location in ambiguous:
+            log.warning("AMD card %s 的 PCI 位置 %s 在 KFD 拓扑中重复，跳过该卡", card_dir.name, slot)
+            return None
+
+        node = by_location.get(location) if location is not None else None
         render_minor = node.render_minor if node else 0
         # 渲染节点只能从 KFD 拓扑取：内核 card 号与 renderD 编号在多卡/虚拟卡机器上会错位
         render_node = f"/dev/dri/renderD{render_minor}" if render_minor > 0 else None
@@ -199,6 +219,18 @@ def _read_kfd_nodes() -> list[_KfdNode]:
             )
         )
     return nodes
+
+
+def _ambiguous_locations(nodes: list[_KfdNode]) -> dict[tuple[int, int], list[int]]:
+    """出现多于一次的 location key → 占用该位置的 KFD 节点序号（HIP 序号）。
+
+    同一 PCI 位置被多个 KFD 节点认领时，无法可靠判断「哪张卡是它」，所以涉及的卡
+    全部不上报。返回值带节点序号只为把现场信息写进告警，便于运维定位拓扑异常。
+    """
+    by_key: dict[tuple[int, int], list[int]] = {}
+    for node in nodes:
+        by_key.setdefault(node.location_key, []).append(node.hip_index)
+    return {key: hips for key, hips in by_key.items() if len(hips) > 1}
 
 
 def _location_key(slot: str) -> tuple[int, int]:
