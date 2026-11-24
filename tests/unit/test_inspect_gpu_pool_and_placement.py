@@ -2,8 +2,8 @@
 
 覆盖 cluster_gpus 的逐卡字段口径（灰化 / 分组 / 实时读数）、node_support 的原因分流、
 手动选卡与选节点的校验文案、recommended_placement 的多副本结构（replica_plans /
-arch_summary / unit_plans / cards 快照 / headroom）。与 test_inspect_occupancy.py 互补：
-那边盯占用语义，这边盯装配结构与形状。
+arch_summary / unit_plans / cards 快照 / headroom）、推荐层镜像按实际架构取值。
+与 test_inspect_occupancy.py 互补：那边盯占用语义，这边盯装配结构与形状。
 """
 
 from __future__ import annotations
@@ -37,6 +37,15 @@ def _gpu(i, uuid, node="n1", *, total=22.0, status="online", arch="nvidia"):
         status=status,
         spec={},
     )
+
+
+def _amd_card(i, uuid, node="n1"):
+    """AMD 卡：在 _gpu 之上补 rocm 软件栈与扩展槽（缺渲染节点会被灰化成 missing_render_node）。"""
+    g = _gpu(i, uuid, node, arch="rocm", total=32.0)
+    g.name = "AMD Radeon AI PRO R9700"
+    g.driver_version = None
+    g.spec = {"render_node": "/dev/dri/renderD129", "hip_index": 1}
+    return g
 
 
 def _seed(model, *objs):
@@ -407,3 +416,37 @@ class TestAutoPlacementSelection:
         assert d["resolved"]["gpu_memory_utilization"] == 0.5  # 回显层跟随用户
         assert d["deployable"] is False  # 判定层不跟随
         assert any("按平台默认显存占比 90%" in i for i in d["issues"])
+
+
+class TestRecommendationImageArch:
+    """推荐层镜像按**实际解析出的架构**给，而不是恒按 adapter.default_arch。
+
+    推荐层不带 image_tag / 卡型号 / 驱动：按版本/卡维度解析是 resolved 的职责。
+    """
+
+    async def test_follows_auto_resolved_arch_on_amd_pool(self):
+        """全 AMD 集群（自动调度）：推荐层镜像取 rocm 的默认镜像。"""
+        s = _seed(_M, _node("n1"), _amd_card(1, "a1"))
+        result = await _inspect(s)
+        assert result["data"]["recommendation"]["image"] == "vllm/vllm-openai-rocm:v0.34.0"
+
+    async def test_stays_default_arch_on_nvidia_pool(self):
+        """全 NVIDIA 集群回归：仍是 nvidia 默认镜像，不因按 arch 重取而漂移。"""
+        s = _seed(_M, _node("n1"), _gpu(1, "g1"))
+        result = await _inspect(s)
+        assert result["data"]["recommendation"]["image"] == "vllm/vllm-openai:v0.27.1"
+
+    async def test_follows_manual_card_arch(self):
+        """手选 AMD 卡：按所选卡架构给，与自动路径同一口径。"""
+        s = _seed(_M, _node("n1"), _gpu(1, "g1"), _amd_card(2, "a1"))
+        result = await _inspect(s, gpu_selector=GpuSelector(gpu_uuids=["a1"]))
+        assert result["data"]["recommendation"]["image"] == "vllm/vllm-openai-rocm:v0.34.0"
+
+    async def test_keeps_baseline_image_when_arch_has_no_image(self):
+        """目标架构下 catalog 无条目（SGLang 的 rocm 只匹配 MI 系列）→ 保留基线值，不自造空值。
+
+        推荐层不承担阻断职责：判定由 resolved 的 issue 给（同响应里已有解析失败原因）。
+        """
+        s = _seed(_M, _node("n1"), _amd_card(1, "a1"))
+        result = await _inspect(s, engine="sglang")
+        assert result["data"]["recommendation"]["image"] == "lmsysorg/sglang:v0.4.2-cu118"

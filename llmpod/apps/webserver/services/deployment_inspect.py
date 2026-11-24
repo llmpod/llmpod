@@ -111,7 +111,8 @@ class InspectState:
     request: InspectDeploymentRequest
     model: Model
 
-    # L1 基线（_prepare_baseline 装配；⚠ topo / vram_per_gpu / recommendation 会被 _derive_tp 回写）
+    # L1 基线（_prepare_baseline 装配；⚠ topo / vram_per_gpu / recommendation 会被 _derive_tp
+    # 回写，recommendation.image 另被 _resolve_target_arch 按实际架构重取）
     engine: str = "vllm"
     adapter: object | None = None
     util: float = 0.9
@@ -226,7 +227,7 @@ async def run_inspect(db: AsyncSession, request: InspectDeploymentRequest) -> In
     _validate_selection(c)
     # 逐节点可选性（引擎 + 镜像视角，前端节点选择禁用用）；直接复用 _solve_lane 的逐节点表；本段无 issue
     _build_node_support(c)
-    # 目标 arch / 型号 / 驱动 + 可调度架构序（arch_candidates 与 create 同入口，避免预检说能落、create 落不到）；dry-run 与推荐调度共用本段产物；本段无 issue
+    # 目标 arch / 型号 / 驱动 + 可调度架构序（arch_candidates 与 create 同入口，避免预检说能落、create 落不到）；按定稿 arch 重取推荐镜像；dry-run 与推荐调度共用本段产物；本段无 issue
     _resolve_target_arch(c)
     # dry-run 三层解析回显 resolved：镜像解析失败降级 image=None + 提示（不 422）、适配器组装期结构硬拒转 issue（均阻断）；多机 rendezvous 参数为占位值（提醒）
     _dry_run_resolve(c)
@@ -996,7 +997,8 @@ def _build_node_support(c: InspectState) -> None:
 def _resolve_target_arch(c: InspectState) -> None:
     """解析目标 arch / GPU 型号 / 驱动（容量校验 + dry-run + 推荐共用）。
 
-    填充：arch / arch_candidates / target_gpu_model / target_driver / cpu_only / manual。
+    填充：arch / arch_candidates / target_gpu_model / target_driver / cpu_only / manual，
+    并按定稿的 arch 重取 recommendation.image（基线只有默认架构，见函数末尾）。
     手选卡：取首卡 arch（cann 卡 → cann 部署）+ name + driver_version（catalog 精确匹配）；
     自动调度：取集群内首个引擎支持的在线 arch（全 Ascend 集群 → cann 而非默认 nvidia）。
     node_ids 选节点仍走默认 arch（无手选卡部署期 arch=默认，与 scheduler 口径一致）。
@@ -1038,6 +1040,15 @@ def _resolve_target_arch(c: InspectState) -> None:
     if c.cpu_only:
         # 纯 CPU：无卡（arch 置 cpu，镜像按 cpu 变体解析，与编排器 _plan 同口径）
         c.arch = "cpu"
+
+    # 推荐层镜像按**实际解析出的架构**重取：build_recommendation 建基线时只有
+    # adapter.default_arch（nvidia），全 AMD / 全昇腾集群上给出的是该架构根本不存在的
+    # 版本——前端据此反查镜像版本会预设错，随后预检解析失败。只换 arch，不带
+    # image_tag / 卡型号 / 驱动：推荐层保持「不看用户输入」的口径，与 resolved 各司其职。
+    # 无命中时保留原值（如 SGLang 的 rocm 只匹配 MI 系列型号），不让推荐层成为新的阻断源。
+    recommended_image = image_catalog.pick_image(engine=c.engine, arch=c.arch)
+    if recommended_image:
+        c.recommendation.image = recommended_image
 
 
 def _dry_run_resolve(c: InspectState) -> None:
