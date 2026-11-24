@@ -857,6 +857,22 @@ class TestRocmEntries:
         assert pinned_older.image == "vllm/vllm-openai-rocm:v0.30.0"
         assert pinned_older.default is False
 
+    def test_vllm_rocm_covers_any_amd_card(self):
+        """AMD 条目按「全 AMD 兜底」匹配：采集器只给已知设备号人类可读型号名，
+        其余卡上报为 ``AMD GPU 0x....``——不放开型号会在选卡阶段一律判无镜像。"""
+        for model in ("AMD GPU 0x744c", "AMD Radeon AI PRO R9700", "AMD Instinct MI300X"):
+            entry = image_catalog.pick_entry(engine="vllm", arch="rocm", gpu_model=model)
+            assert entry is not None and entry.image == "vllm/vllm-openai-rocm:v0.34.0", model
+        assert image_catalog.pick_entry(engine="vllm", arch="rocm", gpu_model=None) is not None
+
+    def test_vllm_rocm_032_is_selectable_non_default(self):
+        entry = image_catalog.pick_entry(
+            engine="vllm", arch="rocm", gpu_model="AMD Radeon AI PRO R9700", engine_version="0.32.0"
+        )
+        assert entry is not None
+        assert entry.image == "vllm/vllm-openai-rocm:v0.32.0"
+        assert entry.default is False
+
     def test_sglang_rocm_only_matches_data_center_series(self):
         """SGLang 条目只声明该批镜像真正支持的 MI 系列；RDNA4 卡判为无匹配镜像。
 

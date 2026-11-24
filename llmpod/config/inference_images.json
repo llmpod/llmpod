@@ -1034,30 +1034,42 @@
       "engine": "vllm",
       "arch": "rocm",
       "gpu_model": [
-        "*R9700*",
-        "*AI PRO*"
+        "*"
       ],
       "driver": null,
       "driver_required": false,
       "engine_version": "0.30.0",
       "image": "vllm/vllm-openai-rocm:v0.30.0",
       "default": false,
-      "notes": "回退版本（默认走 0.34.0）。宿主 ROCm 版本不做门控；镜像自带用户态"
+      "notes": "回退版本（默认走 0.34.0）"
+    },
+    {
+      "id": "vllm-rocm-rdna4-032",
+      "engine": "vllm",
+      "arch": "rocm",
+      "gpu_model": [
+        "*"
+      ],
+      "driver": null,
+      "driver_required": false,
+      "engine_version": "0.32.0",
+      "image": "vllm/vllm-openai-rocm:v0.32.0",
+      "default": false,
+      "notes": ""
     },
     {
       "id": "vllm-rocm-rdna4-034",
       "engine": "vllm",
       "arch": "rocm",
       "gpu_model": [
-        "*R9700*",
-        "*AI PRO*"
+        "*"
       ],
       "driver": null,
       "driver_required": false,
       "engine_version": "0.34.0",
       "image": "vllm/vllm-openai-rocm:v0.34.0",
       "default": true,
-      "notes": "镜像架构清单含 gfx1201，走通用 kernel（加速算子清单 AITER 仅覆盖 gfx942/950）；词表已按镜像内注册表核对；宿主 ROCm 版本不做门控"
+      "notes": "加速算子仅覆盖 gfx942/950，其余架构走通用 kernel"
     },
     {
       "id": "sglang-nvidia-cu118",
