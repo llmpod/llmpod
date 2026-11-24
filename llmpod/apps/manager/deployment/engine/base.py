@@ -1019,9 +1019,9 @@ def rocm_device_config(instance: InstanceSpec) -> DeviceConfig:
 
 
 def single_node_topology_conflict(topology, *, label: str) -> str | None:
-    """单机-only 软件栈的拓扑硬冲突：pp>1 与多机都不支持（rocm / cann 共用）。
+    """单机-only 软件栈的拓扑硬冲突：pp>1 与多机都不支持（cann 共用）。
 
-    vLLM 的两个软件栈与 SGLang 的 rocm 分支共用同一判据与文案（适配器只在
+    vLLM 的 cann 软件栈与 SGLang 的 rocm 分支共用同一判据与文案（适配器只在
     ``single_node_arch_labels`` 里声明架构 → 展示名），避免「注释里写同口径、代码
     各存一份」式的漂移。判据按 **本实例**形状（``per_copy_units``）而非整拓扑——
     异构副本里兄弟份用 pp>1 不该把 pp=1 的本份连带拒掉。

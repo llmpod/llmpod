@@ -56,11 +56,12 @@ class VLLMAdapter(EngineAdapter):
         ModelType.RERANK,
     ]
     supported_operations = ["chat.completions", "embeddings", "rerank"]
-    supported_parallel = ["tp", "pp"]  # ep 未测不声明；cann/rocm 的 pp 硬拒见 single_node_arch_labels
-    supports_multinode = True  # nvidia 走 torch-elastic；cann/rocm 的多机硬拒见 single_node_arch_labels
-    # 只支持单机的软件栈：cann 分支从未组装多机 rendezvous 五件套，rocm 的多机走 RCCL、未验证。
-    # 放行只会拉起互不相识的单机容器各自挂死——判定与文案由基类统一出。
-    single_node_arch_labels = {"cann": "Ascend(cann)", "rocm": "AMD(rocm)"}
+    supported_parallel = ["tp", "pp"]  # ep 未测不声明；cann 的 pp 硬拒见 single_node_arch_labels
+    supports_multinode = True  # nvidia 走 torch-elastic；cann 的多机硬拒见 single_node_arch_labels
+    # 只支持单机的软件栈：cann 分支从未组装多机 rendezvous 五件套，放行只会拉起互不相识的
+    # 单机容器各自挂死——判定与文案由基类统一出。rocm 走同一条 elastic 路径（RCCL 通信，
+    # 未真机验证）：容器起不来/超时可见，不做架构级拦截。
+    single_node_arch_labels = {"cann": "Ascend(cann)"}
     trust_remote_code_flag = "--trust-remote-code"
     supported_features = []
     # vLLM task 词汇（引擎自己的词，value 不用全局枚举）：generate→/v1/chat/completions；

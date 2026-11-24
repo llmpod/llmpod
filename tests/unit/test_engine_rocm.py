@@ -1,8 +1,9 @@
 """rocm 软件栈的适配器接线：设备配置、拓扑硬冲突与架构声明。
 
-设备工厂与拓扑判据都只有一份实现（``engine/base.py`` 的 ``rocm_device_config`` /
-``single_node_topology_conflict``），两个适配器只做 arch 分派——断言集中在此，
-避免同一份实现在 vLLM / SGLang 的测试里各写一遍、改判据时漏改一处。
+设备工厂只有一份实现（``engine/base.py`` 的 ``rocm_device_config``），两个适配器只做
+arch 分派——断言集中在此，避免同一份实现在 vLLM / SGLang 的测试里各写一遍、改判据时
+漏改一处。拓扑判据（``single_node_topology_conflict``）同样共用，但两适配器的声明不同：
+vLLM 已放开 rocm 多机，SGLang 仍按单机拒。
 """
 
 from __future__ import annotations
@@ -44,10 +45,18 @@ def test_rocm_without_render_node_fails_closed(adapter_cls):
         adapter_cls.build_device_config(InstanceSpec(assigned_gpus=[0]), "rocm")
 
 
-@pytest.mark.parametrize("adapter_cls", ADAPTERS)
-def test_rocm_rejects_multinode_and_pp(adapter_cls):
-    """rocm 只放行单机 tp：多机与 pp>1 都在创建期被拒。"""
-    adapter = adapter_cls()
+def test_vllm_rocm_allows_multinode_and_pp():
+    """vLLM 的 rocm 走与 nvidia 同一条 elastic 路径（RCCL 通信）：多机与 pp>1 都不拦。"""
+    adapter = VLLMAdapter()
+
+    assert adapter.topology_conflict("rocm", Topology(tp=2, pp=1, nnodes=1)) is None
+    assert adapter.topology_conflict("rocm", Topology(tp=1, pp=1, nnodes=2)) is None
+    assert adapter.topology_conflict("rocm", Topology(tp=1, pp=2, nnodes=1)) is None
+
+
+def test_sglang_rocm_rejects_multinode_and_pp():
+    """SGLang 的 rocm 只放行单机 tp：多机与 pp>1 都在创建期被拒。"""
+    adapter = SGLangAdapter()
 
     assert adapter.topology_conflict("rocm", Topology(tp=2, pp=1, nnodes=1)) is None
     assert "多机" in (adapter.topology_conflict("rocm", Topology(tp=1, pp=1, nnodes=2)) or "")

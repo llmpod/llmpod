@@ -281,6 +281,63 @@ class TestGenerateStartArgs:
         assert "--headless" in args
         assert "--node-rank" in args and "1" in args
 
+    def test_multi_node_rocm_same_elastic_flags(self, adapter):
+        """rocm 走与 nvidia 同一条 elastic 路径：五件套齐全，worker 带 --headless。"""
+        head = adapter.generate_start_args(
+            InstanceSpec(
+                model_path="/m",
+                served_model_name="m",
+                port=8000,
+                nnodes=2,
+                node_rank=0,
+                master_addr="10.0.1.5",
+                master_port=29501,
+                gpu_arch="rocm",
+            ),
+            Topology(tp=2),
+            {},
+        )
+        assert "--nnodes" in head and "2" in head
+        assert "--master-addr" in head and "10.0.1.5" in head
+        assert "--headless" not in head
+
+        worker = adapter.generate_start_args(
+            InstanceSpec(
+                model_path="/m",
+                served_model_name="m",
+                port=8000,
+                nnodes=2,
+                node_rank=1,
+                master_addr="10.0.1.5",
+                master_port=29501,
+                gpu_arch="rocm",
+            ),
+            Topology(tp=2),
+            {},
+        )
+        assert "--headless" in worker
+
+    def test_multi_node_rocm_allows_pp(self, adapter):
+        """vLLM 的 rocm 不再被单机闸拦：pp>1 的启动参数与 nvidia 同形。"""
+        args = adapter.generate_start_args(
+            InstanceSpec(
+                model_path="/m",
+                served_model_name="m",
+                port=8000,
+                nnodes=2,
+                node_rank=0,
+                tp=1,
+                pp=2,
+                master_addr="10.0.1.5",
+                master_port=29501,
+                gpu_arch="rocm",
+            ),
+            Topology(tp=1, pp=2, nnodes=2),
+            {},
+        )
+        assert "--pipeline-parallel-size" in args and "2" in args
+        assert "--headless" not in args
+
     def test_user_extra_args_appended(self, adapter):
         """用户 extra_args 追加，不覆盖系统必控项。"""
         args = adapter.generate_start_args(
@@ -995,6 +1052,18 @@ class TestBuildEnv:
             EngineConfig(),
         )
         assert env["HIP_VISIBLE_DEVICES"] == "0,1"
+
+    def test_rocm_multinode_env_keeps_nccl_and_hip(self, adapter):
+        """rocm 多机：NCCL/Gloo 网卡注入与 HIP 可见性并存（两条注入路径不互斥）。"""
+        env = adapter.build_env(
+            InstanceSpec(nnodes=2, gpu_arch="rocm", hip_indices=[0], node_ifname="enp3s0"),
+            Topology(tp=2),
+            EngineConfig(),
+        )
+        assert env["NCCL_SOCKET_IFNAME"] == "=enp3s0"
+        assert env["GLOO_SOCKET_IFNAME"] == "enp3s0"
+        assert env["HIP_VISIBLE_DEVICES"] == "0"
+        assert env["NCCL_DEBUG"] == "INFO"
 
     def test_nccl_multinode(self, adapter):
         env = adapter.build_env(InstanceSpec(nnodes=2), Topology(), EngineConfig())
