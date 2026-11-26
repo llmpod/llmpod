@@ -18,10 +18,19 @@ from typing import Any, Literal
 from pydantic import ConfigDict, Field, create_model, BaseModel, field_validator
 from sqlalchemy import inspect as sa_inspect
 
+from llmpod.apps.manager.benchmark.contract import (
+    BenchmarkConfig,
+    BenchmarkInterval,
+    BenchmarkModelSnapshot,
+    BenchmarkSummary,
+    ExecutorInfo,
+    MetricDefinition,
+)
 from llmpod.apps.manager.deployment.schemas import DeploymentConfig, InstanceSpec
 from llmpod.models.api_key import ApiKey
 from llmpod.models.audit_log import AuditLog
 from llmpod.models.balance_transaction import BalanceTransaction
+from llmpod.models.benchmark import BenchmarkRun
 from llmpod.models.cluster import Cluster
 from llmpod.models.gpu import Gpu
 from llmpod.models.node import Node
@@ -139,7 +148,9 @@ class ModelNodeCopyOut(orm_schema(NodeModel, exclude=["model_id", "status", "cre
     )
     hostname: str | None = Field(default=None, description="节点主机名（节点行缺失为 None）")
     ip: str | None = Field(default=None, description="节点 IP（节点行缺失为 None）")
-    node_status: str | None = Field(default=None, description="节点在线状态：online | offline | maintenance | busy | drained（节点行缺失为 None）")
+    node_status: str | None = Field(
+        default=None, description="节点在线状态：online | offline | maintenance | busy | drained（节点行缺失为 None）"
+    )
 
 
 class ModelEndpointOut(orm_schema(ModelEndpoint, exclude=["api_key"])):
@@ -190,6 +201,7 @@ RequestLogOut: type[BaseModel] = orm_schema(
 RequestLogAdminOut: type[BaseModel] = orm_schema(RequestLog)
 WalletOut: type[BaseModel] = orm_schema(Wallet)
 BalanceTransactionOut: type[BaseModel] = orm_schema(BalanceTransaction)
+
 
 # 审计日志：detail 已脱敏（password/token→***），tenant 侧可见字段均安全；
 # 租户侧查询已按 tenant_id 强制过滤，无跨租户泄露面。租户侧独立形状：
@@ -501,6 +513,39 @@ class DeployNodeSummaryItem(BaseModel):
     updated_at: str | None = Field(default=None, description="最后一条日志时间（ISO8601）")
 
 
+# ===== 基准测试 =====
+BenchmarkRunOut: type[BaseModel] = orm_schema(
+    BenchmarkRun,
+    exclude=["idempotency_key"],
+    jsonb_types={
+        "config": BenchmarkConfig,
+        "model_snapshot": BenchmarkModelSnapshot,
+        "summary": BenchmarkSummary,
+        "timeline": list[BenchmarkInterval],
+        "executor_info": ExecutorInfo,
+    },
+)
+
+
+class BenchmarkRunDetailOut(BenchmarkRunOut):
+    """单条记录：额外给出解析后的时间窗口（列表里不重复带，避免每行几十 KB）。"""
+
+    intervals: list[BenchmarkInterval] = Field(default_factory=list, description="时间窗口数组（尾窗带 revision）")
+
+
+class BenchmarkReportOut(BaseModel):
+    """终态完整报告（页面与 PDF 的同一份数据源）。
+
+    手写模型：run 行 + 内嵌窗口 + 统计口径定义的组合投影，非单一 ORM 映射。
+    """
+
+    run: BenchmarkRunOut
+    intervals: list[BenchmarkInterval] = Field(default_factory=list, description="全部时间窗口")
+    definitions: list[MetricDefinition] = Field(default_factory=list, description="统计口径说明")
+    incomplete: bool = Field(False, description="数据是否不完整（执行中断的 run 丢失了崩溃窗口内的增量）")
+    incomplete_reason: str | None = Field(None, description="不完整的原因")
+
+
 __all__ = [
     "orm_schema",
     "UserOut",
@@ -545,5 +590,8 @@ __all__ = [
     "PublishOut",
     "ProxyEndpointOut",
     "EndpointProbeOut",
+    "BenchmarkRunOut",
+    "BenchmarkRunDetailOut",
+    "BenchmarkReportOut",
     "BlockedModelOut",
 ]

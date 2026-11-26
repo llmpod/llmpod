@@ -31,6 +31,7 @@ from .api_keys import router as api_keys_router
 from .endpoints import router as endpoints_router
 from .publishes import router as publishes_router
 from .request_logs import router as request_logs_router
+from .benchmarks import router as benchmarks_router
 from .dashboard import router as dashboard_router
 from .audit_logs import router as audit_logs_router
 from .wallet import router as wallet_router, wallets_router
@@ -87,5 +88,8 @@ router.include_router(wallets_router, prefix="/wallets", tags=["Admin - Wallet"]
 
 # —— 在线调试转发（透传网关 proxyserver，平台管理员免 Key 直跑模型 API）——
 router.include_router(inference_router, prefix="/inference", tags=["Admin - Inference"])
+
+# —— 基准测试（经网关对已发布模型发压；执行器在控制平面进程内）——
+router.include_router(benchmarks_router, prefix="/benchmarks", tags=["Admin - Benchmarks"])
 
 __all__ = ["router"]

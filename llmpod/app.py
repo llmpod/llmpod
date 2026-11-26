@@ -42,6 +42,7 @@ async def control_plane_lifespan(app: FastAPI):
     background_tasks = BackgroundTaskManager()
     from llmpod.apps.webserver.metrics_scraper import start_metrics_scraper_task
     from llmpod.apps.webserver.services.upload import start_sweep_task
+    from llmpod.apps.manager.benchmark.watchdog import start_benchmark_task
     from llmpod.services.telemetry_service import start_telemetry_task
 
     try:
@@ -51,6 +52,7 @@ async def control_plane_lifespan(app: FastAPI):
         await start_sweep_task(background_tasks)
         await start_metrics_scraper_task(background_tasks, settings)
         await start_telemetry_task(background_tasks)
+        await start_benchmark_task(background_tasks)
         yield
     finally:
         await background_tasks.stop()

@@ -158,9 +158,19 @@ def upgrade() -> None:
     )
     op.create_index("idx_benchmark_run_status", "benchmark_run", ["status"])
     op.create_index("uq_benchmark_run_idempotency_key", "benchmark_run", ["idempotency_key"], unique=True)
+    # 同一时刻至多一个未结束的测试：部分唯一索引在数据库层面兜住并发创建——两个
+    # 创建请求同时通过「没有在跑的测试」检查时，后提交的那个撞唯一约束
+    op.create_index(
+        "uq_benchmark_run_single_active",
+        "benchmark_run",
+        [sa.text("(TRUE)")],
+        unique=True,
+        postgresql_where=sa.text("status IN ('queued', 'running', 'stopping')"),
+    )
 
 
 def downgrade() -> None:
+    op.drop_index("uq_benchmark_run_single_active", table_name="benchmark_run")
     op.drop_index("uq_benchmark_run_idempotency_key", table_name="benchmark_run")
     op.drop_index("idx_benchmark_run_status", table_name="benchmark_run")
     op.drop_table("benchmark_run")

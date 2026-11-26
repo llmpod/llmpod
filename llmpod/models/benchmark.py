@@ -92,6 +92,14 @@ class BenchmarkRun(Base, IntIdMixin, TimestampMixin):
         ),
         Index("idx_benchmark_run_status", "status"),
         Index("uq_benchmark_run_idempotency_key", "idempotency_key", unique=True),
+        # 同一时刻至多一个未结束的测试（数据库层面兜住并发创建，见迁移 0018 的说明）。
+        # (TRUE) 外面这层括号不能省：裸的 TRUE 会被当成列名，建索引报语法错
+        Index(
+            "uq_benchmark_run_single_active",
+            text("(TRUE)"),
+            unique=True,
+            postgresql_where=text("status IN ('queued', 'running', 'stopping')"),
+        ),
     )
 
     # 便于 service 层引用的状态词表（与 CHECK 约束同值）

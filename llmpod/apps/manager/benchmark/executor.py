@@ -40,6 +40,7 @@ from llmpod.apps.manager.benchmark.contract import (
     ExecutorInfo,
     LandingSummary,
     RequestSample,
+    connection_pool_size,
     nearest_rank,
 )
 from llmpod.apps.manager.benchmark.driver import RequestSpec, execute_request
@@ -481,15 +482,6 @@ async def execute_run(claimed: ClaimedRun, *, stop_event: asyncio.Event) -> str 
         log.warning("基准测试 run %s 已不归本执行器管，不写终态", claimed.run_id)
         return None
     return RunRow.STATUS_STOPPED if await _finalize(state, claimed.run_id, stopped=outcome.stopped) else None
-
-
-def connection_pool_size(target_concurrency: int) -> int:
-    """发压客户端连接池上限：2 × 目标并发 + 8（在途请求占一半，余量给新建与排空）。
-
-    创建 run 时写进冻结配置的 ``timeouts.pool_size``，领取时也按它给执行器信息——
-    两处必须是同一个数，所以共用这一个函数。
-    """
-    return 2 * target_concurrency + 8
 
 
 class BenchmarkExecutor:

@@ -199,12 +199,23 @@ class BenchmarkConfig(_ConfigFields):
 
     @classmethod
     def from_request(
-        cls, request: CreateBenchmarkRunRequest, *, timeouts: ExecutorTimeouts, loadgen: LoadgenSpec
+        cls,
+        request: CreateBenchmarkRunRequest,
+        *,
+        timeouts: ExecutorTimeouts,
+        loadgen: LoadgenSpec,
     ) -> "BenchmarkConfig":
-        """由创建请求补服务端字段，并按模式补上缺省分支，得到冻结配置。"""
+        """由创建请求补服务端字段，并按模式补上缺省分支，得到冻结配置。
+
+        连接池大小由这里按目标并发算（2 × 目标并发 + 8），覆盖调用方传入的 ``pool_size``：
+        目标并发要到缺省分支补齐之后才确定，调用方在构造超时那一刻还不知道它。
+        """
         fields = request.model_dump()
         fields[request.mode] = fields[request.mode] or {}
-        return cls(**fields, timeouts=timeouts, loadgen=loadgen)
+        # 先按补齐后的分支确定目标并发，再定连接池大小
+        provisional = cls(**fields, timeouts=timeouts, loadgen=loadgen)
+        pool_size = connection_pool_size(provisional.target_concurrency)
+        return provisional.model_copy(update={"timeouts": timeouts.model_copy(update={"pool_size": pool_size})})
 
 
 # ---------------------------------------------------------------------------
@@ -266,6 +277,7 @@ class LocalDeploymentCard(BaseModel):
     status: str = Field(..., description="部署状态")
     engine: str = Field(..., description="推理引擎")
     cluster_id: int | None = Field(None, description="所属集群 ID")
+    cluster_name: str | None = Field(None, description="所属集群名称（集群行缺失为 null）")
     ready_replicas: int = Field(..., ge=0, description="就绪副本数（status=serving）")
     total_replicas: int = Field(..., ge=0, description="副本总数")
     tp: int | None = Field(None, description="张量并行度（各引擎不一致时取第一个）")
@@ -542,6 +554,15 @@ STATISTIC_DEFINITIONS: tuple[MetricDefinition, ...] = (
         definition="成功请求数 / (成功请求数 + 失败请求数)。用户主动取消的请求单独计数，不入分母；超时计为失败。",
     ),
 )
+
+
+def connection_pool_size(target_concurrency: int) -> int:
+    """发压客户端的连接池上限：2 × 目标并发 + 8（在途请求占一半，余量给新建连接与排空）。
+
+    创建 run 时由 ``BenchmarkConfig.from_request`` 写进冻结配置的 ``timeouts.pool_size``，
+    领取时也按它给执行器信息——两处必须是同一个数，所以规则只在这里定义。
+    """
+    return 2 * target_concurrency + 8
 
 
 def nearest_rank(sorted_values: list[float], percentile: float) -> float | None:
