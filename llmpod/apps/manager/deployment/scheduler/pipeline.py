@@ -25,7 +25,11 @@ from dataclasses import dataclass, field
 from itertools import combinations
 from typing import Any, Callable, Mapping
 
-from llmpod.apps.manager.deployment.constants import CardState
+from llmpod.apps.manager.deployment.constants import (
+    MISSING_RENDER_NODE_DETAIL,
+    CardState,
+    is_missing_render_node,
+)
 from llmpod.config.constants import GpuStatus
 from llmpod.core.exceptions import LLMPodValidationError
 
@@ -84,6 +88,12 @@ def _f_arch(arch: str) -> Callable[[Any], str | None]:
     return check
 
 
+def _f_render_node(g) -> str | None:
+    # 判据与文案同源（is_missing_render_node / MISSING_RENDER_NODE_DETAIL）：
+    # 引擎侧 fail-closed、预检灰化、手选 422 四处一个说法
+    return MISSING_RENDER_NODE_DETAIL if is_missing_render_node(g) else None
+
+
 def _f_capacity(card_ok: Callable[[Any], bool]) -> Callable[[Any], str | None]:
     def check(g) -> str | None:
         return None if card_ok(g) else "显存不足"
@@ -95,14 +105,17 @@ def default_filters(
     arch: str | None,
     card_ok: Callable[[Any], bool] | None = None,
 ) -> list[CardFilter]:
-    """固定序 Filter 链：online → arch → 容量。加规则 = 往后追加链节点（顺序即语义）。
+    """固定序 Filter 链：online → arch → render_node → 容量。加规则 = 往后追加链节点（顺序即语义）。
 
     arch=None 跳过架构过滤——手选卡场景架构约束由选集配对校验承担（份内同节点
     同架构），不按部署单 arch 否决，异构多副本（nvidia 份 + cann 份混选）照常放行。
+    render_node 关对全部路径生效（含手选）：缺渲染节点的 AMD 卡落上去要到容器
+    阶段才 fail-closed，调度期就该否决掉。
     """
     filters = [CardFilter("online", _f_online)]
     if arch is not None:
         filters.append(CardFilter("arch", _f_arch(arch)))
+    filters.append(CardFilter("render_node", _f_render_node))
     if card_ok is not None:
         filters.append(CardFilter("capacity", _f_capacity(card_ok)))
     return filters

@@ -25,7 +25,7 @@ from llmpod.apps.manager.deployment.scheduler.pipeline import (
     EngineRequest,
     place_engine,
 )
-from llmpod.apps.manager.deployment.constants import MISSING_RENDER_NODE_DETAIL
+from llmpod.apps.manager.deployment.constants import MISSING_RENDER_NODE_DETAIL, is_missing_render_node
 from llmpod.config.constants import GpuStatus
 from llmpod.apps.manager.deployment.resource_ledger import (
     DEFAULT_GPU_MEMORY_UTILIZATION,
@@ -377,7 +377,11 @@ def _validate_node_selection(
     need_per_node = (tp * pp) // nnodes
     by_node: dict[str, int] = defaultdict(int)
     for g in gpu_pool:
-        if getattr(g, "status", GpuStatus.ONLINE) == GpuStatus.ONLINE and getattr(g, "arch", "") == arch:
+        if (
+            getattr(g, "status", GpuStatus.ONLINE) == GpuStatus.ONLINE
+            and getattr(g, "arch", "") == arch
+            and not is_missing_render_node(g)  # 缺渲染节点的 rocm 卡数不进节点可用数
+        ):
             by_node[getattr(g, "node_id", None)] += 1
     missing = [n for n in node_ids if n not in by_node]
     if missing:
@@ -973,9 +977,5 @@ def assert_render_nodes_for_selection(gpu_pool, gpu_uuids) -> None:
     """
     selected = {u for u in (gpu_uuids or [])}
     for g in gpu_pool:
-        if (
-            getattr(g, "uuid", None) in selected
-            and getattr(g, "arch", "") == "rocm"
-            and not getattr(g, "render_node", None)
-        ):
+        if getattr(g, "uuid", None) in selected and is_missing_render_node(g):
             raise LLMPodValidationError(MISSING_RENDER_NODE_DETAIL)

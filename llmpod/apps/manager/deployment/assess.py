@@ -17,14 +17,11 @@ from dataclasses import dataclass
 from llmpod.apps.manager.deployment import image_catalog
 from llmpod.apps.manager.deployment import resource
 from llmpod.apps.manager.deployment.engine import get_adapter
-from llmpod.apps.manager.deployment.constants import MISSING_RENDER_NODE_DETAIL
+from llmpod.apps.manager.deployment.constants import MISSING_RENDER_NODE_DETAIL, is_missing_render_node
 from llmpod.apps.manager.deployment.engine.base import estimate_required_vram
 from llmpod.apps.manager.deployment.scheduler.gpu import card_reserve, reserve_fits
 from llmpod.config.constants import GpuStatus
 from llmpod.config.enums import ModelType
-
-# AMD 软件栈标识（与各适配器 supported_gpu_archs 里的值同源；此处只需判断"是不是 AMD 卡"）
-_ROCM_ARCH = "rocm"
 
 
 @dataclass
@@ -119,7 +116,7 @@ def assess_per_gpu(
         # 点完创建、编排器走到容器阶段；在这里拦住，用户选卡时就看到「等一次上报就好」。
         # 排在 no_image 之前：这个原因等节点重新上报能自愈，镜像不匹配要改配置——先暴露
         # 可自愈的那条，用户不会改错东西。
-        if arch == _ROCM_ARCH and not getattr(g, "render_node", None):
+        if is_missing_render_node(g):
             out.append(
                 GpuAssessment(
                     uuid=uuid,

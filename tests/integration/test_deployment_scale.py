@@ -309,6 +309,31 @@ class TestPreviewScale:
         assert data["suggested_placement"] is not None
         assert data["suggested_placement"]["gpu_uuids"] == ["g2"]  # 小卡被显存过滤掉
 
+    async def test_preview_skips_rocm_cards_missing_render_node(self, scale_stack, monkeypatch):
+        """扩容预览与自动调度同口径：混池里缺 render_node 的 AMD 卡不算空闲、不进预览选卡。
+
+        复刻偶发缺报现场：同 arch 混池（r1 有 render_node、r2 缺），架构闸门会放行 rocm
+        （r1 可用），逐卡把关靠调度 Filter 链——否则预览把扩容落到 r2 上，真扩容器阶段才炸。
+        """
+        session, dep, model = scale_stack
+        from llmpod.services import deployment_service
+
+        class _G:
+            def __init__(self, uuid, node_id, index=0, arch="nvidia", total_vram_gb=11.0, status="online"):
+                self.uuid, self.node_id, self.index = uuid, node_id, index
+                self.arch, self.total_vram_gb, self.status = arch, total_vram_gb, status
+                self.name, self.driver_version = "AMD Radeon AI PRO R9700", None
+                self.render_node = "/dev/dri/renderD129" if uuid == "r1" else None
+
+        async def _gpus(db):
+            return [_G("r1", "n1", 0, arch="rocm"), _G("r2", "n1", 1, arch="rocm")]
+
+        monkeypatch.setattr(deployment_service, "load_online_gpus", _gpus)
+        data = await scale_mod.preview_scale(session, dep.deployment_id)
+        assert data["free_gpus"] == 1  # r2 被渲染节点 Filter 否决
+        assert data["suggested_placement"] is not None
+        assert data["suggested_placement"]["gpu_uuids"] == ["r1"]
+
 
 class TestRequestScale:
     """受理侧（路由调用）：只写 desired state，不做任何推进。"""

@@ -7,7 +7,12 @@ from dataclasses import dataclass
 import pytest
 
 from llmpod.apps.manager.deployment.schemas import InstanceSpec, PlacementPrefs, Topology
-from llmpod.apps.manager.deployment.scheduler.gpu import plan_placement, recommend_placement
+from llmpod.apps.manager.deployment.constants import MISSING_RENDER_NODE_DETAIL
+from llmpod.apps.manager.deployment.scheduler.gpu import (
+    _validate_node_selection,
+    plan_placement,
+    recommend_placement,
+)
 from llmpod.apps.manager.deployment.scheduler.pipeline import (
     EngineRequest,
     PipelineRejection,
@@ -27,6 +32,7 @@ class Card:
     index: int = 0
     arch: str = "nvidia"
     total_vram_gb: float = 24.0
+    render_node: str | None = None  # AMD 卡渲染设备节点（其余厂商恒 None）
     status: str = "online"
     available_vram_gb: float = 24.0
 
@@ -57,6 +63,34 @@ class TestFilterChain:
         pool = [Card("g0", "n1", available_vram_gb=0.0)]
         passed, rejections, reasons = run_filters(pool, default_filters("nvidia"))
         assert rejections == {} and reasons == {} and len(passed["n1"]) == 1
+
+    def test_rocm_missing_render_node_vetoed_in_filter_chain(self):
+        """混池（同 arch 部分 AMD 卡缺 render_node）：Filter 链必须否决缺卡，选卡落有卡那张。
+
+        架构闸门按 arch 汇总（任一 rocm 卡有 render_node 整个 arch 进候选序），
+        逐卡把关只有这里——不拦的话副本会被调度落上去、等容器阶段才 fail-closed。
+        """
+        pool = [
+            Card("a0", "n1", arch="rocm", render_node="/dev/dri/renderD128"),
+            Card("a1", "n1", index=1, arch="rocm"),  # 偶发缺报（KFD 拓扑读不出）
+        ]
+        passed, rejections, reasons = run_filters(pool, default_filters("rocm"))
+        assert rejections == {"render_node": 1}
+        assert reasons["render_node"] == MISSING_RENDER_NODE_DETAIL
+        assert [g.uuid for g in passed["n1"]] == ["a0"]
+
+    def test_rocm_all_missing_render_node_rejected_by_placement(self):
+        """rocm 卡全部缺 render_node：选卡无解，否决原因带渲染节点说法（进 last_error）。"""
+        pool = [Card("a1", "n1", arch="rocm")]
+        with pytest.raises(PipelineRejection) as ei:
+            place_engine(pool, _req(arch="rocm"))
+        assert "渲染节点" in (ei.value.user_reason or "")
+
+    def test_non_rocm_missing_render_node_ignored(self):
+        """render_node 只对 rocm 有语义；其它 arch 的卡不受该 Filter 影响。"""
+        pool = [Card("g0", "n1", arch="nvidia", render_node="/dev/dri/renderD129")]
+        passed, rejections, _ = run_filters(pool, default_filters("nvidia"))
+        assert rejections == {} and len(passed["n1"]) == 1
 
 
 class TestLadderAndScorer:
@@ -386,3 +420,38 @@ class TestArchGateAndPreferenceEdges:
             ),
         )
         assert p.shards[0][0] == "n1"  # 本地性 > 封顶后的卡痕迹
+
+
+class TestNodeSelectionRenderNode:
+    """指定节点（node_ids）路径的渲染节点口径：数「该 arch 且有 render_node 的卡」。
+
+    数卡不看 render_node 的话，指定到「卡全缺 render_node」的 AMD 节点会通过校验，
+    等容器阶段才 fail-closed——与自动调度 Filter 链的修复同属「提交即知」。
+    """
+
+    def test_node_all_missing_render_node_rejected(self):
+        """节点的 rocm 卡全缺 render_node：报不可用节点（同步 422 语义）。"""
+        pool = [
+            Card("a0", "n1", arch="rocm"),  # 偶发缺报
+            Card("b0", "n2", arch="nvidia"),
+        ]
+        with pytest.raises(LLMPodValidationError, match="不可用节点"):
+            _validate_node_selection(pool, ["n1"], tp=1, nnodes=1, arch="rocm")
+
+    def test_node_with_render_node_cards_counted(self):
+        """节点有带 render_node 的 rocm 卡：照常通过（数卡口径含 render_node 维度）。"""
+        pool = [
+            Card("a0", "n1", arch="rocm", render_node="/dev/dri/renderD128"),
+            Card("a1", "n1", index=1, arch="rocm", render_node="/dev/dri/renderD129"),
+        ]
+        _validate_node_selection(pool, ["n1"], tp=2, nnodes=1, arch="rocm")
+
+    def test_missing_render_node_falls_back_to_other_arch(self):
+        """rocm 候选全缺 render_node：按候选序回落到其它 arch（Q7 行为闭环）。"""
+        pool = [
+            Card("a0", "n1", arch="rocm"),  # 全缺 → rocm 候选被否决
+            Card("g0", "n2", arch="nvidia"),
+        ]
+        plan = place_engine(pool, _req(arch="rocm", arch_order=("rocm", "nvidia")))
+        used = [g.uuid for _, cards in plan.shards for g in cards]
+        assert used == ["g0"]

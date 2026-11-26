@@ -62,6 +62,7 @@ from llmpod.apps.manager.deployment.constants import (
     LogStatus,
     EngineStatus,
     ReplicaStatus,
+    is_missing_render_node,
 )
 from llmpod.config.constants import GpuStatus, InstanceStatus, TaskType
 from llmpod.apps.manager.deployment import parallel
@@ -217,7 +218,7 @@ async def _stamp_assigned_instances(
         # 正是靠「列表为空」触发；宁可在创建期拒绝，也不静默部署一个少挂设备的实例。
         if uuids and inst.gpu_arch == "rocm" and all(u in pool_by_uuid for u in uuids):
             cards = [pool_by_uuid[u] for u in uuids]
-            if all(c.render_node for c in cards):
+            if not any(is_missing_render_node(c) for c in cards):
                 inst.render_nodes = [c.render_node for c in cards]
     # 多机实例盖章所在节点的网卡名（持有 Node.ip，SOCKET_IFNAME 注入用）：单机不盖（注入
     # 门槛同 nnodes>1，查询也省）；节点未上报（未升级）盖章为 None → 注入回落兜底

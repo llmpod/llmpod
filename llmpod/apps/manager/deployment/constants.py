@@ -302,6 +302,15 @@ RETRY_EXHAUSTED_MESSAGE = "部署异常终止（已达最大重试次数）"
 MISSING_RENDER_NODE_DETAIL = "该 AMD 卡缺少渲染节点信息，请等待节点重新上报（节点需运行新版采集器）"
 
 
+def is_missing_render_node(gpu) -> bool:
+    """AMD 卡缺渲染设备节点判定（arch=rocm 且 render_node 为空）的唯一定义处。
+
+    预检灰化、手选断言、调度 Filter 链、编排器盖章共用，勿手写副本。
+    引擎侧 fail-closed 判的是实例 render_nodes 列表（派生值），不引用本函数。
+    """
+    return getattr(gpu, "arch", "") == "rocm" and not getattr(gpu, "render_node", None)
+
+
 def runtime_restart_backoff_sec(trailing_failures: int) -> float:
     """运行期自愈重试的指数退避间隔：10s 起、每次翻倍、5min 封顶。
 
