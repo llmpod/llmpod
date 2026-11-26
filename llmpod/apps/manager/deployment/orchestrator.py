@@ -210,16 +210,15 @@ async def _stamp_assigned_instances(
         if tgt is not None:
             inst.target_gpu_model = tgt.name
             inst.target_driver_version = tgt.driver_version
-        # AMD：按分配到的卡 UUID 取渲染节点与 HIP 序号（顺序与 assigned_gpus 一致，
-        # 引擎侧据 HIP 序号注入可见性变量）。任一卡缺值就整体留 None——按卡过滤会让
-        # 列表悄悄变短、与分配卡数错位，而引擎侧的 fail-closed 正是靠「列表为空」触发；
-        # 宁可在创建期拒绝，也不静默部署一个少挂设备的实例。
+        # AMD：按分配到的卡 UUID 取渲染节点（顺序与 assigned_gpu_uuids 一致；HIP 可见性
+        # 变量由引擎侧直接按同一批 uuid 注入 GPU-<uuid>，不再需要序号盖章）。任一卡缺
+        # 渲染节点就整体留 None——按卡过滤会让列表悄悄变短、与分配卡数错位，而引擎侧
+        # 的 fail-closed 正是靠「列表为空」触发；宁可在创建期拒绝，也不静默部署一个
+        # 少挂设备的实例。
         if uuids and inst.gpu_arch == "rocm" and all(u in pool_by_uuid for u in uuids):
             cards = [pool_by_uuid[u] for u in uuids]
             if all(c.render_node for c in cards):
                 inst.render_nodes = [c.render_node for c in cards]
-            if all(c.hip_index is not None for c in cards):
-                inst.hip_indices = [c.hip_index for c in cards]
     # 多机实例盖章所在节点的网卡名（持有 Node.ip，SOCKET_IFNAME 注入用）：单机不盖（注入
     # 门槛同 nnodes>1，查询也省）；节点未上报（未升级）盖章为 None → 注入回落兜底
     if any(max(1, int(inst.nnodes or 1)) > 1 for inst in instances):

@@ -371,9 +371,11 @@ class TestBuildEnv:
 
     def test_rocm_env_injects_hip_visible_devices(self, adapter):
         env = adapter.build_env(
-            InstanceSpec(nnodes=1, gpu_arch="rocm", hip_indices=[0]), Topology(tp=1), EngineConfig()
+            InstanceSpec(nnodes=1, gpu_arch="rocm", assigned_gpu_uuids=["ca66273358907e59"]),
+            Topology(tp=1),
+            EngineConfig(),
         )
-        assert env["HIP_VISIBLE_DEVICES"] == "0"
+        assert env["HIP_VISIBLE_DEVICES"] == "GPU-ca66273358907e59"
 
     def test_hf_endpoint_override(self, adapter):
         env = adapter.build_env(InstanceSpec(nnodes=1), Topology(), EngineConfig(hf_endpoint="https://modelscope.cn"))

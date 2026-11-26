@@ -239,15 +239,30 @@ def test_dmesg_text_degrades_on_subprocess_errors(monkeypatch):
     assert amd_mod._dmesg_text() == ""
 
 
-def test_missing_unique_id_falls_back_to_pci_slot(fake_sysfs):
-    """没有 unique_id 的卡用 PCI 槽位地址兜底——永远有值能落库，且换卡槽会换身份。"""
+def test_missing_unique_id_drops_card(fake_sysfs):
+    """读不到 unique_id 的卡整卡不上报。
+
+    amd-<槽位> 占位拼不出 ROCm 认的 HIP UUID，留着它等于把一张无法按卡收窄
+    （可能抢占同机其它部署的卡）的卡放进调度池——宁可整卡消失，也不带错身份上线。
+    """
     add_card, add_kfd_node = fake_sysfs
     add_card(unique_id=None)
     add_kfd_node()
 
-    gpu = amd_mod.AmdCollector().collect()[0]
+    assert amd_mod.AmdCollector().collect() == []
 
-    assert gpu.uuid == f"amd-{_PCI_SLOT}"
+
+def test_missing_unique_id_drops_only_that_card(fake_sysfs):
+    """缺 unique_id 只丢涉事的卡：同机另一张有 unique_id 的卡照常上报。"""
+    add_card, add_kfd_node = fake_sysfs
+    add_card(unique_id=None)
+    add_card(card="card1", slot="0000:08:00.0")
+    add_kfd_node(node="1", location_id=1792, render_minor=129)
+    add_kfd_node(node="2", location_id=2048, render_minor=131)
+
+    gpus = amd_mod.AmdCollector().collect()
+
+    assert [g.uuid for g in gpus] == [_UNIQUE_ID]
 
 
 def test_apu_without_dedicated_vram_not_reported(fake_sysfs):

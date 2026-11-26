@@ -998,7 +998,8 @@ def rocm_device_config(instance: InstanceSpec) -> DeviceConfig:
     为什么走 ``privileged`` 而不加 ``group_add``：``DeploySpec`` 是 ``extra="forbid"``
     的跨进程契约，新增字段会让新 manager 向旧 node 下发时校验失败；特权模式用既有
     字段即可，代价是容器能看到宿主全部设备——按卡的收窄靠 ``HIP_VISIBLE_DEVICES``
-    （见各适配器的 ``build_env``）尽力而为，不是强隔离边界。
+    （见各适配器的 ``build_env``，注入 ``GPU-<uuid>`` 设备号）尽力而为，不是强隔离
+    边界。
 
     去特权是待办而非终态：容器内进程要能打开 ``root:render 660`` 的设备节点，方案是
     节点侧按设备实际属组补容器组、并从渲染节点反查同卡的显卡节点一并挂入。但这条路径
@@ -1039,14 +1040,23 @@ def single_node_topology_conflict(topology, *, label: str) -> str | None:
 def hip_visible_devices_env(instance: InstanceSpec) -> dict[str, str]:
     """rocm 的 HIP 可见性增量（vLLM/SGLang 共用，调用方直接 ``env.update(...)``）。
 
-    HIP 序号 ≠ 内核 card 号（多卡机上会错位，见采集器注释），只能由节点侧按 KFD
-    拓扑算好随实例带下来。这是「尽力而为的收窄」——容器是特权模式，物理上仍能看到
-    全部卡，不是强隔离边界。非 AMD 卡上 ``hip_indices`` 恒空，所以调用方无需再判
-    arch；序号缺失时不注入，让引擎按全部可见设备起、在启动期暴露卡数不符。
+    取值为 ``GPU-<uuid>`` 逗号串（uuid 即分配卡的 Gpu.uuid——sysfs device/unique_id
+    小写 hex，``GPU-`` 前缀在此拼上）。真机实测 ROCm 只认这个形式；**不能注入
+    hip_index 序号**：``HIP_VISIBLE_DEVICES`` 索引容器内可见设备列表，与宿主 KFD
+    全局序号不同源，多卡机上注入序号会让非 0 号卡开头的部署一张卡都看不到。
+    旧序号口径（hip_indices）随该缺陷废弃，字段仅为存量 spec 反序列化保留。
+
+    这是「尽力而为的收窄」——容器是特权模式，物理上仍能看到全部卡，不是强隔离
+    边界。必须判 arch：换用 assigned_gpu_uuids 后 NVIDIA 实例也带值，不判会把
+    HIP 变量注进 CUDA 部署；uuid 缺失不注入，让引擎按全部可见设备起、在启动期
+    暴露卡数不符。
     """
-    if not instance.hip_indices:
+    if (instance.gpu_arch or "") != "rocm":
         return {}
-    return {"HIP_VISIBLE_DEVICES": ",".join(str(i) for i in instance.hip_indices)}
+    uuids = instance.assigned_gpu_uuids or []
+    if not uuids:
+        return {}
+    return {"HIP_VISIBLE_DEVICES": ",".join(f"GPU-{u}" for u in uuids)}
 
 
 def hf_nccl_env(engine_config: EngineConfig, instance: InstanceSpec, default_nccl_ifname: str) -> dict[str, str]:

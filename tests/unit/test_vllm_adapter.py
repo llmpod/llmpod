@@ -1045,25 +1045,65 @@ class TestBuildEnv:
         assert env["HF_ENDPOINT"] == "https://modelscope.cn"
 
     def test_rocm_env_injects_hip_visible_devices(self, adapter):
-        """rocm：HIP 可见性变量与分配卡的 HIP 序号同口径。"""
+        """rocm：HIP 可见性变量与分配卡的设备 UUID 同口径。
+
+        值取 GPU- 前缀 + sysfs unique_id（真机实测被 ROCm 接受的形式）；宿主 KFD
+        全局序号（hip_index）索引的是宿主枚举序，与容器内可见设备列表不同源，
+        注入序号在非 0 号卡开头的部署上会让引擎一张卡都看不到——这是本用例锁死
+        「只认 UUID、不认序号」的原因。
+        """
         env = adapter.build_env(
-            InstanceSpec(nnodes=1, gpu_arch="rocm", hip_indices=[0, 1]),
+            InstanceSpec(
+                nnodes=1,
+                gpu_arch="rocm",
+                assigned_gpu_uuids=["ca66273358907e59", "9d471d6073cc951d"],
+                # 历史字段残留值：即使 spec 里带着旧序号也不再参与注入
+                hip_indices=[3, 7],
+            ),
             Topology(tp=2),
             EngineConfig(),
         )
-        assert env["HIP_VISIBLE_DEVICES"] == "0,1"
+        assert env["HIP_VISIBLE_DEVICES"] == "GPU-ca66273358907e59,GPU-9d471d6073cc951d"
+
+    def test_rocm_card_with_nonzero_hip_index_injects_uuid_not_index(self, adapter):
+        """回归（P0 缺陷直接复现）：hip_index=1 的单卡部署注入 UUID 而非序号 "1"。
+
+        宿主 KFD 序号与容器内可见设备列表不同源——只挂一张渲染节点时注入 "1" 会让
+        引擎 0 张卡可用（真机七组对照结论）。单卡机恰好都是 hip_index=0，此前缺陷
+        被完全掩盖；多卡机上凡不以 0 号卡开头的部署都启动即失败。
+        """
+        env = adapter.build_env(
+            InstanceSpec(
+                nnodes=1,
+                gpu_arch="rocm",
+                assigned_gpu_uuids=["ca66273358907e59"],
+                hip_indices=[1],
+            ),
+            Topology(tp=1),
+            EngineConfig(),
+        )
+        assert env["HIP_VISIBLE_DEVICES"] == "GPU-ca66273358907e59"
 
     def test_rocm_multinode_env_keeps_nccl_and_hip(self, adapter):
         """rocm 多机：NCCL/Gloo 网卡注入与 HIP 可见性并存（两条注入路径不互斥）。"""
         env = adapter.build_env(
-            InstanceSpec(nnodes=2, gpu_arch="rocm", hip_indices=[0], node_ifname="enp3s0"),
+            InstanceSpec(nnodes=2, gpu_arch="rocm", assigned_gpu_uuids=["ca66273358907e59"], node_ifname="enp3s0"),
             Topology(tp=2),
             EngineConfig(),
         )
         assert env["NCCL_SOCKET_IFNAME"] == "=enp3s0"
         assert env["GLOO_SOCKET_IFNAME"] == "enp3s0"
-        assert env["HIP_VISIBLE_DEVICES"] == "0"
+        assert env["HIP_VISIBLE_DEVICES"] == "GPU-ca66273358907e59"
         assert env["NCCL_DEBUG"] == "INFO"
+
+    def test_nvidia_env_does_not_inject_hip_visible_devices(self, adapter):
+        """nvidia：即使实例带着分配卡 UUID 也不注入 HIP 变量（可见性走 nvidia runtime）。"""
+        env = adapter.build_env(
+            InstanceSpec(nnodes=1, gpu_arch="nvidia", assigned_gpu_uuids=["GPU-xyz"]),
+            Topology(tp=1),
+            EngineConfig(),
+        )
+        assert "HIP_VISIBLE_DEVICES" not in env
 
     def test_nccl_multinode(self, adapter):
         env = adapter.build_env(InstanceSpec(nnodes=2), Topology(), EngineConfig())

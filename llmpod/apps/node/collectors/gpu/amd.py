@@ -20,7 +20,9 @@ ROCm（云主机、精简宿主、发行版自带老版本的机器）。任何�
    HIP 序号必须先按 ``vendor_id != 0`` 过滤再排序，按目录名取会整体错一位。
 
 采集口径与其它厂商一致：一行一块卡；字段级降级（单个文件读不到只丢该字段，
-不丢整卡）。
+不丢整卡）。唯一例外是 ``unique_id``：它是部署按卡收窄（HIP_VISIBLE_DEVICES 的
+``GPU-<uuid>``）的唯一身份，读不到的卡整张不报——带占位身份进调度池的卡无法
+被精确收窄，会抢占同机其它部署的卡。
 """
 
 from __future__ import annotations
@@ -177,7 +179,7 @@ class AmdCollector(GpuCollectorBase):
         driver_version: str,
         index: int,
     ) -> GpuInfo | None:
-        """采集一块卡；专用显存为零（核显/APU）或拓扑位置有歧义时返回 None，不上报。"""
+        """采集一块卡；专用显存为零（核显/APU）、拓扑位置有歧义或读不到 unique_id 时返回 None，不上报。"""
         dev = card_dir / "device"
         total_bytes = _read_int(dev / "mem_info_vram_total")
         if total_bytes <= 0:
@@ -201,8 +203,16 @@ class AmdCollector(GpuCollectorBase):
         # hwmon 下是 hwmonN；目录缺失时读原路径自然失败 → 0
         temp_dir = next(iter((dev / "hwmon").glob("hwmon*")), dev / "hwmon")
 
+        # unique_id 是部署按卡收窄的唯一身份（HIP_VISIBLE_DEVICES 的 GPU-<uuid> 取它）：
+        # 读不到时整卡不报——拼占位身份等于把一张无法收窄（会抢占同机其它部署的卡）的
+        # 卡放进调度池。旧口径是 amd-<槽位> 兜底，随 HIP UUID 注入一并废弃。
+        unique_id = _read_text(dev / "unique_id").lower()
+        if not unique_id:
+            log.warning("AMD card %s 读不到 unique_id（%s），跳过该卡", card_dir.name, slot or "槽位未知")
+            return None
+
         return GpuInfo(
-            uuid=_read_text(dev / "unique_id").lower() or f"amd-{slot}",
+            uuid=unique_id,
             index=index,
             name=_DEVICE_NAMES.get(device_id) or f"AMD GPU {device_id}",
             vendor=self.vendor,

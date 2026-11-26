@@ -103,9 +103,9 @@ class TestRocmDeploySpec:
             instance_id="i1",
             assigned_node="n1",
             assigned_gpus=[0],
+            assigned_gpu_uuids=["ca66273358907e59"],
             gpu_arch="rocm",
             render_nodes=["/dev/dri/renderD129"],
-            hip_indices=[0],
             model_path="/data/m",
             served_model_name="m",
         )
@@ -115,7 +115,7 @@ class TestRocmDeploySpec:
         assert spec.privileged is True
         assert "/dev/dri/renderD129:/dev/dri/renderD129:rwm" in (spec.extra_devices or [])
         assert "/dev/kfd:/dev/kfd:rwm" in (spec.extra_devices or [])
-        assert (spec.env or {})["HIP_VISIBLE_DEVICES"] == "0"
+        assert (spec.env or {})["HIP_VISIBLE_DEVICES"] == "GPU-ca66273358907e59"
 
     def test_rocm_without_render_nodes_blocks_spec(self, monkeypatch):
         """缺渲染节点 → 规格构建期就拒绝（fail-closed，不产出半成品规格）。"""

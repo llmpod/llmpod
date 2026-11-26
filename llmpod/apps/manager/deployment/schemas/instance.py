@@ -36,9 +36,12 @@ class InstanceSpec(BaseModel):
     target_driver_version: str | None = None  # 目标卡驱动/CANN 版本（catalog 匹配用）
     assigned_gpus: list[int] | None = None
     assigned_gpu_uuids: list[str] | None = None
-    # AMD 专用：本次分配到的卡的渲染设备节点与 HIP 序号（调度盖章时按 assigned_gpu_uuids
+    # AMD 专用：本次分配到的卡的渲染设备节点（调度盖章时按 assigned_gpu_uuids
     # 从 GPU 池取出）。rocm 的 build_device_config 据此拼 extra_devices，缺则 fail-closed。
     render_nodes: list[str] | None = None
+    # 历史字段（HIP 序号），不再赋值也不再有读者：序号与容器内枚举不同源，注入即错
+    # （改按 assigned_gpu_uuids 注 GPU-<uuid>）。保留仅为存量 Instance.spec JSONB 的
+    # 反序列化兼容——InstanceSpec 是 extra="forbid"，删字段会让 6 处读回点抛错。
     hip_indices: list[int] | None = None
 
     # ---- RankResolver.fill 填充 ----
