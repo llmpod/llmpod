@@ -1017,39 +1017,23 @@ def _resolve_target_arch(c: InspectState) -> None:
         c.target_gpu_model = picked.name if picked else None
         c.target_driver = picked.driver_version if picked else None
     else:
-        node_based = c.node_scope is not None
-        if node_based:
-            # 指定节点：arch 按节点在线卡推断（昇腾节点 → cann，与 _plan 同口径）
-            c.arch = infer_selection_arch(c.cluster_gpus, None, adapter.default_arch, node_ids=c.node_scope)
-        else:
-            c.arch = adapter.default_arch
-        if node_based:
-            # 推断值 → 固定镜像 must_include → 回落序收窄 → arch 对齐，整条序列与 _plan
-            # 共用 resolve_node_scoped_arch——两处各写必漂移成「预检说能落、create 落不到」
-            c.arch, c.arch_candidates = resolve_node_scoped_arch(
-                c.arch,
-                adapter,
-                topo,
-                c.cluster_gpus,
-                c.node_scope,
-                engine_version=c.request.image_tag,
-                explicit_image=c.request.image,
-            )
-        else:
-            # 可调度架构序：适配器声明「本拓扑服务得了（如 cann 不支持 pp>1）+ 集群确有匹配
-            # 镜像的卡」——与 create(_plan)/扩容同一入口，避免预检说能落 cann、create 落不到
-            c.arch_candidates = (
-                adapter.schedulable_archs(
-                    topo,
-                    gpu_pool=c.cluster_gpus,
-                    engine_version=c.request.image_tag,
-                    explicit_image=c.request.image,
-                )
-                if c.cluster_gpus
-                else []
-            )
-            if c.arch_candidates:
-                c.arch = c.arch_candidates[0]
+        # arch 初值：指定节点按在线卡推断（昇腾节点 → cann，与 _plan 同口径），
+        # 否则默认架构。回落序与 arch 对齐在 resolve_node_scoped_arch 单一入口完成
+        # （含 auto 分支）——两处各写必漂移成「预检说能落、create 落不到」
+        c.arch = (
+            infer_selection_arch(c.cluster_gpus, None, adapter.default_arch, node_ids=c.node_scope)
+            if c.node_scope is not None
+            else adapter.default_arch
+        )
+        c.arch, c.arch_candidates = resolve_node_scoped_arch(
+            c.arch,
+            adapter,
+            topo,
+            c.cluster_gpus,
+            c.node_scope,
+            engine_version=c.request.image_tag,
+            explicit_image=c.request.image,
+        )
         c.target_gpu_model = None
         c.target_driver = None
 

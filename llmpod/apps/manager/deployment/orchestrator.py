@@ -874,28 +874,18 @@ class DeploymentOrchestrator:
                 # 不查偏好也不算回落序（省池×catalog 扫描与两次 DB 往返）
                 prefs = PlacementPrefs()
             else:
-                # 自动路径的逐引擎架构回落序（首选架构不够才落后面的架构 → 异构副本）：适配器
-                # 声明「本拓扑服务得了 + 池内确有匹配镜像」，与扩容/预检同一入口（schedulable_archs）
-                if node_scope:
-                    # 指定节点：推断值 → 固定镜像 must_include → 回落序收窄 → arch 对齐，
-                    # 整条序列与 inspect 预检共用 resolve_node_scoped_arch——两处各写必漂移成
-                    # 「预检说能落、调度落不到」
-                    arch, arch_candidates = resolve_node_scoped_arch(
-                        arch,
-                        adapter,
-                        config.topology,
-                        gpu_pool,
-                        node_scope,
-                        engine_version=config.image_tag,
-                        explicit_image=config.image,
-                    )
-                else:
-                    arch_candidates = adapter.schedulable_archs(
-                        config.topology,
-                        gpu_pool=gpu_pool,
-                        engine_version=config.image_tag,
-                        explicit_image=config.image,
-                    )
+                # 自动路径（自动调度 / 指定节点）的 arch + 逐引擎回落序共用同一入口
+                # （resolve_node_scoped_arch，含 auto 分支）——两处各写必漂移成
+                # 「预检说能落、调度落不到」；手选卡不进这里（无回落序语义，见上）
+                arch, arch_candidates = resolve_node_scoped_arch(
+                    arch,
+                    adapter,
+                    config.topology,
+                    gpu_pool,
+                    node_scope,
+                    engine_version=config.image_tag,
+                    explicit_image=config.image,
+                )
                 # 调度软偏好（本地性 + 卡痕迹）与扩缩容/预检同源装配（placement_prefs）
                 prefs = await deployment_service.placement_prefs(
                     db, model_id=model.id, pool=gpu_pool, arch_order=arch_candidates
