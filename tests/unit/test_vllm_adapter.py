@@ -1047,10 +1047,8 @@ class TestBuildEnv:
     def test_rocm_env_injects_hip_visible_devices(self, adapter):
         """rocm：HIP 可见性变量与分配卡的设备 UUID 同口径。
 
-        值取 GPU- 前缀 + sysfs unique_id（真机实测被 ROCm 接受的形式）；宿主 KFD
-        全局序号（hip_index）索引的是宿主枚举序，与容器内可见设备列表不同源，
-        注入序号在非 0 号卡开头的部署上会让引擎一张卡都看不到——这是本用例锁死
-        「只认 UUID、不认序号」的原因。
+        值取 GPU- 前缀 + sysfs unique_id（真机实测被 ROCm 接受的形式）；本用例锁死
+        「只认 UUID、不认序号」——序号为何不可注入见 hip_visible_devices_env。
         """
         env = adapter.build_env(
             InstanceSpec(
@@ -1068,9 +1066,8 @@ class TestBuildEnv:
     def test_rocm_card_with_nonzero_hip_index_injects_uuid_not_index(self, adapter):
         """回归（P0 缺陷直接复现）：hip_index=1 的单卡部署注入 UUID 而非序号 "1"。
 
-        宿主 KFD 序号与容器内可见设备列表不同源——只挂一张渲染节点时注入 "1" 会让
-        引擎 0 张卡可用（真机七组对照结论）。单卡机恰好都是 hip_index=0，此前缺陷
-        被完全掩盖；多卡机上凡不以 0 号卡开头的部署都启动即失败。
+        单卡机恰好都是 hip_index=0，此前缺陷被完全掩盖；多卡机上凡不以 0 号卡开头
+        的部署都启动即失败（序号语义见 hip_visible_devices_env）。
         """
         env = adapter.build_env(
             InstanceSpec(

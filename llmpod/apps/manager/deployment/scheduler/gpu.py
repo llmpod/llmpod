@@ -98,16 +98,40 @@ def selection_node_archs(gpu_pool, node_ids) -> set[str]:
     }
 
 
-def narrow_arch_candidates(arch_candidates, gpu_pool, node_ids) -> list:
-    """把回落序收窄到所选节点真实存在的架构（_plan 与 inspect 预检共用的唯一定义处）。
+def resolve_node_scoped_arch(
+    arch,
+    adapter,
+    topology,
+    gpu_pool,
+    node_ids,
+    *,
+    engine_version: str | None = None,
+    explicit_image: str | None = None,
+) -> tuple[str, list]:
+    """指定节点的部署 arch + 回落序（orchestrator _plan 与 inspect 预检共用的唯一定义处）。
 
-    留节点上不存在的架构只会让探测与失败归因说错话。节点上无在线卡时原样返回——
-    此时逐节点原因由 _validate_node_selection 报「不可用节点」，不该换成 arch_gate。
+    ``arch`` 传调用方已按 :func:`infer_selection_arch` 推断的值，本函数补齐其余三步：
+    ① 固定镜像时用它钉 ``must_include``（缺省只留默认架构，会与推断值自相矛盾——
+    纯 cann 节点被收窄成空序）；② 回落序收窄到节点真实存在的架构（留节点上没有的
+    架构只会让探测与失败归因说错话；节点无在线卡时保留原序，逐节点原因由
+    ``_validate_node_selection`` 报「不可用节点」而非 arch_gate）；③ 推断值被收窄掉时
+    跟随首个候选——调度内核按 ``arch_order`` 试探，部署 arch 与它对齐才不会
+    「预检说 X、调度落 Y」。``adapter`` 只需 duck-typed 的
+    ``default_arch`` / ``schedulable_archs``。
     """
+    candidates = adapter.schedulable_archs(
+        topology,
+        gpu_pool=gpu_pool,
+        engine_version=engine_version,
+        explicit_image=explicit_image,
+        must_include=arch,
+    )
     node_archs = selection_node_archs(gpu_pool, node_ids)
-    if not node_archs:
-        return list(arch_candidates)
-    return [a for a in arch_candidates if a in node_archs]
+    if node_archs:
+        candidates = [a for a in candidates if a in node_archs]
+    if candidates and arch not in candidates:
+        arch = candidates[0]
+    return arch, candidates
 
 
 def _validate_manual_selection(

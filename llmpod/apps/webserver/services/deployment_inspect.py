@@ -60,7 +60,7 @@ from llmpod.apps.manager.deployment.scheduler.gpu import (
     assess_cpu_capacity,
     card_reserve,
     infer_selection_arch,
-    narrow_arch_candidates,
+    resolve_node_scoped_arch,
     physical_fits,
     reserve_fits,
     validate_manual_gpu_selection,
@@ -1017,41 +1017,39 @@ def _resolve_target_arch(c: InspectState) -> None:
         c.target_gpu_model = picked.name if picked else None
         c.target_driver = picked.driver_version if picked else None
     else:
-        node_based = bool(
-            c.request.gpu_selector and (c.request.gpu_selector.node_id or c.request.gpu_selector.node_ids)
-        )
+        node_based = c.node_scope is not None
         if node_based:
-            # 指定节点：arch 按节点在线卡推断（昇腾节点 → cann，与 _plan 同口径）。先推断
-            # 再算候选序——固定镜像的 must_include 要用推断值钉住，否则纯 cann 节点会被
-            # 缺省的默认架构收窄成空序
+            # 指定节点：arch 按节点在线卡推断（昇腾节点 → cann，与 _plan 同口径）
             c.arch = infer_selection_arch(c.cluster_gpus, None, adapter.default_arch, node_ids=c.node_scope)
         else:
             c.arch = adapter.default_arch
-        # 可调度架构序：适配器声明「本拓扑服务得了（如 cann 不支持 pp>1）+ 集群确有匹配
-        # 镜像的卡」——与 create(_plan)/扩容同一入口，避免预检说能落 cann、create 落不到
-        c.arch_candidates = (
-            adapter.schedulable_archs(
+        if node_based:
+            # 推断值 → 固定镜像 must_include → 回落序收窄 → arch 对齐，整条序列与 _plan
+            # 共用 resolve_node_scoped_arch——两处各写必漂移成「预检说能落、create 落不到」
+            c.arch, c.arch_candidates = resolve_node_scoped_arch(
+                c.arch,
+                adapter,
                 topo,
-                gpu_pool=c.cluster_gpus,
+                c.cluster_gpus,
+                c.node_scope,
                 engine_version=c.request.image_tag,
                 explicit_image=c.request.image,
-                # 固定镜像 + 指定节点：arch 已由节点在线卡钉死（与手选卡同语义），传
-                # must_include 免得缺省只留默认架构、与推断值自相矛盾
-                must_include=c.arch if node_based else None,
             )
-            if c.cluster_gpus
-            else []
-        )
-        if node_based:
-            # 回落序收窄到节点真实存在的架构（与 _plan 共用 narrow_arch_candidates）。
-            # 推断回退到默认架构而节点其实只有别的架构（混架构节点集 / 节点缺默认架构
-            # 镜像）时，arch 跟随候选序首个——调度内核按 arch_order 试探，预检回显的
-            # arch 与它对齐才不会「预检说 nvidia、调度落 cann」
-            c.arch_candidates = narrow_arch_candidates(c.arch_candidates, c.cluster_gpus, c.node_scope)
-            if c.arch_candidates and c.arch not in c.arch_candidates:
+        else:
+            # 可调度架构序：适配器声明「本拓扑服务得了（如 cann 不支持 pp>1）+ 集群确有匹配
+            # 镜像的卡」——与 create(_plan)/扩容同一入口，避免预检说能落 cann、create 落不到
+            c.arch_candidates = (
+                adapter.schedulable_archs(
+                    topo,
+                    gpu_pool=c.cluster_gpus,
+                    engine_version=c.request.image_tag,
+                    explicit_image=c.request.image,
+                )
+                if c.cluster_gpus
+                else []
+            )
+            if c.arch_candidates:
                 c.arch = c.arch_candidates[0]
-        elif c.arch_candidates:
-            c.arch = c.arch_candidates[0]
         c.target_gpu_model = None
         c.target_driver = None
 

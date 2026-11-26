@@ -1051,12 +1051,9 @@ def hip_visible_devices_env(instance: InstanceSpec) -> dict[str, str]:
     HIP 变量注进 CUDA 部署；uuid 缺失不注入，让引擎按全部可见设备起、在启动期
     暴露卡数不符。
     """
-    if (instance.gpu_arch or "") != "rocm":
+    if instance.gpu_arch != "rocm" or not instance.assigned_gpu_uuids:
         return {}
-    uuids = instance.assigned_gpu_uuids or []
-    if not uuids:
-        return {}
-    return {"HIP_VISIBLE_DEVICES": ",".join(f"GPU-{u}" for u in uuids)}
+    return {"HIP_VISIBLE_DEVICES": ",".join(f"GPU-{u}" for u in instance.assigned_gpu_uuids)}
 
 
 def hf_nccl_env(engine_config: EngineConfig, instance: InstanceSpec, default_nccl_ifname: str) -> dict[str, str]:

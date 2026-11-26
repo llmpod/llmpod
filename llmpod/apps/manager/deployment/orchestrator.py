@@ -48,7 +48,7 @@ from llmpod.apps.manager.deployment.scheduler.gpu import (
     card_reserve,
     group_engines,
     infer_selection_arch,
-    narrow_arch_candidates,
+    resolve_node_scoped_arch,
     physical_fits,
     plan_cpu_placement,
 )
@@ -876,20 +876,26 @@ class DeploymentOrchestrator:
             else:
                 # 自动路径的逐引擎架构回落序（首选架构不够才落后面的架构 → 异构副本）：适配器
                 # 声明「本拓扑服务得了 + 池内确有匹配镜像」，与扩容/预检同一入口（schedulable_archs）
-                arch_candidates = adapter.schedulable_archs(
-                    config.topology,
-                    gpu_pool=gpu_pool,
-                    engine_version=config.image_tag,
-                    explicit_image=config.image,
-                    # 固定镜像时 catalog 无从判断架构，缺省只留默认架构；指定节点时 arch 已
-                    # 由节点在线卡钉死（与手选卡同语义），传 must_include 免得回落序只剩默认
-                    # 架构、与上面的推断值自相矛盾
-                    must_include=arch if node_scope else None,
-                )
                 if node_scope:
-                    # 回落序收窄到所选节点真实存在的架构（与 inspect 预检共用
-                    # narrow_arch_candidates，两处各写会让「预检说能落、调度落不到」）
-                    arch_candidates = narrow_arch_candidates(arch_candidates, gpu_pool, node_scope)
+                    # 指定节点：推断值 → 固定镜像 must_include → 回落序收窄 → arch 对齐，
+                    # 整条序列与 inspect 预检共用 resolve_node_scoped_arch——两处各写必漂移成
+                    # 「预检说能落、调度落不到」
+                    arch, arch_candidates = resolve_node_scoped_arch(
+                        arch,
+                        adapter,
+                        config.topology,
+                        gpu_pool,
+                        node_scope,
+                        engine_version=config.image_tag,
+                        explicit_image=config.image,
+                    )
+                else:
+                    arch_candidates = adapter.schedulable_archs(
+                        config.topology,
+                        gpu_pool=gpu_pool,
+                        engine_version=config.image_tag,
+                        explicit_image=config.image,
+                    )
                 # 调度软偏好（本地性 + 卡痕迹）与扩缩容/预检同源装配（placement_prefs）
                 prefs = await deployment_service.placement_prefs(
                     db, model_id=model.id, pool=gpu_pool, arch_order=arch_candidates
