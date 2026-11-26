@@ -136,7 +136,7 @@ async def load_online_gpus(db: AsyncSession) -> list[GpuCandidate]:
             name=g.name,
             driver_version=g.driver_version,
             # 扩展槽里的架构专属键（AMD 的渲染节点；其它厂商无该键）。HIP 序号键不再
-            # 投影：引擎侧按 uuid 注入可见性（见 hip_visible_devices_env）
+            # 投影：可见性不注入变量（见 rocm_device_config）
             render_node=(g.spec or {}).get("render_node"),
             used_vram_gb=used.get(g.uuid),
             cpu_arch=node_archs.get(g.node_id, ""),

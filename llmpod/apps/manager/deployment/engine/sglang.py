@@ -14,7 +14,6 @@ from llmpod.apps.manager.deployment.engine.base import (
     ParamSuggestion,
     fill_absent_args,
     hf_nccl_env,
-    hip_visible_devices_env,
     nvidia_device_config,
     rocm_device_config,
 )
@@ -226,7 +225,8 @@ class SGLangAdapter(EngineAdapter):
         health_timeout_s: int = 600,
     ) -> dict:
         env = hf_nccl_env(engine_config, instance, cls.default_nccl_ifname)
-        env.update(hip_visible_devices_env(instance))
+        # rocm 不注入任何可见性变量（同 vLLM.build_env 的理由：vLLM/引擎侧对
+        # HIP_VISIBLE_DEVICES 做 int()，收窄交给 rocm_device_config 的设备直通）
         return env
 
     def generate_start_args(

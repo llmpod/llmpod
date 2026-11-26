@@ -201,9 +201,8 @@ class AmdCollector(GpuCollectorBase):
         # hwmon 下是 hwmonN；目录缺失时读原路径自然失败 → 0
         temp_dir = next(iter((dev / "hwmon").glob("hwmon*")), dev / "hwmon")
 
-        # unique_id 是部署按卡收窄的唯一身份（HIP_VISIBLE_DEVICES 的 GPU-<uuid> 取它）：
-        # 读不到时整卡不报——拼占位身份等于把一张无法收窄（会抢占同机其它部署的卡）的
-        # 卡放进调度池。旧口径是 amd-<槽位> 兜底，随 HIP UUID 注入一并废弃。
+        # unique_id 是 AMD 卡的稳定身份（调度/落库/手选全用它）：读不到时整卡不报——
+        # amd-<槽位> 占位身份让「卡在池里却无法与物理设备对应」，排查与归属都会失真。
         unique_id = _read_text(dev / "unique_id").lower()
         if not unique_id:
             log.warning("AMD card %s 读不到 unique_id（%s），跳过该卡", card_dir.name, slot or "槽位未知")

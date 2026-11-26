@@ -997,14 +997,22 @@ def rocm_device_config(instance: InstanceSpec) -> DeviceConfig:
 
     为什么走 ``privileged`` 而不加 ``group_add``：``DeploySpec`` 是 ``extra="forbid"``
     的跨进程契约，新增字段会让新 manager 向旧 node 下发时校验失败；特权模式用既有
-    字段即可，代价是容器能看到宿主全部设备——按卡的收窄靠 ``HIP_VISIBLE_DEVICES``
-    （见各适配器的 ``build_env``，注入 ``GPU-<uuid>`` 设备号）尽力而为，不是强隔离
-    边界。
+    字段即可，代价是容器能看到宿主全部设备。
+
+    可见性**不注入任何变量**（``HIP_VISIBLE_DEVICES`` / ``CUDA_VISIBLE_DEVICES`` 均不设）：
+    vLLM 的 ROCm 平台在 import 时把 ``HIP_VISIBLE_DEVICES`` 原样拷进
+    ``CUDA_VISIBLE_DEVICES`` 再逐项 ``int()``——``GPU-<uuid>`` 必崩（真机实测 EngineCore
+    ValueError），序号又与容器内枚举不同源，没有任何可安全注入的值。收窄完全交给
+    本函数的设备直通；但特权会抹掉 ``--device`` 的按卡收窄（容器内 /dev/dri 全可见），
+    单卡机上 torch 恰好只见该卡，**多卡机上 torch 会看到全部宿主卡**、tp 取卡可能与
+    调度分配错位——已知限制。后续候选：真机验证 ``ROCR_VISIBLE_DEVICES=GPU-<uuid>``
+    （ROCr 层收窄 + 需确认 vLLM 不拷该变量）后恢复按卡收窄。
 
     去特权是待办而非终态：容器内进程要能打开 ``root:render 660`` 的设备节点，方案是
-    节点侧按设备实际属组补容器组、并从渲染节点反查同卡的显卡节点一并挂入。但这条路径
-    依赖宿主 AppArmor 正常——profile 加载不了时任何非特权容器都起不来（实测宿主故障
-    现场即如此），环境修好前不要改这一行。
+    节点侧按设备实际属组补容器组、并从渲染节点反查同卡的显卡节点一并挂入——去特权后
+    ``--device`` 的按卡收窄真实生效，上面的多卡已知限制随之消除。但这条路径依赖宿主
+    AppArmor 正常——profile 加载不了时任何非特权容器都起不来（实测宿主故障现场即
+    如此），环境修好前不要改这一行。
 
     分配卡缺渲染节点信息时 fail-closed：宁可拒绝，也不退回「只给特权不指定设备」——
     那会让按卡调度变成名义上的，且容器可能因此占用同机其它部署的卡。
@@ -1035,25 +1043,6 @@ def single_node_topology_conflict(topology, *, label: str) -> str | None:
     if any(max(1, int(u.pp or 1)) > 1 for u in units):
         return f"{label} 暂不支持流水线并行（pp>1）"
     return None
-
-
-def hip_visible_devices_env(instance: InstanceSpec) -> dict[str, str]:
-    """rocm 的 HIP 可见性增量（vLLM/SGLang 共用，调用方直接 ``env.update(...)``）。
-
-    取值为 ``GPU-<uuid>`` 逗号串（uuid 即分配卡的 Gpu.uuid——sysfs device/unique_id
-    小写 hex，``GPU-`` 前缀在此拼上）。真机实测 ROCm 只认这个形式；**不能注入
-    hip_index 序号**：``HIP_VISIBLE_DEVICES`` 索引容器内可见设备列表，与宿主 KFD
-    全局序号不同源，多卡机上注入序号会让非 0 号卡开头的部署一张卡都看不到。
-    旧序号口径（hip_indices）随该缺陷废弃，字段仅为存量 spec 反序列化保留。
-
-    这是「尽力而为的收窄」——容器是特权模式，物理上仍能看到全部卡，不是强隔离
-    边界。必须判 arch：换用 assigned_gpu_uuids 后 NVIDIA 实例也带值，不判会把
-    HIP 变量注进 CUDA 部署；uuid 缺失不注入，让引擎按全部可见设备起、在启动期
-    暴露卡数不符。
-    """
-    if instance.gpu_arch != "rocm" or not instance.assigned_gpu_uuids:
-        return {}
-    return {"HIP_VISIBLE_DEVICES": ",".join(f"GPU-{u}" for u in instance.assigned_gpu_uuids)}
 
 
 def hf_nccl_env(engine_config: EngineConfig, instance: InstanceSpec, default_nccl_ifname: str) -> dict[str, str]:

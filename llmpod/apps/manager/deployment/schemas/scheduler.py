@@ -19,8 +19,8 @@ class GpuCandidate(BaseModel):
     name: str = ""  # GPU 型号（catalog 匹配用）
     driver_version: str | None = None  # 驱动/CANN 版本（catalog 匹配用）
     # AMD 专用：渲染设备节点（从 Gpu.spec 扩展槽读出）。rocm 部署靠它逐卡注入设备
-    # 节点，缺则引擎侧 fail-closed 拒绝创建。HIP 可见性不需要序号候选——引擎直接按
-    # assigned_gpu_uuids 注入 GPU-<uuid>（见 hip_visible_devices_env）。
+    # 节点，缺则引擎侧 fail-closed 拒绝创建。可见性不注入变量（vLLM 会对其 int() 崩），
+    # 收窄靠设备直通。
     render_node: str | None = None
     # 心跳实时已用显存（含平台外进程）：容量过滤的「物理可用」闸门用。None = 无实时
     # 数据（节点未上报/心跳未起）——此时乐观按整卡空闲，与账本口径一致。

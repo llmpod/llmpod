@@ -369,13 +369,14 @@ class TestBuildEnv:
         assert env["HF_ENDPOINT"] == "https://hf-mirror.com"
         assert env["HF_HUB_OFFLINE"] == "1"
 
-    def test_rocm_env_injects_hip_visible_devices(self, adapter):
+    def test_rocm_env_does_not_inject_visibility_vars(self, adapter):
         env = adapter.build_env(
             InstanceSpec(nnodes=1, gpu_arch="rocm", assigned_gpu_uuids=["ca66273358907e59"]),
             Topology(tp=1),
             EngineConfig(),
         )
-        assert env["HIP_VISIBLE_DEVICES"] == "GPU-ca66273358907e59"
+        assert "HIP_VISIBLE_DEVICES" not in env
+        assert "CUDA_VISIBLE_DEVICES" not in env
 
     def test_hf_endpoint_override(self, adapter):
         env = adapter.build_env(InstanceSpec(nnodes=1), Topology(), EngineConfig(hf_endpoint="https://modelscope.cn"))

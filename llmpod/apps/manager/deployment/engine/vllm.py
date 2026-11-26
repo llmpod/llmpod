@@ -13,7 +13,6 @@ from llmpod.apps.manager.deployment.engine.base import (
     ParamSuggestion,
     fill_absent_args,
     hf_nccl_env,
-    hip_visible_devices_env,
     nvidia_device_config,
     rocm_device_config,
 )
@@ -424,7 +423,7 @@ class VLLMAdapter(EngineAdapter):
             }
             return env
         env = hf_nccl_env(engine_config, instance, cls.default_nccl_ifname)
-        env.update(hip_visible_devices_env(instance))
+        # rocm 不注入任何可见性变量——理由与多卡已知限制见 rocm_device_config docstring
         env["VLLM_ENGINE_READY_TIMEOUT_S"] = ready_timeout
         return env
 

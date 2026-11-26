@@ -115,7 +115,7 @@ class TestRocmDeploySpec:
         assert spec.privileged is True
         assert "/dev/dri/renderD129:/dev/dri/renderD129:rwm" in (spec.extra_devices or [])
         assert "/dev/kfd:/dev/kfd:rwm" in (spec.extra_devices or [])
-        assert (spec.env or {})["HIP_VISIBLE_DEVICES"] == "GPU-ca66273358907e59"
+        assert "HIP_VISIBLE_DEVICES" not in (spec.env or {})
 
     def test_rocm_without_render_nodes_blocks_spec(self, monkeypatch):
         """缺渲染节点 → 规格构建期就拒绝（fail-closed，不产出半成品规格）。"""
