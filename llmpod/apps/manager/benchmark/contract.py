@@ -231,21 +231,20 @@ class BenchmarkBindingSnapshot(BaseModel):
     name: str = Field(..., description="端点展示名")
     protocol: str = Field(..., description="端点协议：openai | anthropic")
     upstream_type: str = Field(..., description="上游流向：local | external")
-    enabled: bool = Field(..., description="绑定是否启用")
+    binding_enabled: bool = Field(..., description="路由绑定是否启用")
+    endpoint_enabled: bool = Field(..., description="端点手动启用开关")
+    # 装配时算好并冻结，不做派生属性：端点启停状态以后会变，历史报告必须读创建当时的快照
+    benchmarkable: bool = Field(..., description="执行器能否打到这个端点：绑定启用 + 端点启用 + openai 协议")
     weight: int
     priority: int
     health_status: str = Field(..., description="端点健康：healthy | degraded | down")
     engine_type: str = Field(..., description="引擎类型；外部端点为 external")
     served_model: str = Field(..., description="该来源的模型名")
     context_window: int | None = Field(None, description="端点登记的上下文窗口（未登记为 null）")
+    runtime_context: int | None = Field(None, description="本地部署的运行时上下文（引擎按它启动）；外部端点为 null")
     provider_name: str | None = Field(None, description="供应商名（外部端点）")
     capabilities: list[str] = Field(default_factory=list, description="端点能力标签（登记信息，纯展示）")
     deployment_id: str | None = Field(None, description="本地部署 ID（外部端点为 null）")
-
-    @property
-    def benchmarkable(self) -> bool:
-        """执行器能否打到这个端点：绑定启用、端点启用、协议为 openai。"""
-        return self.enabled and self.protocol == "openai"
 
 
 class GpuModelCount(BaseModel):
@@ -390,6 +389,9 @@ class IntervalStats(BaseModel):
     output_tokens: int | None = None
     input_tokens_known: int = 0
     output_tokens_known: int = 0
+    # 用量来自估算（上游没报 usage，按已收内容长度估）的成功请求数。估算值计入总量，
+    # 靠这个数区分「实测」与「估算」——不把它包装成实测值。
+    usage_estimated: int = Field(0, ge=0, description="用量为估算值的成功请求数")
     avg_input_tokens: float | None = None
     avg_output_tokens: float | None = None
     ttft_ms: Percentiles = Field(default_factory=Percentiles)
@@ -462,6 +464,7 @@ class BenchmarkSummary(BaseModel):
     input_tokens_known: int = Field(0, ge=0, description="输入 usage 已知的成功请求数")
     output_tokens_known: int = Field(0, ge=0, description="输出 usage 已知的成功请求数")
     cached_tokens_known: int = Field(0, ge=0, description="缓存命中数已知的成功请求数")
+    usage_estimated: int = Field(0, ge=0, description="用量为估算值的成功请求数")
     avg_input_tokens: float | None = None
     avg_output_tokens: float | None = None
     cached_token_rate: float | None = Field(None, description="缓存命中率 = cached_tokens / input_tokens（0..1）")

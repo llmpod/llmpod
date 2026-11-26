@@ -1,0 +1,333 @@
+"""驱动的计时与错误路径：对受控 HTTP 上游逐形状验证。
+
+上游的每个 chunk 何时发是已知常量，所以这里测出来的 TTFT / 完整耗时可以精确对拍
+（见 _bench_server.TOLERANCE）。本文件不打真实模型、也不经过真实网关。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+
+import httpx
+import pytest
+
+from llmpod.apps.manager.benchmark import driver
+from llmpod.apps.manager.benchmark.contract import RequestSample
+from llmpod.apps.manager.benchmark.driver import (
+    ERROR_CONNECT,
+    ERROR_HTTP_STATUS,
+    ERROR_PROTOCOL,
+    ERROR_TIMEOUT,
+    RequestSpec,
+    execute_request,
+)
+from tests.unit import _bench_server as srv
+
+TOL = srv.TOLERANCE
+USAGE = {"prompt_tokens": 1000, "completion_tokens": 8, "total_tokens": 1008}
+PATH = "/v1/chat/completions"
+
+
+class Clock:
+    """与驱动约定的时钟：返回相对起点的毫秒偏移。"""
+
+    def __init__(self) -> None:
+        self.origin = time.monotonic()
+
+    def now_ms(self) -> float:
+        return (time.monotonic() - self.origin) * 1000.0
+
+
+@pytest.fixture
+async def server():
+    server = await srv.ScriptedServer.start()
+    yield server
+    await server.stop()
+
+
+@pytest.fixture
+async def client(server):
+    async with httpx.AsyncClient(base_url=server.base_url, timeout=httpx.Timeout(5.0)) as client:
+        yield client
+
+
+def _spec(stream: bool = True, messages: list[dict] | None = None) -> RequestSpec:
+    return RequestSpec(
+        model="bench-model", messages=messages or [{"role": "user", "content": "你好"}], max_tokens=32, stream=stream
+    )
+
+
+def _sample() -> RequestSample:
+    return RequestSample(request_uid="u1")
+
+
+async def _run(client, spec, *, request_seconds: float = 30.0):
+    clock = Clock()
+    sample = _sample()
+    await execute_request(client, spec, sample, now_ms=clock.now_ms, request_seconds=request_seconds)
+    return sample
+
+
+class TestStreamingTiming:
+    """首 Token 延迟 = 派发到首个有效内容；完整耗时 = 派发到流结束。"""
+
+    async def test_ttft_excludes_role_frame(self, server, client):
+        """role 帧在 50ms 处单独到，首个内容在 150ms 处：TTFT 取内容的时刻，不是 role 帧的。"""
+        server.on(
+            PATH,
+            _reply(srv.sse(ttfb=0.05, role_frame_lead=0.10, texts=["a", "b"], interval=0.10)),
+        )
+        sample = await _run(client, _spec())
+        assert sample.status == "succeeded"
+        assert sample.ttft_ms == pytest.approx(150, abs=TOL * 1000)
+        assert sample.total_ms == pytest.approx(350, abs=TOL * 1000)
+        assert sample.last_content_ms - sample.first_content_ms == pytest.approx(100, abs=TOL * 1000)
+
+    async def test_ttft_when_role_frame_arrives_with_content(self, server, client):
+        """role 帧与首内容同一时刻到：TTFT 就是那个时刻，不多等也不提前。"""
+        server.on(PATH, _reply(srv.sse(ttfb=0.05, texts=["a"], interval=0.10)))
+        sample = await _run(client, _spec())
+        assert sample.ttft_ms == pytest.approx(50, abs=TOL * 1000)
+
+    async def test_first_and_last_content_are_distinct(self, server, client):
+        server.on(PATH, _reply(srv.sse(ttfb=0.02, texts=["x"] * 5, interval=0.03)))
+        sample = await _run(client, _spec())
+        assert sample.first_content_ms < sample.last_content_ms < sample.end_ms
+
+    async def test_reasoning_is_first_token(self, server, client):
+        """思考内容算首 Token，不是等可见答案。"""
+        server.on(
+            PATH,
+            _reply(srv.sse(ttfb=0.02, reasoning=["思", "考"], texts=["答"], interval=0.05)),
+        )
+        sample = await _run(client, _spec())
+        assert sample.status == "succeeded"
+        assert sample.ttft_ms == pytest.approx(20, abs=TOL * 1000)
+
+    async def test_request_carries_model_messages_and_usage_flag(self, server, client):
+        server.on(PATH, _reply(srv.sse(ttfb=0.0, texts=["ok"])))
+        await _run(client, _spec())
+        sent = server.requests[0]
+        body = json.loads(sent["body"])
+        assert sent["path"] == PATH
+        assert body["model"] == "bench-model"
+        assert body["stream"] is True
+        assert body["stream_options"] == {"include_usage": True}
+        assert body["max_tokens"] == 32
+        assert body["messages"][0]["content"] == "你好"
+
+
+class TestStreamingUsage:
+    async def test_usage_from_protocol(self, server, client):
+        server.on(
+            PATH,
+            _reply(
+                srv.sse(
+                    ttfb=0.0, texts=["ok"], usage={"prompt_tokens": 4321, "completion_tokens": 77, "total_tokens": 4398}
+                )
+            ),
+        )
+        sample = await _run(client, _spec())
+        assert sample.usage_source == "protocol"
+        assert sample.input_tokens == 4321
+        assert sample.output_tokens == 77
+
+    async def test_cached_tokens_from_protocol(self, server, client):
+        usage = {
+            "prompt_tokens": 1000,
+            "completion_tokens": 5,
+            "total_tokens": 1005,
+            "prompt_tokens_details": {"cached_tokens": 600},
+        }
+        server.on(PATH, _reply(srv.sse(ttfb=0.0, texts=["ok"], usage=usage)))
+        sample = await _run(client, _spec())
+        assert sample.cached_tokens == 600
+
+    async def test_missing_usage_falls_back_to_estimate(self, server, client):
+        """上游没报 usage：按已收内容估算，并标明是估算。"""
+        server.on(PATH, _reply(srv.sse(ttfb=0.0, texts=["abcd", "efgh"], usage=None)))
+        sample = await _run(client, _spec())
+        assert sample.usage_source == "estimated"
+        assert sample.output_tokens == 2  # 8 个 ASCII 字符，4 字符 1 token
+        assert sample.input_tokens == 2  # "你好" 是 2 个非 ASCII 字符，每字 1 token
+
+    async def test_empty_stream_usage_is_missing(self, server, client):
+        """走完了但没有任何内容也没有 usage：没有依据可估，记缺失而不是 0。"""
+        server.on(PATH, _reply(srv.sse(ttfb=0.0, texts=[], usage=None)))
+        sample = await _run(client, _spec())
+        assert sample.status == "succeeded"
+        assert sample.usage_source == "missing"
+        assert sample.input_tokens is None and sample.output_tokens is None
+
+
+class TestNonStreaming:
+    async def test_non_streaming_has_total_but_no_ttft(self, server, client):
+        server.on(PATH, _reply(srv.json_completion(content="完整回答", ttfb=0.12, usage=USAGE)))
+        sample = await _run(client, _spec(stream=False))
+        assert sample.status == "succeeded"
+        assert sample.first_content_ms is None
+        assert sample.ttft_ms is None
+        assert sample.total_ms == pytest.approx(120, abs=TOL * 1000)
+        assert sample.usage_source == "protocol"
+        assert sample.input_tokens == 1000 and sample.output_tokens == 8
+
+    async def test_non_streaming_without_usage_is_estimated(self, server, client):
+        server.on(PATH, _reply(srv.json_completion(content="a complete answer", usage=None)))
+        sample = await _run(client, _spec(stream=False))
+        assert sample.usage_source == "estimated"
+        assert sample.output_tokens == 5  # 17 个 ASCII 字符，4 字符 1 token
+
+    async def test_non_streaming_request_has_no_stream_flag(self, server, client):
+        server.on(PATH, _reply(srv.json_completion()))
+        await _run(client, _spec(stream=False))
+        body = json.loads(server.requests[0]["body"])
+        assert body["stream"] is False
+        assert "stream_options" not in body
+
+
+class TestErrorPaths:
+    async def test_gateway_timeout_code_is_kept_in_detail(self, server, client):
+        """网关首字节墙钟 504：错误类别是 http_status，摘要里带着可归因的 code。"""
+        server.on(PATH, _reply(srv.gateway_error(504, "upstream_timeout", "upstream timeout")))
+        sample = await _run(client, _spec())
+        assert sample.status == "failed"
+        assert sample.error_kind == ERROR_HTTP_STATUS
+        assert sample.http_status == 504
+        assert "upstream_timeout" in sample.error_detail
+
+    async def test_gateway_circuit_open_code_is_kept_in_detail(self, server, client):
+        server.on(PATH, _reply(srv.gateway_error(503, "no_available_endpoint", "no available endpoint")))
+        sample = await _run(client, _spec())
+        assert sample.http_status == 503
+        assert "no_available_endpoint" in sample.error_detail
+
+    async def test_upstream_rejection_passthrough(self, server, client):
+        server.on(PATH, _reply(srv.gateway_error(400, "upstream_rejected", "context length exceeded")))
+        sample = await _run(client, _spec())
+        assert sample.http_status == 400
+        assert "context length exceeded" in sample.error_detail
+
+    async def test_truncated_stream_is_protocol_error(self, server, client):
+        """没见到 [DONE] 连接就关了：协议错误，但已收到的计时保留。"""
+        server.on(PATH, _reply(srv.sse(ttfb=0.02, texts=["partial"], include_done=False)))
+        sample = await _run(client, _spec())
+        assert sample.status == "failed"
+        assert sample.error_kind == ERROR_PROTOCOL
+        assert sample.first_content_ms is not None
+
+    async def test_connection_cut_mid_stream(self, server, client):
+        server.on(PATH, _reply(srv.sse(ttfb=0.02, texts=["a", "b", "c"], interval=0.02, truncate_after=1)))
+        sample = await _run(client, _spec())
+        assert sample.status == "failed"
+        assert sample.error_kind == ERROR_PROTOCOL
+        assert sample.first_content_ms is not None
+
+    async def test_error_event_inside_stream(self, server, client):
+        server.on(PATH, _reply(srv.sse(ttfb=0.0, texts=["x", "y"], error_at="1")))
+        sample = await _run(client, _spec())
+        assert sample.status == "failed"
+        assert sample.error_kind == ERROR_PROTOCOL
+        assert "engine exploded" in sample.error_detail
+
+    async def test_error_event_at_start_counts_as_failure_not_empty_success(self, server, client):
+        server.on(PATH, _reply(srv.sse(ttfb=0.0, texts=["x"], error_at="0")))
+        sample = await _run(client, _spec())
+        assert sample.status == "failed"
+
+    async def test_wrong_content_type(self, server, client):
+        server.on(PATH, _reply(srv.wrong_content_type()))
+        sample = await _run(client, _spec())
+        assert sample.error_kind == ERROR_PROTOCOL
+
+    async def test_read_timeout(self, server, client):
+        server.on(PATH, _reply(srv.hang(3.0)))
+        async with httpx.AsyncClient(base_url=server.base_url, timeout=httpx.Timeout(0.15)) as short:
+            sample = await _run(short, _spec())
+        assert sample.error_kind == ERROR_TIMEOUT
+        assert sample.status == "failed"
+
+    async def test_request_wall_clock_timeout(self, server, client):
+        """单请求总墙钟由驱动强制，比读超时先到时计超时。"""
+        server.on(PATH, _reply(srv.sse(ttfb=0.0, texts=["a"] * 200, interval=0.02)))
+        clock = Clock()
+        sample = _sample()
+        spec = _spec()
+        started = time.monotonic()
+        await execute_request(client, spec, sample, now_ms=clock.now_ms, request_seconds=0.2)
+        assert sample.status == "failed"
+        assert sample.error_kind == ERROR_TIMEOUT
+        assert "总墙钟" in sample.error_detail
+        # 到点就返回，不会陪着一个 4 秒的流跑完
+        assert time.monotonic() - started < 1.5
+        assert sample.end_ms - sample.dispatch_ms == pytest.approx(200, abs=150)
+
+    async def test_connect_failure(self, server, client):
+        """连不上网关：建连失败。用一个刚关掉的服务器地址。"""
+        dead = await srv.ScriptedServer.start()
+        dead_url = dead.base_url
+        await dead.stop()
+        async with httpx.AsyncClient(base_url=dead_url, timeout=httpx.Timeout(2.0)) as c:
+            sample = await _run(c, _spec())
+        assert sample.error_kind == ERROR_CONNECT
+        assert sample.status == "failed"
+
+    async def test_error_detail_is_truncated(self, server, client):
+        server.on(PATH, _reply(srv.gateway_error(500, "bad_gateway", "x" * 5000)))
+        sample = await _run(client, _spec())
+        assert len(sample.error_detail) <= 301
+
+
+class TestRequestIds:
+    async def test_gateway_request_id_is_captured(self, server, client):
+        server.on(PATH, _reply(srv.sse(ttfb=0.0, texts=["ok"], request_id="abc123")))
+        sample = await _run(client, _spec())
+        assert sample.gateway_request_id == "abc123"
+
+    async def test_missing_request_id_is_none(self, server, client):
+        server.on(PATH, _reply(srv.sse(ttfb=0.0, texts=["ok"], request_id=None)))
+        sample = await _run(client, _spec())
+        assert sample.gateway_request_id is None
+
+
+def _reply(reply: srv.Reply) -> object:
+    async def handler(_payload: dict, _headers: dict) -> srv.Reply:
+        return reply
+
+    return handler
+
+
+class TestCancellation:
+    async def test_cancel_marks_sample_cancelled_and_reraises(self, server, client):
+        """用户停止：样本记「已取消」不是失败，取消照常向上传播，计时停在取消那一刻。"""
+        server.on(PATH, _reply(srv.sse(ttfb=0.02, texts=["a", "b", "c"], interval=0.5)))
+        clock = Clock()
+        sample = _sample()
+        task = asyncio.ensure_future(
+            execute_request(client, _spec(), sample, now_ms=clock.now_ms, request_seconds=30.0)
+        )
+        await asyncio.sleep(0.12)  # 首内容已到，还在等后续块
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert sample.status == "cancelled"
+        assert sample.error_kind is None
+        assert sample.first_content_ms is not None
+        assert sample.end_ms is not None
+        assert sample.end_ms >= sample.first_content_ms
+
+
+def test_error_kind_vocabulary():
+    """错误类别词表就是这四个；报告按它分桶。"""
+    assert {ERROR_HTTP_STATUS, ERROR_TIMEOUT, ERROR_CONNECT, ERROR_PROTOCOL} == {
+        "http_status",
+        "timeout",
+        "connect",
+        "protocol",
+    }
+
+
+def test_module_exports():
+    assert callable(driver.execute_request)
+    assert driver.RequestSpec(model="m", messages=[], max_tokens=1, stream=True).stream is True

@@ -1,0 +1,255 @@
+"""单请求执行（三种模式共用）：构造请求 → 发送 → 按事件计时 → 产出样本记录。
+
+驱动是网关的一个普通客户端，走完整数据面管道。它只负责**一次模型请求**的生命周期，
+不知道自己在哪种模式下跑——会话、轮次、阶段这些维度由调度器填进样本的归位字段后
+再交进来。
+
+计时用调用方给的时钟 ``now_ms()``（「此刻相对 run 起点的毫秒偏移」，单调）。
+
+取消语义：本协程被取消（用户停止测试）时，样本记为「已取消」而不是「失败」——用户
+主动取消不是模型故障，不进成功率分母；随后取消照常向上传播。
+
+样本是**就地修改**的：协程被取消时没法返回值，调用方要能在取消之后读到这条样本。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from dataclasses import dataclass
+
+import httpx
+
+from llmpod.apps.manager.benchmark.contract import RequestSample
+from llmpod.apps.manager.benchmark.loadgen import estimate_text_tokens
+from llmpod.apps.manager.benchmark.protocol.openai import (
+    CHAT_COMPLETIONS_PATH,
+    ProtocolShapeError,
+    StreamEventKind,
+    build_chat_payload,
+    iter_chat_stream,
+    parse_chat_completion,
+)
+from llmpod.apps.proxyserver.usage_cache import extract_cached_tokens, usage_totals
+
+# 错误类别词表
+ERROR_HTTP_STATUS = "http_status"  # 网关回了非 2xx（含网关自己的超时与熔断）
+ERROR_TIMEOUT = "timeout"  # 读超时，或单请求总墙钟耗尽
+ERROR_CONNECT = "connect"  # 没能建立连接、连接池等待超时
+ERROR_PROTOCOL = "protocol"  # 响应不是可识别的协议形状，或流在结束标记前中断
+
+# 错误详情的截断长度：够看出是哪类网关/上游报错，又不把整段错误页塞进汇总
+_DETAIL_MAX_CHARS = 300
+
+# 流式响应的 MIME 类型（网关固定回 text/event-stream）
+_EVENT_STREAM_PREFIX = "text/event-stream"
+
+# 建连之后传输层中途断开等（httpx.HTTPError 里既不是超时也不是建连失败的那些）
+_CONNECT_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, httpx.ProxyError)
+# 请求本身发不出去（URL 非法等）：与建连失败同归一类，都是「没到网关」
+_SEND_ERRORS = (httpx.InvalidURL, httpx.UnsupportedProtocol)
+
+
+@dataclass(frozen=True, slots=True)
+class RequestSpec:
+    """一次模型请求的输入。"""
+
+    model: str
+    messages: list[dict]
+    max_tokens: int
+    stream: bool
+
+
+@dataclass(slots=True)
+class _StreamOutcome:
+    """流式消费过程中攒下来的结果。"""
+
+    usage: dict | None = None
+    finish_reason: str | None = None
+    saw_done: bool = False
+    error_message: str | None = None
+    content_chars: int = 0
+
+
+async def execute_request(
+    client: httpx.AsyncClient,
+    spec: RequestSpec,
+    sample: RequestSample,
+    *,
+    now_ms,
+    request_seconds: float,
+) -> None:
+    """发送一个请求并把结果写进 ``sample``。
+
+    ``request_seconds`` 是单请求总墙钟，由这里的 ``asyncio.timeout`` 强制：到点计失败，
+    不自动重试。
+    """
+    payload = build_chat_payload(
+        model=spec.model, messages=spec.messages, max_tokens=spec.max_tokens, stream=spec.stream
+    )
+    sample.dispatch_ms = now_ms()
+    try:
+        try:
+            async with asyncio.timeout(request_seconds):
+                if spec.stream:
+                    await _execute_stream(client, payload, sample, now_ms)
+                else:
+                    await _execute_json(client, payload, sample)
+        except TimeoutError:
+            # 总墙钟耗尽。asyncio.timeout 在退出时把内部的取消转成 TimeoutError，所以这个
+            # except 必须套在 with 外面——写进 with 块会被先当成「本协程被取消」
+            _mark_failed(sample, ERROR_TIMEOUT, f"单请求总墙钟 {request_seconds:.0f} 秒耗尽")
+    except asyncio.CancelledError:
+        sample.status = "cancelled"
+        sample.error_kind = None
+        sample.http_status = None
+        raise
+    except httpx.TimeoutException as e:
+        _mark_failed(sample, ERROR_TIMEOUT, f"网关在读超时内没有返回数据（{type(e).__name__}）")
+    except (*_CONNECT_ERRORS, *_SEND_ERRORS) as e:
+        _mark_failed(sample, ERROR_CONNECT, f"无法把请求送到网关（{type(e).__name__}: {e}）")
+    except httpx.HTTPError as e:
+        # 建连之后的传输层故障（对端中途断开等）：响应不完整，归协议类
+        _mark_failed(sample, ERROR_PROTOCOL, f"传输中断（{type(e).__name__}: {e}）")
+    except ProtocolShapeError as e:
+        _mark_failed(sample, ERROR_PROTOCOL, str(e))
+    finally:
+        sample.end_ms = now_ms()
+        if sample.error_detail is not None and len(sample.error_detail) > _DETAIL_MAX_CHARS:
+            sample.error_detail = sample.error_detail[:_DETAIL_MAX_CHARS] + "…"
+
+
+async def _execute_stream(client: httpx.AsyncClient, payload: dict, sample: RequestSample, now_ms) -> None:
+    """流式：按事件计时（首内容 / 末内容），收 usage，判定是否走到结束标记。"""
+    outcome = _StreamOutcome()
+    async with client.stream("POST", CHAT_COMPLETIONS_PATH, json=payload) as response:
+        sample.http_status = response.status_code
+        sample.gateway_request_id = response.headers.get("x-request-id")
+        if response.status_code >= 400:
+            sample.error_detail = await _error_detail(response)
+            _mark_failed(sample, ERROR_HTTP_STATUS, sample.error_detail)
+            return
+        content_type = response.headers.get("content-type", "")
+        if not content_type.startswith(_EVENT_STREAM_PREFIX):
+            body = (await response.aread()).decode("utf-8", errors="replace")
+            raise ProtocolShapeError(f"流式响应的 Content-Type 是 {content_type!r}，不是事件流：{body[:120]!r}")
+
+        async for event in iter_chat_stream(response.aiter_lines()):
+            if event.is_content:
+                stamp = now_ms()
+                if sample.first_content_ms is None:
+                    sample.first_content_ms = stamp
+                sample.last_content_ms = stamp
+                outcome.content_chars += len(event.text or "")
+            elif event.kind is StreamEventKind.USAGE:
+                outcome.usage = event.usage
+            elif event.kind is StreamEventKind.FINISH:
+                outcome.finish_reason = event.finish_reason
+            elif event.kind is StreamEventKind.ERROR:
+                outcome.error_message = event.message
+            elif event.kind is StreamEventKind.DONE:
+                outcome.saw_done = True
+
+    _settle_stream(sample, outcome, input_estimate=_estimate_input_tokens(payload))
+
+
+async def _execute_json(client: httpx.AsyncClient, payload: dict, sample: RequestSample) -> None:
+    """非流式：解析 JSON 响应。没有内容到达时刻，所以没有 TTFT 与生成速度。"""
+    response = await client.post(CHAT_COMPLETIONS_PATH, json=payload)
+    sample.http_status = response.status_code
+    sample.gateway_request_id = response.headers.get("x-request-id")
+    if response.status_code >= 400:
+        sample.error_detail = await _error_detail(response)
+        _mark_failed(sample, ERROR_HTTP_STATUS, sample.error_detail)
+        return
+    result = parse_chat_completion(response.json())
+    if result.usage is not None:
+        _apply_protocol_usage(sample, result.usage)
+    else:
+        # 非流式没有内容到达时刻，无法按到达节奏估输出；输入按请求体估、输出按回答长度估
+        output_estimate = estimate_text_tokens(result.content + result.reasoning + result.tool_arguments)
+        _apply_estimated_usage(sample, _estimate_input_tokens(payload), output_estimate)
+
+
+def _settle_stream(sample: RequestSample, outcome: _StreamOutcome, *, input_estimate: int) -> None:
+    """流结束后的判定：先看有没有走完，再看用量。"""
+    if outcome.error_message is not None:
+        _mark_failed(sample, ERROR_PROTOCOL, f"上游在流中报错：{outcome.error_message}")
+        return
+    if not outcome.saw_done:
+        # 行流枯竭也没见到 [DONE]：上游半途断开。已收到的内容不丢（计时仍在样本上），
+        # 但这次响应不完整，不能记成功
+        _mark_failed(sample, ERROR_PROTOCOL, "流式响应在结束标记前中断")
+        return
+    if outcome.usage is not None:
+        _apply_protocol_usage(sample, outcome.usage)
+    elif outcome.content_chars > 0:
+        _apply_estimated_usage(sample, input_estimate, estimate_text_tokens("x" * outcome.content_chars))
+    else:
+        # 走完了但既没有 usage 也没有任何内容：没有任何依据可估，记缺失
+        sample.usage_source = "missing"
+
+
+def _apply_protocol_usage(sample: RequestSample, usage: dict) -> None:
+    prompt, completion, _total = usage_totals(usage)
+    sample.input_tokens = prompt
+    sample.output_tokens = completion
+    sample.cached_tokens = extract_cached_tokens(usage)
+    sample.usage_source = "protocol"
+
+
+def _apply_estimated_usage(sample: RequestSample, input_estimate: int, output_estimate: int) -> None:
+    sample.input_tokens = input_estimate
+    sample.output_tokens = output_estimate
+    sample.usage_source = "estimated"
+
+
+def _estimate_input_tokens(payload: dict) -> int:
+    """请求体里消息内容的估算 token 数（与网关计费预估同口径）。"""
+    total = 0
+    for message in payload.get("messages") or []:
+        if isinstance(message, dict):
+            content = message.get("content")
+            if isinstance(content, str):
+                total += estimate_text_tokens(content)
+    return total
+
+
+def _mark_failed(sample: RequestSample, error_kind: str, detail: str) -> None:
+    sample.status = "failed"
+    sample.error_kind = error_kind
+    sample.error_detail = detail
+
+
+async def _error_detail(response: httpx.Response) -> str:
+    """非 2xx 响应的摘要：``HTTP <状态> <code>: <message>``，取不到错误体时退回状态短句。
+
+    网关的错误体是 ``{"error": {"code", "message", "type"}}``。``code`` 能把失败归因到
+    具体机制——``upstream_timeout`` 是网关自己的首字节墙钟，``no_available_endpoint``
+    是端点熔断或没有候选——所以把它原样放进摘要。
+    """
+    status = response.status_code
+    try:
+        body = await response.aread()
+        dumped = json.loads(body)
+    except Exception:
+        return f"HTTP {status}"
+    error = dumped.get("error") if isinstance(dumped, dict) else None
+    if not isinstance(error, dict):
+        return f"HTTP {status} {body[:120]!r}"
+    code = error.get("code")
+    message = error.get("message")
+    parts = [str(part) for part in (code, message) if part]
+    if not parts:
+        return f"HTTP {status}"
+    return f"HTTP {status} " + ": ".join(parts)
+
+
+__all__ = [
+    "ERROR_HTTP_STATUS",
+    "ERROR_TIMEOUT",
+    "ERROR_CONNECT",
+    "ERROR_PROTOCOL",
+    "RequestSpec",
+    "execute_request",
+]

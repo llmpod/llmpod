@@ -110,6 +110,7 @@ class SampleAccumulator:
         self.input_tokens_known = 0
         self.output_tokens_known = 0
         self.cached_tokens_known = 0
+        self.usage_estimated = 0
         self.ttft_sorted: list[float] = []
         self.total_sorted: list[float] = []
         self._total_sum = 0.0
@@ -132,6 +133,8 @@ class SampleAccumulator:
             self.failure_details[key] = _truncate(sample.error_detail)
             return
         self.succeeded += 1
+        if sample.usage_source == "estimated":
+            self.usage_estimated += 1
         if sample.input_tokens is not None:
             self.input_tokens += sample.input_tokens
             self.input_tokens_known += 1
@@ -196,6 +199,7 @@ def interval_stats(acc: SampleAccumulator, *, window_seconds: float | None) -> I
         output_tokens=acc.output_tokens if output_known else None,
         input_tokens_known=acc.input_tokens_known,
         output_tokens_known=acc.output_tokens_known,
+        usage_estimated=acc.usage_estimated,
         avg_input_tokens=_ratio(acc.input_tokens, acc.input_tokens_known),
         avg_output_tokens=_ratio(acc.output_tokens, acc.output_tokens_known),
         ttft_ms=_percentiles(acc.ttft_sorted),
@@ -418,6 +422,7 @@ class RunCollector:
             output_tokens=stats.output_tokens,
             cached_tokens=self.total.cached_tokens if self.total.cached_tokens_known else None,
             cached_tokens_known=self.total.cached_tokens_known,
+            usage_estimated=stats.usage_estimated,
             input_tokens_known=stats.input_tokens_known,
             output_tokens_known=stats.output_tokens_known,
             cached_token_rate=_ratio(self.total.cached_tokens, self.total.input_tokens)
