@@ -397,16 +397,26 @@ def _planned_values(config: BenchmarkConfig) -> tuple[int | None, int | None]:
     return config.agent.sessions * config.agent.turns * calls_per_turn, None
 
 
+# 上下文校验给聊天模板留的余量（token）。引擎校验的是「实际 prompt + 输出上限 ≤ 上限」，
+# 实际 prompt = 消息文本 + 聊天模板的固定开销（角色标记、消息分隔符、生成提示，有的还带
+# 默认系统提示）。这部分开销是常数、各模型不同：在真机上用 Qwen 0.5B 的自带模板实测约 30
+# （输入 16 token 时引擎分出 45），带系统提示或工具定义占位的模板更长。48 给这些留出
+# 余量，对常见上限（8K 起）可以忽略，又能拦住「恰好贴着上限」的配置——那类配置会被模板
+# 开销顶过线，引擎对每个请求都回 400。
+CHAT_TEMPLATE_RESERVE_TOKENS = 48
+
+
 def _validate_context(config: BenchmarkConfig, snapshot: BenchmarkModelSnapshot) -> None:
-    """输入长度 + 输出上限不得超过模型的可信上下文上限；上限未登记时不校验数值。"""
+    """输入长度 + 聊天模板余量 + 输出上限不得超过模型的可信上下文上限；上限未登记时不校验数值。"""
     limit = snapshot.executable_context
     if limit is None:
         return
     needed = config.input_tokens + config.max_output_tokens
-    if needed > limit:
+    if needed + CHAT_TEMPLATE_RESERVE_TOKENS > limit:
         raise LLMPodValidationError(
             f"输入 {config.input_tokens} + 输出上限 {config.max_output_tokens} 共 {needed} token，"
-            f"超过该模型的上下文上限 {limit}（依据：{snapshot.context_source}）"
+            f"加上聊天模板约 {CHAT_TEMPLATE_RESERVE_TOKENS} token 的开销后超过该模型的上下文上限 "
+            f"{limit}（依据：{snapshot.context_source}）"
         )
 
 

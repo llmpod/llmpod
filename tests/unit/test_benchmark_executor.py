@@ -21,7 +21,9 @@ from llmpod.apps.manager.benchmark.contract import (
     ExecutorTimeouts,
     GatewayPolicySnapshot,
     LoadgenSpec,
+    connection_pool_size,
 )
+from llmpod.apps.manager.benchmark.loadgen import LOADGEN_VERSION
 from tests.unit import _bench_server as srv
 
 PATH = "/v1/chat/completions"
@@ -137,9 +139,10 @@ def _config(**overrides) -> dict:
     config = BenchmarkConfig.from_request(
         request,
         timeouts=ExecutorTimeouts(
-            connect_seconds=2, read_seconds=5, request_seconds=8, pool_size=ex.connection_pool_size(4)
+            connect_seconds=2, read_seconds=5, request_seconds=8, pool_size=connection_pool_size(4)
         ),
-        loadgen=LoadgenSpec(generator_version="g1", seed=1, token_estimate="估算"),
+        # 造测试数据，版本号取当前值即可
+        loadgen=LoadgenSpec(generator_version=LOADGEN_VERSION, seed=1, token_estimate="估算"),
     )
     return config.model_dump()
 

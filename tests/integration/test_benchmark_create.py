@@ -76,7 +76,7 @@ class TestHappyPath:
         assert config.fixed.concurrency == 4
         assert config.timeouts.pool_size == 2 * 4 + 8
         assert config.timeouts.request_seconds == 600.0
-        assert config.loadgen.generator_version == "g1"
+        assert config.loadgen.generator_version == "g2"
         snapshot = BenchmarkModelSnapshot.model_validate(run.model_snapshot)
         assert snapshot.route_id == 1 and snapshot.bindings[0].benchmarkable is True
         assert snapshot.gateway.upstream_ttfb_timeout_seconds == 300.0
@@ -149,11 +149,40 @@ class TestContextCapacity:
         with pytest.raises(LLMPodValidationError, match="超过该模型的上下文上限 2000"):
             await _create(db, _body(input_tokens=1900, max_output_tokens=256))
 
-    async def test_exactly_at_limit_is_allowed(self):
+    async def test_limit_minus_template_reserve_is_allowed(self):
+        """输入 + 输出 + 模板余量 恰好等于上限：放行。"""
+        reserve = svc.CHAT_TEMPLATE_RESERVE_TOKENS
         db = FakeSession()
         _seed_route(db, context_length=2000)
-        run, _ = await _create(db, _body(input_tokens=1800, max_output_tokens=200))
+        run, _ = await _create(db, _body(input_tokens=1800, max_output_tokens=200 - reserve))
         assert run.status == "queued"
+
+    async def test_one_token_past_reserve_is_rejected(self):
+        """比上一条多 1 个 token：拦住。边界精确到 1 个 token。"""
+        reserve = svc.CHAT_TEMPLATE_RESERVE_TOKENS
+        db = FakeSession()
+        _seed_route(db, context_length=2000)
+        with pytest.raises(LLMPodValidationError, match="聊天模板"):
+            await _create(db, _body(input_tokens=1800, max_output_tokens=200 - reserve + 1))
+
+    async def test_exactly_at_limit_is_rejected_because_of_template_overhead(self):
+        """输入 + 输出 恰好等于上限：拦住。
+
+        引擎校验的是「实际 prompt + 输出上限 ≤ 上限」，实际 prompt 还包含聊天模板的固定
+        开销（角色标记、分隔符、生成提示）。恰好贴线的配置会被这部分顶过线，引擎对每个
+        请求都回 400——真机上实测过，所以创建时就要拦下来，错误信息说明原因。
+        """
+        db = FakeSession()
+        _seed_route(db, context_length=2000)
+        with pytest.raises(LLMPodValidationError, match="聊天模板约 .* token 的开销后超过"):
+            await _create(db, _body(input_tokens=1800, max_output_tokens=200))
+
+    async def test_small_input_with_huge_output_is_rejected_too(self):
+        """小输入 + 大输出同样受限：输出上限本身就要占上下文。"""
+        db = FakeSession()
+        _seed_route(db, context_length=2000)
+        with pytest.raises(LLMPodValidationError, match="聊天模板"):
+            await _create(db, _body(input_tokens=16, max_output_tokens=1984))
 
     async def test_unregistered_limit_skips_the_check(self):
         """上下文上限未登记：不校验数值，报告里标注来源。"""
