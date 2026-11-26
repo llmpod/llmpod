@@ -6,6 +6,11 @@ ROCm（云主机、精简宿主、发行版自带老版本的机器）。任何�
 从 ``/sys/class/drm/card*/device`` 与 ``hwmon`` 读，架构与渲染设备映射从
 ``/sys/class/kfd/kfd/topology`` 读。
 
+驱动版本同理不碰宿主用户态：amdgpu 不导出 MODULE_VERSION（主流发行版内核
+``/sys/module/amdgpu/version`` 不存在），唯一稳定来源是内核日志的初始化行
+``[drm] Initialized amdgpu 3.64.0 for ...``。节点容器以 privileged 运行
+（与昇腾同一约束），``dmesg`` 可读；日志轮转或读取失败时按字段级降级留空。
+
 两条容易踩的坑（真机实测）：
 
 1. **渲染节点号 ≠ 内核 card 号**。同机若有虚拟显卡，两边编号会错位（实测
@@ -21,6 +26,8 @@ ROCm（云主机、精简宿主、发行版自带老版本的机器）。任何�
 from __future__ import annotations
 
 import logging
+import re
+import subprocess
 from collections.abc import Iterator
 from pathlib import Path
 from typing import NamedTuple
@@ -45,7 +52,51 @@ _AMD_DEVICE_PATTERNS = ("kfd", "dri/renderD*")
 # 路径常量：单测通过 monkeypatch 指向临时目录（与 probe.py 同法）
 _DRM_CLASS_DIR = Path("/sys/class/drm")
 _KFD_NODES_DIR = Path("/sys/class/kfd/kfd/topology/nodes")
-_ROCM_VERSION_FILE = Path("/opt/rocm/.info/version")
+# dkms/自编译内核会导出 MODULE_VERSION；发行版内核通常没有，读不到走 dmesg
+_SYS_MODULE_VERSION = Path("/sys/module/amdgpu/version")
+
+# 内核日志的 amdgpu 初始化行：新格式 `Initialized amdgpu 3.64.0 for 0000:07:00.0`，
+# 老格式 `Initialized amdgpu 3.35.0 20150101 for ...`（日期在版本之后）。正则匹配
+# 版本号本身（而非「for 前一个 token」），两种格式通吃。
+_AMDGPU_INIT_LINE = re.compile(r"Initialized amdgpu (\d+\.\d+\.\d+)")
+
+
+# 缓存值（None = 未解析成功过）。模块级变量与 collect_gpu_info 的 TTL 缓存同风格，
+# 单测经 fake_sysfs fixture 重置。
+_driver_version_cache: str | None = None
+
+
+def _read_kernel_driver_version() -> str:
+    """内核 amdgpu 驱动版本：sysfs 导出时优先，否则解析 dmesg 初始化行，都没有留空。
+
+    同一次开机驱动版本不变，成功值进程内缓存（高频心跳不反复拉 dmesg）；
+    失败不缓存——dmesg 可能短暂不可读（如节点早于日志注入启动），下次重试。
+    """
+    global _driver_version_cache
+    if _driver_version_cache:
+        return _driver_version_cache
+
+    version = _read_text(_SYS_MODULE_VERSION) or _parse_driver_version(_dmesg_text())
+    if version:
+        _driver_version_cache = version
+    return version
+
+
+def _dmesg_text() -> str:
+    """读内核日志文本；dmesg 不存在、被拒（dmesg_restrict）或超时一律返回空串。"""
+    try:
+        proc = subprocess.run(["dmesg"], capture_output=True, text=True, timeout=3)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    # 被拒时 stdout 本就是空串，但显式按退出码兜住，不依赖这个巧合
+    return proc.stdout if proc.returncode == 0 else ""
+
+
+def _parse_driver_version(text: str) -> str:
+    """从 dmesg 文本提取 amdgpu 驱动版本；无匹配返回空串。"""
+    match = _AMDGPU_INIT_LINE.search(text)
+    return match.group(1) if match else ""
+
 
 # location key 的两种「无效值」：槽位地址解析失败 / KFD properties 缺字段（_to_int 回落 0）。
 # 它们不是真实的 PCI 位置，不能当同卡判据——否则一台拓扑字段不全的机器会被判成整批歧义。
@@ -89,7 +140,7 @@ class AmdCollector(GpuCollectorBase):
 
     def collect(self) -> list[GpuInfo]:
         """采集所有 AMD 独显；一块都取不到时返回空列表。"""
-        # 先枚举卡：机器上没有 AMD 卡时不必读 KFD 拓扑与 ROCm 版本（各是若干次文件读）
+        # 先枚举卡：机器上没有 AMD 卡时不必读 KFD 拓扑与驱动版本（前者若干次文件读，后者一次 dmesg 子进程）
         cards = list(_iter_amd_cards())
         if not cards:
             return []
@@ -101,8 +152,9 @@ class AmdCollector(GpuCollectorBase):
         # 逐卡跳过时打一条告警（带可读 PCI 槽位），这里不再重复聚合播报。
         ambiguous = _ambiguous_locations(nodes)
         by_location = {node.location_key: node for node in nodes}
-        # 宿主 ROCm 用户态版本；没装就留空（catalog 对 AMD 条目不做驱动门控）
-        driver_version = _read_text(_ROCM_VERSION_FILE)
+        # 内核 amdgpu 驱动版本（与 NVIDIA 的 NVML 驱动版本同口径）；取不到留空，
+        # catalog 对 AMD 条目不做驱动门控
+        driver_version = _read_kernel_driver_version()
 
         gpus: list[GpuInfo] = []
         for card_dir in cards:

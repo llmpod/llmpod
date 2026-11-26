@@ -237,7 +237,9 @@ async def sync_gpus(node_id: str, gpus: list[GpuInfo], db: AsyncSession):
             existing.spec = spec
             existing.name = gpu_info.name or existing.name  # 驱动升级改名/显存刷新
             existing.total_vram_gb = gpu_info.total_vram_gb or existing.total_vram_gb
-            existing.driver_version = gpu_info.driver_version or existing.driver_version
+            # 空串一律归一成 NULL：前端 `?? '未安装'` 只兜 null，空串会渲染成空白。
+            # 末尾的 or None 还负责清掉存量行的旧空串（节点重连全量同步即自愈）。
+            existing.driver_version = gpu_info.driver_version or existing.driver_version or None
         else:
             gpu = Gpu(
                 uuid=gpu_uuid,
@@ -247,7 +249,7 @@ async def sync_gpus(node_id: str, gpus: list[GpuInfo], db: AsyncSession):
                 arch=arch,
                 spec=spec,
                 total_vram_gb=gpu_info.total_vram_gb,
-                driver_version=gpu_info.driver_version,
+                driver_version=gpu_info.driver_version or None,  # 空串归一 NULL（见更新分支注释）
                 status=GpuStatus.ONLINE,
             )
             db.add(gpu)

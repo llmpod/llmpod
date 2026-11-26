@@ -17,17 +17,27 @@ _PCI_SLOT = "0000:07:00.0"
 _UNIQUE_ID = "9d471d6073cc951d"
 _VRAM_TOTAL = 34208743424
 
+# 内核日志实测格式（.28 真机，2026-11-26）
+_DMESG_NEW = "[    9.238580] [drm] Initialized amdgpu 3.64.0 for 0000:07:00.0 on minor 0"
+_DMESG_OLD = "[    2.345678] [drm] Initialized amdgpu 3.35.0 20150101 for 0000:06:00.0 on minor 0"
+
 
 @pytest.fixture
 def fake_sysfs(monkeypatch, tmp_path: Path):
-    """把 drm/kfd/rocm 路径指到临时目录，返回造卡与造 KFD 节点的工厂。"""
+    """把 drm/kfd 路径指到临时目录，返回造卡与造 KFD 节点的工厂。
+
+    dmesg 文本注入与驱动版本缓存重置也在此处——每个用例独立起跑。
+    """
     drm = tmp_path / "drm"
     kfd = tmp_path / "kfd" / "topology" / "nodes"
+    sys_module = tmp_path / "sys-module"
     drm.mkdir()
     kfd.mkdir(parents=True)
     monkeypatch.setattr(amd_mod, "_DRM_CLASS_DIR", drm)
     monkeypatch.setattr(amd_mod, "_KFD_NODES_DIR", kfd)
-    monkeypatch.setattr(amd_mod, "_ROCM_VERSION_FILE", tmp_path / "rocm-version")
+    monkeypatch.setattr(amd_mod, "_SYS_MODULE_VERSION", sys_module / "amdgpu" / "version")
+    monkeypatch.setattr(amd_mod, "_dmesg_text", lambda: "")
+    monkeypatch.setattr(amd_mod, "_driver_version_cache", None)
 
     def add_card(
         card: str = "card0",
@@ -111,6 +121,122 @@ def test_single_card_fields(fake_sysfs):
     assert gpu.power_draw_w == 1.0
     assert gpu.render_node == "/dev/dri/renderD129"
     assert gpu.hip_index == 0
+
+
+def test_driver_version_from_dmesg_init_line(fake_sysfs, monkeypatch):
+    """驱动版本取内核日志的 amdgpu 初始化行（AMD 版本号的唯一稳定来源）。"""
+    add_card, add_kfd_node = fake_sysfs
+    add_card()
+    add_kfd_node()
+    monkeypatch.setattr(amd_mod, "_dmesg_text", lambda: _DMESG_NEW)
+
+    gpu = amd_mod.AmdCollector().collect()[0]
+
+    assert gpu.driver_version == "3.64.0"
+
+
+def test_driver_version_from_legacy_dmesg_line(fake_sysfs, monkeypatch):
+    """老内核格式（版本号后跟日期）也能解析——正则匹配版本号本身而非其后 token。"""
+    add_card, add_kfd_node = fake_sysfs
+    add_card()
+    add_kfd_node()
+    monkeypatch.setattr(amd_mod, "_dmesg_text", lambda: _DMESG_OLD)
+
+    gpu = amd_mod.AmdCollector().collect()[0]
+
+    assert gpu.driver_version == "3.35.0"
+
+
+def test_driver_version_shared_across_cards(fake_sysfs, monkeypatch):
+    """多卡多行初始化日志：驱动版本系统级取一次，各卡同值。"""
+    add_card, add_kfd_node = fake_sysfs
+    add_card(card="card0", slot=_PCI_SLOT, unique_id="aaaa")
+    add_card(card="card1", slot="0000:08:00.0", unique_id="bbbb")
+    add_kfd_node(node="1", location_id=1792)
+    add_kfd_node(node="2", location_id=2048)
+    monkeypatch.setattr(
+        amd_mod,
+        "_dmesg_text",
+        lambda: "\n".join([_DMESG_NEW, _DMESG_NEW.replace("07:00.0", "08:00.0")]),
+    )
+
+    gpus = amd_mod.AmdCollector().collect()
+
+    assert [g.driver_version for g in gpus] == ["3.64.0", "3.64.0"]
+
+
+def test_driver_version_sysfs_takes_priority(fake_sysfs, monkeypatch):
+    """sysfs 导出 module version 时优先于 dmesg（更权威，且不受日志轮转影响）。"""
+    add_card, add_kfd_node = fake_sysfs
+    add_card()
+    add_kfd_node()
+    amd_mod._SYS_MODULE_VERSION.parent.mkdir(parents=True)
+    amd_mod._SYS_MODULE_VERSION.write_text("7.2.1\n")
+    monkeypatch.setattr(amd_mod, "_dmesg_text", lambda: _DMESG_NEW)
+
+    gpu = amd_mod.AmdCollector().collect()[0]
+
+    assert gpu.driver_version == "7.2.1"
+
+
+def test_driver_version_empty_when_dmesg_unavailable(fake_sysfs, monkeypatch):
+    """dmesg 不可读（非特权/轮转）时驱动版本留空，卡照常上报（字段级降级）。"""
+    add_card, add_kfd_node = fake_sysfs
+    add_card()
+    add_kfd_node()
+    monkeypatch.setattr(amd_mod, "_dmesg_text", lambda: "")
+
+    gpus = amd_mod.AmdCollector().collect()
+
+    assert len(gpus) == 1
+    assert gpus[0].driver_version == ""
+
+
+def test_driver_version_success_cached(fake_sysfs, monkeypatch):
+    """解析成功后进程内缓存：同一开机周期内不再调 dmesg（驱动版本不变）。"""
+    add_card, add_kfd_node = fake_sysfs
+    add_card()
+    add_kfd_node()
+    calls = []
+    monkeypatch.setattr(
+        amd_mod, "_dmesg_text", lambda: (calls.append(1), _DMESG_NEW)[1]
+    )
+
+    amd_mod.AmdCollector().collect()
+    amd_mod.AmdCollector().collect()
+
+    assert len(calls) == 1
+
+
+def test_driver_version_failure_not_cached(fake_sysfs, monkeypatch):
+    """解析失败不缓存：dmesg 恢复可读后（如节点早于日志注入启动）下一轮能补上。"""
+    add_card, add_kfd_node = fake_sysfs
+    add_card()
+    add_kfd_node()
+    texts = ["", _DMESG_NEW]
+    monkeypatch.setattr(amd_mod, "_dmesg_text", lambda: texts.pop(0))
+
+    assert amd_mod.AmdCollector().collect()[0].driver_version == ""
+    assert amd_mod.AmdCollector().collect()[0].driver_version == "3.64.0"
+
+
+def test_dmesg_text_degrades_on_subprocess_errors(monkeypatch):
+    """dmesg 二进制缺失（OSError）与非零退出（dmesg_restrict 拒读）都回落空串。"""
+    import subprocess
+
+    class _Proc:
+        def __init__(self, returncode, stdout):
+            self.returncode = returncode
+            self.stdout = stdout
+
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: _Proc(1, ""))
+    assert amd_mod._dmesg_text() == ""
+
+    def _raise(*a, **kw):
+        raise FileNotFoundError("dmesg")
+
+    monkeypatch.setattr(subprocess, "run", _raise)
+    assert amd_mod._dmesg_text() == ""
 
 
 def test_missing_unique_id_falls_back_to_pci_slot(fake_sysfs):

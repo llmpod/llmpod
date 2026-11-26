@@ -118,6 +118,60 @@ async def test_sync_gpus_skips_empty_soc_model():
     assert db.added[0].spec == {}
 
 
+async def test_sync_gpus_empty_driver_version_lands_null():
+    """驱动版本采不到（空串）落 NULL 而非空串：前端 `?? '未安装'` 只兜 null，空串会渲染成空白。"""
+    from llmpod.services.node_service import sync_gpus
+
+    db = _FakeSession()
+    await sync_gpus(
+        "node-4",
+        [
+            GpuInfo(uuid="amd-a", index=0, name="AMD", vendor="amd", arch="rocm"),
+            GpuInfo(uuid="nv-b", index=1, name="A100", vendor="nvidia", arch="nvidia", driver_version="550.127.05"),
+        ],
+        db,
+    )
+
+    by_uuid = {g.uuid: g for g in db.added}
+    assert by_uuid["amd-a"].driver_version is None
+    assert by_uuid["nv-b"].driver_version == "550.127.05"
+
+
+async def test_sync_gpus_update_normalizes_legacy_empty_driver():
+    """更新分支归一：新值非空覆写；新值为空保留旧非空值；新旧皆空串的存量行清成 NULL（重连自愈）。"""
+    from llmpod.services.node_service import sync_gpus
+
+    legacy_empty = _ExistingGpu("amd-legacy", driver_version="")
+    healthy = _ExistingGpu("nv-570", driver_version="570.86")
+    db = _FakeSession(rows=[legacy_empty, healthy])
+    await sync_gpus(
+        "node-x",
+        [
+            GpuInfo(uuid="amd-legacy", index=0, name="AMD", vendor="amd", arch="rocm"),
+            GpuInfo(uuid="nv-570", index=1, name="A100", vendor="nvidia", arch="nvidia"),
+        ],
+        db,
+    )
+
+    assert legacy_empty.driver_version is None  # 旧空串 + 新空串 → NULL
+    assert healthy.driver_version == "570.86"  # 新空不覆盖旧非空
+
+
+async def test_sync_gpus_update_overwrites_driver_with_new_value():
+    """新上报的驱动版本非空时覆写旧值（驱动升级随 $hello 全量同步生效）。"""
+    from llmpod.services.node_service import sync_gpus
+
+    upgraded = _ExistingGpu("nv-old", driver_version="535.104")
+    db = _FakeSession(rows=[upgraded])
+    await sync_gpus(
+        "node-x",
+        [GpuInfo(uuid="nv-old", index=0, name="A100", vendor="nvidia", arch="nvidia", driver_version="550.127.05")],
+        db,
+    )
+
+    assert upgraded.driver_version == "550.127.05"
+
+
 def test_enrich_nodes_runtime_merges_buffers(monkeypatch):
     """在线节点：从 system_buffer + gpu_buffer 聚合出 runtime 摘要；离线节点为 None。"""
     from llmpod.apps.manager.buffers import GpuStatusBuffer, SystemStatusBuffer
@@ -262,7 +316,7 @@ def test_enrich_gpus_runtime_buffers_none(monkeypatch):
 class _ExistingGpu:
     """已落库的 GPU 行桩（sync_gpus 的更新/回收分支用）。"""
 
-    def __init__(self, uuid, node_id="node-x", status="online", spec=None):
+    def __init__(self, uuid, node_id="node-x", status="online", spec=None, driver_version=None):
         self.uuid = uuid
         self.node_id = node_id
         self.status = status
@@ -271,7 +325,7 @@ class _ExistingGpu:
         self.arch = "rocm"
         self.name = "AMD Radeon AI PRO R9700"
         self.total_vram_gb = 31.86
-        self.driver_version = None
+        self.driver_version = driver_version
 
 
 async def test_sync_gpus_retires_card_that_stopped_reporting():
