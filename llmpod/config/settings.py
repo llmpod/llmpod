@@ -85,13 +85,19 @@ class Settings(BaseSettings):
     # ===== API 网关 → 上游（推理引擎）调用超时与端点熔断 =====
     # 引擎故障时请求不能无限挂起：分段超时 + 连续失败熔断。四段与 httpx.Timeout 一一对应。
     upstream_connect_timeout: float = 10.0  # TCP 连接（引擎不可达/黑洞 → 快速失败）
-    upstream_read_timeout: float = 300.0  # 两次读之间空闲上限（流式分块间隔；非流式即整体）
+    # 两次读之间空闲上限（流式分块间隔；非流式即整体）。必须大于下面的首字节墙钟上限：
+    # 等首字节期间这个定时器也在跑，两者相等时谁先触发不确定，而触发者决定失败归类——
+    # 墙钟先到算「平台预算耗尽」（单端点路由不熔断），读超时先到算「端点故障」（单端点
+    # 路由也冷却 60 秒）。
+    upstream_read_timeout: float = 330.0
     upstream_write_timeout: float = 30.0
     upstream_pool_timeout: float = 10.0
     # 首字节墙钟上限（流式）：forward() 在首个 SSE 事件返回，故等待它=等首字节。引擎「活着但
-    # 不回包」（GPU 卡死/死锁）时按此收敛，而不是等到 read 空闲上限。健康引擎首字节由 prefill
-    # 决定（秒级），60s 足够宽松；长思考模型的**首字之后**由 read_timeout 兜。
-    upstream_ttfb_timeout: float = 60.0
+    # 不回包」（GPU 卡死/死锁）时按此收敛，而不是等到 read 空闲上限。
+    # 300s 是为并发压力测试留的：高并发下请求在引擎队列里排队，首字节可能等一分多钟；
+    # 上限卡在 60s 时测到的是网关超时而不是模型的排队延迟。日常单个请求的首字节仍由
+    # prefill 决定（秒级），到不了这里；长思考模型的**首字之后**由 read_timeout 兜。
+    upstream_ttfb_timeout: float = 300.0
     # 非流式整体墙钟上限：非流式响应只在生成完毕才回包，首字节与整体不可区分，故只能整体限时
     # （超过即按超时失败，不再等引擎）。按最慢的合理生成留足，遇到长文生成请上调。
     upstream_nonstream_timeout: float = 300.0
