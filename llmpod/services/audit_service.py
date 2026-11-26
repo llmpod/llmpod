@@ -490,6 +490,8 @@ _RESOURCE_TYPE_LABELS: dict[str, str] = {
     "inference_image": "推理镜像",
     "request_log": "调用日志",
     "upload": "切片上传",
+    "benchmark": "基准测试",
+    "benchmark_run": "基准测试记录",
 }
 
 _ACTION_LABELS: dict[str, str] = {
@@ -505,10 +507,12 @@ _ACTION_LABELS: dict[str, str] = {
     "probe": "探测",
     "fetch_models": "拉取模型清单",
     "execute": "执行",
+    "stop": "停止",
     # 以下只会出现在「权限拒绝」行（RBAC action 串）
     "read": "查看",
     "write": "写入",
     "exec": "执行",
+    "run": "发起",
 }
 
 

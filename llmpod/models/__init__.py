@@ -48,6 +48,9 @@ from llmpod.models.wallet import Wallet
 from llmpod.models.balance_transaction import BalanceTransaction
 from llmpod.models.balance_hold import BalanceHold
 
+# 基准测试记录
+from llmpod.models.benchmark import BenchmarkRun
+
 __all__ = [
     "Base",
     "Cluster",
@@ -87,4 +90,6 @@ __all__ = [
     "Wallet",
     "BalanceTransaction",
     "BalanceHold",
+    # 基准测试记录
+    "BenchmarkRun",
 ]

@@ -325,6 +325,22 @@ class Settings(BaseSettings):
     # ===== 遥测（每日一次匿名遥测，仅管理端角色；false = 后台任务不启动）=====
     telemetry_enabled: bool = True
 
+    # ===== 基准测试（执行器在控制平面进程内，经网关对模型发压）=====
+    # 总开关：关闭后不注册执行循环与看门狗、创建入口直接拒绝；表与历史记录保留。
+    benchmark_enabled: bool = True
+    # 汇总 / 时间窗口 / 进度 / 心跳的落库周期（秒）。前端约 2 秒轮询一次，两者同节奏。
+    benchmark_flush_seconds: float = 2.0
+    # 执行器心跳超过该时长没刷新即判执行协程卡死，运行中的测试标记为失败（秒）。
+    # 需明显大于落库周期，否则一次慢写就会误判。
+    benchmark_heartbeat_timeout_seconds: float = 60.0
+    # 发压客户端的建连超时（秒）。
+    benchmark_client_connect_timeout_seconds: float = 10.0
+    # 发压客户端两次收到数据之间的空闲读超时（秒）。网关在等到上游首字节之前不回响应头，
+    # 所以它也是等待网关响应头的上限。
+    benchmark_client_read_timeout_seconds: float = 300.0
+    # 单个请求的总墙钟上限（秒），由执行器强制；到点计失败，不自动重试。
+    benchmark_client_request_timeout_seconds: float = 600.0
+
     # ===== 跨域资源共享 =====
     # 两平面（管理端 webserver / API 网关 proxyserver）共用，默认 ["*"] 放行：
     # 租户端在线调试由浏览器直连网关端口（与管理端不同端口即跨源），收紧默认

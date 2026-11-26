@@ -1,0 +1,588 @@
+"""基准测试全部 typed 契约：配置 / 模型快照 / 结果三类模型，管理端与执行器共用。
+
+每个落库的 JSONB 列对应这里一个模型——写侧只写 ``model_dump()`` 的产物，读侧用
+``model_validate`` 严格解析（未知字段拒绝），落库形状即模型定义：
+
+- ``benchmark_run.config``         → :class:`BenchmarkConfig`
+- ``benchmark_run.model_snapshot`` → :class:`BenchmarkModelSnapshot`
+- ``benchmark_run.summary``        → :class:`BenchmarkSummary`
+- ``benchmark_run.timeline``       → ``list[BenchmarkInterval]``
+- ``benchmark_run.executor_info``  → :class:`ExecutorInfo`
+
+创建请求 :class:`CreateBenchmarkRunRequest` 只含使用者可填的字段；冻结后的
+:class:`BenchmarkConfig` 在其基础上补了执行器超时与负载构造参数（由服务端按当前
+配置填入，不接受客户端指定）。
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Literal, Self
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+# 统计口径版本：随 run 落库、随报告返回。口径变更时递增，旧报告按其自带版本解释。
+STATISTICS_VERSION = "v1"
+
+# 取值上限（与产品原型的交互约束一致）
+MAX_CONCURRENCY = 128
+MAX_INPUT_TOKENS = 128_000
+MAX_OUTPUT_TOKENS = 16_000
+MAX_RAMP_STAGE_SECONDS = 600
+MAX_FIXED_DURATION_SECONDS = 3600
+MAX_AGENT_SESSIONS = 1000
+MAX_AGENT_TURNS = 20
+MAX_AGENT_TOOL_ROUND_TRIPS = 8
+MAX_AGENT_TOOL_RESULT_TOKENS = 16_000
+
+
+# ---------------------------------------------------------------------------
+# 配置
+# ---------------------------------------------------------------------------
+class RampConfig(BaseModel):
+    """阶梯压力：并发按 ``start, start+step, …`` 逐阶段抬高，末尾保证包含 ``max``。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    start: int = Field(4, ge=1, le=MAX_CONCURRENCY, description="起始并发")
+    step: int = Field(4, ge=1, le=MAX_CONCURRENCY, description="每阶段增加的并发")
+    max: int = Field(32, ge=1, le=MAX_CONCURRENCY, description="并发上限（末阶段）")
+    stage_seconds: int = Field(30, ge=1, le=MAX_RAMP_STAGE_SECONDS, description="每阶段时长（秒）")
+
+    @model_validator(mode="after")
+    def _max_not_below_start(self) -> Self:
+        if self.max < self.start:
+            raise ValueError("阶梯并发上限（max）不能低于起始并发（start）")
+        return self
+
+    def stage_concurrencies(self) -> list[int]:
+        """各阶段的目标并发序列。末尾若不在步长网格上，补一个等于 ``max`` 的阶段。
+
+        例：start=4, step=6, max=17 → ``[4, 10, 16, 17]``。
+        """
+        stages = list(range(self.start, self.max + 1, self.step))
+        if stages[-1] != self.max:
+            stages.append(self.max)
+        return stages
+
+
+class FixedConfig(BaseModel):
+    """固定并发：全程维持同一目标并发，直到计划时长结束。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    concurrency: int = Field(1, ge=1, le=MAX_CONCURRENCY, description="目标并发")
+    duration_seconds: int = Field(120, ge=1, le=MAX_FIXED_DURATION_SECONDS, description="计划时长（秒）")
+
+
+class AgentToolsConfig(BaseModel):
+    """Coding Agent 的工具往返：每轮前 N 次调用强制工具，最后一次取最终回答。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = Field(True, description="是否启用工具往返")
+    round_trips: int = Field(2, ge=1, le=MAX_AGENT_TOOL_ROUND_TRIPS, description="每轮工具往返次数")
+    result_tokens: int = Field(1000, ge=1, le=MAX_AGENT_TOOL_RESULT_TOKENS, description="每次工具返回的目标 token 数")
+
+
+class AgentThinkingConfig(BaseModel):
+    """Coding Agent 的思考开关与思考等级。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = Field(False, description="是否开启思考")
+    effort: Literal["low", "medium", "high"] = Field("medium", description="思考等级（开启后生效）")
+
+
+class AgentConfig(BaseModel):
+    """Coding Agent：S 个会话、最多 C 个同时活跃，会话内轮次严格串行。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    sessions: int = Field(10, ge=1, le=MAX_AGENT_SESSIONS, description="总会话数")
+    concurrency: int = Field(2, ge=1, le=MAX_CONCURRENCY, description="同时活跃的会话数上限")
+    turns: int = Field(5, ge=1, le=MAX_AGENT_TURNS, description="每个会话的轮数")
+    tools: AgentToolsConfig = Field(default_factory=AgentToolsConfig, description="工具往返配置")
+    prefix_cache: Literal["reuse", "vary"] = Field("reuse", description="前缀策略：reuse=连续 / vary=不连续")
+    thinking: AgentThinkingConfig = Field(default_factory=AgentThinkingConfig, description="思考配置")
+
+    @model_validator(mode="after")
+    def _concurrency_not_above_sessions(self) -> Self:
+        if self.concurrency > self.sessions:
+            raise ValueError("并发会话数不能超过总会话数")
+        return self
+
+
+BenchmarkMode = Literal["ramp", "fixed", "agent"]
+
+
+class _ConfigFields(BaseModel):
+    """创建请求与冻结配置共有的使用者可填字段（含模式分支互斥校验）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    model_id: int = Field(..., ge=1, description="已发布文本模型的 ID（→ route.id）")
+    mode: BenchmarkMode = Field(..., description="测试模式：ramp / fixed / agent")
+    input_tokens: int = Field(
+        10000, ge=1, le=MAX_INPUT_TOKENS, description="目标输入 token 数（按估算构造，实测以 usage 为准）"
+    )
+    max_output_tokens: int = Field(512, ge=1, le=MAX_OUTPUT_TOKENS, description="每次调用的输出 token 上限")
+    stream: bool = Field(True, description="是否流式")
+    ramp: RampConfig | None = Field(None, description="阶梯压力参数（仅 mode=ramp）")
+    fixed: FixedConfig | None = Field(None, description="固定并发参数（仅 mode=fixed）")
+    agent: AgentConfig | None = Field(None, description="Coding Agent 参数（仅 mode=agent）")
+
+    @model_validator(mode="after")
+    def _branch_matches_mode(self) -> Self:
+        """模式分支互斥：只允许与 mode 对应的分支出现，其余分支给了即校验失败。
+
+        隐藏的其他模式参数不应影响执行——静默忽略会让使用者以为改了参数，
+        所以这里直接拒绝。缺省分支由 ``_fill_default_branch`` 按模式补默认值。
+        """
+        given = {name for name in ("ramp", "fixed", "agent") if getattr(self, name) is not None}
+        expected = {self.mode}
+        if given - expected:
+            wrong = sorted(given - expected)
+            raise ValueError(f"模式 {self.mode} 不接受参数分支: {wrong}（只允许 {self.mode}）")
+        return self
+
+
+class CreateBenchmarkRunRequest(_ConfigFields):
+    """创建基准测试的请求体。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class ExecutorTimeouts(BaseModel):
+    """执行器发压客户端的超时（秒）。由服务端按当前配置填入并随 run 冻结。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    connect_seconds: float = Field(..., gt=0, description="建连超时")
+    read_seconds: float = Field(..., gt=0, description="流间空闲读超时")
+    request_seconds: float = Field(..., gt=0, description="单请求总墙钟上限")
+    pool_size: int = Field(..., ge=1, description="连接池上限（2 × 目标并发 + 8）")
+
+
+class LoadgenSpec(BaseModel):
+    """负载构造参数：构造器版本与随机种子入快照，同一配置可复现同一负载。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    generator_version: str = Field(..., description="负载构造器版本标识")
+    seed: int = Field(..., ge=0, description="随机种子（0..2^32-1）")
+    token_estimate: str = Field(..., description="token 估算口径说明（无 tokenizer 依赖时的启发式，报告据此标注估算）")
+
+
+class BenchmarkConfig(_ConfigFields):
+    """冻结后的完整配置（``benchmark_run.config`` 的形状）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    timeouts: ExecutorTimeouts = Field(..., description="执行器超时")
+    loadgen: LoadgenSpec = Field(..., description="负载构造参数")
+
+    @property
+    def target_concurrency(self) -> int:
+        """发压需要支撑的最大并发（决定连接池大小）；阶梯取上限。"""
+        if self.mode == "ramp":
+            return self.ramp.max  # type: ignore[union-attr]  # 分支互斥校验已保证非空
+        if self.mode == "fixed":
+            return self.fixed.concurrency  # type: ignore[union-attr]
+        return self.agent.concurrency  # type: ignore[union-attr]
+
+    @property
+    def branch(self) -> RampConfig | FixedConfig | AgentConfig:
+        """与当前模式对应的那个分支（校验已保证非空）。"""
+        return getattr(self, self.mode)  # type: ignore[no-any-return]
+
+    @classmethod
+    def from_request(
+        cls, request: CreateBenchmarkRunRequest, *, timeouts: ExecutorTimeouts, loadgen: LoadgenSpec
+    ) -> "BenchmarkConfig":
+        """由创建请求补服务端字段，并按模式补上缺省分支，得到冻结配置。"""
+        fields = request.model_dump()
+        fields[request.mode] = fields[request.mode] or {}
+        return cls(**fields, timeouts=timeouts, loadgen=loadgen)
+
+
+# ---------------------------------------------------------------------------
+# 模型快照
+# ---------------------------------------------------------------------------
+class GatewayPolicySnapshot(BaseModel):
+    """创建时网关对上游的超时与熔断配置。高并发下的失败往往由它们决定，报告据此归因。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    upstream_ttfb_timeout_seconds: float = Field(..., description="流式首字节墙钟上限（秒）")
+    upstream_nonstream_timeout_seconds: float = Field(..., description="非流式整体墙钟上限（秒）")
+    upstream_failure_threshold: int = Field(..., description="连续失败多少次触发端点冷却")
+    upstream_cooldown_seconds: int = Field(..., description="端点冷却时长（秒）")
+    affinity_enabled: bool = Field(..., description="会话亲和（前缀哈希选端点）是否开启")
+
+
+class BenchmarkBindingSnapshot(BaseModel):
+    """一条路由绑定的摘要（一个端点）。不含任何密钥。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    endpoint_id: int
+    name: str = Field(..., description="端点展示名")
+    protocol: str = Field(..., description="端点协议：openai | anthropic")
+    upstream_type: str = Field(..., description="上游流向：local | external")
+    enabled: bool = Field(..., description="绑定是否启用")
+    weight: int
+    priority: int
+    health_status: str = Field(..., description="端点健康：healthy | degraded | down")
+    engine_type: str = Field(..., description="引擎类型；外部端点为 external")
+    served_model: str = Field(..., description="该来源的模型名")
+    context_window: int | None = Field(None, description="端点登记的上下文窗口（未登记为 null）")
+    provider_name: str | None = Field(None, description="供应商名（外部端点）")
+    capabilities: list[str] = Field(default_factory=list, description="端点能力标签（登记信息，纯展示）")
+    deployment_id: str | None = Field(None, description="本地部署 ID（外部端点为 null）")
+
+    @property
+    def benchmarkable(self) -> bool:
+        """执行器能否打到这个端点：绑定启用、端点启用、协议为 openai。"""
+        return self.enabled and self.protocol == "openai"
+
+
+class GpuModelCount(BaseModel):
+    """同一型号的 GPU 数量（按真实分配的设备标识去重计数）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(..., description="GPU 型号")
+    count: int = Field(..., ge=1, description="该型号的设备数")
+
+
+class LocalDeploymentCard(BaseModel):
+    """本地部署的汇总卡（模型信息卡的「本地部署」来源）。数字都是**部署级**汇总。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    deployment_id: str
+    name: str = Field(..., description="部署名")
+    status: str = Field(..., description="部署状态")
+    engine: str = Field(..., description="推理引擎")
+    cluster_id: int | None = Field(None, description="所属集群 ID")
+    ready_replicas: int = Field(..., ge=0, description="就绪副本数（status=serving）")
+    total_replicas: int = Field(..., ge=0, description="副本总数")
+    tp: int | None = Field(None, description="张量并行度（各引擎不一致时取第一个）")
+    pp: int | None = Field(None, description="流水线并行度")
+    ep: int | None = Field(None, description="专家并行度")
+    max_model_len: int | None = Field(None, description="部署运行时上下文（spec.topology.max_model_len）")
+    image: str | None = Field(None, description="推理镜像")
+    image_tag: str | None = Field(None, description="镜像版本")
+    gpu_models: list[GpuModelCount] = Field(default_factory=list, description="GPU 型号×数量（按部署全部分配统计）")
+    vram_per_gpu_gb: list[float] = Field(default_factory=list, description="单卡显存容量（GB），各型号去重升序")
+    allocated_vram_gb: float | None = Field(None, description="显存分配合计（GB）")
+    node_hostnames: list[str] = Field(default_factory=list, description="所在节点主机名（去重）")
+    endpoint_ids: list[int] = Field(default_factory=list, description="引用该部署的端点 ID")
+    # 模型信息卡的展开项
+    quantization: str | None = Field(None, description="量化方式")
+    weight_format: str | None = Field(None, description="权重格式")
+    size_gb: float | None = Field(None, description="权重大小（GB）")
+    native_context: int | None = Field(None, description="模型原生上下文（登记信息）")
+
+
+class BenchmarkModelSnapshot(BaseModel):
+    """``benchmark_run.model_snapshot``：模型信息卡 + 路由绑定 + 网关策略，不含任何密钥。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    route_id: int
+    name: str = Field(..., description="对外模型名")
+    model_type: str = Field(..., description="模型类别")
+    description: str | None = None
+    tags: list[str] = Field(default_factory=list, description="能力标签（登记信息，纯展示）")
+    source: Literal["local", "external", "mixed"] = Field(..., description="模型来源：本地部署 / 外部接入 / 混合")
+    context_length: int | None = Field(None, description="发布配置的上下文长度（Route.context_length）")
+    failover_enabled: bool = Field(..., description="选定端点失败后是否切换到其他成员")
+    failover_max_retries: int = Field(..., description="failover 切换次数上限")
+    bindings: list[BenchmarkBindingSnapshot] = Field(default_factory=list, description="路由绑定（每个端点一条）")
+    deployments: list[LocalDeploymentCard] = Field(
+        default_factory=list, description="本地部署卡（按部署去重；外部模型为空）"
+    )
+    executable_context: int | None = Field(
+        None, description="可信上下文上限：发布配置与各端点登记值中的最小有值者；全部缺失为 null"
+    )
+    context_source: str = Field(
+        ..., description="可信上下文上限的来源：发布配置 / 端点登记 / 发布配置与端点登记 / 未登记"
+    )
+    gateway: GatewayPolicySnapshot = Field(..., description="创建时网关对上游的超时与熔断配置")
+
+
+# ---------------------------------------------------------------------------
+# 结果：请求样本（内存，不落库）
+# ---------------------------------------------------------------------------
+@dataclass(slots=True)
+class RequestSample:
+    """一次模型请求的采样记录。只在执行器内存里流转，聚合后即丢弃，不落库。
+
+    计时四个偏移都是相对 run 起点的单调时钟毫秒数；``first_content_ms`` 在非流式
+    或没有任何内容时为 None。
+    """
+
+    # 身份与归位
+    request_uid: str
+    stage_index: int | None = None
+    session_index: int | None = None
+    turn_index: int | None = None
+    call_index: int | None = None
+    is_tool_call: bool = False
+    # 结果
+    status: str = "succeeded"  # succeeded | failed | cancelled
+    error_kind: str | None = None  # http_status | timeout | connect | protocol | context_limit | tool_protocol
+    http_status: int | None = None
+    error_detail: str | None = None
+    # 计时（相对 run 起点的毫秒偏移）
+    dispatch_ms: float = 0.0
+    first_content_ms: float | None = None
+    last_content_ms: float | None = None
+    end_ms: float = 0.0
+    # 计量
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    cached_tokens: int | None = None
+    usage_source: str = "missing"  # protocol | estimated | missing
+    # 落点对账
+    gateway_request_id: str | None = None
+
+    @property
+    def ttft_ms(self) -> float | None:
+        if self.first_content_ms is None:
+            return None
+        return self.first_content_ms - self.dispatch_ms
+
+    @property
+    def total_ms(self) -> float | None:
+        if self.status == "cancelled":
+            return None
+        return self.end_ms - self.dispatch_ms
+
+
+# ---------------------------------------------------------------------------
+# 结果：窗口统计与全程汇总
+# ---------------------------------------------------------------------------
+class Percentiles(BaseModel):
+    """一组四分位（毫秒或 tok/s，由所在字段决定）。不可测时四项全为 null。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    p50: float | None = None
+    p90: float | None = None
+    p95: float | None = None
+    p99: float | None = None
+
+
+class IntervalStats(BaseModel):
+    """一个时间窗口内的聚合。不可测值一律 null（前端显示 —，不显示假零）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    requests: int = 0
+    succeeded: int = 0
+    failed: int = 0
+    cancelled: int = 0
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    input_tokens_known: int = 0
+    output_tokens_known: int = 0
+    avg_input_tokens: float | None = None
+    avg_output_tokens: float | None = None
+    ttft_ms: Percentiles = Field(default_factory=Percentiles)
+    avg_generation_speed: float | None = None
+    output_throughput: float | None = None
+    mean_total_ms: float | None = None
+    success_rate: float | None = None
+
+
+class BenchmarkInterval(BaseModel):
+    """``benchmark_run.timeline`` 的一个元素：时间轴上的一窗 + 该窗的聚合。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    sequence: int = Field(..., ge=0, description="窗口序号（0 起，数组序即序号）")
+    revision: int = Field(..., ge=0, description="尾窗每次刷新 +1；终态后冻结")
+    start_ms: int = Field(..., ge=0, description="窗口起点（相对 run 起点的毫秒偏移）")
+    end_ms: int = Field(..., ge=0, description="窗口终点（毫秒偏移；尾窗按真实长度）")
+    stage_index: int | None = Field(None, description="所属阶梯阶段（非阶梯为 null）")
+    target_concurrency: int | None = Field(None, description="该窗的目标并发")
+    active_conversations_peak: int = Field(0, ge=0, description="窗口内同时活跃会话数峰值")
+    stats: IntervalStats = Field(default_factory=IntervalStats)
+
+
+class EndpointLanding(BaseModel):
+    """一个端点接住的请求数。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    endpoint_id: int
+    endpoint_name: str
+    requests: int = Field(..., ge=0)
+
+
+class LandingSummary(BaseModel):
+    """实际落点分布：按请求号回查网关调用日志得到，报告不伪装成单一部署的测量。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    by_endpoint: list[EndpointLanding] = Field(default_factory=list, description="各端点接住的请求数")
+    failover_requests: int = Field(0, ge=0, description="经过故障切换的请求数（retry_count > 0）")
+    unmatched_requests: int = Field(0, ge=0, description="调用日志里没查到的成功请求数")
+
+
+class FailureBucket(BaseModel):
+    """一类失败的计数与其最近一条错误摘要，便于把失败归因到网关超时、熔断或上游报错。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    error_kind: str
+    http_status: int | None = None
+    count: int = Field(..., ge=1)
+    last_detail: str | None = Field(None, description="该类失败最近一条的错误摘要（截断）")
+
+
+class BenchmarkSummary(BaseModel):
+    """``benchmark_run.summary``：全程汇总。运行期随落库周期刷新，终态定稿。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    requests: int = Field(0, ge=0, description="已结束且非取消的请求数（succeeded + failed）")
+    succeeded: int = Field(0, ge=0)
+    failed: int = Field(0, ge=0)
+    cancelled: int = Field(0, ge=0)
+    inflight: int = Field(0, ge=0, description="仍在途的请求数（终态恒为 0）")
+    success_rate: float | None = Field(None, description="成功率 = succeeded / (succeeded + failed)")
+    input_tokens: int | None = Field(None, description="成功请求的输入 token 合计（有 usage 的部分）")
+    output_tokens: int | None = Field(None, description="成功请求的输出 token 合计（有 usage 的部分）")
+    cached_tokens: int | None = Field(None, description="成功请求的缓存命中 token 合计（上游上报的部分）")
+    input_tokens_known: int = Field(0, ge=0, description="输入 usage 已知的成功请求数")
+    output_tokens_known: int = Field(0, ge=0, description="输出 usage 已知的成功请求数")
+    cached_tokens_known: int = Field(0, ge=0, description="缓存命中数已知的成功请求数")
+    avg_input_tokens: float | None = None
+    avg_output_tokens: float | None = None
+    cached_token_rate: float | None = Field(None, description="缓存命中率 = cached_tokens / input_tokens（0..1）")
+    elapsed_seconds: float = Field(0.0, ge=0, description="实际测试时长（秒，含尾部排空）")
+    ttft_ms: Percentiles = Field(default_factory=Percentiles, description="首 Token 延迟四分位（毫秒）")
+    avg_generation_speed: float | None = Field(None, description="平均生成速度（tok/s，按请求算术平均）")
+    output_throughput: float | None = Field(None, description="全程输出吞吐（tok/s = 输出 token 合计 / 实际时长）")
+    mean_total_ms: float | None = Field(None, description="平均完整响应耗时（毫秒）")
+    active_conversations_peak: int = Field(0, ge=0, description="全程同时活跃会话数峰值")
+    failures: list[FailureBucket] = Field(default_factory=list, description="失败按类别计数（按数量降序）")
+    landing: LandingSummary = Field(default_factory=LandingSummary)
+    progress: int = Field(0, ge=0, le=100, description="进度 0–100（后端计算，运行期封顶 99，终态才到 100）")
+    client_limited: bool = Field(False, description="发压端事件循环是否出现过饱和（数据可能受客户端限制）")
+
+
+class ExecutorInfo(BaseModel):
+    """``benchmark_run.executor_info``：执行器所在控制平面的标识与事件循环延迟摘要。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    hostname: str
+    pid: int
+    version: str = Field(..., description="控制平面版本")
+    pool_size: int = Field(..., ge=1, description="发压客户端连接池上限")
+    loop_lag_max_ms: float = Field(0.0, ge=0, description="执行期间事件循环延迟的最大值（毫秒）")
+    loop_lag_p99_ms: float | None = Field(None, description="最近一段事件循环延迟的 P99（毫秒）")
+
+
+class MetricDefinition(BaseModel):
+    """一条统计口径说明（随报告返回，页面与 PDF 的口径文字出处）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    definition: str
+
+
+# 统计口径说明：与 stats.py 的实现一一对应，改口径时同步改这里并递增 STATISTICS_VERSION。
+STATISTIC_DEFINITIONS: tuple[MetricDefinition, ...] = (
+    MetricDefinition(
+        name="首 Token 延迟 TTFT",
+        definition="从派发请求到首次收到有效内容（文本 / reasoning / 工具参数增量）的时间；"
+        "响应头、role、心跳、空 delta、[DONE] 不算内容。非流式请求无此值。",
+    ),
+    MetricDefinition(
+        name="TTFT 百分位",
+        definition="对全程有效成功样本排序取 nearest-rank：第 ceil(N × p / 100) 个。"
+        "按全部样本计算，不平均各时段的百分位。",
+    ),
+    MetricDefinition(
+        name="平均生成速度",
+        definition="每个请求 (输出 token − 1) / (末内容时刻 − 首内容时刻)，再对有效请求算术平均；"
+        "输出不足 2 个 token 或无有效时间差的请求不参与。",
+    ),
+    MetricDefinition(
+        name="输出吞吐量",
+        definition="时间窗内成功请求的输出 token 合计 / 该窗真实秒数。全程吞吐 = 全程输出 token / 全程实际时长。",
+    ),
+    MetricDefinition(
+        name="对话并发数",
+        definition="时间窗内同时活跃会话数的峰值。固定并发与阶梯压力中一次请求即一段会话；"
+        "Coding Agent 从会话启动到结束持续活跃，含工具往返时间。",
+    ),
+    MetricDefinition(
+        name="完整响应耗时",
+        definition="从派发到响应完整结束的时间；平均值按有效成功请求数计算。",
+    ),
+    MetricDefinition(
+        name="token 用量",
+        definition="成功请求的 usage 累加；多轮重复发送的历史每次都计入。上游未上报 usage 时记空，"
+        "并给出已知用量的请求数（覆盖不完整时对应指标带提示）。",
+    ),
+    MetricDefinition(
+        name="成功率",
+        definition="成功请求数 / (成功请求数 + 失败请求数)。用户主动取消的请求单独计数，不入分母；超时计为失败。",
+    ),
+)
+
+
+def nearest_rank(sorted_values: list[float], percentile: float) -> float | None:
+    """nearest-rank 百分位：第 ``ceil(N × p / 100)`` 个（1 起）。空序列返回 None。
+
+    入参必须已升序；调用方负责排序。
+    """
+    if not sorted_values:
+        return None
+    rank = math.ceil(len(sorted_values) * percentile / 100)
+    rank = min(max(rank, 1), len(sorted_values))
+    return sorted_values[rank - 1]
+
+
+__all__ = [
+    "STATISTICS_VERSION",
+    "STATISTIC_DEFINITIONS",
+    "MAX_CONCURRENCY",
+    "MAX_INPUT_TOKENS",
+    "MAX_OUTPUT_TOKENS",
+    "RampConfig",
+    "FixedConfig",
+    "AgentToolsConfig",
+    "AgentThinkingConfig",
+    "AgentConfig",
+    "BenchmarkMode",
+    "CreateBenchmarkRunRequest",
+    "ExecutorTimeouts",
+    "LoadgenSpec",
+    "BenchmarkConfig",
+    "GatewayPolicySnapshot",
+    "BenchmarkBindingSnapshot",
+    "GpuModelCount",
+    "LocalDeploymentCard",
+    "BenchmarkModelSnapshot",
+    "RequestSample",
+    "Percentiles",
+    "IntervalStats",
+    "BenchmarkInterval",
+    "EndpointLanding",
+    "LandingSummary",
+    "FailureBucket",
+    "BenchmarkSummary",
+    "ExecutorInfo",
+    "MetricDefinition",
+    "nearest_rank",
+]

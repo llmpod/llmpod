@@ -66,6 +66,13 @@ SETTINGS_UPDATE = _r(SCOPE_PLATFORM, "settings", "update", "更新全局设置�
 
 INFERENCE_IMAGE_READ = _r(SCOPE_PLATFORM, "inference_image", "read", "查看推理镜像目录")
 
+# 基准测试（/admin/benchmarks/*）：对已发布模型施加真实负载。发起与停止分权——
+# 只持有 RUN 不能叫停别人的测试，只持有 STOP 不能起测；删除只对终态记录生效。
+BENCHMARK_READ = _r(SCOPE_PLATFORM, "benchmark", "read", "查看基准测试模型目录、配置与报告")
+BENCHMARK_RUN = _r(SCOPE_PLATFORM, "benchmark", "run", "发起基准测试（经网关对模型施加真实负载）")
+BENCHMARK_STOP = _r(SCOPE_PLATFORM, "benchmark", "stop", "停止正在运行的基准测试")
+BENCHMARK_DELETE = _r(SCOPE_PLATFORM, "benchmark", "delete", "删除基准测试记录（仅终态）")
+
 ACCESS_READ = _r(SCOPE_PLATFORM, "access", "read", "查看角色与权限")
 ACCESS_UPDATE = _r(SCOPE_PLATFORM, "access", "update", "管理角色与授权")
 
@@ -95,6 +102,7 @@ _menu(SCOPE_PLATFORM, "/admin/tenant-management", "租户管理", (PLATFORM_TENA
 _menu(SCOPE_PLATFORM, "/admin/user", "用户管理", (ADMIN_USER_READ,))
 _menu(SCOPE_PLATFORM, "/admin/role", "角色管理", (ACCESS_READ,))
 _menu(SCOPE_PLATFORM, "/admin/playground", "在线调试", (INFERENCE_DEBUG,))
+_menu(SCOPE_PLATFORM, "/admin/benchmark", "基准测试", (BENCHMARK_READ,))
 _menu(SCOPE_PLATFORM, "/admin/model-mark", "模型市场", (PUBLISH_READ,))
 _menu(SCOPE_PLATFORM, "/admin/api-key", "API 密钥", (API_KEY_READ,))
 _menu(SCOPE_PLATFORM, "/admin/logs", "审计日志", (AUDIT_LOG_READ,))
@@ -114,6 +122,7 @@ PLATFORM_READONLY_OPS: list[PermSpec] = [
     ACCESS_READ,
     # ADMIN_USER_READ,
     PLATFORM_TENANT_READ,
+    BENCHMARK_READ,
 ]
 
 # ===== 平台域内置角色 → 权限映射 =====
@@ -133,6 +142,10 @@ ROLE_PERMISSIONS: dict[str, list[PermSpec]] = {
         GPU_READ,
         UPLOAD_WRITE,
         INFERENCE_DEBUG,
+        BENCHMARK_READ,
+        BENCHMARK_RUN,
+        BENCHMARK_STOP,
+        BENCHMARK_DELETE,
         MODEL_CREATE,
         MODEL_UPDATE,
         MODEL_DELETE,
