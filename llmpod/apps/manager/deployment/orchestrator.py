@@ -43,11 +43,12 @@ from llmpod.apps.manager.deployment.scheduler import (
     validate_same_subnet,
 )
 from llmpod.apps.manager.model_source.inference import WEIGHT_EXTS
-from llmpod.apps.manager.deployment.scheduler.topology import cpu_lane_pins, unit_parallel
+from llmpod.apps.manager.deployment.scheduler.topology import cpu_lane_pins, selection_node_ids, unit_parallel
 from llmpod.apps.manager.deployment.scheduler.gpu import (
     card_reserve,
     group_engines,
     infer_selection_arch,
+    narrow_arch_candidates,
     physical_fits,
     plan_cpu_placement,
 )
@@ -571,7 +572,10 @@ class DeploymentOrchestrator:
                     continue
                 pull_keys.add(pull_resource_key(deployment_id, inst.assigned_node, ref))
             await clear_pull_failure_history(
-                db, deployment_id=deployment_id, pull_keys=pull_keys, trigger=trigger,
+                db,
+                deployment_id=deployment_id,
+                pull_keys=pull_keys,
+                trigger=trigger,
             )
             await db.flush()
             # phase 判定：模型未全部在盘（staging 失败重启）→ 回 STAGING_MODEL 让 controller 重新分发，
@@ -810,8 +814,14 @@ class DeploymentOrchestrator:
         # 否则该偏好会被静默忽略按存档部署，下面「显式要纯 CPU 却无解」的分支也永远不可达
         if config.cpu_lane_requested and adapter.supports_cpu_lane():
             lane, lane_nodes = await self._resolve_lane(
-                db, model, config, adapter, gpu_pool,
-                force=config.force, cluster_id=dep.cluster_id, restrict_nodes=copy_nodes,
+                db,
+                model,
+                config,
+                adapter,
+                gpu_pool,
+                force=config.force,
+                cluster_id=dep.cluster_id,
+                restrict_nodes=copy_nodes,
             )
             if lane is None and config.offload_preference == resource.SCENARIO_CPU_ONLY:
                 # 显式要纯 CPU 却无解：报错而不是悄悄改用显存档（部署语义不漂移）。
@@ -840,11 +850,16 @@ class DeploymentOrchestrator:
         util = adapter.memory_utilization_from(config.engine_params, config.command)
         # 手选卡时按所选卡 arch 推断（选 cann 卡 → cann 部署，解锁 Ascend；否则用默认 arch）
         sel_uuids = config.gpu_selector.gpu_uuids if config.gpu_selector else None
-        arch = infer_selection_arch(gpu_pool, sel_uuids, adapter.default_arch)
+        # 指定节点（node_id / node_ids）同口径：按节点在线卡推断（显式 cpu_only 是逐副本
+        # 指定，无卡语义 → None）——此前节点口径不参与推断，选 AMD/昇腾节点会被按默认
+        # nvidia 校验成「无 nvidia 卡」
+        node_scope = selection_node_ids(config.gpu_selector, config.offload_preference)
+        arch = infer_selection_arch(gpu_pool, sel_uuids, adapter.default_arch, node_ids=node_scope)
         # 该架构服务不了本拓扑 → 拒（如手选 Ascend 卡 + pp>1）。自动路径已由下面的
-        # schedulable_archs 剔除；手选路径的内核不按 arch 过滤，只能在这里拦。判据与
+        # schedulable_archs 剔除；手选/指定节点路径的内核不按 arch 过滤或按收窄后的
+        # 回落序试探，在这里拦住才能给出「所选…架构不支持当前拓扑」的准确文案。判据与
         # 文案与 create 路由同源（adapter.assert_arch_serves_topology）。
-        if sel_uuids:
+        if sel_uuids or node_scope:
             adapter.assert_arch_serves_topology(arch, config.topology)
 
         assignments: list = []
@@ -866,7 +881,15 @@ class DeploymentOrchestrator:
                     gpu_pool=gpu_pool,
                     engine_version=config.image_tag,
                     explicit_image=config.image,
+                    # 固定镜像时 catalog 无从判断架构，缺省只留默认架构；指定节点时 arch 已
+                    # 由节点在线卡钉死（与手选卡同语义），传 must_include 免得回落序只剩默认
+                    # 架构、与上面的推断值自相矛盾
+                    must_include=arch if node_scope else None,
                 )
+                if node_scope:
+                    # 回落序收窄到所选节点真实存在的架构（与 inspect 预检共用
+                    # narrow_arch_candidates，两处各写会让「预检说能落、调度落不到」）
+                    arch_candidates = narrow_arch_candidates(arch_candidates, gpu_pool, node_scope)
                 # 调度软偏好（本地性 + 卡痕迹）与扩缩容/预检同源装配（placement_prefs）
                 prefs = await deployment_service.placement_prefs(
                     db, model_id=model.id, pool=gpu_pool, arch_order=arch_candidates
@@ -935,8 +958,15 @@ class DeploymentOrchestrator:
         return instances
 
     async def _resolve_lane(
-        self, db, model, config: DeploymentConfig, adapter, gpu_pool, force: bool = False,
-        cluster_id: int | None = None, restrict_nodes: set[str] | None = None,
+        self,
+        db,
+        model,
+        config: DeploymentConfig,
+        adapter,
+        gpu_pool,
+        force: bool = False,
+        cluster_id: int | None = None,
+        restrict_nodes: set[str] | None = None,
     ):
         """解 CPU 部署形态：逐层表在「每节点候选」上求场景与调度结果（取解只在两端，见 resource）。
 

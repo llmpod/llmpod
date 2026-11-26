@@ -60,6 +60,7 @@ from llmpod.apps.manager.deployment.scheduler.gpu import (
     assess_cpu_capacity,
     card_reserve,
     infer_selection_arch,
+    narrow_arch_candidates,
     physical_fits,
     reserve_fits,
     validate_manual_gpu_selection,
@@ -67,6 +68,7 @@ from llmpod.apps.manager.deployment.scheduler.gpu import (
 from llmpod.apps.manager.deployment.scheduler.rank import subnet_warning
 from llmpod.apps.manager.deployment.scheduler.topology import (
     cpu_lane_pins,
+    selection_node_ids,
     unit_parallel,
     validate_cpu_lane,
     validate_topology,
@@ -154,10 +156,11 @@ class InspectState:
     # 的调度结果——容量类阻断可被 force 绕过，前端要能推进到确认页的强制部署入口）
     cpu_pins_over: set = field(default_factory=set)
 
-    # 准入旗标（_validate_config 产出；后续多个阶段消费）
+    # 手选卡 / 指定节点的准入旗标（_validate_config 产出）
     manual_gpus: bool = False
     cpu_lane_ok: bool = False
     sel_uuids: list | None = None
+    node_scope: list | None = None
 
     # arch 解析（_resolve_target_arch 产出；dry-run / 全灰归因 / 推荐调度消费）
     arch: str = "nvidia"
@@ -268,9 +271,7 @@ async def _scope_node_source(db: AsyncSession, c: InspectState) -> None:
         # _pick_cluster 在副本集群里挑
         c.request.cluster_id = next(iter(c.copy_cluster_ids))
 
-    errors = await deployment_service.node_source_scope_errors(
-        db, c.model, c.request.topology, c.request.gpu_selector
-    )
+    errors = await deployment_service.node_source_scope_errors(db, c.model, c.request.topology, c.request.gpu_selector)
     for _code, message in errors:
         c.fail(message)
 
@@ -407,6 +408,9 @@ async def _validate_config(db: AsyncSession, c: InspectState) -> None:
     # 手选卡 = 固定显存部署（与 create 路由的 allow_cpu 互斥守卫同口径），CPU 求解不参与
     c.manual_gpus = bool(request.gpu_selector and request.gpu_selector.gpu_uuids)
     c.cpu_lane_ok = bool(request.cpu_lane_requested and adapter.supports_cpu_lane() and not c.manual_gpus)
+    # 指定节点的卡语义范围（node_id / node_ids；显式 cpu_only → None）：arch 推断与架构×
+    # 拓扑闸共用——各判定段自己从 selector 算会漂移成「校验按默认架构、回显按节点架构」
+    c.node_scope = selection_node_ids(request.gpu_selector, request.offload_preference)
     # 节点资源（在线节点 + 可用显存/内存）**一次采集两处共用**：feasibility 的逐层 offload
     # 评估与下方部署测算。无集群 / 缺元数据时两处都不需要。
     if c.cpu_lane_ok and c.cluster_id and model.size_gb and model.num_layers:
@@ -826,10 +830,7 @@ async def _warn_multinode_risks(db: AsyncSession, c: InspectState) -> None:
         if sel and sel.node_ids:
             picked_archs = {n.cpu_arch for n in c.node_rows if n.id in candidate_nodes and n.cpu_arch}
             if len(picked_archs) > 1:
-                c.warn(
-                    f"所选节点横跨不同 CPU 架构（{'/'.join(sorted(picked_archs))}），"
-                    "调度将只在同架构节点间组合分片"
-                )
+                c.warn(f"所选节点横跨不同 CPU 架构（{'/'.join(sorted(picked_archs))}），调度将只在同架构节点间组合分片")
 
 
 def _validate_selection(c: InspectState) -> None:
@@ -840,23 +841,24 @@ def _validate_selection(c: InspectState) -> None:
     """
     request, adapter, topo = c.request, c.adapter, c.topo
     c.sel_uuids = request.gpu_selector.gpu_uuids if request.gpu_selector else None
-    # 手选卡 arch 推断（与 orchestrator _plan 共用 infer_selection_arch）：部署期按所选卡
-    # arch 调度（cann 卡→cann），inspect 若硬用默认 arch 会把合法的 cann 选卡误拒成「需
-    # nvidia」——故校验一律走本推断值。
+    # 手选卡 / 指定节点的 arch 推断（与 orchestrator _plan 共用 infer_selection_arch）：
+    # 部署期按所选范围的实际 arch 调度（cann→cann、AMD 节点→rocm），inspect 若硬用默认
+    # arch 会把合法的非 nvidia 选集误拒成「需 nvidia」——故校验一律走本推断值。
     validation_arch = adapter.default_arch
-    if c.sel_uuids and c.cluster_gpus:
-        validation_arch = infer_selection_arch(c.cluster_gpus, c.sel_uuids, adapter.default_arch)
+    if (c.sel_uuids or c.node_scope) and c.cluster_gpus:
+        validation_arch = infer_selection_arch(c.cluster_gpus, c.sel_uuids, adapter.default_arch, node_ids=c.node_scope)
 
-    # 手动选卡校验（在线/同 arch/分布/多副本分组；VRAM 留给 create 的 scheduler.reserve）
-    if c.sel_uuids and c.cluster_gpus:
-        # 所选卡架构服务不了本拓扑 → 创建期就拒（如手选 Ascend 卡 + pp>1；内核不按 arch
-        # 过滤手选集，只能在这里拦，否则要等占完卡、落完库才在容器阶段失败）。
-        # 判据与 create/_plan 同源（adapter.assert_arch_serves_topology），此处转软提示
+    # 所选范围的架构服务不了本拓扑 → 创建期就拒（如手选 Ascend 卡 / 选 cann 节点 + pp>1；
+    # 手选路径的内核不按 arch 过滤，只能在这里拦，否则要等占完卡、落完库才在容器阶段失败）。
+    # 判据与 create/_plan 同源（adapter.assert_arch_serves_topology），此处转 issue
+    if (c.sel_uuids or c.node_scope) and c.cluster_gpus:
         try:
             adapter.assert_arch_serves_topology(validation_arch, topo)
         except LLMPodValidationError as e:
             c.fail(str(e))
 
+    # 手动选卡校验（在线/同 arch/分布/多副本分组；VRAM 留给 create 的 scheduler.reserve）
+    if c.sel_uuids and c.cluster_gpus:
         try:
             # 逐份形状（per_copy_units 对已归一化拓扑恒非空），同形/异构分流在
             # validate_manual_gpu_selection——与 create 的 assign 共用同一入口
@@ -1000,9 +1002,10 @@ def _resolve_target_arch(c: InspectState) -> None:
     填充：arch / arch_candidates / target_gpu_model / target_driver / cpu_only / manual，
     并按定稿的 arch 重取 recommendation.image（基线只有默认架构，见函数末尾）。
     手选卡：取首卡 arch（cann 卡 → cann 部署）+ name + driver_version（catalog 精确匹配）；
+    指定节点（node_id / node_ids）：按节点在线卡推断（昇腾节点 → cann，与 _plan 同口径）；
     自动调度：取集群内首个引擎支持的在线 arch（全 Ascend 集群 → cann 而非默认 nvidia）。
-    node_ids 选节点仍走默认 arch（无手选卡部署期 arch=默认，与 scheduler 口径一致）。
-    可调度架构序（arch_candidates）只在自动路径需要回落；手选卡即固定架构。
+    可调度架构序（arch_candidates）只在自动路径需要回落；手选卡即固定架构，指定节点
+    收窄到节点真实存在的架构（回落到节点上没有的架构只在探测/归因里说错话）。
     """
     adapter, topo = c.adapter, c.topo
     if c.sel_uuids and c.cluster_gpus:
@@ -1014,10 +1017,16 @@ def _resolve_target_arch(c: InspectState) -> None:
         c.target_gpu_model = picked.name if picked else None
         c.target_driver = picked.driver_version if picked else None
     else:
-        c.arch = adapter.default_arch
         node_based = bool(
             c.request.gpu_selector and (c.request.gpu_selector.node_id or c.request.gpu_selector.node_ids)
         )
+        if node_based:
+            # 指定节点：arch 按节点在线卡推断（昇腾节点 → cann，与 _plan 同口径）。先推断
+            # 再算候选序——固定镜像的 must_include 要用推断值钉住，否则纯 cann 节点会被
+            # 缺省的默认架构收窄成空序
+            c.arch = infer_selection_arch(c.cluster_gpus, None, adapter.default_arch, node_ids=c.node_scope)
+        else:
+            c.arch = adapter.default_arch
         # 可调度架构序：适配器声明「本拓扑服务得了（如 cann 不支持 pp>1）+ 集群确有匹配
         # 镜像的卡」——与 create(_plan)/扩容同一入口，避免预检说能落 cann、create 落不到
         c.arch_candidates = (
@@ -1026,11 +1035,22 @@ def _resolve_target_arch(c: InspectState) -> None:
                 gpu_pool=c.cluster_gpus,
                 engine_version=c.request.image_tag,
                 explicit_image=c.request.image,
+                # 固定镜像 + 指定节点：arch 已由节点在线卡钉死（与手选卡同语义），传
+                # must_include 免得缺省只留默认架构、与推断值自相矛盾
+                must_include=c.arch if node_based else None,
             )
             if c.cluster_gpus
             else []
         )
-        if not node_based and c.arch_candidates:
+        if node_based:
+            # 回落序收窄到节点真实存在的架构（与 _plan 共用 narrow_arch_candidates）。
+            # 推断回退到默认架构而节点其实只有别的架构（混架构节点集 / 节点缺默认架构
+            # 镜像）时，arch 跟随候选序首个——调度内核按 arch_order 试探，预检回显的
+            # arch 与它对齐才不会「预检说 nvidia、调度落 cann」
+            c.arch_candidates = narrow_arch_candidates(c.arch_candidates, c.cluster_gpus, c.node_scope)
+            if c.arch_candidates and c.arch not in c.arch_candidates:
+                c.arch = c.arch_candidates[0]
+        elif c.arch_candidates:
             c.arch = c.arch_candidates[0]
         c.target_gpu_model = None
         c.target_driver = None

@@ -57,22 +57,68 @@ def _mixed_cpu_archs(arch_by_node: dict[str, str], node_ids) -> str | None:
     return "/".join(sorted(archs)) if len(archs) > 1 else None
 
 
-def infer_selection_arch(gpu_pool, gpu_uuids, default_arch: str) -> str:
-    """手选卡 arch 推断：所选卡在池内 arch 唯一 → 取之；否则回退 default_arch。
+def infer_selection_arch(gpu_pool, gpu_uuids, default_arch: str, *, node_ids=None) -> str:
+    """手选卡 / 指定节点 的部署 arch 推断（四种选择口径的唯一入口）。
 
-    选 cann 卡 → cann 部署（解锁 Ascend）。``gpu_pool`` 为任意带 ``uuid / arch`` 属性的
-    对象列表；inspect 校验与 orchestrator _plan 共用本口径，避免两处手写漂移。
+    - 手选卡（gpu_uuids）：所选卡在池内 arch 唯一 → 取之；否则回退 default_arch。
+      选 cann 卡 → cann 部署（解锁 Ascend）。
+    - 指定节点（node_id / node_ids 统一成节点列表）：这些节点上**在线**卡的 arch 唯一 →
+      取之；混合或无在线卡回退 default_arch（逐节点原因由 _validate_node_selection 报）。
+      只看在线卡——inspect 的池刻意带离线行，离线卡不能替节点表态。此前节点口径不
+      参与推断，指定 AMD/昇腾节点会按默认 nvidia 校验成「无 nvidia 卡」。
+
+    ``gpu_pool`` 为任意带 ``uuid / node_id / arch / status`` 属性的对象列表；inspect 校验
+    与 orchestrator _plan 共用本口径，避免两处手写漂移。
     """
-    if not gpu_uuids:
+    if gpu_uuids:
+        sel_archs = {g.arch for g in gpu_pool if g.uuid in gpu_uuids and g.arch}
+    elif node_ids:
+        sel_archs = selection_node_archs(gpu_pool, node_ids)
+    else:
         return default_arch
-    sel_archs = {g.arch for g in gpu_pool if g.uuid in gpu_uuids and g.arch}
     if len(sel_archs) == 1:
         return next(iter(sel_archs))
     return default_arch
 
 
+def selection_node_archs(gpu_pool, node_ids) -> set[str]:
+    """所选节点上在线卡的 arch 集合（空 = 无在线卡）。
+
+    与 :func:`infer_selection_arch` 的节点分支同口径。拆出来是因为调用方还要用它把
+    ``arch_candidates``（回落序）收窄到节点真实存在的架构——推断值与回落序分开算，
+    会出现「arch=cann 而回落序只有 nvidia」的自相矛盾（探测与归因都会说错话）。
+    """
+    wanted = set(node_ids or ())
+    return {
+        g.arch
+        for g in gpu_pool
+        if getattr(g, "node_id", None) in wanted
+        and getattr(g, "status", GpuStatus.ONLINE) == GpuStatus.ONLINE
+        and getattr(g, "arch", "")
+    }
+
+
+def narrow_arch_candidates(arch_candidates, gpu_pool, node_ids) -> list:
+    """把回落序收窄到所选节点真实存在的架构（_plan 与 inspect 预检共用的唯一定义处）。
+
+    留节点上不存在的架构只会让探测与失败归因说错话。节点上无在线卡时原样返回——
+    此时逐节点原因由 _validate_node_selection 报「不可用节点」，不该换成 arch_gate。
+    """
+    node_archs = selection_node_archs(gpu_pool, node_ids)
+    if not node_archs:
+        return list(arch_candidates)
+    return [a for a in arch_candidates if a in node_archs]
+
+
 def _validate_manual_selection(
-    gpu_pool, gpu_uuids, *, tp: int, nnodes: int, arch: str, pp: int = 1, copies: int = 1,
+    gpu_pool,
+    gpu_uuids,
+    *,
+    tp: int,
+    nnodes: int,
+    arch: str,
+    pp: int = 1,
+    copies: int = 1,
     check_cpu_arch: bool = True,
 ) -> None:
     """校验手动选卡集（结构 + 在线 + 节点分布/分组）；VRAM 留给 scheduler.reserve。
@@ -128,8 +174,7 @@ def _validate_manual_selection(
         mixed = _mixed_cpu_archs(_cpu_arch_by_node(gpu_pool), by_node)
         if mixed:
             raise LLMPodValidationError(
-                f"跨机手选的节点 CPU 架构不一致（{mixed}），同一实例的分片无法共用镜像；"
-                "请改选同架构节点的卡"
+                f"跨机手选的节点 CPU 架构不一致（{mixed}），同一实例的分片无法共用镜像；请改选同架构节点的卡"
             )
 
 
@@ -328,8 +373,7 @@ def _validate_node_selection(
         if groups and best_group + len(unknown) < nnodes:
             mixed = "/".join(sorted(groups))
             raise LLMPodValidationError(
-                f"所选节点CPU架构不一致（{mixed}），单一架构凑不出{nnodes}个节点做跨机分片；"
-                "请挑选架构一致的节点列表"
+                f"所选节点CPU架构不一致（{mixed}），单一架构凑不出{nnodes}个节点做跨机分片；请挑选架构一致的节点列表"
             )
 
 

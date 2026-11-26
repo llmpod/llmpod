@@ -16,6 +16,7 @@ from llmpod.apps.manager.deployment.scheduler.gpu import (
     GpuScheduler,
     _validate_manual_selection,
     _validate_node_selection,
+    infer_selection_arch,
     pair_manual_replicas,
 )
 from llmpod.apps.manager.deployment.scheduler.topology import (
@@ -262,6 +263,46 @@ class TestValidateTopologyManual:
 
 class TestNodeIdsSelection:
     """跨机选节点集（node_ids）：每节点自动分 tp//nnodes 张卡。"""
+
+    def test_infer_arch_from_node_scope(self):
+        """指定节点的 arch 推断：节点在线卡架构唯一 → 取之（cann 节点 → cann 部署）。"""
+        pool = [_cand("c0", "n1", arch="cann"), _cand("c1", "n1", arch="cann")]
+        assert infer_selection_arch(pool, None, "nvidia", node_ids=["n1"]) == "cann"
+
+    def test_infer_arch_ignores_offline_cards(self):
+        """离线卡不替节点表态：在线 cann + 离线 nvidia → 仍推断 cann。"""
+        pool = [
+            _cand("c0", "n1", arch="cann"),
+            _cand("g0", "n1", arch="nvidia", status="offline"),
+        ]
+        assert infer_selection_arch(pool, None, "nvidia", node_ids=["n1"]) == "cann"
+
+    def test_infer_arch_mixed_nodes_falls_back(self):
+        """跨架构节点集（nvidia + cann）：架构不唯一 → 回退 default_arch。"""
+        pool = [_cand("g0", "n1"), _cand("c0", "n2", arch="cann")]
+        assert infer_selection_arch(pool, None, "nvidia", node_ids=["n1", "n2"]) == "nvidia"
+
+    def test_infer_arch_no_cards_falls_back(self):
+        """节点上无在线卡 → 回退 default_arch（逐节点原因由 _validate_node_selection 报）。"""
+        pool = [_cand("g0", "n1")]
+        assert infer_selection_arch(pool, None, "nvidia", node_ids=["n2"]) == "nvidia"
+
+    def test_infer_arch_node_id_single_point(self):
+        """node_id 单点同口径：n2 是 cann 节点 → cann。"""
+        pool = [_cand("g0", "n1"), _cand("c0", "n2", arch="cann")]
+        assert infer_selection_arch(pool, None, "nvidia", node_ids=["n2"]) == "cann"
+
+    async def test_scheduler_cann_node_ids_assigns(self):
+        """cann 节点集 + 推断 arch：能正常分卡（修复前按默认 nvidia 报「不可用节点」）。"""
+        instances = expand_standard(Topology(tp=2, nnodes=2, replicas=1))
+        pool = [_cand("c0", "n1", arch="cann", index=0), _cand("c1", "n2", arch="cann", index=0)]
+        sel = GpuSelector(node_ids=["n1", "n2"])
+        arch = infer_selection_arch(pool, None, "nvidia", node_ids=["n1", "n2"])
+        assert arch == "cann"
+        sched = GpuScheduler(_FakeLedger())
+        assignments = await sched.assign("dep", instances, pool, vram_per_gpu_gb=10.0, arch=arch, gpu_selector=sel)
+        assert {a.node_id for a in assignments} == {"n1", "n2"}
+        assert instances[0].gpu_arch == "cann"
 
     def test_validate_len_equals_nnodes(self):
         validate_topology(Topology(tp=2, nnodes=2, replicas=1), GpuSelector(node_ids=["n1", "n2"]))

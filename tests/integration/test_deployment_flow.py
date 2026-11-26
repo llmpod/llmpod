@@ -1329,6 +1329,91 @@ class TestDeployHandoff:
         assert len(instances) == 2
         assert {i.assigned_node for i in instances} == {"n1", "n2"}
 
+    async def test_deploy_with_node_ids_cann_node(self, deployed_stack_multinode, monkeypatch):
+        """node_ids 选昇腾节点：arch 按节点在线卡推断（cann），不再按默认 nvidia 报「无卡」。"""
+        from llmpod.apps.manager.deployment.scheduler.gpu import GpuCandidate
+        from llmpod.services import deployment_service
+
+        async def _gpus(db):
+            return [
+                GpuCandidate(
+                    uuid="c0",
+                    node_id="n1",
+                    index=0,
+                    arch="cann",
+                    total_vram_gb=24.0,
+                    status="online",
+                    name="Ascend 310P3",
+                    driver_version="25.2.3",
+                ),
+                GpuCandidate(
+                    uuid="c1",
+                    node_id="n1",
+                    index=1,
+                    arch="cann",
+                    total_vram_gb=24.0,
+                    status="online",
+                    name="Ascend 310P3",
+                    driver_version="25.2.3",
+                ),
+            ]
+
+        monkeypatch.setattr(deployment_service, "load_online_gpus", _gpus)
+        session, dep, hub = deployed_stack_multinode
+        dep.spec = {
+            "topology": {"tp": 2, "replicas": 1},
+            "gpu_selector": {"node_ids": ["n1"]},
+            "model_path": "/data/models/Qwen2.5-0.5B",
+        }
+        orch = get_orchestrator()
+        await orch.deploy(dep.deployment_id)
+
+        instances = list(session._store.get(Instance, {}).values())
+        assert len(instances) == 1
+        assert instances[0].assigned_node == "n1"
+        assert instances[0].spec["gpu_arch"] == "cann"
+        assigns = [
+            a for a in session._store.get(DeploymentGpuAssignment, {}).values() if a.deployment_id == dep.deployment_id
+        ]
+        assert {a.gpu_uuid for a in assigns} == {"c0", "c1"}
+        assert {a.resource_type for a in assigns} == {"cann"}
+
+    async def test_deploy_with_node_ids_rocm_multinode(self, deployed_stack_multinode, monkeypatch):
+        """node_ids 跨机选 AMD 节点：rocm 按节点推断（vLLM rocm 放开多机），分片正常。"""
+        from llmpod.apps.manager.deployment.scheduler.gpu import GpuCandidate
+        from llmpod.services import deployment_service
+
+        def _rocm(uid, nid, idx):
+            return GpuCandidate(
+                uuid=uid,
+                node_id=nid,
+                index=idx,
+                arch="rocm",
+                total_vram_gb=32.0,
+                status="online",
+                name="AMD Radeon AI PRO R9700",
+                driver_version=None,
+                render_node=f"/dev/dri/renderD{128 + idx + (0 if nid == 'n1' else 2)}",
+            )
+
+        async def _gpus(db):
+            return [_rocm("a0", "n1", 0), _rocm("a1", "n2", 0)]
+
+        monkeypatch.setattr(deployment_service, "load_online_gpus", _gpus)
+        session, dep, hub = deployed_stack_multinode
+        dep.spec = {
+            "topology": {"tp": 2, "nnodes": 2, "replicas": 1},
+            "gpu_selector": {"node_ids": ["n1", "n2"]},
+            "model_path": "/data/models/Qwen2.5-0.5B",
+        }
+        orch = get_orchestrator()
+        await orch.deploy(dep.deployment_id)
+
+        instances = list(session._store.get(Instance, {}).values())
+        assert len(instances) == 2
+        assert {i.assigned_node for i in instances} == {"n1", "n2"}
+        assert all(i.spec["gpu_arch"] == "rocm" for i in instances)
+
 
 class TestReconcilerAdvance:
     """reconciler.advance_deployment：容器阶段 phase 逐步推进（Task 驱动 + 双门判定）。"""

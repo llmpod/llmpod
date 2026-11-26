@@ -542,7 +542,7 @@ CASES = [
     },
     {
         "name": "node_ids_cross",
-        "desc": "跨机选节点 [NODE_A,NODE_B]——ascend 节点无 nvidia，预期失败",
+        "desc": "跨机选节点 [NODE_A,NODE_B]——昇腾节点按节点架构（cann）推断，cann 不支持多机，预期同步拒绝",
         "topology": {"tp": 2, "nnodes": 2, "replicas": 1},
         "gpu_selector": {"node_ids": [NODE_A, NODE_B]},
         "requires": ["LLMPOD_E2E_NODE_A", "LLMPOD_E2E_NODE_B"],

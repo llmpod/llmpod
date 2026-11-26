@@ -198,7 +198,7 @@ async def create_deployment(
     # 拓扑结构校验（逐份：跨机整除按引擎钩子 / 单 replica 跨机 / gpu_selector 约束 / tp 能否切开
     # 模型权重）→ 422 早拒
     from llmpod.apps.manager.deployment import parallel
-    from llmpod.apps.manager.deployment.scheduler.topology import validate_topology
+    from llmpod.apps.manager.deployment.scheduler.topology import selection_node_ids, validate_topology
 
     validate_topology(
         request.spec.topology,
@@ -233,27 +233,30 @@ async def create_deployment(
     if not request.force:
         adapter.validate_parallel(request.spec.topology, architecture=model.architecture, model_type=model.model_type)
 
-    # 手选卡 arch×拓扑同步硬拒（判据与文案唯一定义处在 adapter.assert_arch_serves_topology，
-    # 编排器 _plan / inspect 手选校验同源）：cann 这类「架构服务不了 pp/多机」的组合，
-    # 异步 _plan 虽也会拒，但同步 422 才能兑现「提交即知」——否则落库成 creating 再异步
-    # failed，原因埋在 last_error。自动调度路径无需在此拦（schedulable_archs 已剔除）。
+    # 手选卡 / 指定节点的 arch×拓扑同步硬拒（判据与文案唯一定义处在
+    # adapter.assert_arch_serves_topology，编排器 _plan / inspect 校验同源）：cann 这类
+    # 「架构服务不了 pp/多机」的组合，异步 _plan 虽也会拒，但同步 422 才能兑现「提交
+    # 即知」——否则落库成 creating 再异步 failed，原因埋在 last_error。自动调度路径
+    # 无需在此拦（schedulable_archs 已剔除）。arch 按所选范围推断（手选卡看所选卡、
+    # 指定节点看节点在线卡——与 _plan 同口径）。
     # 池只加载这一次：下方占用预检的 totals 复用同一份（原先各加载一遍全平台在线卡）。
     sel_uuids = request.spec.gpu_selector.gpu_uuids if request.spec.gpu_selector else None
+    node_scope = selection_node_ids(request.spec.gpu_selector, request.spec.offload_preference)
     manual_pool: list | None = None
-    if sel_uuids:
+    if sel_uuids or node_scope:
         from llmpod.apps.manager.deployment.scheduler.gpu import (
             assert_render_nodes_for_selection,
             infer_selection_arch,
         )
 
         manual_pool = await deployment_service.load_online_gpus(db)
-        # 手选卡缺渲染节点 → 同步 422：异步路径会一路走到容器阶段才 fail-closed，
-        # 且 inspect 侧灰化挡不住直接调 API 的人。自动调度路径不在此拦——路由器
-        # 没有 catalog 维度判断「剩下的卡够不够跑」，误拦会拒掉本可落到别的架构的部署。
-        assert_render_nodes_for_selection(manual_pool, sel_uuids)
-        adapter.assert_arch_serves_topology(
-            infer_selection_arch(manual_pool, sel_uuids, adapter.default_arch), request.spec.topology
-        )
+        arch = infer_selection_arch(manual_pool, sel_uuids, adapter.default_arch, node_ids=node_scope)
+        if sel_uuids:
+            # 手选卡缺渲染节点 → 同步 422：异步路径会一路走到容器阶段才 fail-closed，
+            # 且 inspect 侧灰化挡不住直接调 API 的人。指定节点路径不在此拦——路由器
+            # 没有 catalog 维度判断「剩下的卡够不够跑」，误拦会拒掉本可落到别的架构的部署。
+            assert_render_nodes_for_selection(manual_pool, sel_uuids)
+        adapter.assert_arch_serves_topology(arch, request.spec.topology)
 
     # force 合并进 spec（异步 _plan 需读它跳过同子网等启发式校验）
     request.spec.force = request.force

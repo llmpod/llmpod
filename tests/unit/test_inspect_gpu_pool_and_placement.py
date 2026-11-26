@@ -24,13 +24,13 @@ def _node(nid, ip="10.0.0.1", cluster=1, status="online", mem=64.0):
     return Node(id=nid, hostname=nid, ip=ip, cluster_id=cluster, status=status, memory_gb=mem)
 
 
-def _gpu(i, uuid, node="n1", *, total=22.0, status="online", arch="nvidia"):
+def _gpu(i, uuid, node="n1", *, total=22.0, status="online", arch="nvidia", name="NVIDIA GeForce RTX 2080 Ti"):
     return Gpu(
         id=i,
         uuid=uuid,
         node_id=node,
         index=i,
-        name="NVIDIA GeForce RTX 2080 Ti",
+        name=name,
         arch=arch,
         driver_version="595.84",
         total_vram_gb=total,
@@ -282,6 +282,51 @@ class TestManualSelectionValidation:
         s = _seed(_M, _node("n1"), _node("n2"), _gpu(1, "g1"), _gpu(2, "g2", "n2"))
         result = await _inspect(s, gpu_selector=GpuSelector(node_ids=["n2"]))
         assert result["data"]["recommended_placement"]["gpu_uuids"] == ["g2"]
+
+    async def test_node_ids_cann_node_not_rejected(self):
+        """node_ids 选昇腾节点：arch 按节点在线卡推断，不再误报「无 nvidia 卡」。"""
+        s = _seed(
+            _M,
+            _node("n1"),
+            _gpu(1, "c0", arch="cann", name="Ascend 310P3"),
+            _gpu(2, "c1", arch="cann", name="Ascend 310P3"),
+        )
+        result = await _inspect(
+            s,
+            gpu_selector=GpuSelector(node_ids=["n1"]),
+            topology=Topology(tp=2, max_model_len=8192),
+        )
+        d = result["data"]
+        assert d["deployable"] is True, d["issues"]
+        assert not any("nvidia" in i for i in d["issues"])
+        rp = d["recommended_placement"]
+        assert rp["arch"] == "cann"
+        assert sorted(rp["gpu_uuids"]) == ["c0", "c1"]
+
+    async def test_node_ids_amd_node_not_rejected(self):
+        """node_ids 选 AMD 节点：rocm 同口径推断（卡带渲染节点）。"""
+        s = _seed(_M, _node("n1"), _amd_card(1, "a0"), _amd_card(2, "a1"))
+        result = await _inspect(
+            s,
+            gpu_selector=GpuSelector(node_ids=["n1"]),
+            topology=Topology(tp=2, max_model_len=8192),
+        )
+        d = result["data"]
+        assert d["deployable"] is True, d["issues"]
+        rp = d["recommended_placement"]
+        assert rp["arch"] == "rocm"
+
+    async def test_node_ids_cann_topology_conflict_reported(self):
+        """node_ids 选 cann 节点 + pp>1：按推断架构同步报「不支持当前拓扑」。"""
+        s = _seed(_M, _node("n1"), _gpu(1, "c0", arch="cann"), _gpu(2, "c1", arch="cann"))
+        result = await _inspect(
+            s,
+            gpu_selector=GpuSelector(node_ids=["n1"]),
+            topology=Topology(tp=1, pp=2, max_model_len=8192),
+        )
+        d = result["data"]
+        assert d["deployable"] is False
+        assert any("所选卡架构不支持当前拓扑" in i and "Ascend(cann)" in i for i in d["issues"])
 
 
 class TestPlacementStructure:

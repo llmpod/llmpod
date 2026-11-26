@@ -141,6 +141,22 @@ def cpu_lane_pins(gpu_selector: GpuSelector | None, offload_preference: str) -> 
     return None
 
 
+def selection_node_ids(gpu_selector: GpuSelector | None, offload_preference: str) -> list[str] | None:
+    """选择器的**卡语义**节点范围（node_id 单点 / node_ids 节点集），归一成节点列表。
+
+    显式 cpu_only 全程不碰卡（node_ids 是逐副本指定、node_id 只是选机器）→ None。
+    arch 推断（``infer_selection_arch`` 的节点口径）、架构×拓扑硬拒与回落序收窄共用
+    本判据——各调用点自己判会漂移成「预检按节点推断、create 按默认架构」。
+    """
+    from llmpod.apps.manager.deployment.resource import SCENARIO_CPU_ONLY
+
+    if gpu_selector is None or offload_preference == SCENARIO_CPU_ONLY:
+        return None
+    if gpu_selector.node_ids:
+        return list(gpu_selector.node_ids)
+    return [gpu_selector.node_id] if gpu_selector.node_id else None
+
+
 def validate_cpu_lane(topology: Topology) -> None:
     """纯 CPU 部署（``--n-gpu-layers 0``）的额外结构约束：单机单卡形状。
 

@@ -223,6 +223,48 @@ class TestCreateOccupancyPrecheck:
         finally:
             app.dependency_overrides.pop(get_db, None)
 
+    async def test_cann_node_ids_pp_rejected_422(self, client: AsyncClient, monkeypatch):
+        """node_ids 选 cann 节点 + pp>1：create 同步 422（arch 按节点在线卡推断，与
+        编排器 _plan 同源）——不是落库成 creating 再异步 failed。"""
+        app.dependency_overrides[get_current_user] = _admin_user
+        session = FakeSession()
+        session.preload(Model(id=1, name="m", model_type="llm", size_gb=1.0))
+        session.preload(
+            Gpu(
+                id=1,
+                uuid="c1",
+                node_id="n1",
+                index=0,
+                name="Ascend 310P3",
+                arch="cann",
+                driver_version="25.2.3",
+                total_vram_gb=24.0,
+                status="online",
+                spec={},
+            )
+        )
+
+        async def _fake_db() -> AsyncIterator[FakeSession]:
+            yield session
+
+        app.dependency_overrides[get_db] = _fake_db
+        try:
+            r = await client.post(
+                "/api/v1/admin/model-deployments",
+                json={
+                    "cluster_id": 1,
+                    "name": "d",
+                    "model_id": 1,
+                    "engine": "vllm",
+                    "force": True,  # force 也不放行：cann pp 是结构性硬拒
+                    "spec": {"topology": {"tp": 1, "pp": 2}, "gpu_selector": {"node_ids": ["n1"]}},
+                },
+            )
+            assert r.status_code == 422
+            assert "流水线并行" in r.json()["message"]
+        finally:
+            app.dependency_overrides.pop(get_db, None)
+
     async def test_occupied_insufficient_409(self, client: AsyncClient, monkeypatch):
         """手选被占卡且剩余不足 → 409，data.conflicts 携带明细。"""
         app.dependency_overrides[get_current_user] = _admin_user
