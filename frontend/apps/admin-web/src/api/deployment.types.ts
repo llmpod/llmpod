@@ -427,6 +427,8 @@ export interface DeploymentInstance {
   started_at: string | null
   ready_at: string | null
   stopped_at: string | null
+  /** 实例编排 spec(后端 InstanceOut.spec;编排期回填的字段才声明,旧数据缺 resolved_image 为 undefined) */
+  spec?: { resolved_image?: string | null }
 }
 
 /** 推理端点(对应后端 ModelEndpointSchema;仅声明前端展示所需字段) */

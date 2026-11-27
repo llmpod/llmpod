@@ -107,12 +107,7 @@ const ARCH_TAG_STYLE: Record<string, { background: string; color: string }> = {
   },
 }
 
-/** 架构标签文案覆盖:rocm 面向用户统一显示「AMD(rocm)」,其余架构保留 arch 原值 */
-const ARCH_TAG_LABEL: Record<string, string> = {
-  rocm: 'AMD(rocm)',
-}
-
-/** 架构标签(VNode):彩色小 tag,rocm 统一显示「AMD(rocm)」,其余显示 arch 原值 */
+/** 架构标签(VNode):彩色小 tag,直接显示 arch 原值(nvidia/cann/rocm 等) */
 function renderArchTag(arch: string): VNodeChild {
   const style = ARCH_TAG_STYLE[arch]
   return h(
@@ -124,7 +119,7 @@ function renderArchTag(arch: string): VNodeChild {
         ? { backgroundColor: style.background, color: style.color }
         : { backgroundColor: 'var(--c-fill-4)', color: 'var(--c-secondary)' },
     },
-    ARCH_TAG_LABEL[arch] ?? arch,
+    arch,
   )
 }
 
@@ -158,7 +153,7 @@ function renderDriverRequirement(option: ImageVersionOption): VNodeChild {
                   h(
                     'span',
                     { class: 'shrink-0 whitespace-nowrap' },
-                    row.driver ? formatDriver(row.driver) : '不限',
+                    row.driver ? formatDriver(row.driver) : '*',
                   ),
                 ],
               ),

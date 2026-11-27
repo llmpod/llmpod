@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import { nextTick } from 'vue'
 import { mount } from '@vue/test-utils'
+import { NTooltip } from 'naive-ui'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 vi.mock('@/api/cluster', () => ({ listClusters: vi.fn() }))
@@ -314,8 +315,8 @@ describe('StepBasic 镜像地址自动预填(输入框已移至 Step3 高级参�
   })
 })
 
-describe('StepBasic 镜像版本架构标签(第 9 点:AMD rocm 专属配色与文案)', () => {
-  it('rocm 架构标签统一显示 AMD(rocm) 且带专属配色,nvidia/cann 保留原值', async () => {
+describe('StepBasic 镜像版本架构标签(第 9/11 点:AMD rocm 专属配色与原值文案)', () => {
+  it('rocm 架构标签显示原值 rocm 且保留专属配色,nvidia/cann 保留原值', async () => {
     vi.mocked(listInferenceImages).mockResolvedValue([
       makeImageEntry({
         id: 'img-nv',
@@ -343,10 +344,11 @@ describe('StepBasic 镜像版本架构标签(第 9 点:AMD rocm 专属配色与�
     ])
     store.form.modelId = 7
     const wrapper = mount(StepBasic, { attachTo: document.body })
-    await vi.waitFor(() => expect(document.body.textContent).toContain('AMD(rocm)'))
+    await vi.waitFor(() => expect(document.body.textContent).toContain('rocm'))
+    expect(document.body.textContent).not.toContain('AMD(rocm)')
 
     const tags = [...document.querySelectorAll<HTMLSpanElement>('.deploy-image-version > span')]
-    const rocmTag = tags.find((el) => el.textContent === 'AMD(rocm)')
+    const rocmTag = tags.find((el) => el.textContent === 'rocm')
     const nvidiaTag = tags.find((el) => el.textContent === 'nvidia')
     const cannTag = tags.find((el) => el.textContent === 'cann')
 
@@ -354,6 +356,54 @@ describe('StepBasic 镜像版本架构标签(第 9 点:AMD rocm 专属配色与�
     expect(rocmTag?.getAttribute('style')).toContain('--n-error-color')
     expect(nvidiaTag?.getAttribute('style')).toContain('--n-success-color')
     expect(cannTag?.getAttribute('style')).toContain('--n-warning-color')
+    wrapper.unmount()
+  })
+
+  it('rocm 缺省驱动要求悬浮展示为 * 而非「不限」(第 12 点)', async () => {
+    vi.mocked(listInferenceImages).mockResolvedValue([
+      makeImageEntry({
+        id: 'img-nv',
+        arch: 'nvidia',
+        driver: '>=580',
+        engine_version: '0.9.5',
+        image: 'reg/vllm:0.9.5',
+      }),
+      makeImageEntry({
+        id: 'img-cann',
+        arch: 'cann',
+        gpu_model: ['*310P*'],
+        driver: '>=25.2',
+        engine_version: '0.9.5',
+        image: 'reg/vllm-ascend:0.9.5',
+      }),
+      makeImageEntry({
+        id: 'img-rocm',
+        arch: 'rocm',
+        gpu_model: ['*R9700*'],
+        driver: null,
+        engine_version: '0.9.5',
+        image: 'reg/vllm-rocm:0.9.5',
+      }),
+    ])
+    store.form.modelId = 7
+    const wrapper = mount(StepBasic, { attachTo: document.body })
+    await vi.waitFor(() => expect(wrapper.findComponent(NTooltip).exists()).toBe(true))
+
+    const tooltip = wrapper.findComponent(NTooltip)
+    const contentWrapper = mount({
+      render: () => tooltip.vm.$slots.default?.(),
+    })
+    const rows = contentWrapper
+      .findAll('.tabular-nums')
+      .map((row) => row.findAll('span').map((span) => span.text()))
+
+    expect(rows).toEqual([
+      ['nvidia', '≥580'],
+      ['cann 310P', '≥25.2'],
+      ['rocm R9700', '*'],
+    ])
+    expect(contentWrapper.text()).not.toContain('不限')
+    contentWrapper.unmount()
     wrapper.unmount()
   })
 })

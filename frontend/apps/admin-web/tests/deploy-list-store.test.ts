@@ -342,28 +342,68 @@ describe('fetchDetail 详情透传', () => {
   })
 })
 
-describe('resolveDeployImage 镜像地址展示(第 5 点)', () => {
+describe('resolveDeployImage 镜像地址展示(第 5/10 点)', () => {
   /** 镜像目录条目(只声明断言用到的字段) */
   function imageEntry(engineVersion: string, image: string) {
     return { id: image, engine: 'vllm', arch: 'nvidia', image, engine_version: engineVersion } as
       ImageEntryOut
   }
 
-  it('自定义 spec.image 优先(用户在向导里改过镜像)', () => {
+  it('自定义 spec.image 最优先(即使存在实例 resolved_image 与目录条目)', () => {
     expect(
       resolveDeployImage(
         { image: 'xxx.io/xxa/vllm-ascend:0.313', image_tag: '0.27.1' },
         [imageEntry('0.27.1', 'vllm/vllm-openai:v0.27.1')],
+        { spec: { resolved_image: 'vllm/vllm-rocm:v0.27.1' } },
       ),
     ).toBe('xxx.io/xxa/vllm-ascend:0.313')
   })
 
-  it('未自定义时按 spec.image_tag 反查 catalog 的实际镜像', () => {
+  it('未自定义 spec.image 时优先取实例编排期 resolved_image(避免异构多变体反查猜错)', () => {
     expect(
-      resolveDeployImage({ image: null, image_tag: '0.27.1' }, [
-        imageEntry('0.26.0', 'vllm/vllm-openai:v0.26.0'),
-        imageEntry('0.27.1', 'vllm/vllm-openai:v0.27.1'),
-      ]),
+      resolveDeployImage(
+        { image: null, image_tag: '0.32.0' },
+        [
+          imageEntry('0.32.0', 'vllm/vllm-openai:v0.32.0'),
+          imageEntry('0.32.0', 'vllm/vllm-rocm:v0.32.0'),
+        ],
+        { spec: { resolved_image: 'vllm/vllm-rocm:v0.32.0' } },
+      ),
+    ).toBe('vllm/vllm-rocm:v0.32.0')
+
+    // 目录与 image_tag 都缺省时,有 resolved_image 仍可直接返回
+    expect(
+      resolveDeployImage(
+        { image: null, image_tag: null },
+        [],
+        { spec: { resolved_image: 'vllm/vllm-rocm:v0.32.0' } },
+      ),
+    ).toBe('vllm/vllm-rocm:v0.32.0')
+  })
+
+  it('实例缺失或 resolved_image 为空/空白时回退按 spec.image_tag 反查 catalog', () => {
+    const entries = [
+      imageEntry('0.26.0', 'vllm/vllm-openai:v0.26.0'),
+      imageEntry('0.27.1', 'vllm/vllm-openai:v0.27.1'),
+    ]
+    expect(resolveDeployImage({ image: null, image_tag: '0.27.1' }, entries)).toBe(
+      'vllm/vllm-openai:v0.27.1',
+    )
+    expect(resolveDeployImage({ image: null, image_tag: '0.27.1' }, entries, null)).toBe(
+      'vllm/vllm-openai:v0.27.1',
+    )
+    expect(resolveDeployImage({ image: null, image_tag: '0.27.1' }, entries, {})).toBe(
+      'vllm/vllm-openai:v0.27.1',
+    )
+    expect(
+      resolveDeployImage({ image: null, image_tag: '0.27.1' }, entries, {
+        spec: { resolved_image: null },
+      }),
+    ).toBe('vllm/vllm-openai:v0.27.1')
+    expect(
+      resolveDeployImage({ image: null, image_tag: '0.27.1' }, entries, {
+        spec: { resolved_image: '   ' },
+      }),
     ).toBe('vllm/vllm-openai:v0.27.1')
   })
 

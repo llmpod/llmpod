@@ -46,7 +46,7 @@ export function formatDriver(driver: string): string {
  * 镜像目录 → 版本下拉项(catalog 同 engine_version 的多 gpu_model/driver 变体合并成一行):
  * - archs 收该版本出现的全部架构原值,供标签展示;
  * - drivers 按「分组 + 驱动下限」去重,供「驱动要求」悬浮按架构分组展示;
- * - 条目缺 driver 时:若同版本已有其他驱动要求,或本条目按型号细分(如 AMD MI/RDNA4),仍保留分组行(driver 为空串,渲染兜底「不限」),避免悬浮面板遗漏该架构;
+ * - 条目缺 driver 时:若同版本已有其他驱动要求,或本条目按型号细分(如 AMD MI/RDNA4),仍保留分组行(driver 为空串,渲染兜底「*」),避免悬浮面板遗漏该架构;
  * - 无 engine_version 的条目(异常数据)跳过。
  */
 export function buildImageVersionOptions(entries: ImageEntryOut[]): ImageVersionOption[] {

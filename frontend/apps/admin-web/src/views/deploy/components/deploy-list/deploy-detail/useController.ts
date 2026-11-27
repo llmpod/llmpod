@@ -46,12 +46,10 @@ export function useController(record: DeployRecord, onExit: () => void) {
   const deployment = computed(() => detail.value?.deployment ?? record)
 
   /**
-   * 实际使用镜像(详情面板/抽屉「镜像」行):
-   * spec.image(自定义)优先;否则按引擎加载镜像目录、用 spec.image_tag 反查实际 ref。
-   * 目录按引擎缓存,失败静默 → 该行回退 --,不影响详情其余内容。
+   * 镜像目录条目(按引擎缓存):spec.image 与实例 resolved_image 均缺失时按 spec.image_tag 反查回退。
+   * 目录按引擎缓存,失败静默 → 镜像行回退 --,不影响详情其余内容。
    */
   const imageEntries = shallowRef<ImageEntryOut[]>([])
-  const deployImage = computed(() => resolveDeployImage(deployment.value.spec, imageEntries.value))
   // 引擎变化才重拉目录(轮询期间引擎不变 → 命中缓存,不重复请求)
   watch(
     () => deployment.value.engine,
@@ -188,6 +186,15 @@ export function useController(record: DeployRecord, onExit: () => void) {
 
   /** 实例列表(日志区「容器 stdout」Tab 选项来源;轮询随详情刷新) */
   const instances = computed(() => detail.value?.instances ?? [])
+
+  /**
+   * 实际使用镜像(详情面板「镜像」行):
+   * spec.image(自定义) → 首实例编排期 resolved_image → 按引擎目录用 spec.image_tag 反查回退。
+   * 轮询驱动 detail 刷新,镜像行会随 resolved_image 回填自动更新。
+   */
+  const deployImage = computed(() =>
+    resolveDeployImage(deployment.value.spec, imageEntries.value, instances.value[0]),
+  )
 
   /** 首次加载中(详情未返回过):画布覆盖 spin;之后轮询静默更新不打断画布 */
   const initialLoading = computed(() => loading.value && !detail.value)

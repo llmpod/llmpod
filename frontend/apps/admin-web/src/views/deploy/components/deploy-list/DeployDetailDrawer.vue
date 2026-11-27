@@ -49,7 +49,7 @@ watch(
 /** 部署记录:详情接口返回后用最新数据(停止等操作后状态会推进),否则用列表行快照 */
 const deployment = computed(() => detail.value?.deployment ?? props.record)
 
-/** 镜像目录条目(按引擎缓存):spec.image 缺失时按 spec.image_tag 反查实际镜像地址 */
+/** 镜像目录条目(按引擎缓存):spec.image 与实例 resolved_image 均缺失时按 spec.image_tag 反查回退 */
 const imageEntries = shallowRef<ImageEntryOut[]>([])
 watch(
   () => [props.show, deployment.value?.engine] as const,
@@ -59,9 +59,6 @@ watch(
   },
   { immediate: true },
 )
-
-/** 实际使用镜像:自定义 spec.image 优先,否则 catalog 按镜像版本解析;都没有为 -- */
-const imageLabel = computed(() => resolveDeployImage(deployment.value?.spec, imageEntries.value) ?? '--')
 
 /** 状态标签配置 */
 const statusConf = computed(() =>
@@ -132,6 +129,14 @@ const instanceGroups = computed<{ seq: number | null; instances: DeploymentDetai
   return groups
 })
 
+/** 实际使用镜像:自定义 spec.image → 实例编排期 resolved_image → catalog 按镜像版本反查回退;都没有为 -- */
+const imageLabel = computed(() => {
+  const firstInstance = instanceGroups.value
+    .flatMap((group) => group.instances)
+    .find((item) => item != null)
+  return resolveDeployImage(deployment.value?.spec, imageEntries.value, firstInstance) ?? '--'
+})
+
 /** 详情分区:基本信息 / 推理端点 / 资源信息 */
 const sections = computed(() => {
   const data = deployment.value
@@ -143,7 +148,7 @@ const sections = computed(() => {
         { label: '部署名称', value: data.name },
         { label: '模型', value: modelName(data.model_id) },
         { label: '引擎', value: data.engine },
-        // 镜像地址:自定义镜像或 catalog 按镜像版本解析出的完整 ref
+        // 镜像地址:自定义镜像 → 实例编排期 resolved_image → catalog 按镜像版本反查回退
         { label: '镜像', value: imageLabel.value },
         { label: '状态', value: statusConf.value.label },
         { label: '创建时间', value: formatDateTime(data.created_at) },

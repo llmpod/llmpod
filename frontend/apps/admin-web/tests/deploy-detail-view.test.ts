@@ -65,6 +65,7 @@ vi.mock('@/api/topology', () => ({ getClusterTopology: vi.fn() }))
 // 日志区「容器 stdout」Tab 懒渲染,首屏不会调;mock 以防后续用例切 Tab
 vi.mock('@/api/tail-log', () => ({ tailContainerLog: vi.fn() }))
 vi.mock('@/api/model', () => ({ listModels: vi.fn() }))
+vi.mock('@/api/inference-image', () => ({ listInferenceImages: vi.fn() }))
 vi.mock('@repo/hooks', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@repo/hooks')>()
   return {
@@ -84,6 +85,7 @@ import {
   startDeployment,
   stopDeployment,
 } from '@/api/deployment'
+import { listInferenceImages, type ImageEntryOut } from '@/api/inference-image'
 import { HttpError } from '@repo/http-client'
 import { getClusterTopology } from '@/api/topology'
 import type { ClusterTopology } from '@/api/topology'
@@ -219,6 +221,7 @@ beforeEach(() => {
     configurable: true,
   })
   vi.mocked(getDeployment).mockResolvedValue(makeDetail())
+  vi.mocked(listInferenceImages).mockResolvedValue([])
   vi.mocked(getClusterTopology).mockResolvedValue(makeTopology())
   // 日志区时间线:默认空页(日志区用例在 deploy-detail-logs.test.ts 覆盖)
   vi.mocked(listDeploymentLogs).mockResolvedValue({
@@ -1117,6 +1120,59 @@ describe('DeployDetailView 节点详情面板', () => {
       )
       await vi.advanceTimersByTimeAsync(10000)
       await vi.waitFor(() => expect(document.body.textContent).toContain('http://10.9.9.9:9000'))
+      wrapper.unmount()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('部署详情面板「镜像」行:初始无 resolved_image 回退目录反查,轮询回填后自动更新为实际镜像', async () => {
+    vi.useFakeTimers()
+    try {
+      const engine = 'vllm-detail-image-test'
+      vi.mocked(listInferenceImages).mockResolvedValue([
+        {
+          id: 'nv-032',
+          engine,
+          arch: 'nvidia',
+          image: 'vllm/vllm-openai:v0.32.0',
+          engine_version: '0.32.0',
+        } as ImageEntryOut,
+      ])
+      const creatingRecord = makeRecord({
+        engine,
+        status: 'creating',
+        phase: 'PULL_IMAGE',
+        spec: {
+          image: null,
+          image_tag: '0.32.0',
+          topology: { tp: 2, pp: 1, replicas: 1, nnodes: 1, max_model_len: 8192 },
+        },
+      })
+      vi.mocked(getDeployment).mockResolvedValue(
+        makeDetail({
+          deployment: creatingRecord,
+          instances: [makeInstance({ spec: { resolved_image: null } })],
+        }),
+      )
+
+      const wrapper = mountView(creatingRecord)
+      await vi.advanceTimersByTimeAsync(0)
+      flowHandlers.nodeClick?.({ node: { id: 'deployment-d1', type: 'deployment' } })
+      await nextTick()
+      // 尚未回填 resolved_image 时回退显示 catalog 反查值
+      await vi.waitFor(() => expect(document.body.textContent).toContain('vllm/vllm-openai:v0.32.0'))
+
+      // 下一轮轮询实例回填编排期解析出的实际镜像 → 详情面板同步更新
+      vi.mocked(getDeployment).mockResolvedValue(
+        makeDetail({
+          deployment: creatingRecord,
+          instances: [makeInstance({ spec: { resolved_image: 'vllm/vllm-rocm:v0.32.0' } })],
+        }),
+      )
+      await vi.advanceTimersByTimeAsync(3000)
+      await vi.waitFor(() => expect(document.body.textContent).toContain('vllm/vllm-rocm:v0.32.0'))
+      expect(document.body.textContent).not.toContain('vllm/vllm-openai:v0.32.0')
       wrapper.unmount()
     } finally {
       vi.useRealTimers()

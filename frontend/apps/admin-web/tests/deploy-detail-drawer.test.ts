@@ -14,6 +14,7 @@ vi.mock('@/api/deployment', async (importOriginal) => ({
   stopDeployment: vi.fn(),
 }))
 vi.mock('@/api/model', () => ({ listModels: vi.fn() }))
+vi.mock('@/api/inference-image', () => ({ listInferenceImages: vi.fn() }))
 vi.mock('@repo/hooks', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@repo/hooks')>()
   return {
@@ -29,6 +30,7 @@ import {
   startDeployment,
   stopDeployment,
 } from '@/api/deployment'
+import { listInferenceImages, type ImageEntryOut } from '@/api/inference-image'
 import { useConfirm, message } from '@repo/hooks'
 import type { DeploymentDetailOut, ModelDeploymentOut } from '@/api/deployment'
 import DeployDetailDrawer from '@/views/deploy/components/deploy-list/DeployDetailDrawer.vue'
@@ -103,6 +105,7 @@ async function mountDrawer(record: ModelDeploymentOut | null, open = true) {
 beforeEach(() => {
   vi.clearAllMocks()
   vi.mocked(getDeployment).mockResolvedValue(makeDetail())
+  vi.mocked(listInferenceImages).mockResolvedValue([])
 })
 
 afterEach(() => {
@@ -124,6 +127,64 @@ describe('DeployDetailDrawer 详情加载与回显', () => {
     expect(text).toContain('实例(1)')
     expect(text).toContain('node-01')
     wrapper.unmount()
+  })
+
+  it('镜像行:实例存在 spec.resolved_image 时优先显示,为空时回退目录反查', async () => {
+    const engine = 'vllm-drawer-image-test'
+    vi.mocked(listInferenceImages).mockResolvedValue([
+      {
+        id: 'nv-032',
+        engine,
+        arch: 'nvidia',
+        image: 'vllm/vllm-openai:v0.32.0',
+        engine_version: '0.32.0',
+      } as ImageEntryOut,
+    ])
+    const baseRecord = makeRecord({
+      engine,
+      spec: {
+        image: null,
+        image_tag: '0.32.0',
+        topology: { tp: 2, pp: 1, replicas: 1, nnodes: 1, max_model_len: 8192 },
+      },
+    })
+
+    // 1. 实例带 resolved_image:优先显示实际镜像(而非目录第一条变体)
+    vi.mocked(getDeployment).mockResolvedValue(
+      makeDetail({
+        deployment: baseRecord,
+        instances: [
+          {
+            ...makeDetail().instances[0]!,
+            spec: { resolved_image: 'vllm/vllm-rocm:v0.32.0' },
+          },
+        ],
+      }),
+    )
+    const wrapper1 = await mountDrawer(baseRecord)
+    await vi.waitFor(() =>
+      expect(document.body.textContent).toContain('vllm/vllm-rocm:v0.32.0'),
+    )
+    expect(document.body.textContent).not.toContain('vllm/vllm-openai:v0.32.0')
+    wrapper1.unmount()
+
+    // 2. 实例无 resolved_image:回退按 image_tag 反查目录
+    vi.mocked(getDeployment).mockResolvedValue(
+      makeDetail({
+        deployment: baseRecord,
+        instances: [
+          {
+            ...makeDetail().instances[0]!,
+            spec: { resolved_image: null },
+          },
+        ],
+      }),
+    )
+    const wrapper2 = await mountDrawer(baseRecord)
+    await vi.waitFor(() =>
+      expect(document.body.textContent).toContain('vllm/vllm-openai:v0.32.0'),
+    )
+    wrapper2.unmount()
   })
 
   it('详情拉取失败:回退列表行快照展示', async () => {

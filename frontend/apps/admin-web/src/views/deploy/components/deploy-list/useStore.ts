@@ -111,16 +111,22 @@ export function formatDateTime(value: string | null): string {
 
 /**
  * 部署实际使用的镜像地址(部署详情「镜像」行):
- * 用户手填过 spec.image(自定义镜像)即以它为准;否则按 spec.image_tag 在镜像目录里反查该版本的 image,
- * 与创建向导口径一致(catalog 解析);都取不到返回 null,由调用方显示 --。
- * entries 为对应引擎的镜像目录条目(可为空,此时只有 spec.image 生效)。
+ * 1. 用户手填过 spec.image(自定义镜像)最优先;
+ * 2. 实例编排期解析的实际镜像 instance.spec.resolved_image 优先于目录反查(异构多变体时目录反查会猜错变体);
+ * 3. 旧部署/列表快照无实例数据时,按 spec.image_tag 在镜像目录里反查回退;都取不到返回 null,由调用方显示 --。
+ * entries 为对应引擎的镜像目录条目(可为空,此时仅 spec.image / resolved_image 生效)。
  */
 export function resolveDeployImage(
   spec: { image?: string | null; image_tag?: string | null } | null | undefined,
   entries: ImageEntryOut[],
+  instance?: { spec?: { resolved_image?: string | null } | null } | null,
 ): string | null {
   const custom = spec?.image?.trim()
   if (custom) return custom
+  // 实例编排期解析的实际镜像优先(异构多变体时目录反查会猜错变体);
+  // 旧部署/列表快照无实例数据时回退目录反查
+  const resolved = instance?.spec?.resolved_image?.trim()
+  if (resolved) return resolved
   const tag = spec?.image_tag
   if (!tag) return null
   return entries.find((entry) => entry.engine_version === tag)?.image ?? null
