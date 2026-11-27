@@ -4,7 +4,7 @@ import { request } from './request'
 export type EndpointProtocol = 'openai' | 'anthropic'
 
 /** 端点健康状态 */
-export type EndpointHealthStatus = 'healthy' | 'degraded' | 'down'
+export type EndpointHealthStatus = 'healthy' | 'degraded' | 'down' | 'stopped'
 
 /** 来源端点信息（对应后端 ModelEndpointSchema；注意 api_key 字段被 exclude 不返回） */
 export interface EndpointData {
@@ -35,7 +35,7 @@ export interface EndpointData {
   capabilities: string[]
   /** 手动启用开关（false 移出候选，保留记录） */
   enabled: boolean
-  /** 健康状态：healthy | degraded | down */
+  /** 健康状态：healthy | degraded | down | stopped */
   health_status: EndpointHealthStatus
   /** 上游流向：local=本地部署投影，external=手工登记的外部端点（不依赖可空的 provider_name） */
   upstream_type: 'local' | 'external'

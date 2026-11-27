@@ -448,7 +448,7 @@ export interface ModelEndpoint {
   served_model: string
   context_window: number | null
   operations: string[]
-  /** 健康状态:healthy | degraded | down */
+  /** 健康状态:healthy | degraded | down | stopped */
   health_status: string
 }
 
@@ -472,8 +472,8 @@ export interface DeploymentReplica {
   replica_id: string
   /** 副本序号;OAS 为 0 基(份内序号 0..copies-1,缩容 LIFO 从最大 seq 删),展示统一经 toReplicaSeq 转 1 基 */
   seq: number
-  /** provisioning | serving | down */
-  status: 'provisioning' | 'serving' | 'down'
+  /** provisioning | serving | down | stopped */
+  status: 'provisioning' | 'serving' | 'down' | 'stopped'
   /** 份内引擎实例;OAS 非必填 */
   engines?: DeploymentEngineInstance[]
   /** 端点 ID 列表 → endpoints[].id;OAS 非必填 */

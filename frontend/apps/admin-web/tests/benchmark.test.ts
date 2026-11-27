@@ -58,8 +58,17 @@ vi.mock('@repo/hooks', async (importOriginal) => {
   }
 })
 
+vi.mock('@/analytics/charts', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/analytics/charts')>()
+  return {
+    ...actual,
+    ensureEcharts: vi.fn(),
+  }
+})
+
 import { NInputNumber } from 'naive-ui'
 import { ConfirmCancelError, DEFAULT_BRAND_CONFIG, message, useBrand, useConfirm } from '@repo/hooks'
+import { ensureEcharts } from '@/analytics/charts'
 import {
   createBenchmarkRun,
   deleteBenchmarkRun,
@@ -83,7 +92,10 @@ import {
   resolveReportBrandLogo,
   triggerReportDownload,
 } from '@/views/benchmark/reportExport'
-import BenchmarkChart from '@/views/benchmark/components/BenchmarkChart.vue'
+import BenchmarkChart, {
+  buildBenchmarkChartOption,
+} from '@/views/benchmark/components/BenchmarkChart.vue'
+import BenchmarkReport from '@/views/benchmark/components/BenchmarkReport.vue'
 import { useController } from '@/views/benchmark/useController'
 import {
   agentLoad,
@@ -102,6 +114,7 @@ import {
   formatDuration,
   formatHistoryRow,
   formatPercent,
+  HEALTH_STATUS_LABELS,
   intervalToStageRow,
   isModelBenchmarkable,
   mergeIntervals,
@@ -446,6 +459,15 @@ describe('benchmark useStore 纯函数与契约映射', () => {
     expect(extProfile.source).toBe('外部服务')
     expect(extProfile.benchmarkable).toBe(false)
     expect(extProfile.fields.find(([k]) => k === '可执行上下文')?.[1]).toBe('未登记')
+
+    // stopped 端点健康态文案兜底为「已停止」
+    expect(HEALTH_STATUS_LABELS.stopped).toBe('已停止')
+    const stoppedBindingModel = makeLocalModel({
+      bindings: [{ ...local.bindings[0]!, health_status: 'stopped' }],
+    })
+    const stoppedProfile = buildModelProfile(stoppedBindingModel)
+    expect(stoppedProfile.details.find(([k]) => k === '绑定端点')?.[1]).toContain('已停止')
+    expect(stoppedProfile.details.find(([k]) => k === '绑定端点')?.[1]).not.toContain('stopped')
   })
 
   it('validateBenchmarkConfig 放行任意正整数大数值，保留基础逻辑校验、不可压测模型与上下文容量 +48 余量校验', () => {
@@ -1277,59 +1299,333 @@ describe('benchmark useController 交互编排、2 秒增量轮询与错误处�
   })
 })
 
-describe('BenchmarkChart 柱状图与折线图渲染', () => {
-  it('bars=true 时渲染带青色填充类的柱体 rect；空窗口 null 不渲染伪造柱体', () => {
-    const rows = [
+describe('BenchmarkChart ECharts 选项构建与过渡期性能控制', () => {
+  it('bars=true 构建高亮柱体并保留 null 空槽；折线图构建渐变面积、多线虚线、选中引导线与 >24 窗口圆点收敛', () => {
+    const barRows = [
       intervalToStageRow(makeInterval(0), 0),
       intervalToStageRow(makeInterval(1, { active_conversations_peak: null }), 1),
       intervalToStageRow(makeInterval(2), 2),
     ]
-    const wrapper = mount(BenchmarkChart, {
-      props: {
-        rows,
-        series: [{ key: 'concurrency', label: '对话并发峰值', colorToken: 'teal' }],
-        unit: '个',
-        bars: true,
-        selectedIndex: 2,
-        emptyText: '等待时段结果',
-      },
+    const barOpt = buildBenchmarkChartOption({
+      rows: barRows,
+      series: [{ key: 'concurrency', label: '对话并发峰值', colorToken: 'teal' }],
+      unit: '个',
+      selectedIndex: 2,
+      bars: true,
+    }) as {
+      animation: boolean
+      series: Array<{ type: string; data: Array<null | { value: number; itemStyle: { opacity: number } }> }>
+    }
+    expect(barOpt.animation).toBe(false)
+    expect(barOpt.series[0]?.type).toBe('bar')
+    expect(barOpt.series[0]?.data[1]).toBeNull()
+    expect(barOpt.series[0]?.data[0]?.itemStyle.opacity).toBeLessThan(0.6)
+    expect(barOpt.series[0]?.data[2]?.itemStyle.opacity).toBeGreaterThan(0.85)
+
+    // 单折线：包含面积渐变、选中引导线、选中空心环
+    const shortRows = [intervalToStageRow(makeInterval(0), 0), intervalToStageRow(makeInterval(1), 1)]
+    const singleLineOpt = buildBenchmarkChartOption({
+      rows: shortRows,
+      series: [{ key: 'tps', label: '输出吞吐量', colorToken: 'primary' }],
+      unit: 'tok/s',
+      selectedIndex: 1,
+      bars: false,
+    }) as {
+      series: Array<{
+        type: string
+        connectNulls: boolean
+        areaStyle?: unknown
+        markLine?: { data: Array<{ xAxis: number }> }
+        data: Array<{ value: number; symbolSize: number }>
+      }>
+    }
+    expect(singleLineOpt.series[0]?.type).toBe('line')
+    expect(singleLineOpt.series[0]?.connectNulls).toBe(false)
+    expect(singleLineOpt.series[0]?.areaStyle).toBeDefined()
+    expect(singleLineOpt.series[0]?.markLine?.data).toEqual([{ xAxis: 1 }])
+    expect(singleLineOpt.series[0]?.data[0]?.symbolSize).toBe(5)
+    expect(singleLineOpt.series[0]?.data[1]?.symbolSize).toBe(8)
+
+    // 超过 24 个时间窗口：非选中点 symbolSize 收敛为 0，仅选中点保留 8px 空心环
+    const longRows = Array.from({ length: 40 }, (_, index) =>
+      intervalToStageRow(makeInterval(index), index),
+    )
+    const multiLineOpt = buildBenchmarkChartOption({
+      rows: longRows,
+      series: [
+        { key: 'ttft50', label: 'P50', colorToken: 'blue' },
+        { key: 'ttft90', label: 'P90', colorToken: 'teal', dash: '5 3' },
+        { key: 'ttft99', label: 'P99', colorToken: 'warning', dash: '3 3' },
+      ],
+      unit: 'ms',
+      selectedIndex: 10,
+      bars: false,
+    }) as {
+      series: Array<{
+        lineStyle: { type: string }
+        areaStyle?: unknown
+        data: Array<{ symbolSize: number }>
+      }>
+    }
+    expect(multiLineOpt.series[0]?.areaStyle).toBeUndefined()
+    expect(multiLineOpt.series[1]?.lineStyle.type).toBe('dashed')
+    expect(multiLineOpt.series[2]?.lineStyle.type).toBe('dotted')
+    expect(multiLineOpt.series[0]?.data[0]?.symbolSize).toBe(0)
+    expect(multiLineOpt.series[0]?.data[10]?.symbolSize).toBe(8)
+  })
+
+  it('transitioning 期间冻结 ECharts resize 与 setOption，过渡结束统一补齐 1 次；支持画布点击与键盘切换，空态不初始化实例', async () => {
+    const rows = [intervalToStageRow(makeInterval(0), 0), intervalToStageRow(makeInterval(1), 1)]
+    const zrHandlers = new Map<string, (ev: { offsetX: number; offsetY: number }) => void>()
+    const mockChart = {
+      setOption: vi.fn(),
+      resize: vi.fn(),
+      dispose: vi.fn(),
+      containPixel: vi.fn(() => true),
+      convertFromPixel: vi.fn(() => [1, 100]),
+      getZr: () => ({
+        on: (event: string, handler: (ev: { offsetX: number; offsetY: number }) => void) => {
+          zrHandlers.set(event, handler)
+        },
+        setCursorStyle: vi.fn(),
+      }),
+    }
+    const initMock = vi.fn(() => mockChart)
+    vi.mocked(ensureEcharts).mockResolvedValue({ init: initMock } as unknown as Awaited<
+      ReturnType<typeof ensureEcharts>
+    >)
+
+    const rafQueue: FrameRequestCallback[] = []
+    const originalRaf = globalThis.requestAnimationFrame
+    const originalCaf = globalThis.cancelAnimationFrame
+    const originalRo = globalThis.ResizeObserver
+    let roCallback: ResizeObserverCallback | null = null
+    const roDisconnect = vi.fn()
+
+    globalThis.requestAnimationFrame = vi.fn((cb: FrameRequestCallback) => {
+      rafQueue.push(cb)
+      return rafQueue.length
     })
-    const bars = wrapper.findAll('svg rect.bench-fill--teal')
-    expect(bars).toHaveLength(2)
-    expect(bars[1]?.classes()).toContain('bench-bar--active')
-    expect(bars[1]?.attributes('opacity')).toBeUndefined()
-    expect(Number(bars[1]?.attributes('height'))).toBeGreaterThan(0)
+    globalThis.cancelAnimationFrame = vi.fn()
+    globalThis.ResizeObserver = class {
+      constructor(cb: ResizeObserverCallback) {
+        roCallback = cb
+      }
+      observe() {}
+      unobserve() {}
+      disconnect() {
+        roDisconnect()
+      }
+    } as unknown as typeof ResizeObserver
+
+    try {
+      // 空态直接渲染提示，不实例化 ECharts
+      const emptyWrapper = mount(BenchmarkChart, {
+        props: {
+          rows: [],
+          series: [{ key: 'speed', label: '平均生成速度', colorToken: 'blue' }],
+          unit: 'tok/s',
+          selectedIndex: 0,
+          emptyText: '非流式输出不采集生成速度',
+        },
+      })
+      await flushPromises()
+      expect(emptyWrapper.text()).toContain('非流式输出不采集生成速度')
+      expect(initMock).not.toHaveBeenCalled()
+      emptyWrapper.unmount()
+
+      const wrapper = mount(BenchmarkChart, {
+        props: {
+          rows,
+          series: [{ key: 'tps', label: '输出吞吐量', colorToken: 'primary' }],
+          unit: 'tok/s',
+          selectedIndex: 0,
+          emptyText: '等待有效输出样本',
+          transitioning: false,
+        },
+      })
+      await flushPromises()
+      expect(initMock).toHaveBeenCalledTimes(1)
+      expect(mockChart.setOption).toHaveBeenCalledTimes(1)
+
+      // 点击画布空白处通过 ZRender + convertFromPixel 选中时段；键盘右方向键切换下一时段
+      zrHandlers.get('click')?.({ offsetX: 180, offsetY: 80 })
+      await wrapper.find('.bench-chart-canvas').trigger('keydown.right')
+      expect(wrapper.emitted('select')).toEqual([[1], [1]])
+
+      // 进入面板平滑过渡期：多次 ResizeObserver 回调均被冻结，不触发 chart.resize()
+      await wrapper.setProps({ transitioning: true })
+      expect(wrapper.find('.bench-chart-canvas').classes()).toContain('bench-chart-canvas--transitioning')
+      const fireResize = () => roCallback?.([] as ResizeObserverEntry[], {} as ResizeObserver)
+      fireResize()
+      fireResize()
+      fireResize()
+      expect(mockChart.resize).not.toHaveBeenCalled()
+      expect(rafQueue).toHaveLength(0)
+
+      // 过渡结束：撤销拉伸类并合并补齐 1 次 resize
+      await wrapper.setProps({ transitioning: false })
+      expect(wrapper.find('.bench-chart-canvas').classes()).not.toContain('bench-chart-canvas--transitioning')
+      expect(rafQueue).toHaveLength(1)
+      rafQueue.shift()!(16)
+      expect(mockChart.resize).toHaveBeenCalledTimes(1)
+
+      wrapper.unmount()
+      expect(roDisconnect).toHaveBeenCalledTimes(1)
+      expect(mockChart.dispose).toHaveBeenCalledTimes(1)
+    } finally {
+      globalThis.requestAnimationFrame = originalRaf
+      globalThis.cancelAnimationFrame = originalCaf
+      globalThis.ResizeObserver = originalRo
+    }
+  })
+})
+
+describe('BenchmarkReport 顶部参数摘要与性能趋势标题渲染', () => {
+  const reportStubs = {
+    BenchmarkChart: true,
+    BenchmarkStagePerfTable: true,
+    BenchmarkStageUsageTable: true,
+  }
+
+  it('运行参数与时间独立于顶部标题行展示，性能趋势标题不附带结果描述', () => {
+    const run = makeRun()
+    const observedRows = [makeInterval(0), makeInterval(1)].map(intervalToStageRow)
+    const wrapper = mount(BenchmarkReport, {
+      props: {
+        run,
+        running: false,
+        stopping: false,
+        configCollapsed: true,
+        progress: 100,
+        reportTime: '2026-11-27 10:04:00',
+        observedRows,
+        selectedIndex: 1,
+        tableView: 'performance',
+        downloading: false,
+        definitions: [],
+        incomplete: false,
+        incompleteReason: null,
+      },
+      global: { stubs: reportStubs },
+    })
+
+    const headerChildren = wrapper.findAll('header > div')
+    expect(headerChildren).toHaveLength(2)
+
+    const titleRowText = headerChildren[0]!.text()
+    expect(titleRowText).toContain('quickstart-chat')
+    expect(titleRowText).not.toContain('10K / 512 Token')
+    expect(titleRowText).not.toContain('2026-11-27 10:04:00')
+
+    const metaBarText = headerChildren[1]!.text()
+    expect(metaBarText).toContain('输入 / 输出')
+    expect(metaBarText).toContain('10K / 512 Token')
+    expect(metaBarText).toContain('输出方式')
+    expect(metaBarText).toContain('流式')
+    expect(metaBarText).toContain('并发阶梯')
+    expect(metaBarText).toContain('4 → 32')
+    expect(metaBarText).toContain('完成时间')
+    expect(metaBarText).toContain('2026-11-27 10:04:00')
+
+    // 性能趋势标题栏不展示 buildResultNote 拼接的「最后两级变化：...」
+    expect(wrapper.text()).toContain('性能趋势')
+    expect(wrapper.text()).not.toContain('最后两级变化')
     wrapper.unmount()
   })
 
-  it('折线图渲染渐变面积与高亮空心点，无有效样本时渲染空态提示', () => {
-    const rows = [intervalToStageRow(makeInterval(0), 0), intervalToStageRow(makeInterval(1), 1)]
-    const lineWrapper = mount(BenchmarkChart, {
-      props: {
-        rows,
-        series: [{ key: 'tps', label: '输出吞吐量', colorToken: 'primary' }],
-        unit: 'tok/s',
-        selectedIndex: 1,
-        emptyText: '等待时段结果',
+  it('fixed / agent 模式在独立摘要条正确映射负载参数与开始/创建时间标签', () => {
+    const fixedRun = makeRun({
+      mode: 'fixed',
+      status: 'running',
+      finished_at: null,
+      started_at: '2026-11-27T02:00:00Z',
+      config: {
+        model_id: 6,
+        mode: 'fixed',
+        input_tokens: 4000,
+        max_output_tokens: 256,
+        stream: false,
+        fixed: { concurrency: 8, duration_seconds: 120 },
       },
     })
-    expect(lineWrapper.findAll('svg path.bench-series-line')).toHaveLength(1)
-    expect(lineWrapper.findAll('svg path.bench-series-area')).toHaveLength(1)
-    expect(lineWrapper.findAll('svg circle.bench-point-ring')).toHaveLength(1)
-    expect(lineWrapper.findAll('svg circle.bench-point-halo')).toHaveLength(1)
-    lineWrapper.unmount()
-
-    const emptyWrapper = mount(BenchmarkChart, {
+    const fixedRows = [makeInterval(0), makeInterval(1)].map(intervalToStageRow)
+    const fixedWrapper = mount(BenchmarkReport, {
       props: {
-        rows: [],
-        series: [{ key: 'speed', label: '平均生成速度', colorToken: 'blue' }],
-        unit: 'tok/s',
+        run: fixedRun,
+        running: true,
+        stopping: false,
+        configCollapsed: false,
+        progress: 50,
+        reportTime: '2026-11-27 10:00:00',
+        observedRows: fixedRows,
         selectedIndex: 0,
-        emptyText: '非流式输出不采集生成速度',
+        tableView: 'performance',
+        downloading: false,
+        definitions: [],
+        incomplete: false,
+        incompleteReason: null,
+      },
+      global: { stubs: reportStubs },
+    })
+
+    const fixedMeta = fixedWrapper.findAll('header > div')[1]!.text()
+    expect(fixedMeta).toContain('4K / 256 Token')
+    expect(fixedMeta).toContain('非流式')
+    expect(fixedMeta).toContain('固定并发')
+    expect(fixedMeta).toContain('8 个')
+    expect(fixedMeta).toContain('开始时间')
+    expect(fixedMeta).toContain('2026-11-27 10:00:00')
+    expect(fixedWrapper.text()).not.toContain('输出吞吐范围')
+    fixedWrapper.unmount()
+
+    const agentRun = makeRun({
+      mode: 'agent',
+      status: 'queued',
+      finished_at: null,
+      started_at: null,
+      planned_requests: 150,
+      config: {
+        model_id: 6,
+        mode: 'agent',
+        input_tokens: 10000,
+        max_output_tokens: 512,
+        stream: true,
+        agent: {
+          sessions: 10,
+          concurrency: 2,
+          turns: 5,
+          tools: { enabled: true, round_trips: 2, result_tokens: 1000 },
+          prefix_cache: 'reuse',
+          thinking: { enabled: false, effort: 'medium' },
+        },
       },
     })
-    expect(emptyWrapper.text()).toContain('非流式输出不采集生成速度')
-    expect(emptyWrapper.find('svg[role="img"]').exists()).toBe(false)
-    emptyWrapper.unmount()
+    const agentWrapper = mount(BenchmarkReport, {
+      props: {
+        run: agentRun,
+        running: true,
+        stopping: false,
+        configCollapsed: true,
+        progress: 0,
+        reportTime: '2026-11-27 09:59:58',
+        observedRows: fixedRows,
+        selectedIndex: 0,
+        tableView: 'performance',
+        downloading: false,
+        definitions: [],
+        incomplete: false,
+        incompleteReason: null,
+      },
+      global: { stubs: reportStubs },
+    })
+
+    const agentMeta = agentWrapper.findAll('header > div')[1]!.text()
+    expect(agentMeta).toContain('会话规模')
+    expect(agentMeta).toContain('10 会话 × 5 轮')
+    expect(agentMeta).toContain('创建时间')
+    expect(agentMeta).toContain('2026-11-27 09:59:58')
+    expect(agentWrapper.text()).not.toContain('实际模型请求')
+    agentWrapper.unmount()
   })
 })

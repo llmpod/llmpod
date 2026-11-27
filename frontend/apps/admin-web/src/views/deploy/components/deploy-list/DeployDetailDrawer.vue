@@ -103,9 +103,9 @@ function endpointSeqOf(endpointId: number | undefined): number | null {
   return replica ? toReplicaSeq(replica.seq) : null
 }
 
-/** 健康态文案(healthy/degraded/down 中文映射;未知值原样) */
+/** 健康态文案(healthy/degraded/down/stopped 中文映射;未知值原样) */
 function healthLabel(status: string): string {
-  return { healthy: '健康', degraded: '降级', down: '异常' }[status] ?? status
+  return { healthy: '健康', degraded: '降级', down: '异常', stopped: '已停止' }[status] ?? status
 }
 
 /** 副本分组视图行:replicas[].engines[].shard_ids 反查归属;未覆盖实例回退 null(平铺展示);seq 为 1 基展示序号 */

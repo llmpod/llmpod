@@ -260,6 +260,7 @@ export const HEALTH_STATUS_LABELS: Record<string, string> = {
   healthy: '健康',
   degraded: '降级',
   down: '不可用',
+  stopped: '已停止',
 }
 
 export const MODE_NAMES: Record<BenchmarkMode, string> = {

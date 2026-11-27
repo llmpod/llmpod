@@ -29,8 +29,15 @@ const INITIAL_MAX_HEIGHT = 'calc(100vh - 380px)'
  */
 export function useAutoMaxHeight(
   rootRef: Ref<HTMLElement | null>,
-  options?: { initialMaxHeight?: string; onChange?: (value: string) => void },
+  options?: {
+    initialMaxHeight?: string
+    onChange?: (value: string) => void
+    /** 是否启用自动测量；显式指定固定 maxHeight 时可传 false，避免挂载冗余全局监听与强制回流 */
+    enabled?: boolean | (() => boolean)
+  },
 ) {
+  const isEnabled = () =>
+    typeof options?.enabled === 'function' ? options.enabled() : (options?.enabled ?? true)
   const maxHeight = ref<string | undefined>(options?.initialMaxHeight ?? INITIAL_MAX_HEIGHT)
 
   let resizeObserver: ResizeObserver | null = null
@@ -64,6 +71,7 @@ export function useAutoMaxHeight(
   }
 
   function compute(): void {
+    if (!isEnabled()) return
     const el = rootRef.value
     if (!el || !el.isConnected) return
     const scroller = findScrollAncestor(el)
@@ -145,11 +153,14 @@ export function useAutoMaxHeight(
   }
 
   function schedule(): void {
+    if (!isEnabled()) return
     cancelAnimationFrame(rafId)
     rafId = window.requestAnimationFrame(compute)
   }
 
   onMounted(() => {
+    // 静态显式关闭时跳过全部全局监听与测量，避免无意义的强制回流
+    if (options?.enabled === false) return
     window.addEventListener('resize', schedule)
     // 路由过渡(lm-page/lm-page-fly 含 transform)进行中 rect 被扭曲,过渡结束后须重测
     document.addEventListener('transitionend', schedule, true)

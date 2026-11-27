@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { h, nextTick } from 'vue'
 import { mount } from '@vue/test-utils'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { LmTable as NaiveLmTable } from '@repo/naive-ui'
 import { useTable } from '../src/components/table/useTable'
 
@@ -160,5 +160,22 @@ describe('useTable LmTable 视口自适应 max-height', () => {
     wrapper.unmount()
     scroller.remove()
     Object.defineProperty(window, 'innerHeight', { value: origInnerHeight, configurable: true })
+  })
+
+  it('显式配置 config.tableProps.maxHeight 时不挂载全局 transitionend 与 ResizeObserver 测量', async () => {
+    const addListenerSpy = vi.spyOn(document, 'addEventListener')
+    const { wrapper, attrOf } = await mountTable({
+      request: async () => ({ data: [], total: 0 }),
+      columns: [],
+      config: { tableProps: { maxHeight: 'none' } },
+    })
+
+    expect(attrOf()).toBe('none')
+    expect(
+      addListenerSpy.mock.calls.some(([eventName]) => eventName === 'transitionend'),
+    ).toBe(false)
+
+    wrapper.unmount()
+    addListenerSpy.mockRestore()
   })
 })

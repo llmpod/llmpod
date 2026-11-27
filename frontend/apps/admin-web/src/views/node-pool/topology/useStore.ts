@@ -75,7 +75,7 @@ export interface FlowModel {
 export interface FlowReplicaSummary {
   /** 副本序号(人读从 1 起,展示 r{seq}) */
   seq: number
-  /** provisioning | serving | down */
+  /** provisioning | serving | down | stopped */
   status: string
   /** 落点节点 UUID */
   nodeIds: string[]
@@ -94,7 +94,7 @@ export interface FlowDeploy {
   replicas: number
   /** 推理服务访问地址(可空) */
   endpoint: string | null
-  /** 集群拓扑实时探测的健康态(healthy/degraded/down);无数据为 null */
+  /** 集群拓扑实时探测的健康态(healthy/degraded/down/stopped);无数据为 null */
   healthStatus: string | null
   /** 轻量副本摘要(引擎明细在部署详情接口);inspect 预览为空列表 */
   replicaSummaries: FlowReplicaSummary[]
@@ -153,6 +153,7 @@ export const DEPLOY_HEALTH_MAP: Record<string, { label: string; dot: string }> =
   healthy: { label: '健康', dot: 'bg-success' },
   degraded: { label: '降级', dot: 'bg-warning' },
   down: { label: '异常', dot: 'bg-error' },
+  stopped: { label: '已停止', dot: 'bg-secondary' },
 }
 
 /** 从镜像名解析版本 tag(registry 带端口但无 tag 时归 '--') */

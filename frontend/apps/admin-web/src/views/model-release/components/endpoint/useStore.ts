@@ -38,11 +38,12 @@ export const protocolOptions = [
 /** 健康状态文案与标签类型映射 */
 export const healthStatusMap: Record<
   EndpointHealthStatus,
-  { label: string; type: 'success' | 'warning' | 'error' }
+  { label: string; type: 'success' | 'warning' | 'error' | 'info' }
 > = {
   healthy: { label: '健康', type: 'success' },
   degraded: { label: '降级', type: 'warning' },
   down: { label: '异常', type: 'error' },
+  stopped: { label: '已停止', type: 'info' },
 }
 
 /** 健康状态选项（表单用） */

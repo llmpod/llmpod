@@ -20,7 +20,7 @@ import {
 
 /**
  * 部署详情拓扑图装配(纯函数):列布局与 node-pool/topology graph.ts 同算法。
- * 列:部署 → 副本(三态徽标) → 物理节点(徽标来自 logs/nodes 摘要) → head 分片 → worker 分片(可缺省) → GPU(该部署占用,来自集群拓扑)。
+ * 列:部署 → 副本(四态徽标) → 物理节点(徽标来自 logs/nodes 摘要) → head 分片 → worker 分片(可缺省) → GPU(该部署占用,来自集群拓扑)。
  * 连线:部署 → 副本(推理链路入口,serving 份才流动,部署级 running 总门控);副本 → 物理节点(静态,跨机份连多节点);
  * 物理节点 → 分片(head 为链路入口按份流动)/worker(静态);head → worker(推理链路);物理节点 → GPU(静态)。
  */
@@ -46,7 +46,7 @@ export interface DeploymentNodeData {
   statusDot: string
   /** creating 期间的编排子态文案;其余为 null */
   phaseLabel: string | null
-  /** 集群拓扑实时探测的健康态(healthy/degraded/down);无数据为 null */
+  /** 集群拓扑实时探测的健康态(healthy/degraded/down/stopped);无数据为 null */
   healthStatus: string | null
   /** 模型拓扑属性;无拓扑信息为 null */
   topology: DeploymentTopologyView | null
@@ -60,16 +60,18 @@ export const HEALTH_STATUS_TEXT: Record<string, { label: string; text: string; d
   healthy: { label: '健康', text: 'text-success', dot: 'bg-success' },
   degraded: { label: '降级', text: 'text-warning', dot: 'bg-warning' },
   down: { label: '异常', text: 'text-error', dot: 'bg-error' },
+  stopped: { label: '已停止', text: 'text-secondary', dot: 'bg-secondary' },
 }
 
-/** 副本三态(详情 replicas 层权威值;层缺失时由分片实例态派生);后端 status 为自由 string,未知值走兜底 */
+/** 副本四态(详情 replicas 层权威值;层缺失时由分片实例态派生);后端 status 为自由 string,未知值走兜底 */
 export type ReplicaStatus = string
 
-/** 副本三态 → 徽标文案 + 状态点(provisioning 灰 + 脉动,见 ReplicaNode);未知值兜底原样展示(文档 §8-5 承诺不崩) */
+/** 副本四态 → 徽标文案 + 状态点(provisioning 灰 + 脉动,见 ReplicaNode);未知值兜底原样展示(文档 §8-5 承诺不崩) */
 export const REPLICA_STATUS_MAP: Record<string, { label: string; dot: string }> = {
   serving: { label: '服务中', dot: 'bg-success' },
   down: { label: '异常', dot: 'bg-error' },
   provisioning: { label: '供给中', dot: 'bg-secondary' },
+  stopped: { label: '已停止', dot: 'bg-secondary' },
 }
 
 /** 副本卡片引擎摘要行(v1 每份单引擎,多角色时逐行) */
@@ -245,10 +247,10 @@ export interface ReplicaRow {
   derived: boolean
 }
 
-/** 分片实例态派生副本态(缺 replicas 层时):任一分片终态失败(CRASHED/FAILED/STOPPED) → down;全部就绪 → serving;其余 provisioning */
+/** 分片实例态派生副本四态(缺 replicas 层时):任一分片终态失败(CRASHED/FAILED) → down;全部停止(STOPPED) → stopped;全部就绪 → serving;其余 provisioning */
 function deriveReplicaStatus(members: DeploymentInstance[]): ReplicaStatus {
-  if (members.some((item) => item.status === 'FAILED' || item.status === 'CRASHED' || item.status === 'STOPPED'))
-    return 'down'
+  if (members.some((item) => item.status === 'FAILED' || item.status === 'CRASHED')) return 'down'
+  if (members.length > 0 && members.every((item) => item.status === 'STOPPED')) return 'stopped'
   if (members.length > 0 && members.every((item) => item.status === 'READY')) return 'serving'
   return 'provisioning'
 }
@@ -380,9 +382,9 @@ export function buildDeployGraph(input: BuildDeployGraphInput): BuiltDeployGraph
   /** 份级动画:部署 running 且该份 serving 才流动 */
   const flowing = (row: ReplicaRow) => running && row.status === 'serving'
 
-  // 副本列(部署与物理节点之间):三态徽标,provisioning 灰 + 脉动(样式见 ReplicaNode)
+  // 副本列(部署与物理节点之间):四态徽标,provisioning 灰 + 脉动(样式见 ReplicaNode)
   replicaRows.forEach((row, index) => {
-    // 未知副本状态兜底原样展示(文档 §8-5:不崩);已知值走三态映射
+    // 未知副本状态兜底原样展示(文档 §8-5:不崩);已知值走四态映射
     const conf = REPLICA_STATUS_MAP[row.status] ?? { label: row.status, dot: 'bg-secondary' }
     const record: ReplicaNodeData = {
       replicaId: row.replicaId,

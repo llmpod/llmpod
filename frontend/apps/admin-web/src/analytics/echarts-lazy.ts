@@ -4,13 +4,14 @@ import {
   GraphicComponent,
   GridComponent,
   LegendComponent,
+  MarkLineComponent,
   TooltipComponent,
   VisualMapComponent,
 } from 'echarts/components'
 import { CanvasRenderer } from 'echarts/renderers'
 
 /**
- * echarts 按需注册模块(三屏 dashboard 实际用到的图表/组件/渲染器)。
+ * echarts 按需注册模块(三屏 dashboard 与基准测试实际用到的图表/组件/渲染器)。
  *
  * 为什么是「本地模块 + 静态命名导入」而不是 `import('echarts/charts')` 后取
  * `charts.LineChart`:动态 import barrel 再做命名空间成员访问,打包器无法静态
@@ -25,6 +26,7 @@ core.use([
   GridComponent,
   TooltipComponent,
   LegendComponent,
+  MarkLineComponent,
   VisualMapComponent,
   GraphicComponent,
   CanvasRenderer,

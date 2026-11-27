@@ -129,6 +129,30 @@ describe('DeployDetailDrawer 详情加载与回显', () => {
     wrapper.unmount()
   })
 
+  it('端点健康状态为 stopped 时显示「已停止」,不回落裸串', async () => {
+    const stoppedRecord = makeRecord({ status: 'stopped' })
+    vi.mocked(getDeployment).mockResolvedValue(
+      makeDetail({
+        deployment: stoppedRecord,
+        endpoints: [
+          {
+            ...makeDetail().endpoints[0]!,
+            health_status: 'stopped',
+          },
+        ],
+      }),
+    )
+    const wrapper = await mountDrawer(stoppedRecord)
+    await vi.waitFor(() => expect(getDeployment).toHaveBeenCalledWith('d1'))
+    await nextTick()
+
+    const text = document.body.textContent ?? ''
+    expect(text).toContain('健康状态')
+    expect(text).toContain('已停止')
+    expect(text).not.toContain('stopped')
+    wrapper.unmount()
+  })
+
   it('镜像行:实例存在 spec.resolved_image 时优先显示,为空时回退目录反查', async () => {
     const engine = 'vllm-drawer-image-test'
     vi.mocked(listInferenceImages).mockResolvedValue([

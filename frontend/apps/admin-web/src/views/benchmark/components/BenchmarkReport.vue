@@ -11,7 +11,6 @@ import {
 import {
   BENCHMARK_PERCENTILES,
   buildDetailSnapshot,
-  buildResultNote,
   failureKindLabel,
   formatCompactToken,
   formatDuration,
@@ -32,21 +31,27 @@ import BenchmarkChart, { type BenchmarkChartSeries } from './BenchmarkChart.vue'
 import BenchmarkStagePerfTable from './BenchmarkStagePerfTable.vue'
 import BenchmarkStageUsageTable from './BenchmarkStageUsageTable.vue'
 
-const props = defineProps<{
-  run: BenchmarkRunData
-  running: boolean
-  stopping: boolean
-  configCollapsed: boolean
-  progress: number
-  reportTime: string
-  observedRows: readonly BenchmarkStageRow[]
-  selectedIndex: number
-  tableView: BenchmarkTableView
-  downloading: boolean
-  definitions: readonly BenchmarkDefinitionItem[]
-  incomplete: boolean
-  incompleteReason: string | null
-}>()
+const props = withDefaults(
+  defineProps<{
+    run: BenchmarkRunData
+    running: boolean
+    stopping: boolean
+    configCollapsed: boolean
+    panelTransitioning?: boolean
+    progress: number
+    reportTime: string
+    observedRows: readonly BenchmarkStageRow[]
+    selectedIndex: number
+    tableView: BenchmarkTableView
+    downloading: boolean
+    definitions: readonly BenchmarkDefinitionItem[]
+    incomplete: boolean
+    incompleteReason: string | null
+  }>(),
+  {
+    panelTransitioning: false,
+  },
+)
 
 const emit = defineEmits<{
   'select-stage': [index: number]
@@ -58,6 +63,37 @@ const emit = defineEmits<{
 }>()
 
 const detailsOpen = ref(false)
+const stageTableWrapRef = ref<HTMLElement | null>(null)
+const tableLockWidth = ref<number | null>(null)
+// 网格列数断点在面板平滑过渡完成后再统一切换，避免动画首帧页面高度骤变抖动
+const gridCollapsed = ref(props.configCollapsed)
+
+watch(
+  () => props.panelTransitioning,
+  (active) => {
+    if (active) {
+      const width = stageTableWrapRef.value?.clientWidth ?? 0
+      tableLockWidth.value = width > 0 ? width : null
+    } else {
+      tableLockWidth.value = null
+      gridCollapsed.value = props.configCollapsed
+    }
+  },
+  { flush: 'sync' },
+)
+
+watch(
+  () => props.configCollapsed,
+  (collapsed) => {
+    if (!props.panelTransitioning) {
+      gridCollapsed.value = collapsed
+    }
+  },
+)
+
+const tableLockStyle = computed(() =>
+  tableLockWidth.value != null ? { width: `${tableLockWidth.value}px` } : undefined,
+)
 
 watch(
   () => props.run.id,
@@ -77,7 +113,6 @@ const summary = computed(() => props.run.summary)
 const modeLabel = computed(() => MODE_NAMES[props.run.mode] ?? props.run.mode)
 const modeTag = computed(() => MODE_TAG_MAP[props.run.mode])
 const selectedRow = computed(() => props.observedRows[props.selectedIndex])
-const resultNote = computed(() => buildResultNote(props.run, props.observedRows))
 
 const statusMeta = computed(
   () => RUN_STATUS_MAP[props.run.status] ?? { label: props.run.status, type: 'default' as const },
@@ -87,21 +122,43 @@ const statusText = computed(() =>
   props.run.status === 'running' ? `测试中 ${props.progress}%` : statusMeta.value.label,
 )
 
-const configMetaSummary = computed(() => {
+const configMetaItems = computed<ReadonlyArray<{ label: string; value: string }>>(() => {
   const cfg = props.run.config
-  const parts = [
-    `${formatCompactToken(cfg.input_tokens)} / ${formatCompactToken(cfg.max_output_tokens)} Token`,
-    cfg.stream ? '流式' : '非流式',
+  const items: Array<{ label: string; value: string }> = [
+    {
+      label: '输入 / 输出',
+      value: `${formatCompactToken(cfg.input_tokens)} / ${formatCompactToken(cfg.max_output_tokens)} Token`,
+    },
+    {
+      label: '输出方式',
+      value: cfg.stream ? '流式' : '非流式',
+    },
   ]
   if (props.run.mode === 'ramp' && cfg.ramp) {
-    parts.push(`并发 ${cfg.ramp.start} → ${cfg.ramp.max}`)
+    items.push({
+      label: '并发阶梯',
+      value: `${cfg.ramp.start} → ${cfg.ramp.max}`,
+    })
   } else if (props.run.mode === 'fixed' && cfg.fixed) {
-    parts.push(`固定 ${cfg.fixed.concurrency} 并发`)
+    items.push({
+      label: '固定并发',
+      value: `${cfg.fixed.concurrency} 个`,
+    })
   } else if (props.run.mode === 'agent' && cfg.agent) {
-    parts.push(`${cfg.agent.sessions} 会话 × ${cfg.agent.turns} 轮`)
+    items.push({
+      label: '会话规模',
+      value: `${cfg.agent.sessions} 会话 × ${cfg.agent.turns} 轮`,
+    })
   }
-  if (props.reportTime && props.reportTime !== '—') parts.push(props.reportTime)
-  return parts.join(' · ')
+  return items
+})
+
+const hasReportTime = computed(() => Boolean(props.reportTime && props.reportTime !== '—'))
+
+const reportTimeLabel = computed(() => {
+  if (props.run.finished_at) return '完成时间'
+  if (props.run.started_at) return '开始时间'
+  return '创建时间'
 })
 
 const successRatePercent = computed(() =>
@@ -272,10 +329,6 @@ function stepStage(delta: -1 | 1): void {
           <n-tag :type="statusMeta.type" size="small" :bordered="false">
             {{ statusText }}
           </n-tag>
-
-          <span class="text-xs text-secondary tabular-nums">
-            {{ configMetaSummary }}
-          </span>
         </div>
 
         <div class="flex flex-wrap items-center gap-[.8rem]">
@@ -305,6 +358,27 @@ function stepStage(delta: -1 | 1): void {
             </template>
             {{ stopping ? '停止中…' : running ? '停止测试' : '再次测试' }}
           </n-button>
+        </div>
+      </div>
+
+      <!-- 本次运行参数与时间摘要（独立行展示，不挤压顶部标题与操作栏） -->
+      <div
+        class="flex flex-wrap items-center justify-between gap-x-[2rem] gap-y-[.6rem] border-t border-line px-[2rem] py-[1rem] text-xs tabular-nums"
+      >
+        <dl class="m-0 flex flex-wrap items-center gap-x-[2rem] gap-y-[.5rem]">
+          <div
+            v-for="item in configMetaItems"
+            :key="item.label"
+            class="inline-flex items-baseline gap-[.6rem]"
+          >
+            <dt class="text-secondary">{{ item.label }}</dt>
+            <dd class="m-0 font-medium text-strong">{{ item.value }}</dd>
+          </div>
+        </dl>
+
+        <div v-if="hasReportTime" class="inline-flex items-baseline gap-[.6rem]">
+          <span class="text-secondary">{{ reportTimeLabel }}</span>
+          <span class="font-medium text-strong">{{ reportTime }}</span>
         </div>
       </div>
 
@@ -341,7 +415,7 @@ function stepStage(delta: -1 | 1): void {
     <!-- 全程汇总 4 卡: 直接读取后端 summary（不可测值 null 统一显示 '—'） -->
     <section
       class="grid grid-cols-2 gap-[1.2rem]"
-      :class="configCollapsed ? 'xl:grid-cols-4' : '2xl:grid-cols-4'"
+      :class="gridCollapsed ? 'xl:grid-cols-4' : '2xl:grid-cols-4'"
     >
       <div class="rounded-[.8rem] bg-fill-1 px-[2rem] py-[1.6rem]">
         <div class="flex items-center justify-between gap-[.6rem]">
@@ -455,12 +529,7 @@ function stepStage(delta: -1 | 1): void {
         <!-- 趋势控制条 -->
         <div class="rounded-[.8rem] bg-fill-1 px-[2rem] py-[1.2rem]">
           <div class="flex flex-wrap items-center justify-between gap-[1rem]">
-            <div class="flex min-w-0 flex-wrap items-baseline gap-x-[1.2rem] gap-y-[.4rem]">
-              <span class="text-sm font-semibold text-strong">性能趋势</span>
-              <span v-if="resultNote" class="text-xs text-secondary tabular-nums">
-                {{ resultNote[0] }}：{{ resultNote[1] }}
-              </span>
-            </div>
+            <span class="text-sm font-semibold text-strong">性能趋势</span>
 
             <div class="flex items-center gap-[.4rem]">
               <n-button
@@ -520,7 +589,7 @@ function stepStage(delta: -1 | 1): void {
         <!-- 2×2 图表网格 -->
         <div
           class="grid grid-cols-1 gap-[1.2rem]"
-          :class="configCollapsed ? 'lg:grid-cols-2' : 'xl:grid-cols-2'"
+          :class="gridCollapsed ? 'lg:grid-cols-2' : 'xl:grid-cols-2'"
         >
           <!-- 图 1: 首 Token 延迟 -->
           <div class="flex flex-col gap-[1rem] rounded-[.8rem] bg-fill-1 p-[2rem]">
@@ -551,6 +620,7 @@ function stepStage(delta: -1 | 1): void {
               unit="ms"
               :selected-index="selectedIndex"
               :empty-text="latencyEmptyText"
+              :transitioning="panelTransitioning"
               @select="(idx) => emit('select-stage', idx)"
             />
           </div>
@@ -572,6 +642,7 @@ function stepStage(delta: -1 | 1): void {
               unit="tok/s"
               :selected-index="selectedIndex"
               empty-text="等待有效输出样本"
+              :transitioning="panelTransitioning"
               @select="(idx) => emit('select-stage', idx)"
             />
           </div>
@@ -593,6 +664,7 @@ function stepStage(delta: -1 | 1): void {
               unit="tok/s"
               :selected-index="selectedIndex"
               :empty-text="speedEmptyText"
+              :transitioning="panelTransitioning"
               @select="(idx) => emit('select-stage', idx)"
             />
           </div>
@@ -615,6 +687,7 @@ function stepStage(delta: -1 | 1): void {
               bars
               :selected-index="selectedIndex"
               empty-text="等待时段结果"
+              :transitioning="panelTransitioning"
               @select="(idx) => emit('select-stage', idx)"
             />
           </div>
@@ -641,25 +714,27 @@ function stepStage(delta: -1 | 1): void {
           </span>
         </div>
 
-        <div class="bench-stage-table">
-          <Transition name="bench-fade" mode="out-in" :duration="160">
-            <BenchmarkStagePerfTable
-              v-if="tableView === 'performance'"
-              key="performance"
-              :rows="observedRows"
-              :mode="run.mode"
-              :selected-index="selectedIndex"
-              @select="(idx) => emit('select-stage', idx)"
-            />
-            <BenchmarkStageUsageTable
-              v-else
-              key="requests"
-              :rows="observedRows"
-              :mode="run.mode"
-              :selected-index="selectedIndex"
-              @select="(idx) => emit('select-stage', idx)"
-            />
-          </Transition>
+        <div ref="stageTableWrapRef" class="bench-stage-table overflow-x-clip">
+          <div :style="tableLockStyle">
+            <Transition name="bench-fade" mode="out-in" :duration="160">
+              <BenchmarkStagePerfTable
+                v-if="tableView === 'performance'"
+                key="performance"
+                :rows="observedRows"
+                :mode="run.mode"
+                :selected-index="selectedIndex"
+                @select="(idx) => emit('select-stage', idx)"
+              />
+              <BenchmarkStageUsageTable
+                v-else
+                key="requests"
+                :rows="observedRows"
+                :mode="run.mode"
+                :selected-index="selectedIndex"
+                @select="(idx) => emit('select-stage', idx)"
+              />
+            </Transition>
+          </div>
         </div>
       </section>
     </template>

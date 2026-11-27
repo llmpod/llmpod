@@ -334,8 +334,10 @@ export function useTable<
     },
     setup(props, { attrs, slots }) {
       const rootRef = ref<HTMLElement | null>(null)
+      const staticMaxHeight = (config.tableProps as Record<string, unknown> | undefined)?.maxHeight
       const { maxHeight: autoMaxHeight } = useAutoMaxHeight(rootRef, {
         initialMaxHeight: lastAutoMaxHeight,
+        enabled: staticMaxHeight !== undefined ? false : () => props.maxHeight === undefined,
         onChange: (value) => {
           lastAutoMaxHeight = value
         },

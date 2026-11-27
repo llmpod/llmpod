@@ -53,6 +53,7 @@ import { getAllTopologies, type ClusterTopology } from '@/api/topology'
 import TopologyView from '@/views/node-pool/topology/TopologyView.vue'
 import { buildGraph } from '@/views/node-pool/topology/graph'
 import {
+  DEPLOY_HEALTH_MAP,
   DEPLOY_STATUS_MAP,
   GPU_STATUS_MAP,
   NODE_STATUS_MAP,
@@ -177,6 +178,7 @@ describe('topology buildGraph(纯函数)', () => {
     expect(NODE_STATUS_MAP.drained).toEqual({ label: '已排空', dot: 'bg-secondary' })
     expect(GPU_STATUS_MAP.stale.dot).toBe('bg-warning')
     expect(DEPLOY_STATUS_MAP.deploying.dot).toBe('bg-warning')
+    expect(DEPLOY_HEALTH_MAP.stopped).toEqual({ label: '已停止', dot: 'bg-secondary' })
   })
 
   it('相同实体不同输入顺序:各节点落位一致(轮询刷新不跳动)', () => {

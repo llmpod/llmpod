@@ -44,6 +44,8 @@ import {
 import { useConfirm, useDialog, message } from '@repo/hooks'
 import {
   useStore,
+  healthStatusMap,
+  healthStatusFormOptions,
   normalizeModels,
   createModelItem,
   type EndpointFormValues,
@@ -344,6 +346,18 @@ describe('endpoint useController', () => {
     expect(render(makeEndpoint({ provider_name: 'OpenAI', upstream_type: 'external' }))).toBe('OpenAI')
     expect(render(makeEndpoint({ provider_name: null, upstream_type: 'local' }))).toBe('本地')
     expect(render(makeEndpoint({ provider_name: null, upstream_type: 'external' }))).toBe('外部')
+    wrapper.unmount()
+  })
+
+  it('健康列:stopped 映射为 info 色「已停止」,表单选项不包含 stopped', () => {
+    expect(healthStatusMap.stopped).toEqual({ label: '已停止', type: 'info' })
+    expect(healthStatusFormOptions.map((item) => item.value)).not.toContain('stopped')
+
+    const { wrapper } = mountController()
+    const render = columnRender('health_status')
+    const vnode = render(makeEndpoint({ health_status: 'stopped' }))
+    expect(vnode.props).toMatchObject({ type: 'info', size: 'small', bordered: false })
+    expect((vnode.children as { default: () => string }).default()).toBe('已停止')
     wrapper.unmount()
   })
 

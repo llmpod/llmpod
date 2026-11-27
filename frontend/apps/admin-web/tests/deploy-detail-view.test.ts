@@ -95,7 +95,12 @@ import { NIcon } from 'naive-ui'
 import { CheckmarkOutline, CopyOutline } from '@vicons/ionicons5'
 import type { DeploymentDetailOut, DeploymentInstance, ModelDeploymentOut } from '@/api/deployment'
 import DeployDetailView from '@/views/deploy/components/deploy-list/deploy-detail/index.vue'
-import { buildDeployGraph, buildReplicaRows } from '@/views/deploy/components/deploy-list/deploy-detail/graph'
+import {
+  buildDeployGraph,
+  buildReplicaRows,
+  HEALTH_STATUS_TEXT,
+  REPLICA_STATUS_MAP,
+} from '@/views/deploy/components/deploy-list/deploy-detail/graph'
 import type { DeploymentReplica } from '@/api/deployment'
 import {
   buildNodeBadge,
@@ -448,8 +453,8 @@ describe('buildReplicaRows 副本视图行', () => {
     expect(rows[1].members.map((item) => item.instance_id)).toEqual(['i9'])
   })
 
-  it('无 replicas 层:回退均分启发式,按实例态派生三态', () => {
-    // 全就绪 → serving;含失败 → down;否则 provisioning
+  it('无 replicas 层:回退均分启发式,按实例态派生四态', () => {
+    // 全就绪 → serving;全停止(无失败/崩溃) → stopped;含失败/崩溃 → down;其余 → provisioning
     const ready = [makeInstance({ instance_id: 'i0', rank: 0 }), makeInstance({ instance_id: 'i1', rank: 1 })]
     expect(buildReplicaRows(ready, null, 1)[0]).toMatchObject({
       replicaId: null,
@@ -458,10 +463,59 @@ describe('buildReplicaRows 副本视图行', () => {
       derived: true,
       endpointCount: 0,
     })
+    const allStopped = [
+      makeInstance({ instance_id: 'i0', rank: 0, status: 'STOPPED' }),
+      makeInstance({ instance_id: 'i1', rank: 1, status: 'STOPPED' }),
+    ]
+    expect(buildReplicaRows(allStopped, null, 1)[0].status).toBe('stopped')
+    const stoppedWithFailed = [
+      makeInstance({ instance_id: 'i0', rank: 0, status: 'STOPPED' }),
+      makeInstance({ instance_id: 'i1', rank: 1, status: 'CRASHED' }),
+    ]
+    expect(buildReplicaRows(stoppedWithFailed, null, 1)[0].status).toBe('down')
+    const partialStopping = [
+      makeInstance({ instance_id: 'i0', rank: 0, status: 'STOPPED' }),
+      makeInstance({ instance_id: 'i1', rank: 1, status: 'STOPPING' }),
+    ]
+    expect(buildReplicaRows(partialStopping, null, 1)[0].status).toBe('provisioning')
     const failing = [makeInstance({ instance_id: 'i0', status: 'FAILED' })]
     expect(buildReplicaRows(failing, [], 1)[0].status).toBe('down')
     const mid = [makeInstance({ instance_id: 'i0', status: 'RUNNING' })]
     expect(buildReplicaRows(mid, undefined, 1)[0].status).toBe('provisioning')
+  })
+
+  it('停止后副本与端点健康态映射为灰色「已停止」,不再显示异常或裸串', () => {
+    expect(REPLICA_STATUS_MAP.stopped).toEqual({ label: '已停止', dot: 'bg-secondary' })
+    expect(HEALTH_STATUS_TEXT.stopped).toEqual({
+      label: '已停止',
+      text: 'text-secondary',
+      dot: 'bg-secondary',
+    })
+
+    const graph = buildDeployGraph({
+      deployment: makeRecord({ status: 'stopped' }),
+      instances: [makeInstance({ instance_id: 'i0', status: 'STOPPED' })],
+      nodeSummary: [],
+      modelName: 'Qwen2.5-7B',
+      topology: null,
+      replicas: [
+        makeReplica({
+          replica_id: 'r-stopped',
+          status: 'stopped',
+          engines: [
+            { role: 'full', tp: 1, pp: 1, gpu_arch: null, status: 'down', shard_ids: ['i0'] },
+          ],
+        }),
+      ],
+    })
+    const replicaNode = graph.nodes.find((node) => node.id === 'replica-r-stopped')!
+    expect(replicaNode.data.record).toMatchObject({
+      status: 'stopped',
+      statusLabel: '已停止',
+      statusDot: 'bg-secondary',
+      pulse: false,
+    })
+    expect(graph.edges.every((edge) => !edge.animated)).toBe(true)
   })
 })
 
@@ -773,6 +827,59 @@ describe('DeployDetailView 渲染', () => {
     expect(text).not.toContain('容器 ID')
     expect(text).not.toContain(localDateTime('2025-06-01T08:32:00Z'))
     expect(text).not.toContain('镜像拉取中')
+    wrapper.unmount()
+  })
+
+  it('停止态部署:副本卡片与端点栏均显示「已停止」而非「异常」或裸串 stopped', async () => {
+    const stoppedRecord = makeRecord({ status: 'stopped', phase: 'STOPPED' })
+    vi.mocked(getDeployment).mockResolvedValue(
+      makeDetail({
+        deployment: stoppedRecord,
+        instances: [makeInstance({ instance_id: 'i0', status: 'STOPPED' })],
+        replicas: [
+          {
+            replica_id: 'r-1',
+            seq: 0,
+            status: 'stopped',
+            engines: [
+              {
+                instance_id: 'e-1',
+                role: 'full',
+                tp: 1,
+                pp: 1,
+                ep: 1,
+                nnodes: 1,
+                gpu_arch: null,
+                status: 'down',
+                shard_ids: ['i0'],
+              },
+            ],
+            endpoint_ids: [11],
+          },
+        ],
+        endpoints: [
+          {
+            id: 11,
+            engine_type: 'vllm',
+            protocol: 'openai',
+            api_base: 'http://10.0.0.1:8000',
+            path: '/v1/chat/completions',
+            served_model: 'Qwen2.5-7B',
+            context_window: 8192,
+            operations: [],
+            health_status: 'stopped',
+          },
+        ],
+      }),
+    )
+    const wrapper = mountView(stoppedRecord)
+    await vi.waitFor(() => expect(document.body.textContent).toContain('Qwen2.5-7B'))
+    await nextTick()
+
+    const text = document.body.textContent ?? ''
+    expect(text).toContain('已停止')
+    expect(text).not.toContain('stopped')
+    expect(text).not.toContain('异常')
     wrapper.unmount()
   })
 

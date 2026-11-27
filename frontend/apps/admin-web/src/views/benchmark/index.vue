@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { onBeforeUnmount, ref, watch } from 'vue'
 import '@/analytics/seg-group.css'
 import BenchmarkReady from './components/BenchmarkReady.vue'
 import BenchmarkReport from './components/BenchmarkReport.vue'
@@ -47,6 +48,59 @@ const {
   ensureDefinitionsLoaded,
   downloadCurrentReport,
 } = useController()
+
+const PANEL_TRANSITION_FALLBACK_MS = 280
+const panelTransitioning = ref(false)
+let panelTransitionTimer: ReturnType<typeof setTimeout> | null = null
+
+function clearPanelTransitionTimer(): void {
+  if (panelTransitionTimer !== null) {
+    clearTimeout(panelTransitionTimer)
+    panelTransitionTimer = null
+  }
+}
+
+function finishPanelTransition(): void {
+  clearPanelTransitionTimer()
+  panelTransitioning.value = false
+}
+
+function shouldAnimatePanel(): boolean {
+  if (!hasRun.value || typeof window === 'undefined') return false
+  if (window.innerWidth < 1024) return false
+  if (typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    return false
+  }
+  return true
+}
+
+// 同步标记面板过渡期，使右侧图表暂停 resize、表格锁定内层宽度，保留平滑滑移动画且避免逐帧重排掉帧
+watch(
+  configCollapsed,
+  () => {
+    if (!shouldAnimatePanel()) {
+      finishPanelTransition()
+      return
+    }
+    panelTransitioning.value = true
+    clearPanelTransitionTimer()
+    panelTransitionTimer = setTimeout(finishPanelTransition, PANEL_TRANSITION_FALLBACK_MS)
+  },
+  { flush: 'sync' },
+)
+
+watch(hasRun, (active) => {
+  if (!active) finishPanelTransition()
+})
+
+function onPanelTransitionEnd(event: TransitionEvent): void {
+  if (event.target !== event.currentTarget || event.propertyName !== 'width') return
+  finishPanelTransition()
+}
+
+onBeforeUnmount(() => {
+  clearPanelTransitionTimer()
+})
 </script>
 
 <template>
@@ -64,12 +118,16 @@ const {
           :class="{ 'bench-workspace--report': hasRun }"
         >
           <!-- 左侧测试配置面板: 外层始终随右侧等高撑开(准备态与报告态均无底部灰空)，
-               报告态内层粘性停靠视口高度；展开/收起平滑滑移 -->
+               报告态内层粘性停靠视口高度；展开/收起平滑滑移，过渡期冻结右侧重型重排 -->
           <aside
             class="bench-panel"
-            :class="{ 'bench-panel--collapsed': configCollapsed }"
+            :class="{
+              'bench-panel--collapsed': configCollapsed,
+              'bench-panel--transitioning': panelTransitioning,
+            }"
             :inert="configCollapsed || undefined"
             :aria-hidden="configCollapsed"
+            @transitionend="onPanelTransitionEnd"
           >
             <div
               class="bench-panel__inner"
@@ -179,6 +237,7 @@ const {
                 :running="running"
                 :stopping="stopping"
                 :config-collapsed="configCollapsed"
+                :panel-transitioning="panelTransitioning"
                 :progress="progress"
                 :report-time="reportTime"
                 :observed-rows="observedRows"
@@ -354,18 +413,10 @@ const {
       margin-right 0.24s cubic-bezier(0.4, 0, 0.2, 1),
       opacity 0.2s ease;
 
-    &--collapsed {
-      display: flex;
-      width: 0;
-      margin-right: -1.2rem;
-      overflow: clip;
-      pointer-events: none;
-      opacity: 0;
-    }
-
     &__inner {
       width: 32rem;
       flex-shrink: 0;
+      transition: transform 0.24s cubic-bezier(0.4, 0, 0.2, 1);
 
       /* 报告态: 外层 .bench-panel 随右侧报告全高撑开(无底部灰空)，
          内层按视口余高粘性停靠，滚动报告时表单与启动栏始终在可视区内 */
@@ -383,6 +434,41 @@ const {
         }
       }
     }
+
+    &--transitioning {
+      overflow: clip;
+      will-change: width, margin-right, opacity;
+
+      .bench-panel__inner {
+        pointer-events: none;
+        will-change: transform;
+      }
+    }
+
+    &--collapsed {
+      display: flex;
+      width: 0;
+      margin-right: -1.2rem;
+      overflow: clip;
+      pointer-events: none;
+      opacity: 0;
+
+      .bench-panel__inner {
+        transform: translate3d(-1.2rem, 0, 0);
+      }
+
+      /* 静止收起态跳过隐藏表单子树布局与绘制，同时保留 width:0 以支持下次平滑展开过渡 */
+      &:not(.bench-panel--transitioning) .bench-panel__inner {
+        content-visibility: hidden;
+      }
+    }
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .bench-panel,
+  .bench-panel__inner {
+    transition: none !important;
   }
 }
 
