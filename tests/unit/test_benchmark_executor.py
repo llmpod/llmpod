@@ -375,6 +375,8 @@ class TestResilience:
         # 模拟看门狗：状态被别处改成 failed
         wired.store.rows[run_id]["status"] = "failed"
         wired.store.rows[run_id]["error_kind"] = "executor_hung"
+        watchdog_row = dict(wired.store.rows[run_id])
+        flushes_before_watchdog = wired.store.flush_count
         await asyncio.sleep(0.4)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -382,7 +384,10 @@ class TestResilience:
         row = wired.store.rows[run_id]
         assert row["status"] == "failed"
         assert row["error_kind"] == "executor_hung"
-        assert row["finished_at"] is None or row["error_message"] is None  # 执行器没动它
+        # 执行器没有用自己的定稿内容覆盖看门狗留下的行：整行与看门狗写完那一刻相同，
+        # 且易主之后再没有一次落库成功过
+        assert row == watchdog_row
+        assert wired.store.flush_count == flushes_before_watchdog
 
     async def test_unexpected_error_marks_failed_executor_error(self, wired, monkeypatch):
         """执行器自身异常：run 标 failed(executor_error)，不悬在 running。"""
@@ -592,4 +597,4 @@ def test_schedule_from_config():
     schedule = ex.build_schedule(fixed)
     assert schedule.stage_at(0).concurrency == 6
     assert schedule.stage_at(30_000) is None
-    assert ex._planned_duration_of(fixed) == 30
+    assert fixed.planned_duration_seconds == 30

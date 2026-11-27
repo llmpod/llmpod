@@ -69,6 +69,26 @@ async def _run(schedule, driver, **kwargs):
     return collector, counters
 
 
+async def _run_on_fake_clock(schedule, *, until_ms: float):
+    """用假时钟跑完一张时间表（每个请求瞬间完成），返回截至 ``until_ms`` 的时间窗口。
+
+    真实时钟跑不了几十秒的计划；窗口标注这类只取决于「时刻」的行为用假时钟验证。
+    """
+    clock = {"t": 0.0}
+    collector = RunCollector(window_ms=schedule.window_ms(), boundaries_ms=schedule.boundaries_ms())
+
+    async def send(index: int, sample: RequestSample) -> None:
+        sample.status = SUCCEEDED
+        sample.end_ms = clock["t"]
+
+    task = asyncio.ensure_future(run_closed_loop(schedule, send=send, collector=collector, now_ms=lambda: clock["t"]))
+    while not task.done():
+        clock["t"] += 1_000.0
+        await asyncio.sleep(0)
+    await task
+    return collector.timeline(until_ms)
+
+
 class TestFixedConcurrency:
     async def test_holds_target_concurrency(self):
         """在途数恒等于目标并发：一个结束立即补位，既不满仓也不空转。"""
@@ -121,7 +141,6 @@ class TestRampSchedule:
         assert schedule.stage_at(30_000).index == 1
         assert schedule.stage_at(119_999).concurrency == 17
         assert schedule.stage_at(120_000) is None
-        assert schedule.planned_duration_seconds() == 120
         assert schedule.boundaries_ms() == [30_000, 60_000, 90_000, 120_000]
 
     def test_single_stage(self):
@@ -152,6 +171,31 @@ class TestRampSchedule:
         assert [w.target_concurrency for w in timeline] == [1, 3, None]
         assert timeline[0].stats.requests > 0 and timeline[1].stats.requests > 0
         assert timeline[1].active_conversations_peak == 3
+
+    async def test_ramp_stage_is_one_window_however_long(self):
+        """阶梯的一个阶段就是一个窗口（不按 10 秒再切），排空期另起一窗、无目标并发。"""
+        # 每阶段 20 秒；假时钟每 1 秒走一步
+        rows = await _run_on_fake_clock(RampSchedule(stage_concurrencies=[2, 4], stage_seconds=20), until_ms=45_000)
+        assert [(w.start_ms, w.end_ms, w.stage_index, w.target_concurrency) for w in rows] == [
+            (0, 20_000, 0, 2),
+            (20_000, 40_000, 1, 4),
+            (40_000, 45_000, None, None),  # 排空期：已无目标并发
+        ]
+
+
+class TestFixedConcurrencyWindows:
+    """固定并发全程是同一个阶段（序号恒为空），窗口的目标并发不能因此漏标。"""
+
+    async def test_every_window_carries_target_concurrency(self):
+        rows = await _run_on_fake_clock(FixedSchedule(concurrency=8, duration_seconds=30), until_ms=40_000)
+        assert [(w.start_ms, w.target_concurrency) for w in rows] == [
+            (0, 8),
+            (10_000, 8),
+            (20_000, 8),
+            (30_000, None),  # 排空期：已无目标并发
+        ]
+        assert all(w.stage_index is None for w in rows)
+        assert all(w.stats.requests > 0 for w in rows[:3])
 
 
 class TestStop:

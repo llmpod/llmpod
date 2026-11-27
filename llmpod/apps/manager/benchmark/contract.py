@@ -160,7 +160,13 @@ class _ConfigFields(BaseModel):
         隐藏的其他模式参数不应影响执行——静默忽略会让使用者以为改了参数，
         所以这里直接拒绝。缺省分支由 ``_fill_default_branch`` 按模式补默认值。
         """
-        given = {name for name in ("ramp", "fixed", "agent") if getattr(self, name) is not None}
+        given = set()
+        if self.ramp is not None:
+            given.add("ramp")
+        if self.fixed is not None:
+            given.add("fixed")
+        if self.agent is not None:
+            given.add("agent")
         expected = {self.mode}
         if given - expected:
             wrong = sorted(given - expected)
@@ -209,13 +215,32 @@ class BenchmarkConfig(_ConfigFields):
         if self.mode == "ramp":
             return self.ramp.max  # type: ignore[union-attr]  # 分支互斥校验已保证非空
         if self.mode == "fixed":
-            return self.fixed.concurrency  # type: ignore[union-attr]
-        return self.agent.concurrency  # type: ignore[union-attr]
+            return self.fixed.concurrency  # type: ignore[union-attr]  # 分支互斥校验已保证非空
+        return self.agent.concurrency  # type: ignore[union-attr]  # 分支互斥校验已保证非空
 
     @property
-    def branch(self) -> RampConfig | FixedConfig | AgentConfig:
-        """与当前模式对应的那个分支（校验已保证非空）。"""
-        return getattr(self, self.mode)  # type: ignore[no-any-return]
+    def planned_duration_seconds(self) -> int | None:
+        """计划时长（秒，不含尾部排空）：固定并发与阶梯有；Coding Agent 没有计划时长。
+
+        Coding Agent 的总时长取决于模型的响应速度，没有可预先算出的值，返回 None。
+        创建时写入记录供报告展示计划值；执行器也用它算固定并发 / 阶梯的进度。
+        """
+        if self.mode == "fixed":
+            return self.fixed.duration_seconds  # type: ignore[union-attr]  # 分支互斥校验已保证非空
+        if self.mode == "ramp":
+            # 阶段数 × 每阶段时长；分支互斥校验已保证 ramp 非空
+            return len(self.ramp.stage_concurrencies()) * self.ramp.stage_seconds  # type: ignore[union-attr]
+        return None
+
+    @property
+    def planned_requests(self) -> int | None:
+        """计划请求数：只有 Coding Agent 有（会话 × 轮 × 每轮调用数）；其余模式没有精确计划值。
+
+        固定并发 / 阶梯在计划时长内发多少请求取决于模型速度，返回 None。
+        """
+        if self.mode == "agent":
+            return self.agent.planned_requests  # type: ignore[union-attr]  # 分支互斥校验已保证非空
+        return None
 
     @classmethod
     def from_request(

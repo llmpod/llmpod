@@ -122,7 +122,11 @@ async def _run(plan: ses.SessionPlan, send: FakeSend):
 
 
 class TestCallCounts:
-    """交接文档的验收项：默认无失败时 150 请求 / 100 工具执行；关工具后 50 请求。"""
+    """计划请求数与工具执行数的验收口径。
+
+    默认配置下（5 轮、每轮 2 次工具往返）无失败时共 150 次请求、100 次工具执行；
+    关闭工具后每轮只剩 1 次最终回答，共 50 次请求。
+    """
 
     async def test_single_session_default_makes_15_calls_and_10_tool_executions(self):
         outcome, collector = await _run(_plan(), FakeSend())

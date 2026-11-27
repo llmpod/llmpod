@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import func, update
 
-from llmpod.apps.manager.benchmark.executor import install_executor
+from llmpod.apps.manager.benchmark.executor import changed_rows, install_executor
 from llmpod.config.settings import settings
 from llmpod.core.taskwatch import BackgroundTaskManager
 from llmpod.db import get_db_context
@@ -37,10 +37,6 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def _changed(result) -> int:
-    return int(getattr(result, "rowcount", 0) or 0)
-
-
 async def adopt_orphan_runs(db) -> int:
     """启动扫描：把遗留的 running / stopping 标 failed(executor_lost)。返回改动的行数。
 
@@ -58,7 +54,7 @@ async def adopt_orphan_runs(db) -> int:
             finished_at=_utcnow(),
         )
     )
-    changed = _changed(result)
+    changed = changed_rows(result)
     if changed:
         log.warning("启动扫描：%d 个基准测试因控制平面重启而中断，已标为失败", changed)
     return changed
@@ -90,7 +86,7 @@ async def mark_stale_runs(db, *, now: datetime | None = None, timeout_seconds: f
             finished_at=current,
         )
     )
-    changed = _changed(result)
+    changed = changed_rows(result)
     if changed:
         log.warning("看门狗：%d 个基准测试的执行器心跳超时，已标为失败", changed)
     return changed

@@ -211,6 +211,22 @@ class TestDisabledSwitch:
         assert resp.status_code == 422
         assert "Idempotency-Key" in body["message"]
 
+    async def test_create_with_missing_model_is_validation_error_not_not_found(self, admin_client, monkeypatch):
+        """创建时模型不存在是校验失败，不是 404：NOT_FOUND 只留给「run 不存在」。
+
+        前端按 error_code 分支，这组创建校验（模型不存在 / 未发布 / 非文本模型）要落到
+        同一个码上。走真实的服务函数：会话里没有这个模型。
+        """
+        from llmpod.apps.manager.benchmark import executor as ex
+
+        monkeypatch.setattr(ex, "_executor", ex.BenchmarkExecutor())
+        app.dependency_overrides[get_db] = lambda: FakeSession()
+        resp = await admin_client.post(f"{BASE}/runs", json={"model_id": 999999, "mode": "fixed"})
+        body = resp.json()
+        assert resp.status_code == 422
+        assert body["error_code"] == "VALIDATION_ERROR"
+        assert "模型不存在" in body["message"]
+
 
 class TestExecutorNotification:
     """路由与执行器之间的进程内事件：什么时候通知、通知前是否已提交。"""

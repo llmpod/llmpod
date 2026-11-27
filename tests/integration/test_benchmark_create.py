@@ -14,7 +14,7 @@ from llmpod.apps.manager.benchmark.contract import (
     CreateBenchmarkRunRequest,
 )
 from llmpod.apps.webserver.schemas.out_models import BenchmarkRunOut
-from llmpod.core.exceptions import Conflict, LLMPodValidationError, NotFound
+from llmpod.core.exceptions import Conflict, LLMPodValidationError
 from llmpod.models import BenchmarkRun, ModelEndpoint, Route, RouteBinding
 from llmpod.services import benchmark_service as svc
 from tests.integration._fakes import FakeSession
@@ -158,7 +158,8 @@ class TestAgentMode:
 
 class TestModelChecks:
     async def test_missing_route(self):
-        with pytest.raises(NotFound, match="模型不存在"):
+        """模型不存在与未发布、非文本模型同属创建校验，同用 VALIDATION_ERROR。"""
+        with pytest.raises(LLMPodValidationError, match="模型不存在"):
             await _create(FakeSession())
 
     async def test_unpublished_route(self):

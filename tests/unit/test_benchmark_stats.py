@@ -145,8 +145,32 @@ class TestCountIdentity:
         assert stats.succeeded == 2
         assert stats.failed == 1
         assert stats.cancelled == 1
-        assert stats.requests == 4
+        # requests 只数成功与失败；取消的只进 cancelled
+        assert stats.requests == 3
+        assert stats.requests == stats.succeeded + stats.failed
         assert stats.success_rate == pytest.approx(2 / 3)
+
+    def test_requests_excludes_cancelled_in_summary(self):
+        """列表的「总请求数」读全程汇总的 requests，被停止取消的请求不计入。"""
+        collector = RunCollector(window_ms=WINDOW)
+        collector.session_started(0)
+        collector.session_started(0)
+        collector.record(_ok(100.0))
+        collector.record(_cancelled(200.0))
+        summary = collector.summary(elapsed_ms=20_000.0, inflight=0)
+        assert summary.succeeded == 1
+        assert summary.cancelled == 1
+        assert summary.requests == 1
+
+    def test_window_with_only_cancelled_has_no_measurable_values(self):
+        """整窗只有被取消的请求时，与空窗一样各指标为 None，不产假零。"""
+        acc = SampleAccumulator()
+        acc.add(_cancelled(1000.0))
+        stats = interval_stats(acc, window_seconds=10.0)
+        assert stats.requests == 0
+        assert stats.cancelled == 1
+        assert stats.output_throughput is None
+        assert stats.ttft_ms.p50 is None
 
     def test_failed_tokens_not_in_totals(self):
         """token 用量只累加成功请求。"""

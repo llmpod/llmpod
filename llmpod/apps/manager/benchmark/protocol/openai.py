@@ -262,15 +262,17 @@ async def iter_chat_stream(lines: AsyncIterator[str]) -> AsyncIterator[StreamEve
                     continue
                 index = tool.get("index")
                 index = index if isinstance(index, int) else 0
-                call_id = tool.get("id")
-                name = function.get("name")
                 # 首片带 id 与 name（arguments 为空）：不是内容，但会话执行器要靠它拿到调用身份
-                if isinstance(call_id, str) and call_id or isinstance(name, str) and name:
+                call_id = tool.get("id")
+                call_id = call_id if isinstance(call_id, str) and call_id else None
+                tool_name = function.get("name")
+                tool_name = tool_name if isinstance(tool_name, str) and tool_name else None
+                if call_id or tool_name:
                     yield StreamEvent(
                         StreamEventKind.TOOL_CALL_START,
                         tool_index=index,
-                        tool_call_id=call_id if isinstance(call_id, str) else None,
-                        tool_name=name if isinstance(name, str) else None,
+                        tool_call_id=call_id,
+                        tool_name=tool_name,
                     )
                 arguments = function.get("arguments")
                 if isinstance(arguments, str) and arguments:

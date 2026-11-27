@@ -383,15 +383,6 @@ def _constraint_name_of(exc: IntegrityError) -> str | None:
     return getattr(cause, "constraint_name", None)
 
 
-def _planned_values(config: BenchmarkConfig) -> tuple[int | None, int | None]:
-    """(计划请求数, 计划时长秒数)。固定并发 / 阶梯只有计划时长；Coding Agent 只有计划请求数。"""
-    if config.mode == "fixed":
-        return None, config.fixed.duration_seconds
-    if config.mode == "ramp":
-        return None, len(config.ramp.stage_concurrencies()) * config.ramp.stage_seconds
-    return config.agent.planned_requests, None
-
-
 # 上下文校验给聊天模板留的余量（token）。引擎校验的是「实际 prompt + 输出上限 ≤ 上限」，
 # 实际 prompt = 消息文本 + 聊天模板的固定开销（角色标记、消息分隔符、生成提示，有的还带
 # 默认系统提示）。这部分开销是常数、各模型不同：在真机上用 Qwen 0.5B 的自带模板实测约 30
@@ -433,7 +424,6 @@ async def _create_now(
     created_by_username: str,
     idempotency_key: str | None,
 ) -> BenchmarkRun:
-    planned_requests, planned_duration = _planned_values(config)
     run = BenchmarkRun(
         created_by_user_id=created_by_user_id,
         created_by_username=created_by_username,
@@ -445,8 +435,8 @@ async def _create_now(
         # 显式给空数组：列上的 default=list 只在 INSERT 时作为参数生效，不回填到对象上。
         # 创建接口 flush 后直接序列化返回，不显式给的话 timeline 在 Python 侧是 None → 500
         timeline=[],
-        planned_requests=planned_requests,
-        planned_duration_seconds=planned_duration,
+        planned_requests=config.planned_requests,
+        planned_duration_seconds=config.planned_duration_seconds,
         idempotency_key=idempotency_key,
     )
     db.add(run)
@@ -487,7 +477,9 @@ async def create_benchmark_run(
 
     route = (await db.execute(select(Route).where(Route.id == body.model_id))).scalar_one_or_none()
     if route is None:
-        raise NotFound(f"用于基准测试的模型不存在: id={body.model_id}")
+        # model_id 是请求体里的字段而非 URL 资源，与下面两条同属创建校验，用同一种错误：
+        # 前端按 error_code 处理这组校验时不必为「模型不存在」单列一种
+        raise LLMPodValidationError(f"用于基准测试的模型不存在: id={body.model_id}")
     if route.status != "published":
         raise LLMPodValidationError(f"模型「{route.name}」未发布，无法对其做基准测试")
     if route.model_type != ModelType.LLM.value:

@@ -159,6 +159,38 @@ class TestFrozenConfig:
         assert fixed.target_concurrency == 7
         assert agent.target_concurrency == 3
 
+    def test_planned_values_per_mode(self):
+        """固定并发 / 阶梯只有计划时长；Coding Agent 只有计划请求数。"""
+        # 默认阶梯：start=4 step=4 max=32 → [4, 8, 12, 16, 20, 24, 28, 32] 共 8 个阶段 × 30 秒
+        ramp = BenchmarkConfig.from_request(_ramp_request(), timeouts=TIMEOUTS, loadgen=LOADGEN)
+        fixed = BenchmarkConfig.from_request(
+            CreateBenchmarkRunRequest(model_id=1, mode="fixed", fixed={"concurrency": 7, "duration_seconds": 45}),
+            timeouts=TIMEOUTS,
+            loadgen=LOADGEN,
+        )
+        agent = BenchmarkConfig.from_request(
+            CreateBenchmarkRunRequest(model_id=1, mode="agent", agent={"concurrency": 3}),
+            timeouts=TIMEOUTS,
+            loadgen=LOADGEN,
+        )
+        assert ramp.planned_duration_seconds == 8 * 30
+        assert ramp.planned_requests is None
+        assert fixed.planned_duration_seconds == 45
+        assert fixed.planned_requests is None
+        assert agent.planned_duration_seconds is None
+        assert agent.planned_requests == 150  # 默认 10 会话 × 5 轮 × (2 次往返 + 1)
+
+    def test_ramp_planned_duration_counts_appended_max_stage(self):
+        """上限不在步长网格上时补了一个阶段，计划时长要把它算进去。"""
+        config = BenchmarkConfig.from_request(
+            CreateBenchmarkRunRequest(
+                model_id=1, mode="ramp", ramp={"start": 4, "step": 6, "max": 17, "stage_seconds": 30}
+            ),
+            timeouts=TIMEOUTS,
+            loadgen=LOADGEN,
+        )
+        assert config.planned_duration_seconds == 4 * 30  # [4, 10, 16, 17]
+
 
 class TestNearestRank:
     """nearest-rank：第 ceil(N × p / 100) 个（1 起）。"""

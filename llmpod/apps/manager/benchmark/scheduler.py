@@ -53,10 +53,6 @@ class ConcurrencySchedule:
         """作为窗口边界的时刻（阶梯的阶段切换点）；固定并发没有。"""
         raise NotImplementedError
 
-    def planned_duration_seconds(self) -> int:
-        """计划时长（秒，不含尾部排空）。"""
-        raise NotImplementedError
-
 
 class FixedSchedule(ConcurrencySchedule):
     """固定并发：全程维持同一目标并发，直到计划时长结束。"""
@@ -79,9 +75,6 @@ class FixedSchedule(ConcurrencySchedule):
 
     def boundaries_ms(self) -> list[int]:
         return []
-
-    def planned_duration_seconds(self) -> int:
-        return self.duration_seconds
 
 
 class RampSchedule(ConcurrencySchedule):
@@ -122,9 +115,6 @@ class RampSchedule(ConcurrencySchedule):
     def boundaries_ms(self) -> list[int]:
         return [(index + 1) * self._stage_ms for index in range(len(self.stage_concurrencies))]
 
-    def planned_duration_seconds(self) -> int:
-        return len(self.stage_concurrencies) * self.stage_seconds
-
 
 # send：派发第 index 个请求，结果就地写进 sample。取消时 sample 记「已取消」后向上传播。
 Send = Callable[[int, RequestSample], Awaitable[None]]
@@ -157,7 +147,7 @@ async def run_closed_loop(
     """
     counters = counters if counters is not None else RunCounters()
     inflight: set[asyncio.Task] = set()
-    current_stage: Stage | None = None
+    current_window_index: int | None = None
 
     async def one(index: int, stage: Stage) -> None:
         sample = RequestSample(
@@ -190,9 +180,11 @@ async def run_closed_loop(
             stage = schedule.stage_at(elapsed)
             if stage is None:
                 break  # 计划时间已到：停止派发，去排空
-            if stage.index != (current_stage.index if current_stage else None):
-                current_stage = stage
-                window_index = collector.window_index(elapsed)
+            # 每进入一个新窗口就标注一次（不是只在阶段变化时）：固定并发全程是同一个
+            # 阶段、序号恒为空，若按阶段变化来标注，它的每个窗口都会漏标
+            window_index = collector.window_index(elapsed)
+            if window_index != current_window_index:
+                current_window_index = window_index
                 collector.set_stage(window_index, stage_index=stage.index, target_concurrency=stage.concurrency)
             # 补位：ensure_future 只创建任务、不运行它，所以这个循环是同步的，填到目标
             # 并发就退出，不会独占事件循环；真正的让出发生在下面的 wait

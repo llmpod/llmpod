@@ -82,7 +82,7 @@ def _tail_end(now_ms: float, start_ms: int, grid_end_ms: int) -> int:
 
     先比较后取整：此刻只要晚于起点，取整后终点就至少比起点大 1 毫秒——直接对不足
     1 毫秒的时刻做 int() 截断会把它压成 0，产出一个长度为 0 的「尾窗」，看起来像
-    时间没有推进。此刻恰好在起点上（run 刚开始）时长度为 0 才是事实。
+    时间没有推进。此刻恰好在起点上（run 刚开始）时长度为 0 才是对的。
     """
     if now_ms >= grid_end_ms:
         return grid_end_ms
@@ -121,11 +121,15 @@ class SampleAccumulator:
         self.failure_details: dict[tuple[str, int | None], str | None] = {}
 
     def add(self, sample: RequestSample) -> None:
-        """纳入一个已结束的样本。"""
-        self.requests += 1
+        """纳入一个已结束的样本。
+
+        ``requests`` 只数成功与失败，已取消的不算：停止时被取消的请求没有测到模型的
+        表现，计入会让列表里的「总请求数」比实际发出的有效请求多。
+        """
         if sample.status == CANCELLED:
             self.cancelled += 1
             return
+        self.requests += 1
         if sample.status == FAILED:
             self.failed += 1
             key = (sample.error_kind or "unknown", sample.http_status)

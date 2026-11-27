@@ -2,7 +2,7 @@
 
 控制平面进程内的一个受监督长协程（挂在后台任务中心），不新增进程。协调方式是
 「进程内事件 + DB 状态兜底」：创建与停止经进程内事件即时唤醒本循环（任务来了才醒，
-没任务零开销休眠）；DB 的状态列始终是权威事实——事件丢失时有兜底路径，多实例时
+没任务零开销休眠）；run 的状态只以 DB 的状态列为准——事件丢失时有兜底路径，多实例时
 同一 run 也只会被领取一次。
 
 状态机（见 contract.BenchmarkRun 各状态注释）::
@@ -91,7 +91,12 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def _rowcount(result) -> int:
+def changed_rows(result) -> int:
+    """条件更新实际改到的行数。结果对象没带 rowcount 或取到 None 时按 0 算。
+
+    执行器与看门狗都靠「是否恰好改到 1 行」判断一次状态迁移有没有成功，两边必须用
+    同一个口径，所以只在这里定义。
+    """
     return int(getattr(result, "rowcount", 0) or 0)
 
 
@@ -167,7 +172,7 @@ async def claim_next_run(db) -> ClaimedRun | None:
         .where(BenchmarkRun.id == row.id, BenchmarkRun.status == RunRow.STATUS_QUEUED)
         .values(status=RunRow.STATUS_RUNNING, started_at=now, heartbeat_at=now, executor_info=info.model_dump())
     )
-    claimed = _rowcount(result) == 1
+    claimed = changed_rows(result) == 1
     if not claimed:
         return None
     try:
@@ -200,7 +205,7 @@ async def _mark_failed(db, run_id: int, error_kind: str, message: str) -> bool:
         .where(BenchmarkRun.id == run_id, BenchmarkRun.status.in_(ACTIVE_STATUSES))
         .values(status=RunRow.STATUS_FAILED, error_kind=error_kind, error_message=message, finished_at=_utcnow())
     )
-    return _rowcount(result) == 1
+    return changed_rows(result) == 1
 
 
 async def flush_progress(
@@ -222,7 +227,7 @@ async def flush_progress(
             heartbeat_at=_utcnow(),
         )
     )
-    if _rowcount(result) != 1:
+    if changed_rows(result) != 1:
         raise RunLost(f"run {run_id} 的状态已不在运行态，停止为它落库")
 
 
@@ -262,7 +267,7 @@ async def finalize_run(db, run_id: int, outcome: FinalOutcome) -> bool:
         .where(BenchmarkRun.id == run_id, BenchmarkRun.status == expected)
         .values(status=outcome.status, **values)
     )
-    return _rowcount(result) == 1
+    return changed_rows(result) == 1
 
 
 async def landing_rows(db, request_ids: list[str]) -> dict[str, tuple[int, str, int]]:
@@ -328,20 +333,6 @@ class LoopLagMonitor:
     def snapshot(self, base: ExecutorInfo) -> ExecutorInfo:
         """把当前延迟摘要并入执行器信息。"""
         return base.model_copy(update={"loop_lag_max_ms": self.max_ms, "loop_lag_p99_ms": self.p99_ms})
-
-
-def _planned_duration_of(config: BenchmarkConfig) -> int | None:
-    """计划时长（秒）：固定并发与阶梯有，Coding Agent 没有（请求总数取决于模型速度）。"""
-    if config.mode == "fixed":
-        return config.fixed.duration_seconds
-    if config.mode == "ramp":
-        return len(config.ramp.stage_concurrencies()) * config.ramp.stage_seconds
-    return None
-
-
-def _planned_requests_of(config: BenchmarkConfig) -> int | None:
-    """计划请求数：只有 Coding Agent 有（会话 × 轮 × 每轮调用数）；其余模式没有精确计划值。"""
-    return config.agent.planned_requests if config.mode == "agent" else None
 
 
 def build_schedule(config: BenchmarkConfig) -> ConcurrencySchedule:
@@ -503,8 +494,8 @@ async def execute_run(claimed: ClaimedRun, *, stop_event: asyncio.Event) -> str 
         # 领取时写进库的那份执行器信息；执行期间只在它上面叠加延迟摘要
         base_info=claimed.executor_info,
         origin=time.monotonic(),
-        planned_duration_seconds=None if is_agent else _planned_duration_of(config),
-        planned_requests=_planned_requests_of(config) if is_agent else None,
+        planned_duration_seconds=config.planned_duration_seconds,
+        planned_requests=config.planned_requests,
     )
     try:
         outcome = await _run_phase(
@@ -529,9 +520,9 @@ async def execute_run(claimed: ClaimedRun, *, stop_event: asyncio.Event) -> str 
 class BenchmarkExecutor:
     """基准测试执行器（进程内单例）：领取循环 + 两个进程内事件。
 
-    事件是加速器不是事实：创建与停止经事件即时生效，没任务时零开销休眠；DB 的状态列
-    始终是权威——事件丢失时有兜底（循环每次启动先领取一次），多实例时条件更新保证
-    同一 run 只被领取一次。
+    事件只用来加速，不记录状态：创建与停止经事件即时生效，没任务时零开销休眠；run 的
+    状态只以 DB 的状态列为准——事件丢失时有兜底（循环每次启动先领取一次），多实例时
+    条件更新保证同一 run 只被领取一次。
     """
 
     def __init__(self) -> None:

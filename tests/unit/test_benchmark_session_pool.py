@@ -103,7 +103,7 @@ async def _pool(sessions: int, concurrency: int, send: FakeSend, **config_overri
 
 class TestTotals:
     async def test_ten_sessions_two_at_a_time_make_150_requests(self):
-        """交接文档的默认配置：10 会话、并发 2、每会话 5 轮 × (2 往返 + 1) = 150 次请求。"""
+        """默认配置：10 会话、并发 2、每会话 5 轮 × (2 次工具往返 + 1 次最终回答) = 150 次请求。"""
         send = FakeSend(latency=0.005)
         collector, counters = await _pool(10, 2, send)
         assert send.total == 150
@@ -230,7 +230,9 @@ class TestStop:
         summary = collector.summary(elapsed_ms=300, inflight=counters.requests_inflight)
         assert summary.cancelled == 3
         assert summary.failed == 0
-        assert summary.requests >= 21
+        # requests 不含取消：已结束的非取消请求至少 20 个，加上 3 个取消即发出的总数至少 23
+        assert summary.requests >= 20
+        assert summary.requests + summary.cancelled >= 23
         assert counters.requests_inflight == 0
         assert counters.requests_finished == send.total
         # 会话活跃区间成对结束：在途会话归零
