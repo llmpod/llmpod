@@ -10,6 +10,10 @@
 主动取消不是模型故障，不进成功率分母；随后取消照常向上传播。
 
 样本是**就地修改**的：协程被取消时没法返回值，调用方要能在取消之后读到这条样本。
+
+调用方可以再传一个 ``CallResult`` 当 ``sink``：传了，驱动就把这次响应的完整内容
+（回答文本、思考内容、聚合后的工具调用、结束原因）攒进去——Coding Agent 的会话
+执行器靠它决定下一步。固定并发 / 阶梯只采样，不传。
 """
 
 from __future__ import annotations
@@ -20,12 +24,13 @@ from dataclasses import dataclass
 
 import httpx
 
-from llmpod.apps.manager.benchmark.contract import RequestSample
+from llmpod.apps.manager.benchmark.contract import CallResult, RequestSample
 from llmpod.apps.manager.benchmark.loadgen import estimate_text_tokens
 from llmpod.apps.manager.benchmark.protocol.openai import (
     CHAT_COMPLETIONS_PATH,
     ProtocolShapeError,
     StreamEventKind,
+    ToolCallAccumulator,
     build_chat_payload,
     iter_chat_stream,
     parse_chat_completion,
@@ -52,23 +57,19 @@ _SEND_ERRORS = (httpx.InvalidURL, httpx.UnsupportedProtocol)
 
 @dataclass(frozen=True, slots=True)
 class RequestSpec:
-    """一次模型请求的输入。"""
+    """一次模型请求的输入。
+
+    ``tools`` / ``tool_choice`` / ``reasoning_effort`` 只有 Coding Agent 会话会用到，
+    其余模式留空，请求体里不会出现这些字段。
+    """
 
     model: str
     messages: list[dict]
     max_tokens: int
     stream: bool
-
-
-@dataclass(slots=True)
-class _StreamOutcome:
-    """流式消费过程中攒下来的结果。"""
-
-    usage: dict | None = None
-    finish_reason: str | None = None
-    saw_done: bool = False
-    error_message: str | None = None
-    content_chars: int = 0
+    tools: list[dict] | None = None
+    tool_choice: dict | str | None = None
+    reasoning_effort: str | None = None
 
 
 async def execute_request(
@@ -78,23 +79,31 @@ async def execute_request(
     *,
     now_ms,
     request_seconds: float,
+    sink: CallResult | None = None,
 ) -> None:
-    """发送一个请求并把结果写进 ``sample``。
+    """发送一个请求并把结果写进 ``sample``；传了 ``sink`` 就把完整响应攒进去。
 
     ``request_seconds`` 是单请求总墙钟，由这里的 ``asyncio.timeout`` 强制：到点计失败，
     不自动重试。
     """
     payload = build_chat_payload(
-        model=spec.model, messages=spec.messages, max_tokens=spec.max_tokens, stream=spec.stream
+        model=spec.model,
+        messages=spec.messages,
+        max_tokens=spec.max_tokens,
+        stream=spec.stream,
+        tools=spec.tools,
+        tool_choice=spec.tool_choice,
+        reasoning_effort=spec.reasoning_effort,
     )
+    result = sink if sink is not None else CallResult()
     sample.dispatch_ms = now_ms()
     try:
         try:
             async with asyncio.timeout(request_seconds):
                 if spec.stream:
-                    await _execute_stream(client, payload, sample, now_ms)
+                    await _execute_stream(client, payload, sample, result, now_ms)
                 else:
-                    await _execute_json(client, payload, sample)
+                    await _execute_json(client, payload, sample, result)
         except TimeoutError:
             # 总墙钟耗尽。asyncio.timeout 在退出时把内部的取消转成 TimeoutError，所以这个
             # except 必须套在 with 外面——写进 with 块会被先当成「本协程被取消」
@@ -115,13 +124,24 @@ async def execute_request(
         _mark_failed(sample, ERROR_PROTOCOL, str(e))
     finally:
         sample.end_ms = now_ms()
+        sample.finish_reason = result.finish_reason
+        sample.saw_reasoning = bool(result.reasoning)
         if sample.error_detail is not None and len(sample.error_detail) > _DETAIL_MAX_CHARS:
             sample.error_detail = sample.error_detail[:_DETAIL_MAX_CHARS] + "…"
 
 
-async def _execute_stream(client: httpx.AsyncClient, payload: dict, sample: RequestSample, now_ms) -> None:
-    """流式：按事件计时（首内容 / 末内容），收 usage，判定是否走到结束标记。"""
-    outcome = _StreamOutcome()
+async def _execute_stream(
+    client: httpx.AsyncClient,
+    payload: dict,
+    sample: RequestSample,
+    result: CallResult,
+    now_ms,
+) -> None:
+    """流式：按事件计时（首内容 / 末内容），收 usage 与内容，判定是否走到结束标记。"""
+    saw_done = False
+    error_message: str | None = None
+    content_chars = 0
+    tools = ToolCallAccumulator()
     async with client.stream("POST", CHAT_COMPLETIONS_PATH, json=payload) as response:
         sample.http_status = response.status_code
         sample.gateway_request_id = response.headers.get("x-request-id")
@@ -140,20 +160,37 @@ async def _execute_stream(client: httpx.AsyncClient, payload: dict, sample: Requ
                 if sample.first_content_ms is None:
                     sample.first_content_ms = stamp
                 sample.last_content_ms = stamp
-                outcome.content_chars += len(event.text or "")
+                content_chars += len(event.text or "")
+                if event.kind is StreamEventKind.TEXT_DELTA:
+                    result.content += event.text or ""
+                elif event.kind is StreamEventKind.REASONING_DELTA:
+                    result.reasoning += event.text or ""
+            elif event.kind is StreamEventKind.TOOL_CALL_START:
+                tools.feed(event.tool_index or 0, call_id=event.tool_call_id, name=event.tool_name, arguments=None)
             elif event.kind is StreamEventKind.USAGE:
-                outcome.usage = event.usage
+                result.usage = event.usage
             elif event.kind is StreamEventKind.FINISH:
-                outcome.finish_reason = event.finish_reason
+                result.finish_reason = event.finish_reason
             elif event.kind is StreamEventKind.ERROR:
-                outcome.error_message = event.message
+                error_message = event.message
             elif event.kind is StreamEventKind.DONE:
-                outcome.saw_done = True
+                saw_done = True
+            # 工具参数增量也是内容：在上面 is_content 分支里已计时，这里补聚合
+            if event.kind is StreamEventKind.TOOL_ARGS_DELTA:
+                tools.feed(event.tool_index or 0, call_id=None, name=None, arguments=event.text)
 
-    _settle_stream(sample, outcome, input_estimate=_estimate_input_tokens(payload))
+    result.tool_calls = tools.finish()
+    _settle_stream(
+        sample,
+        error_message=error_message,
+        saw_done=saw_done,
+        usage=result.usage,
+        content_chars=content_chars,
+        input_estimate=_estimate_input_tokens(payload),
+    )
 
 
-async def _execute_json(client: httpx.AsyncClient, payload: dict, sample: RequestSample) -> None:
+async def _execute_json(client: httpx.AsyncClient, payload: dict, sample: RequestSample, result: CallResult) -> None:
     """非流式：解析 JSON 响应。没有内容到达时刻，所以没有 TTFT 与生成速度。"""
     response = await client.post(CHAT_COMPLETIONS_PATH, json=payload)
     sample.http_status = response.status_code
@@ -162,29 +199,42 @@ async def _execute_json(client: httpx.AsyncClient, payload: dict, sample: Reques
         sample.error_detail = await _error_detail(response)
         _mark_failed(sample, ERROR_HTTP_STATUS, sample.error_detail)
         return
-    result = parse_chat_completion(response.json())
-    if result.usage is not None:
-        _apply_protocol_usage(sample, result.usage)
+    parsed = parse_chat_completion(response.json())
+    result.content = parsed.content
+    result.reasoning = parsed.reasoning
+    result.tool_calls = list(parsed.tool_calls)
+    result.finish_reason = parsed.finish_reason
+    result.usage = parsed.usage
+    if parsed.usage is not None:
+        _apply_protocol_usage(sample, parsed.usage)
     else:
         # 非流式没有内容到达时刻，无法按到达节奏估输出；输入按请求体估、输出按回答长度估
-        output_estimate = estimate_text_tokens(result.content + result.reasoning + result.tool_arguments)
+        output_estimate = estimate_text_tokens(parsed.content + parsed.reasoning + parsed.tool_arguments)
         _apply_estimated_usage(sample, _estimate_input_tokens(payload), output_estimate)
 
 
-def _settle_stream(sample: RequestSample, outcome: _StreamOutcome, *, input_estimate: int) -> None:
+def _settle_stream(
+    sample: RequestSample,
+    *,
+    error_message: str | None,
+    saw_done: bool,
+    usage: dict | None,
+    content_chars: int,
+    input_estimate: int,
+) -> None:
     """流结束后的判定：先看有没有走完，再看用量。"""
-    if outcome.error_message is not None:
-        _mark_failed(sample, ERROR_PROTOCOL, f"上游在流中报错：{outcome.error_message}")
+    if error_message is not None:
+        _mark_failed(sample, ERROR_PROTOCOL, f"上游在流中报错：{error_message}")
         return
-    if not outcome.saw_done:
+    if not saw_done:
         # 行流枯竭也没见到 [DONE]：上游半途断开。已收到的内容不丢（计时仍在样本上），
         # 但这次响应不完整，不能记成功
         _mark_failed(sample, ERROR_PROTOCOL, "流式响应在结束标记前中断")
         return
-    if outcome.usage is not None:
-        _apply_protocol_usage(sample, outcome.usage)
-    elif outcome.content_chars > 0:
-        _apply_estimated_usage(sample, input_estimate, estimate_text_tokens("x" * outcome.content_chars))
+    if usage is not None:
+        _apply_protocol_usage(sample, usage)
+    elif content_chars > 0:
+        _apply_estimated_usage(sample, input_estimate, estimate_text_tokens("x" * content_chars))
     else:
         # 走完了但既没有 usage 也没有任何内容：没有任何依据可估，记缺失
         sample.usage_source = "missing"

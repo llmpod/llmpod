@@ -162,6 +162,23 @@ def json_completion(
     return Reply(send)
 
 
+def json_completion_with_message(message: dict, *, finish_reason: str = "stop", usage: dict | None = None) -> Reply:
+    """非流式响应，message 整个由调用方给（可带 tool_calls）。"""
+
+    async def send(writer: asyncio.StreamWriter) -> None:
+        payload = {
+            "id": "chatcmpl-x",
+            "object": "chat.completion",
+            "model": "m",
+            "choices": [{"index": 0, "message": message, "finish_reason": finish_reason}],
+        }
+        if usage is not None:
+            payload["usage"] = usage
+        _write_response(writer, 200, payload)
+
+    return Reply(send)
+
+
 _UNSET = object()
 
 
@@ -226,6 +243,62 @@ def sse(
             await writer.drain()
 
     return Reply(send, close_after=cuts_early)
+
+
+def sse_tool_call(
+    *,
+    call_id: str = "call_1",
+    name: str = "search_files",
+    arguments: str = '{"query": "login"}',
+    argument_pieces: int = 3,
+    finish_reason: str = "tool_calls",
+    usage: dict | None = None,
+    request_id: str | None = "req-1",
+) -> Reply:
+    """流式的一次工具调用，分片形状照真实引擎（vLLM）的样子：
+
+    首片带 ``index / id / type / function.name``，``arguments`` 为空串；后续片同一个
+    ``index``、只有 ``function.arguments`` 的增量；收尾帧 ``finish_reason="tool_calls"``。
+    ``arguments`` 被切成 ``argument_pieces`` 段依次发出。
+    """
+    pieces = _split_arguments(arguments, argument_pieces)
+
+    async def send(writer: asyncio.StreamWriter) -> None:
+        _sse_head(writer, request_id)
+        writer.write(_sse_line(_delta_chunk({"role": "assistant", "content": ""})))
+        writer.write(
+            _sse_line(
+                _delta_chunk(
+                    {
+                        "tool_calls": [
+                            {"index": 0, "id": call_id, "type": "function", "function": {"name": name, "arguments": ""}}
+                        ]
+                    }
+                )
+            )
+        )
+        for piece in pieces:
+            writer.write(_sse_line(_delta_chunk({"tool_calls": [{"index": 0, "function": {"arguments": piece}}]})))
+        writer.write(_sse_line(_delta_chunk({}, finish_reason=finish_reason)))
+        if usage is not None:
+            writer.write(_sse_line({"id": "chatcmpl-x", "choices": [], "usage": usage}))
+        writer.write(_sse_line("[DONE]"))
+        await writer.drain()
+
+    return Reply(send)
+
+
+def _split_arguments(text: str, pieces: int) -> list[str]:
+    """把参数文本尽量均分成若干段（至少每段 1 个字符），模拟分片到达。"""
+    if pieces <= 1 or len(text) <= 1:
+        return [text]
+    size = max(len(text) // pieces, 1)
+    out: list[str] = []
+    start = 0
+    while start < len(text):
+        out.append(text[start : start + size])
+        start += size
+    return out
 
 
 def gateway_error(status: int, code: str, message: str, *, delay: float = 0.0) -> Reply:

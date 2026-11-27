@@ -227,32 +227,64 @@ class LoadGenerator:
 
         开头是一句带序号的表头（保证任意两个请求的文本从第一句起就不同），其后用词表
         填充到目标长度，末尾裁到恰好等于目标。填充部分是英文词，按「4 字符 1 token」
-        估算是准的；表头含序号数字，数字的分词效率低得多（一串 10 位数要三四个 token），
-        所以表头**按它自己的保守估算**占预算，而不是按字符数——否则目标长度极小时
-        （如 16 token）表头会吃掉大半，真实长度超出标称。
+        估算是准的。表头含序号数字，数字的分词效率低，所以短负载的真实 token 会略高于
+        标称——这点由创建时的聊天模板余量兜住。
 
         随机种子不写进表头：它有 10 位，在短负载里会显著拉高真实 token 数；种子已随
         run 的配置快照落库，报告可查，不需要每个请求都带。
         """
         rng = _rng(self.seed, "prompt", index)
         header = f"{index} request of the benchmark run."
-        total_chars = _CHARS_PER_TOKEN * self.input_tokens
-        if len(header) >= total_chars:
-            # 目标比表头还短：裁表头。极短负载（几个 token）本来就不承载语义，长度达标优先
-            return header[:total_chars]
-        # 填充按字符数补到目标总长；表头是英文句 + 一串数字，数字的分词效率低，
-        # 所以真实 token 会比「总字符数 ÷ 4」略高——这点偏差由创建时的模板余量兜住
-        parts: list[str] = []
-        length = len(header)
-        while length < total_chars:
-            word = self._pick(rng)
-            parts.append(word)
-            length += len(word) + 1  # 词前有一个空格
-        return header + " " + " ".join(parts)[: total_chars - len(header) - 1]
+        return _fill_to_length(header, self.input_tokens, rng, self._pick)
 
     def token_estimate(self) -> int:
         """全部请求共同的估算 token 数（表头在各序号间只差几位数字，差别在 1 token 内）。"""
         return estimate_text_tokens(self.prompt(0))
+
+    # -- Coding Agent 会话用的构造 -------------------------------------------------
+    def turn_input(self, session_index: int, turn_index: int) -> str:
+        """一轮的 user 输入：各会话各轮互不相同（内容派生的请求区分度）。"""
+        rng = _rng(self.seed, "turn", session_index, turn_index)
+        head = f"Session {session_index} turn {turn_index}: review the project and answer."
+        return _fill_to_length(head, self.input_tokens, rng, self._pick)
+
+    def session_noise(self, session_index: int, length_tokens: int) -> str:
+        """会话专属的等长填充（``vary`` 前缀策略用），放在每条 user 输入的最前面。
+
+        等长靠「取到恰好 length_tokens」保证：各会话的噪声 token 数相同、内容不同，
+        所以前缀各不相同但长度可比——不会因为某个会话的输入更长而改变负载。
+        """
+        rng = _rng(self.seed, "session-noise", session_index)
+        head = f"Ref {session_index}."
+        return _fill_to_length(head, length_tokens, rng, self._pick)
+
+    def tool_result(self, session_index: int, turn_index: int, call_index: int, result_tokens: int) -> str:
+        """工具返回的确定性内容（模拟一段文件检索片段），无副作用、不执行任何代码。
+
+        结果体积决定下一次调用的输入增长，所以按 ``result_tokens`` 生成，同一位置永远
+        是同一段内容。
+        """
+        rng = _rng(self.seed, "tool-result", session_index, turn_index, call_index)
+        head = f"[search result: session {session_index} turn {turn_index} call {call_index}]"
+        return _fill_to_length(head, result_tokens, rng, self._pick)
+
+
+def _fill_to_length(head: str, target_tokens: int, rng: random.Random, pick) -> str:
+    """以 ``head`` 开头、用词表填充到估算恰好 ``target_tokens`` 个 token。
+
+    按字符数做预算（英文词 4 字符约 1 token），最后裁到恰好等于目标——末尾一个词可能
+    被截去尾部，对负载没有影响，长度达标才有。目标比 ``head`` 还短时裁 ``head``。
+    """
+    total_chars = _CHARS_PER_TOKEN * target_tokens
+    if len(head) >= total_chars:
+        return head[:total_chars]
+    parts: list[str] = []
+    length = len(head)
+    while length < total_chars:
+        word = pick(rng)
+        parts.append(word)
+        length += len(word) + 1  # 词前有一个空格
+    return head + " " + " ".join(parts)[: total_chars - len(head) - 1]
 
 
 def _rng(seed: int, *stream: object) -> random.Random:

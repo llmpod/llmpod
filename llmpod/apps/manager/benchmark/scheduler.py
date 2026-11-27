@@ -228,6 +228,97 @@ async def _cancel_and_wait(tasks: set[asyncio.Task]) -> None:
         await asyncio.shield(asyncio.gather(*tasks, return_exceptions=True))
 
 
+# ---------------------------------------------------------------------------
+# Coding Agent：会话池
+# ---------------------------------------------------------------------------
+class SessionCounters:
+    """会话池的即时计数。
+
+    两个维度分开记：并发上限按**会话**算（同时活跃的会话数），进度按**请求**算
+    （完成的模型调用数 / 计划请求数）。一个会话里有十几次调用陆续完成，两个数不相等。
+    """
+
+    __slots__ = ("sessions_started", "sessions_finished", "requests_finished", "requests_inflight")
+
+    def __init__(self) -> None:
+        self.sessions_started = 0
+        self.sessions_finished = 0
+        self.requests_finished = 0
+        self.requests_inflight = 0
+
+
+# 会话执行函数：跑完第 session_index 个会话。取消时在途样本记「已取消」后向上传播。
+RunOneSession = Callable[[int], Awaitable[object]]
+
+
+async def run_session_pool(
+    *,
+    sessions: int,
+    concurrency: int,
+    run_one: RunOneSession,
+    counters: SessionCounters | None = None,
+) -> None:
+    """同时最多跑 ``concurrency`` 个会话，一个结束就补下一个，总共跑 ``sessions`` 个。
+
+    各会话的轮次自然交错（谁先跑完谁先补位），不做「全体第 1 轮结束再开第 2 轮」的
+    同步模拟。没有「计划时间到」的概念——总量由会话数决定。
+
+    本协程被取消（用户停止）时：先取消全部在途会话、等它们的收尾跑完，再把取消向上
+    传播。收尾必须跑完，所以等待时屏蔽取消。
+    """
+    counters = counters if counters is not None else SessionCounters()
+    inflight: set[asyncio.Task] = set()
+    next_session = 0
+
+    try:
+        while True:
+            # 补位：ensure_future 只创建任务、不运行它，填到目标并发就退出，不会独占事件循环
+            while next_session < sessions and len(inflight) < concurrency:
+                task = asyncio.ensure_future(_run_one_tracked(run_one, next_session, counters))
+                next_session += 1
+                counters.sessions_started += 1
+                inflight.add(task)
+            if not inflight:
+                break  # 全部会话都跑完了
+            done, _pending = await asyncio.wait(inflight, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                inflight.discard(task)
+                # 会话执行器自身的未预期异常不该被吞——它说明执行器有缺陷，向上传
+                task.result()
+    except asyncio.CancelledError:
+        await _cancel_and_wait(inflight)
+        raise
+
+
+async def _run_one_tracked(run_one: RunOneSession, session_index: int, counters: SessionCounters) -> None:
+    try:
+        await run_one(session_index)
+    finally:
+        counters.sessions_finished += 1
+
+
+def counting_send(
+    send: Callable[[list[dict], dict | str | None, "RequestSample", object], Awaitable[None]],
+    counters: SessionCounters,
+) -> Callable[[list[dict], dict | str | None, "RequestSample", object], Awaitable[None]]:
+    """给会话执行器的发送函数套上请求计数。
+
+    请求维度在这里数最准：每次模型调用进出 ``send`` 各一次。进入时在途 +1、结束时
+    在途 −1 且完成数 +1（无论成功、失败还是取消——取消也是「这次调用结束了」）。
+    不去包装采集器：采集器的方法多，手写转发容易漏，而定稿时要用到它的全部读出方法。
+    """
+
+    async def wrapped(messages, tool_choice, sample, result) -> None:
+        counters.requests_inflight += 1
+        try:
+            await send(messages, tool_choice, sample, result)
+        finally:
+            counters.requests_inflight -= 1
+            counters.requests_finished += 1
+
+    return wrapped
+
+
 __all__ = [
     "Stage",
     "ConcurrencySchedule",
@@ -235,4 +326,7 @@ __all__ = [
     "RampSchedule",
     "RunCounters",
     "run_closed_loop",
+    "SessionCounters",
+    "run_session_pool",
+    "counting_send",
 ]

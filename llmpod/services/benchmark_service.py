@@ -55,9 +55,6 @@ log = logging.getLogger("llmpod.services.benchmark")
 # 已发布文本模型的筛选：只压 llm 类别
 _MODEL_TYPES = (ModelType.LLM.value,)
 
-# 当前实现已接入执行器的模式；其余模式创建入口直接拒绝，避免排了队却没人能执行
-SUPPORTED_MODES = frozenset({"fixed", "ramp"})
-
 # 终态集合：只有终态记录可删除
 TERMINAL_STATUSES = (BenchmarkRun.STATUS_STOPPED, BenchmarkRun.STATUS_COMPLETED, BenchmarkRun.STATUS_FAILED)
 # 未结束的状态集合：存在其中任何一个就不允许再创建
@@ -392,9 +389,7 @@ def _planned_values(config: BenchmarkConfig) -> tuple[int | None, int | None]:
         return None, config.fixed.duration_seconds
     if config.mode == "ramp":
         return None, len(config.ramp.stage_concurrencies()) * config.ramp.stage_seconds
-    tools = config.agent.tools
-    calls_per_turn = (tools.round_trips if tools.enabled else 0) + 1
-    return config.agent.sessions * config.agent.turns * calls_per_turn, None
+    return config.agent.planned_requests, None
 
 
 # 上下文校验给聊天模板留的余量（token）。引擎校验的是「实际 prompt + 输出上限 ≤ 上限」，
@@ -489,11 +484,6 @@ async def create_benchmark_run(
         ).scalar_one_or_none()
         if existing is not None:
             return existing, False
-    if body.mode not in SUPPORTED_MODES:
-        labels = {"agent": "Coding Agent"}
-        raise LLMPodValidationError(
-            f"暂不支持「{labels.get(body.mode, body.mode)}」测试模式，当前可用：固定并发、阶梯压力"
-        )
 
     route = (await db.execute(select(Route).where(Route.id == body.model_id))).scalar_one_or_none()
     if route is None:

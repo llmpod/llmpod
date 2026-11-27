@@ -26,6 +26,7 @@ import time
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from typing import Awaitable
 
 from sqlalchemy import select, update
 
@@ -38,6 +39,7 @@ from llmpod.apps.manager.benchmark.contract import (
     BenchmarkModelSnapshot,
     BenchmarkSummary,
     ExecutorInfo,
+    ExecutorTimeouts,
     LandingSummary,
     RequestSample,
     connection_pool_size,
@@ -50,8 +52,12 @@ from llmpod.apps.manager.benchmark.scheduler import (
     FixedSchedule,
     RampSchedule,
     RunCounters,
+    SessionCounters,
+    counting_send,
     run_closed_loop,
+    run_session_pool,
 )
+from llmpod.apps.manager.benchmark.session import SessionPlan, run_session, tool_definitions
 from llmpod.apps.manager.benchmark.stats import RunCollector, landing_summary
 from llmpod.config.settings import settings
 from llmpod.db import get_db_context
@@ -67,6 +73,9 @@ BENCHMARK_PLATFORM_KEY_NAME = "benchmark-executor"
 # 事件循环延迟告警阈值（秒）：超过它说明发压端自己饱和了，数据可能受客户端限制。
 # 启发式常量，不做成配置——没人会调。
 LOOP_LAG_ALERT_SECONDS = 0.2
+
+# Coding Agent 的时间窗口长度（毫秒）：会话长短不一、没有阶段边界，按固定 10 秒切
+AGENT_WINDOW_MS = 10_000
 
 # 落库时回查调用日志的批大小：IN 列表太长会撑大语句，分批查
 LANDING_QUERY_BATCH = 1000
@@ -330,6 +339,11 @@ def _planned_duration_of(config: BenchmarkConfig) -> int | None:
     return None
 
 
+def _planned_requests_of(config: BenchmarkConfig) -> int | None:
+    """计划请求数：只有 Coding Agent 有（会话 × 轮 × 每轮调用数）；其余模式没有精确计划值。"""
+    return config.agent.planned_requests if config.mode == "agent" else None
+
+
 def build_schedule(config: BenchmarkConfig) -> ConcurrencySchedule:
     """由冻结配置得到目标并发的时间表。"""
     if config.mode == "fixed":
@@ -349,18 +363,38 @@ def proxy_base_url() -> str:
 
 @dataclass(slots=True)
 class _RunState:
-    """一次执行期间在各协程之间共享的量。"""
+    """一次执行期间在各协程之间共享的量。
+
+    两种计数器对应两类模式：固定并发 / 阶梯用 ``counters``（请求即调度单位），
+    Coding Agent 用 ``session_counters``（会话是调度单位，一个会话含多次调用）。
+    读进度与在途数一律经 :meth:`completed_requests` / :meth:`inflight_requests`，
+    不在外部直接碰哪个计数器。
+    """
 
     claimed: ClaimedRun
     collector: RunCollector
     counters: RunCounters
+    session_counters: SessionCounters
     lag: LoopLagMonitor
     base_info: ExecutorInfo
     origin: float  # 单调时钟起点
     planned_duration_seconds: int | None
+    planned_requests: int | None
 
     def now_ms(self) -> float:
         return (time.monotonic() - self.origin) * 1000.0
+
+    @property
+    def is_agent(self) -> bool:
+        return self.claimed.config.mode == "agent"
+
+    def completed_requests(self) -> int:
+        """已结束的模型请求数（进度分子）。"""
+        return self.session_counters.requests_finished if self.is_agent else self.counters.finished
+
+    def inflight_requests(self) -> int:
+        """在途的模型请求数。"""
+        return self.session_counters.requests_inflight if self.is_agent else self.counters.inflight
 
 
 async def _cancel_and_wait(tasks: list[asyncio.Task]) -> None:
@@ -379,12 +413,12 @@ def _build_summary(state: _RunState, *, status: str, landing: LandingSummary | N
         status=status,
         elapsed_ms=elapsed_ms,
         planned_duration_seconds=state.planned_duration_seconds,
-        completed_requests=state.counters.finished,
-        planned_requests=None,  # Coding Agent 才有计划请求数，随第三批接入
+        completed_requests=state.completed_requests(),
+        planned_requests=state.planned_requests,
     )
     return state.collector.summary(
         elapsed_ms=elapsed_ms,
-        inflight=state.counters.inflight,
+        inflight=state.inflight_requests(),
         landing=landing,
         progress=progress,
         client_limited=state.lag.client_limited,
@@ -453,16 +487,24 @@ async def execute_run(claimed: ClaimedRun, *, stop_event: asyncio.Event) -> str 
     悬在 running。
     """
     config = claimed.config
-    schedule = build_schedule(config)
+    is_agent = config.mode == "agent"
+    # 固定并发 / 阶梯的窗口粒度与阶段边界来自时间表；Coding Agent 没有时间表，固定 10 秒窗
+    if is_agent:
+        window_ms, boundaries_ms = AGENT_WINDOW_MS, []
+    else:
+        schedule = build_schedule(config)
+        window_ms, boundaries_ms = schedule.window_ms(), schedule.boundaries_ms()
     state = _RunState(
         claimed=claimed,
-        collector=RunCollector(window_ms=schedule.window_ms(), boundaries_ms=schedule.boundaries_ms()),
+        collector=RunCollector(window_ms=window_ms, boundaries_ms=boundaries_ms),
         counters=RunCounters(),
+        session_counters=SessionCounters(),
         lag=LoopLagMonitor(),
         # 领取时写进库的那份执行器信息；执行期间只在它上面叠加延迟摘要
         base_info=claimed.executor_info,
         origin=time.monotonic(),
-        planned_duration_seconds=_planned_duration_of(config),
+        planned_duration_seconds=None if is_agent else _planned_duration_of(config),
+        planned_requests=_planned_requests_of(config) if is_agent else None,
     )
     try:
         outcome = await _run_phase(
@@ -571,9 +613,11 @@ async def _run_phase(state: _RunState, run_id: int, *, stop_event: asyncio.Event
 
     停止先到：取消调度任务——在途请求随之被取消、样本记「已取消」。调度先到：自然
     完成，但若停止已先落库，结局按停止出（见定稿）。落库发现 run 易主：直接返回，不写终态。
+
+    固定并发 / 阶梯与 Coding Agent 的差别只在「调度任务怎么起」（:func:`_start_schedule`）：
+    前者是闭环并发循环，后者是会话池。三路等待、取消、易主处理完全一致。
     """
     config = state.claimed.config
-    schedule = build_schedule(config)
     generator = LoadGenerator(seed=config.loadgen.seed, input_tokens=config.input_tokens)
     timeouts = config.timeouts
     limits = httpx.Limits(max_connections=timeouts.pool_size)
@@ -591,27 +635,9 @@ async def _run_phase(state: _RunState, run_id: int, *, stop_event: asyncio.Event
     stopped = False
     lost = False
     async with httpx.AsyncClient(base_url=proxy_base_url(), headers=headers, timeout=timeout, limits=limits) as client:
-
-        async def send(index: int, sample: RequestSample) -> None:
-            spec = RequestSpec(
-                model=state.claimed.model.name,
-                messages=generator.messages(index),
-                max_tokens=config.max_output_tokens,
-                stream=config.stream,
-            )
-            await execute_request(client, spec, sample, now_ms=state.now_ms, request_seconds=timeouts.request_seconds)
-
+        schedule_task = asyncio.ensure_future(_start_schedule(state, client, generator, config, timeouts))
         lag_task = asyncio.ensure_future(state.lag.run())
         flush_task = asyncio.ensure_future(_flush_loop(state, run_id, flush_seconds))
-        schedule_task = asyncio.ensure_future(
-            run_closed_loop(
-                schedule,
-                send=send,
-                collector=state.collector,
-                now_ms=state.now_ms,
-                counters=state.counters,
-            )
-        )
         stop_waiter = asyncio.ensure_future(stop_event.wait())
         try:
             # 三路谁先到处理谁：调度结束=自然完成；停止事件=叫停；落库循环结束=run 易主
@@ -644,3 +670,100 @@ async def _run_phase(state: _RunState, run_id: int, *, stop_event: asyncio.Event
         finally:
             await _cancel_and_wait([flush_task, lag_task, stop_waiter])
         return _RunOutcome(stopped=stopped, lost=lost)
+
+
+def _start_schedule(
+    state: _RunState,
+    client: httpx.AsyncClient,
+    generator: LoadGenerator,
+    config: BenchmarkConfig,
+    timeouts: ExecutorTimeouts,
+) -> Awaitable[object]:
+    """按模式起调度：固定并发 / 阶梯是闭环并发循环，Coding Agent 是会话池。"""
+    if config.mode == "agent":
+        return _run_agent(state, client, generator, config, timeouts)
+    return _run_closed(state, client, generator, config, timeouts)
+
+
+def _run_closed(
+    state: _RunState,
+    client: httpx.AsyncClient,
+    generator: LoadGenerator,
+    config: BenchmarkConfig,
+    timeouts: ExecutorTimeouts,
+) -> Awaitable[object]:
+    """固定并发 / 阶梯：每次请求一条单条 user 消息，内容各请求互不相同。"""
+
+    async def send(index: int, sample: RequestSample) -> None:
+        spec = RequestSpec(
+            model=state.claimed.model.name,
+            messages=generator.messages(index),
+            max_tokens=config.max_output_tokens,
+            stream=config.stream,
+        )
+        await execute_request(client, spec, sample, now_ms=state.now_ms, request_seconds=timeouts.request_seconds)
+
+    return run_closed_loop(
+        build_schedule(config),
+        send=send,
+        collector=state.collector,
+        now_ms=state.now_ms,
+        counters=state.counters,
+    )
+
+
+def _run_agent(
+    state: _RunState,
+    client: httpx.AsyncClient,
+    generator: LoadGenerator,
+    config: BenchmarkConfig,
+    timeouts: ExecutorTimeouts,
+) -> Awaitable[object]:
+    """Coding Agent：会话池，每个会话内跑多轮工具往返。
+
+    请求带工具定义；思考开关开启时带 ``reasoning_effort``。模型支不支持由真实响应说话
+    （设计上不做能力预检）：不支持时表现为失败样本，或开关被静默忽略——后者由样本上的
+    ``saw_reasoning`` 如实反映，报告据此说明。
+    """
+    agent = config.agent
+    tools = tool_definitions()
+    effort = agent.thinking.effort if agent.thinking.enabled else None
+
+    async def send(messages: list[dict], tool_choice: dict | str | None, sample: RequestSample, result) -> None:
+        spec = RequestSpec(
+            model=state.claimed.model.name,
+            messages=messages,
+            max_tokens=config.max_output_tokens,
+            stream=config.stream,
+            tools=tools,
+            tool_choice=tool_choice,
+            reasoning_effort=effort,
+        )
+        await execute_request(
+            client, spec, sample, now_ms=state.now_ms, request_seconds=timeouts.request_seconds, sink=result
+        )
+
+    counted = counting_send(send, state.session_counters)
+
+    async def run_one(session_index: int) -> object:
+        plan = SessionPlan(
+            session_index=session_index,
+            config=agent,
+            max_output_tokens=config.max_output_tokens,
+            stream=config.stream,
+            reasoning_effort=effort,
+            context_limit=state.claimed.model.executable_context,
+            uid_prefix="",
+        )
+        return await run_session(
+            plan,
+            generator=generator,
+            send=counted,
+            collector=state.collector,
+            now_ms=state.now_ms,
+            sample_factory=lambda: RequestSample(request_uid=""),
+        )
+
+    return run_session_pool(
+        sessions=agent.sessions, concurrency=agent.concurrency, run_one=run_one, counters=state.session_counters
+    )

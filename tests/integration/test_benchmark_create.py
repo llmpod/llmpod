@@ -7,7 +7,12 @@ from datetime import datetime, timezone
 import pytest
 
 import llmpod.app  # noqa: F401  从应用入口导入，避开直接导入 out_models 时的既有循环依赖
-from llmpod.apps.manager.benchmark.contract import BenchmarkConfig, BenchmarkModelSnapshot, CreateBenchmarkRunRequest
+from llmpod.apps.manager.benchmark.contract import (
+    AgentConfig,
+    BenchmarkConfig,
+    BenchmarkModelSnapshot,
+    CreateBenchmarkRunRequest,
+)
 from llmpod.apps.webserver.schemas.out_models import BenchmarkRunOut
 from llmpod.core.exceptions import Conflict, LLMPodValidationError, NotFound
 from llmpod.models import BenchmarkRun, ModelEndpoint, Route, RouteBinding
@@ -106,14 +111,49 @@ class TestDisabled:
             await _create(FakeSession())
 
 
-class TestModeGate:
-    async def test_agent_mode_is_rejected_for_now(self):
-        """Coding Agent 尚未接入执行器：创建入口明确拒绝，不排一个没人能执行的队。"""
+class TestAgentMode:
+    """Coding Agent：三种模式都已接入执行器，创建入口放行；计划值按公式算。"""
+
+    async def test_agent_mode_can_be_created(self):
         db = FakeSession()
         _seed_route(db)
         body = CreateBenchmarkRunRequest(model_id=1, mode="agent", agent={"sessions": 2})
-        with pytest.raises(LLMPodValidationError, match="Coding Agent"):
-            await _create(db, body=body)
+        run, created = await _create(db, body=body)
+        assert created is True
+        assert run.mode == "agent" and run.status == "queued"
+
+    def test_default_agent_plan_is_150_requests(self):
+        """默认配置（10 会话 × 5 轮 × (2 次往返 + 1)）= 150 次请求、100 次工具执行。"""
+        agent = AgentConfig()
+        assert agent.planned_requests == 150
+        assert agent.planned_tool_executions == 100
+
+    def test_agent_plan_with_tools_disabled_is_50(self):
+        agent = AgentConfig(tools={"enabled": False})
+        assert agent.planned_requests == 50
+        assert agent.planned_tool_executions == 0
+
+    def test_agent_plan_ignores_concurrency(self):
+        """并发会话数不进计划总量的式子。"""
+        for concurrency in (1, 2, 10):
+            assert AgentConfig(concurrency=concurrency).planned_requests == 150
+
+    async def test_created_agent_run_stores_planned_requests_not_duration(self):
+        db = FakeSession()
+        _seed_route(db)
+        body = CreateBenchmarkRunRequest(
+            model_id=1, mode="agent", agent={"sessions": 4, "turns": 3, "tools": {"round_trips": 1}}
+        )
+        run, _ = await _create(db, body=body)
+        assert run.planned_requests == 4 * 3 * 2
+        assert run.planned_duration_seconds is None  # 请求总数取决于模型速度，没有计划时长
+
+    async def test_fixed_run_stores_planned_duration_not_requests(self):
+        db = FakeSession()
+        _seed_route(db)
+        run, _ = await _create(db, _body(fixed={"concurrency": 2, "duration_seconds": 45}))
+        assert run.planned_duration_seconds == 45
+        assert run.planned_requests is None
 
 
 class TestModelChecks:

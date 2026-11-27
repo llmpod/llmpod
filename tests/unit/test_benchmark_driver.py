@@ -14,7 +14,7 @@ import httpx
 import pytest
 
 from llmpod.apps.manager.benchmark import driver
-from llmpod.apps.manager.benchmark.contract import RequestSample
+from llmpod.apps.manager.benchmark.contract import CallResult, RequestSample
 from llmpod.apps.manager.benchmark.driver import (
     ERROR_CONNECT,
     ERROR_HTTP_STATUS,
@@ -63,10 +63,10 @@ def _sample() -> RequestSample:
     return RequestSample(request_uid="u1")
 
 
-async def _run(client, spec, *, request_seconds: float = 30.0):
+async def _run(client, spec, *, request_seconds: float = 30.0, sink=None):
     clock = Clock()
     sample = _sample()
-    await execute_request(client, spec, sample, now_ms=clock.now_ms, request_seconds=request_seconds)
+    await execute_request(client, spec, sample, now_ms=clock.now_ms, request_seconds=request_seconds, sink=sink)
     return sample
 
 
@@ -326,6 +326,109 @@ def test_error_kind_vocabulary():
         "connect",
         "protocol",
     }
+
+
+class TestResponseSink:
+    """Coding Agent 会话执行器靠 sink 拿到完整响应：文本、思考、聚合后的工具调用。"""
+
+    async def test_streaming_tool_call_is_assembled(self, server, client):
+        """流式工具调用分片按 index 聚合成一次完整调用（形状照真实引擎）。"""
+        server.on(PATH, _reply(srv.sse_tool_call(arguments='{"query": "login"}', argument_pieces=4)))
+        sink = CallResult()
+        sample = await _run(client, _spec(), sink=sink)
+        assert sample.status == "succeeded"
+        assert sample.finish_reason == "tool_calls"
+        assert len(sink.tool_calls) == 1
+        call = sink.tool_calls[0]
+        assert call.id == "call_1"
+        assert call.name == "search_files"
+        assert json.loads(call.arguments) == {"query": "login"}
+        assert sink.content == ""
+
+    async def test_tool_arguments_count_as_first_token(self, server, client):
+        """工具参数增量算首 Token：TTFT 取第一个参数增量到达的时刻。"""
+        server.on(PATH, _reply(srv.sse_tool_call(argument_pieces=2)))
+        sample = await _run(client, _spec())
+        assert sample.ttft_ms is not None
+        assert sample.first_content_ms is not None
+
+    async def test_sink_gets_text_and_reasoning(self, server, client):
+        server.on(PATH, _reply(srv.sse(ttfb=0.0, reasoning=["想"], texts=["答"])))
+        sink = CallResult()
+        sample = await _run(client, _spec(), sink=sink)
+        assert sink.content == "答"
+        assert sink.reasoning == "想"
+        assert sink.finish_reason == "stop"
+        assert sample.saw_reasoning is True
+
+    async def test_saw_reasoning_false_without_reasoning(self, server, client):
+        server.on(PATH, _reply(srv.sse(ttfb=0.0, texts=["答"])))
+        sink = CallResult()
+        sample = await _run(client, _spec(), sink=sink)
+        assert sample.saw_reasoning is False
+        assert sink.reasoning == ""
+
+    async def test_sink_usage_is_available(self, server, client):
+        server.on(PATH, _reply(srv.sse(ttfb=0.0, texts=["ok"])))
+        sink = CallResult()
+        await _run(client, _spec(), sink=sink)
+        assert sink.usage is not None and sink.usage["prompt_tokens"] == 1000
+
+    async def test_non_streaming_sink(self, server, client):
+        message = {
+            "role": "assistant",
+            "content": "答案",
+            "tool_calls": [{"id": "c", "type": "function", "function": {"name": "f", "arguments": "{}"}}],
+        }
+        server.on(PATH, _reply(srv.json_completion_with_message(message)))
+        sink = CallResult()
+        sample = await _run(client, _spec(stream=False), sink=sink)
+        assert sample.status == "succeeded"
+        assert sink.content == "答案"
+        assert [(c.id, c.name, c.arguments) for c in sink.tool_calls] == [("c", "f", "{}")]
+        assert sample.finish_reason == "stop"
+
+    async def test_failed_call_leaves_sink_empty(self, server, client):
+        """请求失败时 sink 不含任何可继续的内容——会话执行器据此终止会话。"""
+        server.on(PATH, _reply(srv.gateway_error(400, "upstream_rejected", "bad")))
+        sink = CallResult()
+        sample = await _run(client, _spec(), sink=sink)
+        assert sample.status == "failed"
+        assert sink.tool_calls == [] and sink.content == ""
+
+    async def test_without_sink_nothing_is_kept(self, server, client):
+        """不传 sink（固定并发 / 阶梯）：照样采样，不保留内容。"""
+        server.on(PATH, _reply(srv.sse(ttfb=0.0, texts=["ok"])))
+        sample = await _run(client, _spec())
+        assert sample.status == "succeeded"
+
+
+class TestAgentRequestFields:
+    async def test_tools_and_choice_are_sent(self, server, client):
+        server.on(PATH, _reply(srv.sse_tool_call()))
+        tools = [{"type": "function", "function": {"name": "search_files", "parameters": {"type": "object"}}}]
+        forced = {"type": "function", "function": {"name": "search_files"}}
+        spec = RequestSpec(
+            model="m",
+            messages=[{"role": "user", "content": "hi"}],
+            max_tokens=8,
+            stream=True,
+            tools=tools,
+            tool_choice=forced,
+            reasoning_effort="high",
+        )
+        await _run(client, spec)
+        body = json.loads(server.requests[0]["body"])
+        assert body["tools"] == tools
+        assert body["tool_choice"] == forced
+        assert body["reasoning_effort"] == "high"
+
+    async def test_plain_request_has_no_agent_fields(self, server, client):
+        server.on(PATH, _reply(srv.sse(ttfb=0.0, texts=["ok"])))
+        await _run(client, _spec())
+        body = json.loads(server.requests[0]["body"])
+        for key in ("tools", "tool_choice", "reasoning_effort"):
+            assert key not in body
 
 
 def test_module_exports():

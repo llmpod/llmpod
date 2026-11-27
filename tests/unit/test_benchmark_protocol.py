@@ -11,6 +11,7 @@ from llmpod.apps.manager.benchmark.protocol.openai import (
     ProtocolShapeError,
     StreamEvent,
     StreamEventKind,
+    ToolCallAccumulator,
     build_chat_payload,
     iter_chat_stream,
     parse_chat_completion,
@@ -59,6 +60,29 @@ class TestPayload:
         payload = build_chat_payload(model="m", messages=[], max_tokens=16, stream=False)
         assert payload["stream"] is False
         assert "stream_options" not in payload
+
+    def test_agent_fields_are_absent_unless_given(self):
+        """固定并发 / 阶梯的请求不带工具与思考参数。"""
+        payload = build_chat_payload(model="m", messages=[], max_tokens=16, stream=True)
+        for key in ("tools", "tool_choice", "reasoning_effort"):
+            assert key not in payload
+
+    def test_agent_fields_pass_through_unchanged(self):
+        """工具与思考参数原样放进请求体，不做任何转换。"""
+        tools = [{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}]
+        forced = {"type": "function", "function": {"name": "f"}}
+        payload = build_chat_payload(
+            model="m", messages=[], max_tokens=16, stream=True, tools=tools, tool_choice=forced, reasoning_effort="high"
+        )
+        assert payload["tools"] == tools
+        assert payload["tool_choice"] == forced
+        assert payload["reasoning_effort"] == "high"
+
+    def test_tool_choice_none_is_sent_as_the_string(self):
+        payload = build_chat_payload(
+            model="m", messages=[], max_tokens=16, stream=True, tools=[{"x": 1}], tool_choice="none"
+        )
+        assert payload["tool_choice"] == "none"
 
 
 class TestStreamShapes:
@@ -134,7 +158,10 @@ class TestStreamShapes:
         assert kinds == [StreamEventKind.REASONING_DELTA, StreamEventKind.DONE]
 
     async def test_tool_arguments_stream_counts_as_content(self):
-        """工具调用分片：首片带 id/name、后续片只有 arguments 增量。"""
+        """工具调用分片：首片带 id/name、后续片只有 arguments 增量。
+
+        首片产 TOOL_CALL_START（带调用身份，不算内容）；参数增量产 TOOL_ARGS_DELTA（算内容）。
+        """
         first = {
             "tool_calls": [
                 {"index": 0, "id": "call_1", "type": "function", "function": {"name": "search", "arguments": ""}}
@@ -143,15 +170,63 @@ class TestStreamShapes:
         second = {"tool_calls": [{"index": 0, "function": {"arguments": '{"q":'}}]}
         third = {"tool_calls": [{"index": 0, "function": {"arguments": '"x"}'}}]}
         events = await _collect(_sse(_chunk(first), _chunk(second), _chunk(third), _chunk(None, "tool_calls"), DONE))
-        # 首片 arguments 为空串：不算内容
         assert [e.kind for e in events] == [
+            StreamEventKind.TOOL_CALL_START,
             StreamEventKind.TOOL_ARGS_DELTA,
             StreamEventKind.TOOL_ARGS_DELTA,
             StreamEventKind.FINISH,
             StreamEventKind.DONE,
         ]
+        start = events[0]
+        assert (start.tool_index, start.tool_call_id, start.tool_name) == (0, "call_1", "search")
+        assert not start.is_content
+        assert all(e.is_content for e in events[1:3])
+        assert [e.tool_index for e in events[1:3]] == [0, 0]
         assert "".join(e.text for e in events if e.is_content) == '{"q":"x"}'
         assert events[-2].finish_reason == "tool_calls"
+
+    async def test_parallel_tool_calls_are_kept_apart_by_index(self):
+        """模型一次返回两个工具调用：分片按 index 归并，互不串。"""
+        events = await _collect(
+            _sse(
+                _chunk({"tool_calls": [{"index": 0, "id": "a", "function": {"name": "read", "arguments": ""}}]}),
+                _chunk({"tool_calls": [{"index": 1, "id": "b", "function": {"name": "write", "arguments": ""}}]}),
+                _chunk({"tool_calls": [{"index": 1, "function": {"arguments": '{"path"'}}]}),
+                _chunk({"tool_calls": [{"index": 0, "function": {"arguments": '{"file"'}}]}),
+                _chunk({"tool_calls": [{"index": 1, "function": {"arguments": ': "x"}'}}]}),
+                _chunk({"tool_calls": [{"index": 0, "function": {"arguments": ': "y"}'}}]}),
+                _chunk(None, "tool_calls"),
+                DONE,
+            )
+        )
+        acc = ToolCallAccumulator()
+        for e in events:
+            if e.kind is StreamEventKind.TOOL_CALL_START:
+                acc.feed(e.tool_index, call_id=e.tool_call_id, name=e.tool_name, arguments=None)
+            elif e.kind is StreamEventKind.TOOL_ARGS_DELTA:
+                acc.feed(e.tool_index, call_id=None, name=None, arguments=e.text)
+        calls = acc.finish()
+        assert [(c.id, c.name, c.arguments) for c in calls] == [
+            ("a", "read", '{"file": "y"}'),
+            ("b", "write", '{"path": "x"}'),
+        ]
+
+    async def test_tool_call_with_arguments_in_first_chunk(self):
+        """有的实现首片就带参数：身份与内容都要产出。"""
+        events = await _collect(
+            _sse(_chunk({"tool_calls": [{"index": 0, "id": "c", "function": {"name": "f", "arguments": "{}"}}]}), DONE)
+        )
+        assert [e.kind for e in events] == [
+            StreamEventKind.TOOL_CALL_START,
+            StreamEventKind.TOOL_ARGS_DELTA,
+            StreamEventKind.DONE,
+        ]
+
+    async def test_tool_call_without_index_defaults_to_zero(self):
+        events = await _collect(
+            _sse(_chunk({"tool_calls": [{"id": "c", "function": {"name": "f", "arguments": "1"}}]}), DONE)
+        )
+        assert [e.tool_index for e in events[:2]] == [0, 0]
 
     async def test_legacy_function_call_arguments(self):
         kinds = await _kinds(_sse(_chunk({"function_call": {"arguments": "{"}}), DONE))
@@ -219,8 +294,22 @@ class TestCompletionShapes:
         result = parse_chat_completion(self._body(message))
         assert result.reasoning == "想想"
         assert result.tool_arguments == "{}"
+        assert [(c.id, c.name, c.arguments) for c in result.tool_calls] == [("c1", "f", "{}")]
         assert result.content == ""
         assert result.has_content
+
+    def test_completion_with_several_tool_calls_keeps_order(self):
+        message = {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "a", "type": "function", "function": {"name": "read", "arguments": '{"f": 1}'}},
+                {"id": "b", "type": "function", "function": {"name": "write", "arguments": '{"f": 2}'}},
+            ],
+        }
+        result = parse_chat_completion(self._body(message))
+        assert [c.name for c in result.tool_calls] == ["read", "write"]
+        assert result.tool_arguments == '{"f": 1}{"f": 2}'
 
     def test_empty_message_has_no_content(self):
         result = parse_chat_completion(self._body({"role": "assistant", "content": ""}))

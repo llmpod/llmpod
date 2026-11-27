@@ -8,6 +8,8 @@
 - ``USAGE``：末尾 chunk 携带的 usage 对象（网关转发时已补 stream_options.include_usage）。
 - ``FINISH``：某个 choice 的 finish_reason 变为非空。
 - ``ERROR``：上游在 200 响应里以事件形式报错（部分兼容服务会这样做）。
+- ``TOOL_CALL_START``：一次工具调用的首片（带 id 与 name），不算内容；会话执行器靠它
+  拿到调用身份，再用 :class:`ToolCallAccumulator` 把分片聚合成完整的调用。
 
 响应头、role、空 delta、心跳、``[DONE]`` 都不算内容。
 """
@@ -19,7 +21,22 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, AsyncIterator
 
+from llmpod.apps.manager.benchmark.contract import ToolCall
+
 CHAT_COMPLETIONS_PATH = "/v1/chat/completions"
+
+__all__ = [
+    "CHAT_COMPLETIONS_PATH",
+    "ToolCall",
+    "StreamEventKind",
+    "StreamEvent",
+    "ToolCallAccumulator",
+    "ChatCompletionResult",
+    "ProtocolShapeError",
+    "build_chat_payload",
+    "iter_chat_stream",
+    "parse_chat_completion",
+]
 
 
 class StreamEventKind(StrEnum):
@@ -30,6 +47,9 @@ class StreamEventKind(StrEnum):
     FINISH = "finish"
     ERROR = "error"
     DONE = "done"
+    # 一次工具调用的首片（带 id / name）。arguments 为空的首片不算内容，但会话执行器
+    # 需要它拿到调用的身份，所以单独成一种事件
+    TOOL_CALL_START = "tool_call_start"
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,6 +61,12 @@ class StreamEvent:
     usage: dict | None = None
     finish_reason: str | None = None
     message: str | None = None
+    # 仅 TOOL_ARGS_DELTA：本次增量所属工具调片的分片序号（delta.tool_calls[].index），
+    # 同一次调用的多个分片序号相同；聚合按它归并
+    tool_index: int | None = None
+    # 仅 TOOL_CALL_START：新一次工具调用的身份（首片带 id 与 name）
+    tool_call_id: str | None = None
+    tool_name: str | None = None
 
     @property
     def is_content(self) -> bool:
@@ -52,6 +78,39 @@ class StreamEvent:
         )
 
 
+class ToolCallAccumulator:
+    """把流式的工具调用分片按 ``index`` 聚合成完整调用。
+
+    openai 流式里一次工具调用拆成多个分片：首片带 ``index / id / function.name``，
+    ``arguments`` 为空串；后续片同一个 ``index``、只有 ``function.arguments`` 的增量。
+    多个工具调用并行时 ``index`` 不同。按 index 归并、arguments 顺序拼接。
+    """
+
+    def __init__(self) -> None:
+        self._order: list[int] = []  # index 首次出现的顺序，保证输出顺序稳定
+        self._ids: dict[int, str] = {}
+        self._names: dict[int, str] = {}
+        self._arguments: dict[int, list[str]] = {}
+
+    def feed(self, index: int, *, call_id: str | None, name: str | None, arguments: str | None) -> None:
+        if index not in self._ids:
+            self._order.append(index)
+            self._ids[index] = ""
+            self._names[index] = ""
+            self._arguments[index] = []
+        if call_id:
+            self._ids[index] = call_id
+        if name:
+            self._names[index] = name
+        if arguments:
+            self._arguments[index].append(arguments)
+
+    def finish(self) -> list[ToolCall]:
+        return [
+            ToolCall(id=self._ids[i], name=self._names[i], arguments="".join(self._arguments[i])) for i in self._order
+        ]
+
+
 @dataclass(frozen=True, slots=True)
 class ChatCompletionResult:
     """非流式 chat.completion 响应里驱动需要的部分。"""
@@ -60,11 +119,16 @@ class ChatCompletionResult:
     finish_reason: str | None
     content: str
     reasoning: str
-    tool_arguments: str
+    tool_calls: list[ToolCall]
+
+    @property
+    def tool_arguments(self) -> str:
+        """全部工具调用的参数文本拼在一起（估算输出 token 用）。"""
+        return "".join(call.arguments for call in self.tool_calls)
 
     @property
     def has_content(self) -> bool:
-        return bool(self.content or self.reasoning or self.tool_arguments)
+        return bool(self.content or self.reasoning or self.tool_calls)
 
 
 class ProtocolShapeError(Exception):
@@ -77,11 +141,19 @@ def build_chat_payload(
     messages: list[dict],
     max_tokens: int,
     stream: bool,
+    tools: list[dict] | None = None,
+    tool_choice: dict | str | None = None,
+    reasoning_effort: str | None = None,
 ) -> dict:
     """组装 chat.completions 请求体。
 
     流式显式带 ``stream_options.include_usage``：网关转发时也会补这一项，这里带上是
     为了让执行器构造的请求自洽——不依赖「对面一定会替我改请求体」。
+
+    ``tools`` / ``tool_choice`` / ``reasoning_effort`` 只有 Coding Agent 会话会用到。
+    ``tool_choice`` 既可以是 ``{"type": "function", "function": {"name": ...}}``（强制
+    指定工具），也可以是字符串 ``"none"``（禁止工具）；原样放进请求体，不做转换——
+    模型支不支持由真实响应说话（设计上不做能力预检）。
     """
     payload: dict[str, Any] = {
         "model": model,
@@ -91,6 +163,12 @@ def build_chat_payload(
     }
     if stream:
         payload["stream_options"] = {"include_usage": True}
+    if tools:
+        payload["tools"] = tools
+    if tool_choice is not None:
+        payload["tool_choice"] = tool_choice
+    if reasoning_effort:
+        payload["reasoning_effort"] = reasoning_effort
     return payload
 
 
@@ -170,21 +248,33 @@ async def iter_chat_stream(lines: AsyncIterator[str]) -> AsyncIterator[StreamEve
             reasoning = delta.get("reasoning_content") or delta.get("reasoning")
             if isinstance(reasoning, str) and reasoning:
                 yield StreamEvent(StreamEventKind.REASONING_DELTA, text=reasoning)
-            # 旧式 function_call（非 tool_calls）的参数增量同样算内容
+            # 旧式 function_call（非 tool_calls）的参数增量同样算内容，归到序号 0
             legacy = delta.get("function_call")
             if isinstance(legacy, dict):
                 arguments = legacy.get("arguments")
                 if isinstance(arguments, str) and arguments:
-                    yield StreamEvent(StreamEventKind.TOOL_ARGS_DELTA, text=arguments)
+                    yield StreamEvent(StreamEventKind.TOOL_ARGS_DELTA, text=arguments, tool_index=0)
             for tool in delta.get("tool_calls") or []:
                 if not isinstance(tool, dict):
                     continue
                 function = tool.get("function")
                 if not isinstance(function, dict):
                     continue
+                index = tool.get("index")
+                index = index if isinstance(index, int) else 0
+                call_id = tool.get("id")
+                name = function.get("name")
+                # 首片带 id 与 name（arguments 为空）：不是内容，但会话执行器要靠它拿到调用身份
+                if isinstance(call_id, str) and call_id or isinstance(name, str) and name:
+                    yield StreamEvent(
+                        StreamEventKind.TOOL_CALL_START,
+                        tool_index=index,
+                        tool_call_id=call_id if isinstance(call_id, str) else None,
+                        tool_name=name if isinstance(name, str) else None,
+                    )
                 arguments = function.get("arguments")
                 if isinstance(arguments, str) and arguments:
-                    yield StreamEvent(StreamEventKind.TOOL_ARGS_DELTA, text=arguments)
+                    yield StreamEvent(StreamEventKind.TOOL_ARGS_DELTA, text=arguments, tool_index=index)
 
         finish_reason = _finish_reason(chunk)
         if finish_reason is not None:
@@ -210,15 +300,20 @@ def parse_chat_completion(payload: Any) -> ChatCompletionResult:
         raise ProtocolShapeError("响应第一个 choice 没有 message")
     content = message_body.get("content")
     reasoning = message_body.get("reasoning_content") or message_body.get("reasoning")
-    tool_arguments = ""
+    tool_calls: list[ToolCall] = []
     for tool in message_body.get("tool_calls") or []:
-        if isinstance(tool, dict):
-            function = tool.get("function")
-            if isinstance(function, dict) and isinstance(function.get("arguments"), str):
-                tool_arguments += function["arguments"]
-    legacy = message_body.get("function_call")
-    if isinstance(legacy, dict) and isinstance(legacy.get("arguments"), str):
-        tool_arguments += legacy["arguments"]
+        if not isinstance(tool, dict):
+            continue
+        function = tool.get("function")
+        if not isinstance(function, dict):
+            continue
+        tool_calls.append(
+            ToolCall(
+                id=str(tool.get("id") or ""),
+                name=str(function.get("name") or ""),
+                arguments=function.get("arguments") if isinstance(function.get("arguments"), str) else "",
+            )
+        )
     finish_reason = first.get("finish_reason")
     usage = payload.get("usage")
     return ChatCompletionResult(
@@ -226,5 +321,5 @@ def parse_chat_completion(payload: Any) -> ChatCompletionResult:
         finish_reason=str(finish_reason) if finish_reason else None,
         content=content if isinstance(content, str) else "",
         reasoning=reasoning if isinstance(reasoning, str) else "",
-        tool_arguments=tool_arguments,
+        tool_calls=tool_calls,
     )

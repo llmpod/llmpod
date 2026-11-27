@@ -5,24 +5,33 @@
 
 适配器分两个能力：
 
-- 请求构造：messages / stream / max_tokens 等字段的组装；
+- 请求构造：messages / stream / max_tokens / tools / tool_choice / reasoning_effort；
 - 响应消费：把 SSE 流或 JSON 响应解析成 :class:`StreamEvent` 序列，供驱动判定
-  「首内容 / 末内容」时刻与采集 usage。
+  「首内容 / 末内容」时刻与采集 usage；流式的工具调用分片用 :class:`ToolCallAccumulator`
+  聚合成完整的 :class:`ToolCall`。
 """
 
 from llmpod.apps.manager.benchmark.protocol.openai import (
+    CHAT_COMPLETIONS_PATH,
     ChatCompletionResult,
+    ProtocolShapeError,
     StreamEvent,
     StreamEventKind,
+    ToolCall,
+    ToolCallAccumulator,
     build_chat_payload,
     iter_chat_stream,
     parse_chat_completion,
 )
 
 __all__ = [
+    "CHAT_COMPLETIONS_PATH",
     "ChatCompletionResult",
+    "ProtocolShapeError",
     "StreamEvent",
     "StreamEventKind",
+    "ToolCall",
+    "ToolCallAccumulator",
     "build_chat_payload",
     "iter_chat_stream",
     "parse_chat_completion",

@@ -113,6 +113,26 @@ class AgentConfig(BaseModel):
             raise ValueError("并发会话数不能超过总会话数")
         return self
 
+    @property
+    def calls_per_turn(self) -> int:
+        """每轮的模型调用数：N 次工具往返 + 1 次最终回答；工具关闭时只有最终回答。"""
+        return (self.tools.round_trips if self.tools.enabled else 0) + 1
+
+    @property
+    def planned_requests(self) -> int:
+        """计划模型请求数 = 会话 × 轮 × 每轮调用数。
+
+        并发会话数不进这个式子：它只决定同时跑几个，不改变总量。默认配置（10 会话、
+        5 轮、2 次往返）= 150 次请求；关工具后 50 次。创建时的计划值与执行器的进度
+        分母都从这里取——公式只在这一个地方。
+        """
+        return self.sessions * self.turns * self.calls_per_turn
+
+    @property
+    def planned_tool_executions(self) -> int:
+        """计划工具执行次数 = 会话 × 轮 × 每轮往返数（工具关闭时为 0）。默认配置 = 100。"""
+        return self.sessions * self.turns * (self.tools.round_trips if self.tools.enabled else 0)
+
 
 BenchmarkMode = Literal["ramp", "fixed", "agent"]
 
@@ -326,6 +346,37 @@ class BenchmarkModelSnapshot(BaseModel):
 
 
 # ---------------------------------------------------------------------------
+# 结果：一次模型调用的完整响应（内存，驱动交给会话执行器用）
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True, slots=True)
+class ToolCall:
+    """一次完整的工具调用（流式分片聚合之后，或非流式响应里直接取到的）。"""
+
+    id: str
+    name: str
+    arguments: str  # JSON 文本；由会话执行器决定是否解析
+
+
+@dataclass(slots=True)
+class CallResult:
+    """一次模型调用的完整响应。
+
+    驱动在采样之外把响应内容攒在这里，交给 Coding Agent 的会话执行器决定下一步
+    （解析工具调用、回填结果、继续推理）。固定并发 / 阶梯不需要它——那些模式只采样。
+    """
+
+    content: str = ""  # 回答文本
+    reasoning: str = ""  # 思考内容
+    tool_calls: list[ToolCall] = None  # type: ignore[assignment]  # 构造时给空列表
+    finish_reason: str | None = None
+    usage: dict | None = None
+
+    def __post_init__(self) -> None:
+        if self.tool_calls is None:
+            self.tool_calls = []
+
+
+# ---------------------------------------------------------------------------
 # 结果：请求样本（内存，不落库）
 # ---------------------------------------------------------------------------
 @dataclass(slots=True)
@@ -358,6 +409,9 @@ class RequestSample:
     output_tokens: int | None = None
     cached_tokens: int | None = None
     usage_source: str = "missing"  # protocol | estimated | missing
+    # 响应的客观特征（如实记录，报告据此说明「开关有效 / 无效」）
+    finish_reason: str | None = None  # stop | length | tool_calls | …
+    saw_reasoning: bool = False  # 流里是否出现过 reasoning 内容
     # 落点对账
     gateway_request_id: str | None = None
 
