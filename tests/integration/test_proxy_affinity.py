@@ -373,13 +373,16 @@ class TestFailoverPolicies:
         """strict 的「不换端」在端点熔断后同样成立：冷却窗口内快速失败（503），
         不把会话甩给别的端点。"""
         monkeypatch.setattr(settings, "affinity_failover_policy", AffinityFailoverPolicy.STRICT.value)
-        c, upstream, _app, _db = env
+        # 阈值 2：两轮上游 500 把端点送进冷却。只改阈值、不重建选择器——重建会丢掉亲和表，
+        # 而没有亲和表时 strict 策略不生效
+        monkeypatch.setattr(settings, "upstream_failure_threshold", 2)
+        c, upstream, app, _db = env
+        app.state.proxy.selector._failure_threshold = 2
         bound_host = await self._bind_first_turn(c, upstream)
 
         upstream.failing.add(bound_host)
         upstream.clear()
 
-        # 默认 failure_threshold=2：前两轮失败把端点送进冷却；第三轮起端点不可用
         assert (await _post(c, 2)).status_code == 502
         assert (await _post(c, 3)).status_code == 502
         assert (await _post(c, 4)).status_code == 503  # 熔断窗口：宁可失败不换端
@@ -449,6 +452,10 @@ class TestStreamingHealthAccounting:
         若此处被记成功，失败计数被反复清零、冷却永不触发，亲和还把半死端点固定给会话。
         """
         c, upstream, app, _db = env
+        # 阈值 2：两次断流后进冷却。只改阈值、不重建选择器——本用例要沿用第一轮流式
+        # 请求绑好的亲和
+        monkeypatch.setattr(settings, "upstream_failure_threshold", 2)
+        app.state.proxy.selector._failure_threshold = 2
         resp = await c.post("/v1/messages", json={**_turn(1), "stream": True}, headers={"x-api-key": CLIENT_KEY})
         assert resp.status_code == 200
         await resp.aread()
@@ -468,7 +475,7 @@ class TestStreamingHealthAccounting:
 
         selector = app.state.proxy.selector
         endpoint_id = self._endpoint_id_of(dying_host)
-        for _ in range(2):  # 默认 failure_threshold=2：两次断流后进冷却
+        for _ in range(2):  # failure_threshold=2：两次断流后进冷却
             with pytest.raises(httpx.HTTPError):
                 resp = await c.post(
                     "/v1/messages",
@@ -498,6 +505,61 @@ class TestStreamingHealthAccounting:
 
         assert (await _post(c, 2)).status_code == 200
         assert upstream.hosts[-1] == host_after_stream
+
+
+def _endpoint_ids_in_cooldown(app) -> set[int]:
+    return {endpoint_id for endpoint_id, state in app.state.proxy.selector._states.items() if state.cooldown_until > 0}
+
+
+class TestCooldownOnlyForEndpointLevelFailures:
+    """多候选时，请求本身的错误与网关自己的连接池超时都不熔断端点。
+
+    这两类失败换哪个端点结果都一样：请求不合法两个端点都会回 400，连接池饱和是本进程
+    的问题、引擎活着。一次坏请求失败后还会换端重试，每个端点各记一笔——若计入熔断，
+    几次超限请求就能把全部端点同时摘掉，之后所有人的请求都是 503。
+    """
+
+    @staticmethod
+    def _set_threshold(app, threshold: int) -> None:
+        # 本组用例验证的是「哪些失败该计入」，与阈值是多少无关。显式设成 2 并多发几次，
+        # 保证旧的错误逻辑一旦回来，这里一定熔断、用例一定报红
+        app.state.proxy.selector._failure_threshold = threshold
+
+    async def test_bad_request_does_not_open_cooldown_with_multiple_candidates(self, env, monkeypatch):
+        c, upstream, app, _db = env
+        self._set_threshold(app, 2)
+
+        def reject_handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                400, json={"type": "error", "error": {"type": "invalid_request_error", "message": "too long"}}
+            )
+
+        monkeypatch.setattr(app_mod, "get_anthropic_client", lambda *a, **k: _cut_client(reject_handler))
+
+        for _ in range(4):  # 每次 400 后换端重试，每个端点各记 2 笔，达到阈值 2
+            resp = await _post(c, 1)
+            assert resp.status_code == 400, "请求本身的错误原样返回给客户端"
+
+        assert _endpoint_ids_in_cooldown(app) == set()
+
+        # 端点没被摘：换成正常上游后，下一次请求立刻通
+        monkeypatch.setattr(app_mod, "get_anthropic_client", lambda *a, **k: upstream.client())
+        assert (await _post(c, 2)).status_code == 200
+
+    async def test_pool_timeout_does_not_open_cooldown_with_multiple_candidates(self, env, monkeypatch):
+        c, _upstream, app, _db = env
+        self._set_threshold(app, 2)
+
+        def pool_timeout_handler(request: httpx.Request) -> httpx.Response:
+            raise httpx.PoolTimeout("pool is full")
+
+        monkeypatch.setattr(app_mod, "get_anthropic_client", lambda *a, **k: _cut_client(pool_timeout_handler))
+
+        for _ in range(4):
+            resp = await _post(c, 1)
+            assert resp.status_code == 504, resp.text[:200]
+
+        assert _endpoint_ids_in_cooldown(app) == set()
 
 
 def _cut_client(handler) -> httpx.AsyncClient:

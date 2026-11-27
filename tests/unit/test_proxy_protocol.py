@@ -518,3 +518,47 @@ class TestResponsePassthrough:
         choice = payload["choices"][0]
         assert choice["token_ids"] == [5]  # vLLM 扩展字段透传
         assert choice["delta"]["hidden"] == 1  # delta 未知字段透传
+
+
+class TestSharedClientLimits:
+    """共享 httpx 客户端的连接数上限取自配置。
+
+    上限是本进程到所有引擎的连接总数（httpx 一个客户端一个池），池满后新请求在池内
+    排队、等满 pool 超时即 504。httpx 默认 100，不显式设的话高并发几百就打满。
+    """
+
+    async def test_limits_follow_settings(self, monkeypatch):
+        from llmpod.apps.proxyserver.protocol import base
+        from llmpod.config.settings import settings
+
+        # 取一个不等于默认值的数：与默认值相同时分不清「读到了配置」还是「用了默认值」
+        monkeypatch.setattr(settings, "upstream_max_connections", 7777)
+        monkeypatch.setattr(base, "_shared_client", None)
+        try:
+            limits = base.get_shared_client()._transport._pool._max_connections
+            keepalive = base.get_shared_client()._transport._pool._max_keepalive_connections
+        finally:
+            await base.close_shared_clients()
+        assert limits == 7777
+        assert keepalive == 7777  # 保活数跟着上限走：默认只保活 20 个，高并发下每个请求都要重新握手
+
+    async def test_default_is_above_httpx_builtin(self, monkeypatch):
+        """默认值必须明显高于 httpx 内置的 100，否则等于没设。
+
+        httpx.Limits() 自身的 max_connections 是 None（不限），100 是客户端内部给池用的
+        默认值，要从真实客户端的池上读。
+        """
+        from llmpod.apps.proxyserver.protocol import base
+        from llmpod.config.settings import Settings
+
+        async with httpx.AsyncClient() as builtin:
+            builtin_limit = builtin._transport._pool._max_connections
+        assert builtin_limit == 100
+
+        monkeypatch.setattr(base, "_shared_client", None)
+        try:
+            configured = base.get_shared_client()._transport._pool._max_connections
+        finally:
+            await base.close_shared_clients()
+        assert configured == Settings().upstream_max_connections
+        assert configured > builtin_limit

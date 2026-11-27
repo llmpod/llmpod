@@ -201,14 +201,24 @@ def _failure_counts_toward_cooldown(e: Exception, candidate_count: int) -> bool:
     """失败是否计入端点熔断；failover 循环与流式中断收尾共用同一口径。
 
     端点级 = 真连接类故障（引擎死/网络断），即便只有一个候选也熔断——否则每个请求
-    都会再挂满整个超时才失败，流量持续灌进黑洞。两类不算端点的锅，唯一候选不熔断
-    （否则本该秒回的请求也被连坐 60s 503）：
+    都会再挂满整个超时才失败，流量持续灌进黑洞。
+
+    三类失败与端点无关，候选再多也不计——换哪个端点结果都一样，摘掉端点只会让别的
+    端点接住同样的坏请求：
+    - ``httpx.PoolTimeout``：本进程连接池饱和，引擎活着；
     - ``UpstreamDeadlineExceeded``：我们自己的墙钟预算耗尽（长 prefill 首字节慢）；
-    - ``httpx.PoolTimeout``：本进程连接池饱和（自伤）。
-    多候选时请求级错误（HTTP 4xx/5xx）也冷却（慢/挤的端点让路给其他候选）。
+    - ``httpx.HTTPStatusError`` 且状态码为 4xx：请求本身被拒绝（超上下文、参数非法）。
+
+    为什么这三类必须排除：一次请求 4xx 后会换端重试，每个端点各记一笔失败——不排除的话，
+    只要几次超限请求就能把全部端点同时摘掉，之后所有人的请求都是 503。
+
+    多候选时上游 5xx 与其余传输错误也冷却（慢/挤的端点让路给其他候选）。
     """
-    self_inflicted = isinstance(e, (UpstreamDeadlineExceeded, httpx.PoolTimeout))
-    endpoint_level = isinstance(e, httpx.RequestError) and not self_inflicted
+    if isinstance(e, (UpstreamDeadlineExceeded, httpx.PoolTimeout)):
+        return False
+    if isinstance(e, httpx.HTTPStatusError):
+        return e.response.status_code >= 500 and candidate_count > 1
+    endpoint_level = isinstance(e, httpx.RequestError)
     return endpoint_level or candidate_count > 1
 
 

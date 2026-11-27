@@ -92,6 +92,9 @@ class Settings(BaseSettings):
     upstream_read_timeout: float = 330.0
     upstream_write_timeout: float = 30.0
     upstream_pool_timeout: float = 10.0
+    # 上游连接池上限：本进程到所有推理引擎的连接总数（各端点共用一个池）。池满后新请求
+    # 在池内排队，等满 upstream_pool_timeout 即 504。httpx 默认 100
+    upstream_max_connections: int = 4096
     # 首字节墙钟上限（流式）：forward() 在首个 SSE 事件返回，故等待它=等首字节。引擎「活着但
     # 不回包」（GPU 卡死/死锁）时按此收敛，而不是等到 read 空闲上限。
     # 300s 是为并发压力测试留的：高并发下请求在引擎队列里排队，首字节可能等一分多钟；
@@ -101,9 +104,10 @@ class Settings(BaseSettings):
     # 非流式整体墙钟上限：非流式响应只在生成完毕才回包，首字节与整体不可区分，故只能整体限时
     # （超过即按超时失败，不再等引擎）。按最慢的合理生成留足，遇到长文生成请上调。
     upstream_nonstream_timeout: float = 300.0
-    # 端点熔断：连续 N 次上游失败进入冷却窗口（连接/超时属端点级故障，单候选也熔断；
-    # HTTP 4xx/5xx 可能是请求级错误，仅多候选时才冷却）
-    upstream_failure_threshold: int = 2
+    # 端点熔断：连续 N 次上游失败进入冷却窗口。连接失败/超时/断流属端点级故障，单候选也
+    # 熔断；上游 5xx 仅多候选时才冷却。HTTP 4xx（请求本身被拒）、连接池排队超时、平台墙钟
+    # 超时与端点无关，不计入（见 inference_handler._failure_counts_toward_cooldown）。
+    upstream_failure_threshold: int = 10
     upstream_cooldown_seconds: int = 60
 
     # ===== 管理端 → 来源端点连通性探测（接入/编辑前置闸门 + /admin/endpoints/test）=====

@@ -39,7 +39,7 @@ from llmpod.apps.proxyserver.snapshot import RouteTarget
 log = logging.getLogger("llmpod.proxyserver.routing.selector")
 
 DEFAULT_COOLDOWN_SECONDS = 60
-DEFAULT_FAILURE_THRESHOLD = 2
+DEFAULT_FAILURE_THRESHOLD = 10
 
 # request_log.route_reason 取值：触发时机（首次选路 / 失败换端）× 选出机制（亲和 / 优先级+权重）
 ROUTE_REASON_AFFINITY = "affinity"

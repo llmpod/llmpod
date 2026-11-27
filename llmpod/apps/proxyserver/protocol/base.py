@@ -232,6 +232,11 @@ def get_shared_client():
     超时四段取自 settings（见 upstream_*_timeout）：引擎不可达 → 连接超时快速失败；
     引擎「活着不回包」由更外层的首字节墙钟上限兜（inference_handler 的
     ``_forward_bounded``，httpx 本身没有独立的 TTFB 超时）。
+
+    连接数上限取自 ``upstream_max_connections``：httpx 一个客户端只有一个池，各端点的
+    连接共用这一个额度，流式响应期间连接一直被占着，上限必须按「所有端点的在途请求
+    总数」来定。保活连接数取同一个值——httpx 默认只保活 20 个，其余用完即关，高并发下
+    每个请求都要重新握手。
     """
     global _shared_client
 
@@ -242,6 +247,10 @@ def get_shared_client():
                 read=settings.upstream_read_timeout,
                 write=settings.upstream_write_timeout,
                 pool=settings.upstream_pool_timeout,
+            ),
+            limits=httpx.Limits(
+                max_connections=settings.upstream_max_connections,
+                max_keepalive_connections=settings.upstream_max_connections,
             ),
         )
     return _shared_client

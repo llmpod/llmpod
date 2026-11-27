@@ -160,10 +160,15 @@ services:
       LLMPOD_TOKEN_KEY_PREFIX: "llmpod:token:"
       LLMPOD_SECRET_KEY: ${LLMPOD_SECRET_KEY:-}
       LLMPOD_LOG_LEVEL: ${LLMPOD_LOG_LEVEL:-info}
+      # 到所有推理引擎的连接总数上限（各端点共用一个池）；池满后新请求排队，等满即 504
+      LLMPOD_UPSTREAM_MAX_CONNECTIONS: ${LLMPOD_UPSTREAM_MAX_CONNECTIONS:-4096}
     ports:
       - "${HOST_IP:-0.0.0.0}:${PROXY_PORT:-8090}:${PROXY_PORT:-8090}"
     volumes:
       - webserver-data:/app/data
+    # 每条上游连接占一个文件描述符；此值须高于上面的连接池上限，且不超过宿主机 ulimit -Hn
+    ulimits:
+      nofile: ${LLMPOD_NOFILE:-65536}
     depends_on:
       webserver:
         condition: service_healthy
