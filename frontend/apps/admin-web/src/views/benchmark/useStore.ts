@@ -416,6 +416,13 @@ export function runErrorKindLabel(kind: string | null | undefined): string {
   return RUN_ERROR_KIND_LABELS[kind] ?? kind
 }
 
+export function successRateToneClass(rate: number | null): string {
+  if (rate == null) return 'text-secondary'
+  if (rate >= 99) return 'text-success-text'
+  if (rate >= 95) return 'text-warning-text'
+  return 'text-error-text'
+}
+
 // === 模型快照解析与展示画像 ===
 
 /** 判断模型是否至少存在一个可压测（启用且 openai 协议）的绑定端点 */
@@ -658,19 +665,53 @@ export function buildModelProfile(snapshot: BenchmarkModelSnapshot): BenchmarkMo
 
 // === 计划估算与配置校验 ===
 
+const MAX_ENUMERATED_STAGES = 10_000
+const MAX_PREVIEW_RAMP_STAGES = 10
+
+function isPositiveInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1
+}
+
+function countRampStages(start: number, step: number, max: number): number {
+  if (!isPositiveInt(start) || !isPositiveInt(step) || !isPositiveInt(max) || max < start) {
+    return 0
+  }
+  if (start === max) return 1
+  return Math.ceil((max - start) / step) + 1
+}
+
+function rampStageValue(
+  start: number,
+  step: number,
+  max: number,
+  stageIndex: number,
+  stageCount: number,
+): number {
+  return stageIndex >= stageCount - 1 ? max : start + stageIndex * step
+}
+
 export function stagesFor(config: BenchmarkConfig): number[] {
   if (config.mode === 'agent') {
-    return Array.from({ length: config.turns }, () => config.sessionConcurrency)
+    if (!isPositiveInt(config.turns)) return []
+    const count = Math.min(config.turns, MAX_ENUMERATED_STAGES)
+    return Array.from({ length: count }, () => config.sessionConcurrency)
   }
   if (config.mode !== 'ramp') {
-    return Array.from({ length: Math.max(1, Math.ceil(config.duration / 10)) }, () => config.concurrency)
+    if (!isPositiveInt(config.duration)) return []
+    const count = Math.min(Math.max(1, Math.ceil(config.duration / 10)), MAX_ENUMERATED_STAGES)
+    return Array.from({ length: count }, () => config.concurrency)
   }
-  const stages: number[] = []
-  for (let current = config.start; current < config.max; current += config.step) {
-    stages.push(current)
+  const total = countRampStages(config.start, config.step, config.max)
+  if (!total) return []
+  if (total <= MAX_ENUMERATED_STAGES) {
+    return Array.from({ length: total }, (_, idx) =>
+      rampStageValue(config.start, config.step, config.max, idx, total),
+    )
   }
-  stages.push(config.max)
-  return stages
+  return Array.from({ length: MAX_ENUMERATED_STAGES }, (_, idx) => {
+    const stageIndex = Math.round((idx * (total - 1)) / (MAX_ENUMERATED_STAGES - 1))
+    return rampStageValue(config.start, config.step, config.max, stageIndex, total)
+  })
 }
 
 export function agentLoad(config: BenchmarkConfig, roundIndex = 0): AgentLoadEstimate {
@@ -715,21 +756,11 @@ export function validateBenchmarkConfig(
     }
   }
   if (typeof config.stream !== 'boolean') return '请选择有效的输出方式。'
-  if (
-    typeof config.context !== 'number' ||
-    !Number.isInteger(config.context) ||
-    config.context < 1 ||
-    config.context > 128000
-  ) {
-    return '上下文长度请输入 1–128,000 的整数。'
+  if (!isPositiveInt(config.context)) {
+    return '上下文长度请输入大于 0 的整数。'
   }
-  if (
-    typeof config.output !== 'number' ||
-    !Number.isInteger(config.output) ||
-    config.output < 1 ||
-    config.output > 16000
-  ) {
-    return '输出上限请输入 1–16,000 的整数。'
+  if (!isPositiveInt(config.output)) {
+    return '输出上限请输入大于 0 的整数。'
   }
 
   if (selectedModel && selectedModel.executable_context != null) {
@@ -740,51 +771,23 @@ export function validateBenchmarkConfig(
   }
 
   if (config.mode === 'agent') {
-    if (
-      typeof config.sessions !== 'number' ||
-      !Number.isInteger(config.sessions) ||
-      config.sessions < 1 ||
-      config.sessions > 1000
-    ) {
-      return '总会话数请输入 1–1,000 的整数。'
+    if (!isPositiveInt(config.sessions)) {
+      return '总会话数请输入大于 0 的整数。'
     }
-    if (
-      typeof config.sessionConcurrency !== 'number' ||
-      !Number.isInteger(config.sessionConcurrency) ||
-      config.sessionConcurrency < 1 ||
-      config.sessionConcurrency > 128 ||
-      config.sessionConcurrency > config.sessions
-    ) {
-      return '并发会话数须为正整数，不超过总会话数和 128。'
+    if (!isPositiveInt(config.sessionConcurrency) || config.sessionConcurrency > config.sessions) {
+      return '并发会话数须为正整数，且不超过总会话数。'
     }
-    if (
-      typeof config.turns !== 'number' ||
-      !Number.isInteger(config.turns) ||
-      config.turns < 1 ||
-      config.turns > 20
-    ) {
-      return '每会话对话轮数请输入 1–20 的整数。'
+    if (!isPositiveInt(config.turns)) {
+      return '每会话对话轮数请输入大于 0 的整数。'
     }
     if (typeof config.tools !== 'boolean' || typeof config.thinking !== 'boolean') {
       return '请选择有效的 Agent 参数。'
     }
-    if (
-      config.tools &&
-      (typeof config.toolCalls !== 'number' ||
-        !Number.isInteger(config.toolCalls) ||
-        config.toolCalls < 1 ||
-        config.toolCalls > 8)
-    ) {
-      return '每轮工具往返次数请输入 1–8 的整数。'
+    if (config.tools && !isPositiveInt(config.toolCalls)) {
+      return '每轮工具往返次数请输入大于 0 的整数。'
     }
-    if (
-      config.tools &&
-      (typeof config.toolOutput !== 'number' ||
-        !Number.isInteger(config.toolOutput) ||
-        config.toolOutput < 1 ||
-        config.toolOutput > 16000)
-    ) {
-      return '工具返回长度请输入 1–16,000 的整数。'
+    if (config.tools && !isPositiveInt(config.toolOutput)) {
+      return '工具返回长度请输入大于 0 的整数。'
     }
     if (config.turns > 1 && config.prefixMode !== 'reuse' && config.prefixMode !== 'vary') {
       return '请选择有效的前缀缓存模式。'
@@ -799,21 +802,11 @@ export function validateBenchmarkConfig(
     config.mode === 'ramp'
       ? [config.start, config.step, config.max, config.stageTime]
       : [config.concurrency, config.duration]
-  if (values.some((item) => typeof item !== 'number' || !Number.isInteger(item) || item <= 0)) {
+  if (values.some((item) => !isPositiveInt(item))) {
     return '并发和时长请输入大于 0 的整数。'
   }
   if (config.mode === 'ramp' && (config.max as number) < (config.start as number)) {
     return '最高并发不能小于起始并发。'
-  }
-  const peakConcurrency =
-    config.mode === 'ramp' ? (config.max as number) : (config.concurrency as number)
-  if (peakConcurrency > 128) return '最高支持 128 并发。'
-  if (config.mode === 'ramp' && (config.step as number) > 128) return '每级增加不能超过 128。'
-  if (config.mode === 'ramp' && (config.stageTime as number) > 600) {
-    return '每级时长不能超过 600 秒。'
-  }
-  if (config.mode === 'fixed' && (config.duration as number) > 3600) {
-    return '持续时间不能超过 3,600 秒。'
   }
   return ''
 }
@@ -960,15 +953,29 @@ export function buildPlanningSummary(config: BenchmarkConfig): PlanningSummary |
       caption: '',
     }
   }
-  const stages = stagesFor(config)
+  const stageCount = countRampStages(config.start, config.step, config.max)
+  const sampledCount = Math.min(MAX_PREVIEW_RAMP_STAGES, stageCount)
+  const sampledStages: PlanningStage[] =
+    stageCount <= MAX_PREVIEW_RAMP_STAGES
+      ? Array.from({ length: stageCount }, (_, index) => ({
+          index,
+          value: rampStageValue(config.start, config.step, config.max, index, stageCount),
+        }))
+      : Array.from({ length: sampledCount }, (_, idx) => {
+          const index = Math.round((idx * (stageCount - 1)) / Math.max(1, sampledCount - 1))
+          return {
+            index,
+            value: rampStageValue(config.start, config.step, config.max, index, stageCount),
+          }
+        })
   return {
     stats: [
-      ['计划时长', formatDuration(stages.length * config.stageTime)],
-      ['压力阶段', `${stages.length} 级`],
-      ['最高并发', `${config.max} 个`],
+      ['计划时长', formatDuration(stageCount * config.stageTime)],
+      ['压力阶段', `${formatNumber(stageCount)} 级`],
+      ['最高并发', `${formatNumber(config.max)} 个`],
     ],
-    stages: stages.map((value, index) => ({ index, value })),
-    caption: `每级 ${formatDuration(config.stageTime)} · 并发 ${config.start} → ${config.max}${stages.length > 10 ? ' · 图中展示关键阶段' : ''}`,
+    stages: sampledStages,
+    caption: `每级 ${formatDuration(config.stageTime)} · 并发 ${formatNumber(config.start)} → ${formatNumber(config.max)}${stageCount > MAX_PREVIEW_RAMP_STAGES ? ' · 图中展示关键阶段' : ''}`,
   }
 }
 
@@ -1003,18 +1010,28 @@ export function buildConfigPlanPreview(
       agentFormula: `${config.sessions} 会话 × ${config.turns} 轮 × ${multiplier} 次`,
     }
   }
-  const stages = stagesFor(config)
+  if (config.mode === 'fixed') {
+    return {
+      error: '',
+      loadText: `固定 ${formatNumber(config.concurrency)} 并发`,
+      durationNote: `持续 ${formatDuration(config.duration)}`,
+      agentPlannedRequests: 0,
+      agentFormula: '',
+    }
+  }
+  const stageCount = countRampStages(config.start, config.step, config.max)
   const path =
-    stages.length > 9
-      ? `${stages.slice(0, 4).join(' → ')} → … → ${stages[stages.length - 1]}`
-      : stages.join(' → ')
+    stageCount > 9
+      ? `${[0, 1, 2, 3]
+          .map((idx) => rampStageValue(config.start, config.step, config.max, idx, stageCount))
+          .join(' → ')} → … → ${config.max}`
+      : Array.from({ length: stageCount }, (_, idx) =>
+          rampStageValue(config.start, config.step, config.max, idx, stageCount),
+        ).join(' → ')
   return {
     error: '',
-    loadText: config.mode === 'ramp' ? `并发 ${path}` : `固定 ${config.concurrency} 并发`,
-    durationNote:
-      config.mode === 'ramp'
-        ? `${stages.length} 个阶段 · ${formatDuration(stages.length * config.stageTime)}`
-        : `持续 ${formatDuration(config.duration)}`,
+    loadText: `并发 ${path}`,
+    durationNote: `${formatNumber(stageCount)} 个阶段 · ${formatDuration(stageCount * config.stageTime)}`,
     agentPlannedRequests: 0,
     agentFormula: '',
   }
@@ -1256,9 +1273,8 @@ export function buildDetailSnapshot(
   )
 
   if (run.executor_info) {
-    const host = run.executor_info.hostname ?? run.executor_info.host
     const parts = [
-      host ? `主机 ${host}` : null,
+      run.executor_info.hostname ? `主机 ${run.executor_info.hostname}` : null,
       run.executor_info.pid != null ? `PID ${run.executor_info.pid}` : null,
       run.executor_info.version ? `v${run.executor_info.version}` : null,
     ].filter(Boolean)

@@ -58,7 +58,8 @@ vi.mock('@repo/hooks', async (importOriginal) => {
   }
 })
 
-import { ConfirmCancelError, message, useConfirm } from '@repo/hooks'
+import { NInputNumber } from 'naive-ui'
+import { ConfirmCancelError, DEFAULT_BRAND_CONFIG, message, useBrand, useConfirm } from '@repo/hooks'
 import {
   createBenchmarkRun,
   deleteBenchmarkRun,
@@ -77,7 +78,11 @@ import {
 import { allMenus } from '@/layouts/menus'
 import { routes } from '@/router/routes'
 import { PUBLIC_MENUS, useAuthStore } from '@/store/auth'
-import { buildReportHtml, triggerReportDownload } from '@/views/benchmark/reportExport'
+import {
+  buildReportHtml,
+  resolveReportBrandLogo,
+  triggerReportDownload,
+} from '@/views/benchmark/reportExport'
 import BenchmarkChart from '@/views/benchmark/components/BenchmarkChart.vue'
 import { useController } from '@/views/benchmark/useController'
 import {
@@ -111,7 +116,7 @@ import {
   type BenchmarkConfig,
 } from '@/views/benchmark/useStore'
 
-// === Fixtures（严格对齐 2026-11-27-benchmark-center-api.md） ===
+// === Fixtures（对齐 Apifox OpenAPI 契约） ===
 
 function makeLocalModel(overrides: Partial<BenchmarkModelSnapshot> = {}): BenchmarkModelSnapshot {
   return {
@@ -144,12 +149,12 @@ function makeLocalModel(overrides: Partial<BenchmarkModelSnapshot> = {}): Benchm
         runtime_context: 32768,
         provider_name: null,
         capabilities: ['tools'],
-        deployment_id: 3,
+        deployment_id: 'dep-3',
       },
     ],
     deployments: [
       {
-        deployment_id: 3,
+        deployment_id: 'dep-3',
         name: 'quickstart-vllm',
         status: 'running',
         engine: 'vllm',
@@ -320,10 +325,18 @@ function makeRun(overrides: Partial<BenchmarkRunData> = {}): BenchmarkRunData {
     timeline: [makeInterval(0), makeInterval(1)],
     error_kind: null,
     error_message: null,
-    executor_info: { hostname: 'bench-worker-1', pid: 4210, version: '1.0.0' },
+    executor_info: {
+      hostname: 'bench-worker-1',
+      pid: 4210,
+      version: '1.0.0',
+      pool_size: 72,
+      loop_lag_max_ms: 4.2,
+      loop_lag_p99_ms: 1.5,
+    },
     started_at: '2026-11-27T02:00:00Z',
     finished_at: '2026-11-27T02:04:00Z',
     created_at: '2026-11-27T01:59:58Z',
+    updated_at: '2026-11-27T02:04:00Z',
     heartbeat_at: '2026-11-27T02:04:00Z',
     ...overrides,
   }
@@ -360,6 +373,7 @@ beforeEach(() => {
   vi.clearAllMocks()
   setActivePinia(createPinia())
   localStorage.clear()
+  useBrand().setBrandConfig({ ...DEFAULT_BRAND_CONFIG })
   resetBenchmarkStore()
   Object.keys(mockRoute.query).forEach((key) => {
     delete mockRoute.query[key]
@@ -391,14 +405,21 @@ describe('管理端菜单、路由与权限注册', () => {
     expect(benchmarkItem?.label).toBe('基准测试')
   })
 
-  it('路由表已注册 /admin/benchmark，且 PUBLIC_MENUS 放行 benchmark', () => {
+  it('路由表已注册 /admin/benchmark，且走后端菜单权限控制（不再挂 PUBLIC_MENUS 白名单）', () => {
     const childRoutes = routes[0]?.children ?? []
     expect(childRoutes.some((item) => item.name === 'benchmark' && item.path === 'benchmark')).toBe(
       true,
     )
-    expect(PUBLIC_MENUS.has('benchmark')).toBe(true)
+    expect(PUBLIC_MENUS.has('benchmark')).toBe(false)
+
     const auth = useAuthStore()
+    expect(auth.hasMenu('benchmark')).toBe(false)
+
+    auth.menus = { '/admin/benchmark': { enabled: true } }
     expect(auth.hasMenu('benchmark')).toBe(true)
+
+    auth.menus = { '/admin/benchmark': { enabled: false } }
+    expect(auth.hasMenu('benchmark')).toBe(false)
   })
 })
 
@@ -427,7 +448,7 @@ describe('benchmark useStore 纯函数与契约映射', () => {
     expect(extProfile.fields.find(([k]) => k === '可执行上下文')?.[1]).toBe('未登记')
   })
 
-  it('validateBenchmarkConfig 覆盖三类模式边界、不可压测模型与上下文容量 +48 余量校验', () => {
+  it('validateBenchmarkConfig 放行任意正整数大数值，保留基础逻辑校验、不可压测模型与上下文容量 +48 余量校验', () => {
     const local = makeLocalModel({ executable_context: 2048, context_source: '部署运行时配置' })
     const unbenchmarkable = makeExternalModel()
     const validBase: BenchmarkConfig = {
@@ -443,37 +464,82 @@ describe('benchmark useStore 纯函数与契约映射', () => {
     expect(validateBenchmarkConfig({ ...validBase, context: 1489, output: 512 }, local)).toContain(
       '2,048',
     )
-    // executable_context 为 null 时跳过上限校验
+    // executable_context 为 null 时跳过上限校验，且不再受 128K / 16K 硬编码上限限制
     const unlimitedLocal = makeLocalModel({ executable_context: null })
-    expect(validateBenchmarkConfig({ ...validBase, context: 100000, output: 8000 }, unlimitedLocal)).toBe('')
+    expect(
+      validateBenchmarkConfig({ ...validBase, context: 256000, output: 32000 }, unlimitedLocal),
+    ).toBe('')
 
-    // 无可压测端点直接拒绝
+    // 三类模式均放行超过旧上限（128 / 600 / 3600 / 1000 / 20 / 8 / 16000）的任意正整数
+    expect(
+      validateBenchmarkConfig(
+        { ...validBase, mode: 'ramp', start: 256, step: 256, max: 1024, stageTime: 1800 },
+        unlimitedLocal,
+      ),
+    ).toBe('')
+    expect(
+      validateBenchmarkConfig(
+        { ...validBase, mode: 'fixed', concurrency: 512, duration: 86400 },
+        unlimitedLocal,
+      ),
+    ).toBe('')
+    expect(
+      validateBenchmarkConfig(
+        {
+          ...validBase,
+          mode: 'agent',
+          sessions: 5000,
+          sessionConcurrency: 512,
+          turns: 100,
+          tools: true,
+          toolCalls: 20,
+          toolOutput: 32000,
+        },
+        unlimitedLocal,
+      ),
+    ).toBe('')
+
+    // 无可压测端点与基础逻辑校验（正整数、最高并发 >= 起始并发、并发会话数 <= 总会话数）仍生效
     expect(validateBenchmarkConfig({ ...validBase, modelId: 9 }, unbenchmarkable)).toContain(
       'OpenAI 协议端点',
     )
     expect(validateBenchmarkConfig({ ...validBase, modelId: null })).toContain('测试模型')
-    expect(validateBenchmarkConfig({ ...validBase, context: 0 }, unlimitedLocal)).toContain('1–128,000')
-    expect(validateBenchmarkConfig({ ...validBase, output: 20000 }, unlimitedLocal)).toContain('1–16,000')
+    expect(validateBenchmarkConfig({ ...validBase, context: 0 }, unlimitedLocal)).toContain(
+      '大于 0 的整数',
+    )
+    expect(validateBenchmarkConfig({ ...validBase, context: 1.5 }, unlimitedLocal)).toContain(
+      '大于 0 的整数',
+    )
+    expect(validateBenchmarkConfig({ ...validBase, output: -1 }, unlimitedLocal)).toContain(
+      '大于 0 的整数',
+    )
     expect(validateBenchmarkConfig({ ...validBase, start: 16, max: 8 }, unlimitedLocal)).toContain(
       '最高并发不能小于起始并发',
     )
-    expect(validateBenchmarkConfig({ ...validBase, max: 256 }, unlimitedLocal)).toContain('128')
-    expect(validateBenchmarkConfig({ ...validBase, stageTime: 700 }, unlimitedLocal)).toContain('600 秒')
+    expect(validateBenchmarkConfig({ ...validBase, step: 0 }, unlimitedLocal)).toContain(
+      '大于 0 的整数',
+    )
     expect(
-      validateBenchmarkConfig({ ...validBase, mode: 'fixed', duration: 4000 }, unlimitedLocal),
-    ).toContain('3,600 秒')
+      validateBenchmarkConfig({ ...validBase, mode: 'fixed', duration: 0 }, unlimitedLocal),
+    ).toContain('大于 0 的整数')
     expect(
       validateBenchmarkConfig(
         { ...validBase, mode: 'agent', sessions: 4, sessionConcurrency: 6 },
         unlimitedLocal,
       ),
-    ).toContain('不超过总会话数和 128')
+    ).toContain('不超过总会话数')
     expect(
       validateBenchmarkConfig(
-        { ...validBase, mode: 'agent', tools: true, toolCalls: 9 },
+        { ...validBase, mode: 'agent', tools: true, toolCalls: 0 },
         unlimitedLocal,
       ),
-    ).toContain('1–8')
+    ).toContain('大于 0 的整数')
+    expect(
+      validateBenchmarkConfig(
+        { ...validBase, mode: 'agent', tools: true, toolOutput: 0 },
+        unlimitedLocal,
+      ),
+    ).toContain('大于 0 的整数')
   })
 
   it('buildCreateRunPayload 严格只传当前 mode 对应分支，runToFormConfig 可完整还原', () => {
@@ -547,12 +613,24 @@ describe('benchmark useStore 纯函数与契约映射', () => {
     expect(restored.effort).toBe('high')
   })
 
-  it('normalizeSavedConfig 兼容旧模式名与旧字符串 model 字段，并拦截非法值', () => {
+  it('normalizeSavedConfig 兼容旧模式名与旧字符串 model 字段，放行大数值配置并拦截非法值', () => {
     const legacy = normalizeSavedConfig({ model: 'quickstart-chat', mode: 'soak', concurrency: 4, duration: 180 })
     expect(legacy?.mode).toBe('fixed')
     expect(legacy?.modelId).toBeNull()
     expect(legacy?.concurrency).toBe(4)
     expect(normalizeSavedConfig({ mode: 'basic', modelId: 6 })?.modelId).toBe(6)
+    const largeConfig = normalizeSavedConfig({
+      mode: 'ramp',
+      context: 256000,
+      output: 32000,
+      start: 64,
+      step: 64,
+      max: 1024,
+      stageTime: 1200,
+    })
+    expect(largeConfig?.max).toBe(1024)
+    expect(largeConfig?.stageTime).toBe(1200)
+    expect(largeConfig?.context).toBe(256000)
     expect(normalizeSavedConfig({ context: -10 })).toBeNull()
     expect(normalizeSavedConfig(null)).toBeNull()
   })
@@ -638,6 +716,32 @@ describe('benchmark useStore 纯函数与契约映射', () => {
     expect(buildConfigPlanPreview(agentConfig, makeLocalModel()).agentFormula).toBe(
       '10 会话 × 5 轮 × (2 + 1) 次',
     )
+
+    // 极大阶梯数与极大时长走 O(1) 采样预览，不暴涨数组且起止值准确
+    const hugeRamp: BenchmarkConfig = {
+      ...DEFAULT_BENCHMARK_CONFIG,
+      modelId: 6,
+      mode: 'ramp',
+      start: 1,
+      step: 1,
+      max: 1_000_000,
+      stageTime: 30,
+    }
+    const hugeSummary = buildPlanningSummary(hugeRamp)
+    expect(hugeSummary?.stages).toHaveLength(10)
+    expect(hugeSummary?.stages[0]).toEqual({ index: 0, value: 1 })
+    expect(hugeSummary?.stages[9]).toEqual({ index: 999_999, value: 1_000_000 })
+    expect(hugeSummary?.stats[1]).toEqual(['压力阶段', '1,000,000 级'])
+    const hugePreview = buildConfigPlanPreview(hugeRamp, makeLocalModel({ executable_context: null }))
+    expect(hugePreview.error).toBe('')
+    expect(hugePreview.loadText).toBe('并发 1 → 2 → 3 → 4 → … → 1000000')
+
+    const hugeFixedPreview = buildConfigPlanPreview(
+      { ...DEFAULT_BENCHMARK_CONFIG, modelId: 6, mode: 'fixed', concurrency: 512, duration: 10_000_000 },
+      makeLocalModel({ executable_context: null }),
+    )
+    expect(hugeFixedPreview.error).toBe('')
+    expect(hugeFixedPreview.loadText).toBe('固定 512 并发')
 
     expect(formatPercent(null)).toBe('—')
     expect(formatPercent(0.985)).toBe('98.5%')
@@ -754,6 +858,109 @@ describe('benchmark reportExport 报告构建', () => {
     expect(html).not.toContain('<script>alert(1)</script>')
     expect(html).toContain('&lt;script&gt;alert(1)&lt;/script&gt;')
   })
+
+  it('未配置品牌 logo 时渲染产品默认 SVG 标与默认品牌名，配置图片/Emoji/品牌名时按类型渲染并做 XSS 转义', () => {
+    const report = makeReport()
+
+    // 默认未配置：渲染内联默认产品 SVG + 默认名称 + SVG favicon
+    const defaultHtml = buildReportHtml(report, '#1261a8')
+    expect(defaultHtml).toContain('class="brand-logo-svg"')
+    expect(defaultHtml).toContain('fill="#0473F6"')
+    expect(defaultHtml).toContain('<title>LLMPod 基准测试报告 - quickstart-chat</title>')
+    expect(defaultHtml).toContain('<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,')
+    expect(defaultHtml).not.toContain('class="brand-logo-img"')
+
+    // 图片 URL（含协议相对）+ 自定义平台名
+    const expectedImgUrl = `${window.location.protocol}//cdn.example.com/logo.png`
+    const imgHtml = buildReportHtml(report, '#1261a8', {
+      platformName: 'Acme AI',
+      logo: '//cdn.example.com/logo.png',
+    })
+    expect(imgHtml).toContain(
+      `<img class="brand-logo-img" src="${expectedImgUrl}" alt="Acme AI" />`,
+    )
+    expect(imgHtml).toContain('<title>Acme AI 基准测试报告 - quickstart-chat</title>')
+    expect(imgHtml).toContain('<span>Acme AI / 基准测试报告 #101</span>')
+    expect(imgHtml).toContain(`<link rel="icon" href="${expectedImgUrl}" />`)
+    expect(imgHtml).not.toContain('class="brand-logo-svg"')
+
+    // data:image 保留原样并推断 favicon MIME
+    const dataUri = 'data:image/png;base64,iVBORw0KGgo='
+    const dataUriHtml = buildReportHtml(report, '#1261a8', {
+      platformName: 'Acme AI',
+      logo: dataUri,
+    })
+    expect(dataUriHtml).toContain(`src="${dataUri}"`)
+    expect(dataUriHtml).toContain(`<link rel="icon" type="image/png" href="${dataUri}" />`)
+
+    // Emoji logo 走文本分支并生成 SVG favicon
+    const emojiHtml = buildReportHtml(report, '#1261a8', {
+      platformName: 'Acme AI',
+      logo: '  🚀  ',
+    })
+    expect(emojiHtml).toContain('<span class="brand-logo-text" aria-hidden="true">🚀</span>')
+    expect(emojiHtml).not.toContain('class="brand-logo-img"')
+    expect(emojiHtml).not.toContain('class="brand-logo-svg"')
+    expect(emojiHtml).toContain(encodeURIComponent('🚀'))
+
+    // XSS 防御：恶意属性闭合与标签全部转义
+    const xssHtml = buildReportHtml(report, '#1261a8', {
+      platformName: '<img src=x onerror=alert(1)>',
+      logo: 'https://cdn.example.com/a.png" onerror="alert(1)',
+    })
+    expect(xssHtml).not.toContain('" onerror="alert(1)')
+    expect(xssHtml).toContain('&quot; onerror=&quot;alert(1)')
+    expect(xssHtml).not.toContain('<img src=x onerror=alert(1)>')
+    expect(xssHtml).toContain('&lt;img src=x onerror=alert(1)&gt;')
+  })
+
+  it('resolveReportBrandLogo 同源图片转内嵌 data:image，跨域/Emoji/失败分支安全回落', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch')
+    try {
+      // 空串、Emoji、data:image、跨域 URL 均不触发 fetch
+      expect(await resolveReportBrandLogo('')).toBe('')
+      expect(await resolveReportBrandLogo('  🚀  ')).toBe('🚀')
+      expect(await resolveReportBrandLogo('data:image/png;base64,QUJD')).toBe(
+        'data:image/png;base64,QUJD',
+      )
+      expect(await resolveReportBrandLogo('https://cdn.example.com/logo.png')).toBe(
+        'https://cdn.example.com/logo.png',
+      )
+      expect(await resolveReportBrandLogo('//cdn.example.com/logo.png')).toBe(
+        `${window.location.protocol}//cdn.example.com/logo.png`,
+      )
+      expect(fetchSpy).not.toHaveBeenCalled()
+
+      // 同源相对路径：fetch 返回合法 image/* 时转为内嵌 data:image
+      const pngBlob = new Blob([new Uint8Array([137, 80, 78, 71])], { type: 'image/png' })
+      fetchSpy.mockResolvedValueOnce({
+        ok: true,
+        blob: async () => pngBlob,
+      } as Response)
+      const inlined = await resolveReportBrandLogo('/assets/brand-logo.png')
+      expect(fetchSpy).toHaveBeenCalledWith(
+        `${window.location.origin}/assets/brand-logo.png`,
+        expect.any(Object),
+      )
+      expect(inlined).toMatch(/^data:image\/png;base64,/)
+
+      // 同源返回非图片（如 SPA fallback text/html）或请求异常时回落绝对 URL，不抛错
+      fetchSpy.mockResolvedValueOnce({
+        ok: true,
+        blob: async () => new Blob(['<html></html>'], { type: 'text/html' }),
+      } as Response)
+      expect(await resolveReportBrandLogo('/missing.png')).toBe(
+        `${window.location.origin}/missing.png`,
+      )
+
+      fetchSpy.mockRejectedValueOnce(new Error('network error'))
+      expect(await resolveReportBrandLogo('/offline.png')).toBe(
+        `${window.location.origin}/offline.png`,
+      )
+    } finally {
+      fetchSpy.mockRestore()
+    }
+  })
 })
 
 describe('benchmark useController 交互编排、2 秒增量轮询与错误处理', () => {
@@ -794,11 +1001,11 @@ describe('benchmark useController 交互编排、2 秒增量轮询与错误处�
     expect(controller.formModel.modelId).toBe(6)
     expect(controller.hasRun.value).toBe(false)
 
-    // 参数越界拦截，不发请求
+    // 非正整数拦截，不发请求
     controller.formModel.context = 0
     await controller.startOrStopTest()
     expect(createBenchmarkRun).not.toHaveBeenCalled()
-    expect(message.error).toHaveBeenCalledWith('上下文长度请输入 1–128,000 的整数。')
+    expect(message.error).toHaveBeenCalledWith('上下文长度请输入大于 0 的整数。')
 
     // 恢复合法参数并启动
     controller.formModel.context = 10000
@@ -959,9 +1166,21 @@ describe('benchmark useController 交互编排、2 秒增量轮询与错误处�
     controller.toggleConfigCollapsed()
     expect(controller.configCollapsed.value).toBe(false)
 
-    // 下载报告成功 & 失败
+    // 下载报告成功（携带品牌信息中的 logo 与平台名） & 失败
+    useBrand().setBrandConfig({
+      platformName: 'Acme AI',
+      logo: 'https://cdn.example.com/acme-logo.png',
+    })
     await controller.downloadCurrentReport()
     expect(triggerReportDownload).toHaveBeenCalledTimes(1)
+    expect(triggerReportDownload).toHaveBeenLastCalledWith(
+      expect.objectContaining({ run: expect.objectContaining({ id: 501 }) }),
+      expect.any(String),
+      {
+        platformName: 'Acme AI',
+        logo: 'https://cdn.example.com/acme-logo.png',
+      },
+    )
     expect(message.success).toHaveBeenCalledWith('基准测试报告已下载')
     expect(controller.downloading.value).toBe(false)
 
@@ -1015,6 +1234,44 @@ describe('benchmark useController 交互编排、2 秒增量轮询与错误处�
     // 切页签同步路由
     controller.activeTab.value = 'history'
     expect(mockReplace).toHaveBeenCalledWith({ query: { tab: 'history' } })
+
+    wrapper.unmount()
+  })
+
+  it('三类模式下全部数值输入框均不设置 min/max 截断限制', async () => {
+    let controller!: ReturnType<typeof useController>
+    const Host = defineComponent({
+      setup() {
+        controller = useController()
+        return () => h(controller.ConfigForm)
+      },
+    })
+    const wrapper = mount(Host)
+    await flushPromises()
+
+    const assertNoMinMax = (expectedCount: number) => {
+      const inputs = wrapper.findAllComponents(NInputNumber)
+      expect(inputs).toHaveLength(expectedCount)
+      for (const input of inputs) {
+        expect(input.props('min')).toBeUndefined()
+        expect(input.props('max')).toBeUndefined()
+      }
+    }
+
+    // ramp: 上下文、最大输出 + 起始并发/每级增加/最高并发/每级时长 = 6
+    assertNoMinMax(6)
+
+    // fixed: 上下文、最大输出 + 并发数/持续时间 = 4
+    controller.formModel.mode = 'fixed'
+    await nextTick()
+    assertNoMinMax(4)
+
+    // agent(展开高级设置且开启工具): 上下文、最大输出 + 总会话数/并发会话数/轮数/工具次数/工具返回长度 = 7
+    controller.formModel.mode = 'agent'
+    controller.advancedOpen.value = true
+    controller.formModel.tools = true
+    await nextTick()
+    assertNoMinMax(7)
 
     wrapper.unmount()
   })

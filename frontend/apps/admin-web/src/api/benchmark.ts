@@ -43,7 +43,7 @@ export interface BenchmarkBindingSnapshot {
   runtime_context: number | null
   provider_name: string | null
   capabilities: string[]
-  deployment_id: number | null
+  deployment_id: string | null
 }
 
 /** GPU 型号与数量 */
@@ -54,7 +54,7 @@ export interface BenchmarkGpuModelItem {
 
 /** 本地部署卡快照（部署级汇总） */
 export interface BenchmarkDeploymentSnapshot {
-  deployment_id: number
+  deployment_id: string
   name: string
   status: string
   engine: string | null
@@ -157,6 +157,21 @@ export interface CreateBenchmarkRunPayload {
   agent?: BenchmarkAgentConfigPayload
 }
 
+/** 执行器发压客户端超时配置（由服务端按当前配置填入并随 run 冻结） */
+export interface BenchmarkExecutorTimeouts {
+  connect_seconds: number
+  read_seconds: number
+  request_seconds: number
+  pool_size: number
+}
+
+/** 负载构造参数（构造器版本与随机种子入快照） */
+export interface BenchmarkLoadgenSpec {
+  generator_version: string
+  seed: number
+  token_estimate: string
+}
+
 /** 冻结在 run 内的完整配置（请求体字段 + 服务端补充 timeouts / loadgen） */
 export interface BenchmarkRunConfig {
   model_id?: number
@@ -167,8 +182,8 @@ export interface BenchmarkRunConfig {
   fixed?: BenchmarkFixedConfigPayload | null
   ramp?: BenchmarkRampConfigPayload | null
   agent?: BenchmarkAgentConfigPayload | null
-  timeouts?: Record<string, unknown> | null
-  loadgen?: Record<string, unknown> | null
+  timeouts?: BenchmarkExecutorTimeouts | null
+  loadgen?: BenchmarkLoadgenSpec | null
 }
 
 /** 首 Token 延迟分位数（毫秒） */
@@ -283,16 +298,14 @@ export interface BenchmarkIntervalData {
 /** run 级别异常分类（仅 failed 状态） */
 export type BenchmarkRunErrorKind = 'executor_lost' | 'executor_hung' | 'executor_error' | string
 
-/** 执行器元信息 */
+/** 执行器元信息（对齐后端 ExecutorInfo） */
 export interface BenchmarkExecutorInfo {
-  hostname?: string | null
-  host?: string | null
-  pid?: number | null
-  version?: string | null
-  pool_limit?: number | null
-  max_connections?: number | null
-  event_loop_lag_ms?: number | null
-  [key: string]: unknown
+  hostname: string
+  pid: number
+  version: string
+  pool_size: number
+  loop_lag_max_ms?: number
+  loop_lag_p99_ms?: number | null
 }
 
 /** 基准测试记录对象（列表项 / 详情 / 创建 / 停止返回） */
@@ -316,6 +329,7 @@ export interface BenchmarkRunData {
   started_at: string | null
   finished_at: string | null
   created_at: string
+  updated_at: string
   heartbeat_at: string | null
 }
 

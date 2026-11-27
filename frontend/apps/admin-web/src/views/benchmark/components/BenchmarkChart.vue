@@ -398,7 +398,7 @@ const ariaLabel = computed(() => {
           :stroke-dasharray="tick.index === 0 ? undefined : '3 3'"
         />
         <text
-          class="bench-chart-axis"
+          class="bench-chart-axis text-xs"
           :x="MARGIN_LEFT - 8"
           :y="tick.y + 4"
           text-anchor="end"
@@ -407,7 +407,7 @@ const ariaLabel = computed(() => {
         </text>
       </g>
 
-      <text class="bench-chart-unit" :x="MARGIN_LEFT" :y="10">{{ unit }}</text>
+      <text class="bench-chart-unit text-xs" :x="MARGIN_LEFT" :y="10">{{ unit }}</text>
 
       <!-- 柱状图序列: 不使用 SVG opacity 属性(避免被 UnoCSS presetAttributify 扫描为百分制 opacity) -->
       <template v-if="bars">
@@ -478,7 +478,7 @@ const ariaLabel = computed(() => {
       <text
         v-for="(tick, index) in xTicks"
         :key="index"
-        class="bench-chart-axis"
+        class="bench-chart-axis text-xs"
         :x="tick.x"
         :y="plotBottom + 16"
         :text-anchor="tick.anchor"
@@ -486,7 +486,7 @@ const ariaLabel = computed(() => {
         {{ tick.label }}
       </text>
       <text
-        class="bench-chart-unit"
+        class="bench-chart-unit text-xs"
         :x="chartWidth - MARGIN_RIGHT"
         :y="HEIGHT - 2"
         text-anchor="end"
@@ -535,13 +535,11 @@ const ariaLabel = computed(() => {
 
 .bench-chart-axis {
   fill: var(--c-secondary);
-  font-size: 11px;
   font-variant-numeric: tabular-nums;
 }
 
 .bench-chart-unit {
   fill: var(--c-tertiary);
-  font-size: 11px;
 }
 
 .bench-selection-band {

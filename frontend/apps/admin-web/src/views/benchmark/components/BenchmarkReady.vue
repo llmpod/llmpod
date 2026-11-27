@@ -206,8 +206,10 @@ const rampSteps = computed(() => {
 
 // === 固定并发 SVG 时间线刻度 ===
 const fixedSlots = computed(() => {
-  const count = Math.min(8, Math.max(1, Math.ceil(props.config.duration / 10)))
-  const stepSec = props.config.duration / count
+  const duration =
+    Number.isFinite(props.config.duration) && props.config.duration > 0 ? props.config.duration : 1
+  const count = Math.min(8, Math.max(1, Math.ceil(duration / 10)))
+  const stepSec = duration / count
   const plotW = SVG_W - PAD_L - PAD_R
   const slotW = plotW / count
   const barW = Math.max(18, slotW - 10)
@@ -225,12 +227,20 @@ const fixedSlots = computed(() => {
 
 // === Agent 多轮上下文增长预览(按每轮预估输入 Token 绘柱) ===
 const agentTurnBars = computed(() => {
-  if (props.config.mode !== 'agent') return []
-  const count = Math.min(10, props.config.turns)
+  if (
+    props.config.mode !== 'agent' ||
+    !Number.isFinite(props.config.turns) ||
+    props.config.turns < 1
+  ) {
+    return []
+  }
+  const turns = Math.floor(props.config.turns)
+  const count = Math.min(10, turns)
   const rounds = Array.from({ length: count }, (_, idx) => {
-    const roundIdx = Math.round((idx * (props.config.turns - 1)) / Math.max(1, count - 1))
+    const roundIdx = Math.round((idx * (turns - 1)) / Math.max(1, count - 1))
     const estimate = agentLoad(props.config, roundIdx)
-    return { round: roundIdx + 1, tokens: Math.round(estimate.input) }
+    const tokens = Number.isFinite(estimate.input) ? Math.round(estimate.input) : 0
+    return { round: roundIdx + 1, tokens }
   })
   const peak = Math.max(1, ...rounds.map((item) => item.tokens))
   const maxAxis = niceCeil(peak)
@@ -431,7 +441,7 @@ const metricsFooter = computed(() => [
               :class="idx > 0 ? 'sm:pl-[2rem]' : ''"
             >
               <div class="text-xs text-secondary">{{ label }}</div>
-              <div class="mt-[.45rem] text-[2.2rem] font-semibold leading-tight text-strong tabular-nums">
+              <div class="mt-[.45rem] text-2xl font-semibold leading-tight text-strong tabular-nums">
                 {{ value }}
               </div>
             </div>
@@ -490,7 +500,7 @@ const metricsFooter = computed(() => [
                       <span
                         v-if="step.riserPct > 0"
                         class="bench-stair-riser-bar"
-                        :style="{ height: `calc(${step.riserPct}% + 2px)` }"
+                        :style="{ height: `calc(${step.riserPct}% + .2rem)` }"
                       />
                     </div>
                   </div>
@@ -506,7 +516,7 @@ const metricsFooter = computed(() => [
                     <span class="truncate text-xs leading-tight text-secondary tabular-nums">
                       第 {{ step.index + 1 }} 级
                     </span>
-                    <span class="mt-[.15rem] truncate text-[1.1rem] leading-tight text-tertiary tabular-nums">
+                    <span class="mt-[.15rem] truncate text-xs leading-tight text-tertiary tabular-nums">
                       {{ step.timeRangeText }}
                     </span>
                   </div>
@@ -544,7 +554,7 @@ const metricsFooter = computed(() => [
                     :x="PAD_L - 8"
                     :y="PAD_T + PLOT_H * 0.42 + 4"
                     text-anchor="end"
-                    class="bench-svg-label"
+                    class="bench-svg-label text-xs"
                   >
                     {{ config.concurrency }}
                   </text>
@@ -552,7 +562,7 @@ const metricsFooter = computed(() => [
                     :x="PAD_L - 8"
                     :y="PAD_T + PLOT_H + 4"
                     text-anchor="end"
-                    class="bench-svg-label"
+                    class="bench-svg-label text-xs"
                   >
                     0
                   </text>
@@ -570,7 +580,7 @@ const metricsFooter = computed(() => [
                       :x="slot.centerX"
                       :y="SVG_H - 12"
                       text-anchor="middle"
-                      class="bench-svg-label"
+                      class="bench-svg-label text-xs"
                     >
                       {{ slot.endLabel }}
                     </text>
@@ -618,6 +628,7 @@ const metricsFooter = computed(() => [
                       :x="bar.centerX"
                       :y="bar.y - 6"
                       text-anchor="middle"
+                      class="text-xs"
                       :class="bar.isLast ? 'bench-svg-val--peak' : 'bench-svg-val'"
                     >
                       {{ bar.label }}
@@ -626,7 +637,7 @@ const metricsFooter = computed(() => [
                       :x="bar.centerX"
                       :y="SVG_H - 12"
                       text-anchor="middle"
-                      class="bench-svg-label"
+                      class="bench-svg-label text-xs"
                     >
                       第 {{ bar.round }} 轮
                     </text>
@@ -748,7 +759,7 @@ const metricsFooter = computed(() => [
                       {{ ep.statusText }}
                     </n-tag>
                   </div>
-                  <div class="truncate text-[1.1rem] text-secondary tabular-nums" :title="ep.meta">
+                  <div class="truncate text-xs text-secondary tabular-nums" :title="ep.meta">
                     {{ ep.meta }}
                   </div>
                 </div>
@@ -797,7 +808,7 @@ const metricsFooter = computed(() => [
 
 .bench-stair-step {
   background: rgba(var(--n-primary-color), var(--bench-step-alpha, 0.12));
-  border-top: 2px solid var(--c-primary-text);
+  border-top: .2rem solid var(--c-primary-text);
   transition: height 0.2s ease;
 
   &--next {
@@ -807,9 +818,9 @@ const metricsFooter = computed(() => [
 
 .bench-stair-riser-bar {
   position: absolute;
-  top: -2px;
-  left: -1px;
-  width: 2px;
+  top: -.2rem;
+  left: -.1rem;
+  width: .2rem;
   background: var(--c-primary-text);
   pointer-events: none;
 }
@@ -872,20 +883,17 @@ const metricsFooter = computed(() => [
 
 .bench-svg-label {
   fill: var(--c-secondary);
-  font-size: 11px;
   font-variant-numeric: tabular-nums;
 }
 
 .bench-svg-val {
   fill: var(--c-default);
-  font-size: 11px;
   font-weight: 500;
   font-variant-numeric: tabular-nums;
 }
 
 .bench-svg-val--peak {
   fill: var(--c-primary-text);
-  font-size: 11px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
 }

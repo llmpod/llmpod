@@ -9,8 +9,8 @@ const PLATFORM = 'admin' as const
 /** 菜单 code 前缀,与后端 access_domain 选域一致 */
 export const MENU_PREFIX = '/admin/'
 
-/** 公共页面:登录即可见,不依赖后端菜单权限(关于页与纯前端基准测试页等) */
-export const PUBLIC_MENUS = new Set(['about', 'benchmark'])
+/** 公共页面:登录即可见,不依赖后端菜单权限(如关于页) */
+export const PUBLIC_MENUS = new Set(['about'])
 
 export const useAuthStore = defineStore('auth', () => {
   const token = ref<string>(getToken(PLATFORM))

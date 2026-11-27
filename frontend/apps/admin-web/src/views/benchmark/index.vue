@@ -11,8 +11,6 @@ const {
   HistoryPage,
   HistoryRefresh,
   HistoryColumn,
-  StagePerfTable,
-  StageUsageTable,
   icons,
   activeTab,
   modelsLoading,
@@ -196,24 +194,7 @@ const {
                 @expand-details="ensureDefinitionsLoaded"
                 @download="downloadCurrentReport"
                 @rerun="handleRerunOrStop"
-              >
-                <template #stage-table>
-                  <div class="bench-stage-table">
-                    <Transition name="bench-fade" mode="out-in" :duration="160">
-                      <StagePerfTable v-if="tableView === 'performance'" key="performance">
-                        <template #empty>
-                          <LmTableEmpty description="尚无已完成时段" />
-                        </template>
-                      </StagePerfTable>
-                      <StageUsageTable v-else key="requests">
-                        <template #empty>
-                          <LmTableEmpty description="尚无已完成时段" />
-                        </template>
-                      </StageUsageTable>
-                    </Transition>
-                  </div>
-                </template>
-              </BenchmarkReport>
+              />
             </Transition>
           </section>
         </div>
@@ -435,16 +416,6 @@ const {
   transform: translateX(1.2rem);
 }
 
-.bench-fade-enter-active,
-.bench-fade-leave-active {
-  transition: opacity 0.16s ease;
-}
-
-.bench-fade-enter-from,
-.bench-fade-leave-to {
-  opacity: 0;
-}
-
 .bench-config-form {
   :deep(.n-form-item) {
     margin-bottom: 1.3rem;
@@ -484,7 +455,7 @@ const {
 
   :deep(.bench-nested-field) {
     padding-left: 1.2rem;
-    border-left: 2px solid var(--c-line-strong);
+    border-left: .2rem solid var(--c-line-strong);
   }
 
   :deep(.bench-seg-track) {
@@ -494,26 +465,12 @@ const {
   :deep(.bench-seg-item--active) {
     color: var(--c-strong);
     background: var(--c-fill-1);
-    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+    box-shadow: 0 .1rem .2rem rgba(0, 0, 0, 0.06);
   }
 
   :deep(.bench-preset-active) {
     color: var(--c-primary-text);
     background-color: var(--c-primary-tint);
-  }
-}
-
-.bench-stage-table {
-  :deep(.bench-stage-selected td) {
-    background-color: var(--c-primary-tint) !important;
-  }
-
-  :deep(.bench-stage-selected td:first-child) {
-    box-shadow: inset 2px 0 0 var(--c-primary-text);
-  }
-
-  :deep(.bench-stage-link) {
-    color: var(--c-primary-text);
   }
 }
 </style>

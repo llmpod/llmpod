@@ -1,6 +1,6 @@
 import { computed, h, onBeforeUnmount, onMounted, ref, watch, type ComputedRef } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { NIcon, NTag, type DataTableColumns } from 'naive-ui'
+import { NIcon, NTag } from 'naive-ui'
 import {
   ArrowUndoOutline,
   ChevronForwardOutline,
@@ -17,6 +17,7 @@ import {
   FormSelect,
   FormSwitch,
   message,
+  useBrand,
   useConfirm,
   useForm,
   useOperate,
@@ -27,7 +28,7 @@ import {
   type UseFormReturn,
 } from '@repo/hooks'
 import { isHttpError } from '@repo/http-client'
-import { triggerReportDownload } from './reportExport'
+import { resolveReportBrandLogo, triggerReportDownload } from './reportExport'
 import {
   BENCHMARK_POLL_INTERVAL_MS,
   BENCHMARK_STORAGE_KEY,
@@ -40,8 +41,6 @@ import {
   EFFORT_OPTIONS,
   formatCompactToken,
   formatDateTime,
-  formatNumber,
-  formatStageRangeLabel,
   generateIdempotencyKey,
   intervalToStageRow,
   isActiveStatus,
@@ -56,6 +55,7 @@ import {
   PREFIX_MODE_OPTIONS,
   RUN_STATUS_MAP,
   runToFormConfig,
+  successRateToneClass,
   useStore,
   validateBenchmarkConfig,
   type BenchmarkConfig,
@@ -106,13 +106,6 @@ function scrollContentToTop(): void {
   if (scroller) scroller.scrollTop = 0
 }
 
-function successRateToneClass(rate: number | null): string {
-  if (rate == null) return 'text-secondary'
-  if (rate >= 99) return 'text-success-text'
-  if (rate >= 95) return 'text-warning-text'
-  return 'text-error-text'
-}
-
 function extractErrorInfo(
   error: unknown,
   fallback: string,
@@ -150,6 +143,7 @@ export function useController() {
   const route = useRoute()
   const router = useRouter()
   const { themeConfig } = useTheme()
+  const { brandConfig } = useBrand()
   const {
     models,
     modelsLoading,
@@ -343,8 +337,6 @@ export function useController() {
           FormInputNumber('上下文长度', 'context', {
             disabled: isLocked,
             attrs: {
-              min: 1,
-              max: 128000,
               precision: 0,
               showButton: false,
               class: 'w-full',
@@ -362,8 +354,6 @@ export function useController() {
           FormInputNumber('最大输出长度', 'output', {
             disabled: isLocked,
             attrs: {
-              min: 1,
-              max: 16000,
               precision: 0,
               showButton: false,
               class: 'w-full',
@@ -399,12 +389,12 @@ export function useController() {
             [
               FormInputNumber('起始并发', 'start', {
                 disabled: isLocked,
-                attrs: { min: 1, max: 128, precision: 0, showButton: false, class: 'w-full' },
+                attrs: { precision: 0, showButton: false, class: 'w-full' },
                 itemProps: { class: 'flex-1 min-w-0' },
               }),
               FormInputNumber('每级增加', 'step', {
                 disabled: isLocked,
-                attrs: { min: 1, max: 128, precision: 0, showButton: false, class: 'w-full' },
+                attrs: { precision: 0, showButton: false, class: 'w-full' },
                 itemProps: { class: 'flex-1 min-w-0' },
               }),
             ],
@@ -414,12 +404,12 @@ export function useController() {
             [
               FormInputNumber('最高并发', 'max', {
                 disabled: isLocked,
-                attrs: { min: 1, max: 128, precision: 0, showButton: false, class: 'w-full' },
+                attrs: { precision: 0, showButton: false, class: 'w-full' },
                 itemProps: { class: 'flex-1 min-w-0' },
               }),
               FormInputNumber('每级时长 / 秒', 'stageTime', {
                 disabled: isLocked,
-                attrs: { min: 1, max: 600, precision: 0, showButton: false, class: 'w-full' },
+                attrs: { precision: 0, showButton: false, class: 'w-full' },
                 itemProps: { class: 'flex-1 min-w-0' },
               }),
             ],
@@ -431,12 +421,12 @@ export function useController() {
             [
               FormInputNumber('并发数', 'concurrency', {
                 disabled: isLocked,
-                attrs: { min: 1, max: 128, precision: 0, showButton: false, class: 'w-full' },
+                attrs: { precision: 0, showButton: false, class: 'w-full' },
                 itemProps: { class: 'flex-1 min-w-0' },
               }),
               FormInputNumber('持续时间 / 秒', 'duration', {
                 disabled: isLocked,
-                attrs: { min: 1, max: 3600, precision: 0, showButton: false, class: 'w-full' },
+                attrs: { precision: 0, showButton: false, class: 'w-full' },
                 itemProps: { class: 'flex-1 min-w-0' },
               }),
             ],
@@ -448,12 +438,12 @@ export function useController() {
             [
               FormInputNumber('总会话数', 'sessions', {
                 disabled: isLocked,
-                attrs: { min: 1, max: 1000, precision: 0, showButton: false, class: 'w-full' },
+                attrs: { precision: 0, showButton: false, class: 'w-full' },
                 itemProps: { class: 'flex-1 min-w-0' },
               }),
               FormInputNumber('并发会话数', 'sessionConcurrency', {
                 disabled: isLocked,
-                attrs: { min: 1, max: 128, precision: 0, showButton: false, class: 'w-full' },
+                attrs: { precision: 0, showButton: false, class: 'w-full' },
                 itemProps: { class: 'flex-1 min-w-0' },
               }),
             ],
@@ -462,7 +452,7 @@ export function useController() {
           FormInputNumber('每会话对话轮数', 'turns', {
             visible: isAgent,
             disabled: isLocked,
-            attrs: { min: 1, max: 20, precision: 0, showButton: false, class: 'w-full' },
+            attrs: { precision: 0, showButton: false, class: 'w-full' },
           }),
 
           // Coding Agent 高级设置折叠区
@@ -518,13 +508,13 @@ export function useController() {
           FormInputNumber('每轮工具往返次数', 'toolCalls', {
             visible: isAgent && advancedOpen.value && model.tools,
             disabled: isLocked,
-            attrs: { min: 1, max: 8, precision: 0, showButton: false, class: 'w-full' },
+            attrs: { precision: 0, showButton: false, class: 'w-full' },
             itemProps: { class: 'bench-nested-field' },
           }),
           FormInputNumber('每次工具返回长度', 'toolOutput', {
             visible: isAgent && advancedOpen.value && model.tools,
             disabled: isLocked,
-            attrs: { min: 1, max: 16000, precision: 0, showButton: false, class: 'w-full' },
+            attrs: { precision: 0, showButton: false, class: 'w-full' },
             itemProps: { class: 'bench-nested-field' },
             controlSlots: {
               suffix: () => h('span', { class: 'text-xs text-secondary' }, 'Token'),
@@ -609,227 +599,6 @@ export function useController() {
     if (!Number.isInteger(index) || index < 0 || index >= observedRows.value.length) return
     selectedStage.value = index
   }
-
-  // === 时段明细表(useTable × 2: 性能指标双层表头 / 请求用量) ===
-  function renderStageButton(row: BenchmarkStageRow) {
-    const mode = currentRun.value?.mode ?? formModel.mode
-    const label = formatStageRangeLabel(mode, row)
-    const selected = row.index === activeStageIndex.value
-    return h(
-      'button',
-      {
-        type: 'button',
-        class: [
-          'bench-stage-link cursor-pointer border-0 bg-transparent p-0 text-left text-xs font-medium tabular-nums transition-colors',
-          selected ? 'font-semibold' : 'hover:underline',
-        ],
-        onClick: (event: MouseEvent) => {
-          event.stopPropagation()
-          selectStage(row.index)
-        },
-      },
-      label,
-    )
-  }
-
-  const stageTableCommonProps = {
-    flexHeight: false,
-    maxHeight: 'none',
-    singleLine: false,
-    class: 'tabular-nums',
-    rowClassName: (row: BenchmarkStageRow) =>
-      row.index === activeStageIndex.value ? 'bench-stage-selected' : '',
-    rowProps: (row: BenchmarkStageRow) => ({
-      class: 'cursor-pointer',
-      onClick: () => selectStage(row.index),
-    }),
-  }
-
-  const perfColumns: DataTableColumns<BenchmarkStageRow> = [
-    {
-      title: '时间段',
-      key: 'timeRange',
-      minWidth: 150,
-      render: renderStageButton,
-    },
-    {
-      title: '对话并发 (峰值/个)',
-      key: 'concurrency',
-      align: 'right',
-      width: 148,
-      render: (row) => formatNumber(row.concurrency),
-    },
-    {
-      title: '首 Token 延迟 / ms',
-      key: 'ttftGroup',
-      align: 'center',
-      children: [
-        {
-          title: 'P50',
-          key: 'ttft50',
-          align: 'right',
-          width: 74,
-          render: (row) => formatNumber(row.ttft50),
-        },
-        {
-          title: 'P90',
-          key: 'ttft90',
-          align: 'right',
-          width: 74,
-          render: (row) => formatNumber(row.ttft90),
-        },
-        {
-          title: 'P95',
-          key: 'ttft95',
-          align: 'right',
-          width: 74,
-          render: (row) =>
-            h('span', { class: 'font-semibold text-strong' }, formatNumber(row.ttft95)),
-        },
-        {
-          title: 'P99',
-          key: 'ttft99',
-          align: 'right',
-          width: 74,
-          render: (row) => formatNumber(row.ttft99),
-        },
-      ],
-    },
-    {
-      title: '平均生成速度 (tok/s)',
-      key: 'speed',
-      align: 'right',
-      width: 154,
-      render: (row) => formatNumber(row.speed, 1),
-    },
-    {
-      title: '输出吞吐量 (tok/s)',
-      key: 'tps',
-      align: 'right',
-      width: 144,
-      render: (row) =>
-        h('span', { class: 'font-semibold text-strong' }, formatNumber(row.tps, 1)),
-    },
-    {
-      title: '成功率',
-      key: 'success',
-      align: 'right',
-      width: 86,
-      render: (row) =>
-        h(
-          'span',
-          { class: ['font-medium', successRateToneClass(row.success)] },
-          row.success == null ? '—' : `${formatNumber(row.success, 1)}%`,
-        ),
-    },
-  ]
-
-  const usageColumns: DataTableColumns<BenchmarkStageRow> = [
-    {
-      title: '时间段',
-      key: 'timeRange',
-      minWidth: 150,
-      render: renderStageButton,
-    },
-    {
-      title: '请求次数',
-      key: 'requests',
-      align: 'right',
-      width: 90,
-      render: (row) => formatNumber(row.requests),
-    },
-    {
-      title: '成功',
-      key: 'succeeded',
-      align: 'right',
-      width: 80,
-      render: (row) => h('span', { class: 'text-success-text' }, formatNumber(row.succeeded)),
-    },
-    {
-      title: '失败',
-      key: 'failed',
-      align: 'right',
-      width: 80,
-      render: (row) =>
-        h(
-          'span',
-          { class: row.failed > 0 ? 'font-medium text-error-text' : 'text-secondary' },
-          formatNumber(row.failed),
-        ),
-    },
-    {
-      title: '取消',
-      key: 'cancelled',
-      align: 'right',
-      width: 76,
-      render: (row) =>
-        h(
-          'span',
-          { class: row.cancelled > 0 ? 'text-warning-text' : 'text-secondary' },
-          formatNumber(row.cancelled),
-        ),
-    },
-    {
-      title: '平均输入 (Token/请求)',
-      key: 'actualInput',
-      align: 'right',
-      width: 150,
-      render: (row) => formatNumber(row.actualInput),
-    },
-    {
-      title: '平均输出 (Token/请求)',
-      key: 'actualOutput',
-      align: 'right',
-      width: 150,
-      render: (row) => formatNumber(row.actualOutput),
-    },
-    {
-      title: '平均响应耗时 (ms)',
-      key: 'total',
-      align: 'right',
-      width: 140,
-      render: (row) => formatNumber(row.total),
-    },
-  ]
-
-  const { LmTable: StagePerfTable, setData: setPerfTableData } = useTable<BenchmarkStageRow>({
-    request: async () => ({ data: [], total: 0 }),
-    columns: perfColumns,
-    rowKey: 'sequence',
-    immediate: false,
-    config: {
-      pagination: false,
-      card: { enabled: false },
-      tableProps: {
-        ...stageTableCommonProps,
-        scrollX: 900,
-      },
-    },
-  })
-
-  const { LmTable: StageUsageTable, setData: setUsageTableData } = useTable<BenchmarkStageRow>({
-    request: async () => ({ data: [], total: 0 }),
-    columns: usageColumns,
-    rowKey: 'sequence',
-    immediate: false,
-    config: {
-      pagination: false,
-      card: { enabled: false },
-      tableProps: {
-        ...stageTableCommonProps,
-        scrollX: 860,
-      },
-    },
-  })
-
-  watch(
-    observedRows,
-    (rows) => {
-      setPerfTableData(rows)
-      setUsageTableData(rows)
-    },
-    { immediate: true },
-  )
 
   // === 测试记录表（严格对齐接口文档 GET /runs?page=&page_size= 与 9 列字段） ===
   const historyActions: LmSelectAction<BenchmarkHistoryRow>[] = [
@@ -1313,7 +1082,11 @@ export function useController() {
     downloading.value = true
     try {
       const report = await fetchRunReport(runId, { silentError: true })
-      triggerReportDownload(report, themeConfig.value.primary)
+      const resolvedLogo = await resolveReportBrandLogo(brandConfig.value.logo)
+      triggerReportDownload(report, themeConfig.value.primary, {
+        platformName: brandConfig.value.platformName,
+        logo: resolvedLogo,
+      })
       message.success('基准测试报告已下载')
     } catch (error) {
       const info = extractErrorInfo(error, '报告生成失败，请重试')
@@ -1360,8 +1133,6 @@ export function useController() {
     HistoryPage,
     HistoryRefresh,
     HistoryColumn,
-    StagePerfTable,
-    StageUsageTable,
     // 图标导出
     icons: {
       ArrowUndoOutline,

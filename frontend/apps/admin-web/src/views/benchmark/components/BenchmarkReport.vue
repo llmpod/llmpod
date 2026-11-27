@@ -29,6 +29,8 @@ import {
   type BenchmarkTableView,
 } from '../useStore'
 import BenchmarkChart, { type BenchmarkChartSeries } from './BenchmarkChart.vue'
+import BenchmarkStagePerfTable from './BenchmarkStagePerfTable.vue'
+import BenchmarkStageUsageTable from './BenchmarkStageUsageTable.vue'
 
 const props = defineProps<{
   run: BenchmarkRunData
@@ -355,7 +357,7 @@ function stepStage(delta: -1 | 1): void {
           </n-tooltip>
         </div>
         <div class="mt-[.4rem] flex items-baseline gap-[.4rem] tabular-nums">
-          <span class="text-[2.2rem] font-semibold leading-tight text-strong">
+          <span class="text-2xl font-semibold leading-tight text-strong">
             {{ formatNumber(summary?.output_throughput, 1) }}
           </span>
           <span v-if="summary?.output_throughput != null" class="text-xs text-secondary">
@@ -370,7 +372,7 @@ function stepStage(delta: -1 | 1): void {
       <div class="rounded-[.8rem] bg-fill-1 px-[2rem] py-[1.6rem]">
         <div class="text-xs text-secondary">首 Token 延迟 P95</div>
         <div class="mt-[.4rem] flex items-baseline gap-[.4rem] tabular-nums">
-          <span class="text-[2.2rem] font-semibold leading-tight text-strong">
+          <span class="text-2xl font-semibold leading-tight text-strong">
             {{ formatNumber(summary?.ttft_ms?.p95) }}
           </span>
           <span v-if="summary?.ttft_ms?.p95 != null" class="text-xs text-secondary">
@@ -385,7 +387,7 @@ function stepStage(delta: -1 | 1): void {
       <div class="rounded-[.8rem] bg-fill-1 px-[2rem] py-[1.6rem]">
         <div class="text-xs text-secondary">总请求次数</div>
         <div class="mt-[.4rem] flex items-baseline gap-[.4rem] tabular-nums">
-          <span class="text-[2.2rem] font-semibold leading-tight text-strong">
+          <span class="text-2xl font-semibold leading-tight text-strong">
             {{ summary ? formatNumber(summary.requests) : '—' }}
           </span>
           <span v-if="summary != null" class="text-xs text-secondary">次</span>
@@ -414,7 +416,7 @@ function stepStage(delta: -1 | 1): void {
             仅 {{ formatNumber(summary?.input_tokens_known) }} / {{ formatNumber(summary?.succeeded) }} 条成功请求上报了输入用量
           </n-tooltip>
         </div>
-        <div class="mt-[.4rem] text-[2.2rem] font-semibold leading-tight text-strong tabular-nums">
+        <div class="mt-[.4rem] text-2xl font-semibold leading-tight text-strong tabular-nums">
           {{ formatDuration(summary?.elapsed_seconds) }}
         </div>
         <div class="mt-[.6rem] text-xs text-secondary tabular-nums">
@@ -533,7 +535,7 @@ function stepStage(delta: -1 | 1): void {
                   <i
                     class="inline-block w-[1rem]"
                     :style="{
-                      borderTop: `2px ${latencyLegendStyles[pct].style} ${latencyLegendStyles[pct].color}`,
+                      borderTop: `.2rem ${latencyLegendStyles[pct].style} ${latencyLegendStyles[pct].color}`,
                     }"
                   />
                   <span class="text-secondary">P{{ pct }}</span>
@@ -639,7 +641,26 @@ function stepStage(delta: -1 | 1): void {
           </span>
         </div>
 
-        <slot name="stage-table" />
+        <div class="bench-stage-table">
+          <Transition name="bench-fade" mode="out-in" :duration="160">
+            <BenchmarkStagePerfTable
+              v-if="tableView === 'performance'"
+              key="performance"
+              :rows="observedRows"
+              :mode="run.mode"
+              :selected-index="selectedIndex"
+              @select="(idx) => emit('select-stage', idx)"
+            />
+            <BenchmarkStageUsageTable
+              v-else
+              key="requests"
+              :rows="observedRows"
+              :mode="run.mode"
+              :selected-index="selectedIndex"
+              @select="(idx) => emit('select-stage', idx)"
+            />
+          </Transition>
+        </div>
       </section>
     </template>
 
@@ -766,5 +787,29 @@ function stepStage(delta: -1 | 1): void {
 .bench-stage-tab--active {
   color: var(--c-primary-text);
   background: var(--c-primary-tint);
+}
+
+.bench-fade-enter-active,
+.bench-fade-leave-active {
+  transition: opacity 0.16s ease;
+}
+
+.bench-fade-enter-from,
+.bench-fade-leave-to {
+  opacity: 0;
+}
+
+.bench-stage-table {
+  :deep(.bench-stage-selected td) {
+    background-color: var(--c-primary-tint) !important;
+  }
+
+  :deep(.bench-stage-selected td:first-child) {
+    box-shadow: inset .2rem 0 0 var(--c-primary-text);
+  }
+
+  :deep(.bench-stage-link) {
+    color: var(--c-primary-text);
+  }
 }
 </style>
