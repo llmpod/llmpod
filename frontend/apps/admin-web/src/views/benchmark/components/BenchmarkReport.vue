@@ -9,44 +9,48 @@ import {
   StopCircleOutline,
 } from '@vicons/ionicons5'
 import {
-  AGENT_BENCHMARK_DEFINITION,
-  BENCHMARK_DEFINITIONS,
   BENCHMARK_PERCENTILES,
   buildDetailSnapshot,
   buildResultNote,
+  failureKindLabel,
   formatCompactToken,
   formatDuration,
   formatNumber,
+  formatPercent,
   formatStageName,
-  formatTimeRange,
+  formatStageRangeLabel,
   MODE_NAMES,
   MODE_TAG_MAP,
-  summarizeRows,
-  type BenchmarkConfig,
+  RUN_STATUS_MAP,
+  runErrorKindLabel,
+  type BenchmarkDefinitionItem,
+  type BenchmarkRunData,
   type BenchmarkStageRow,
-  type BenchmarkStatus,
   type BenchmarkTableView,
 } from '../useStore'
 import BenchmarkChart, { type BenchmarkChartSeries } from './BenchmarkChart.vue'
 
 const props = defineProps<{
-  config: BenchmarkConfig
+  run: BenchmarkRunData
   running: boolean
+  stopping: boolean
   configCollapsed: boolean
   progress: number
-  status: BenchmarkStatus
   reportTime: string
   observedRows: readonly BenchmarkStageRow[]
-  totalStageCount: number
   selectedIndex: number
   tableView: BenchmarkTableView
   downloading: boolean
+  definitions: readonly BenchmarkDefinitionItem[]
+  incomplete: boolean
+  incompleteReason: string | null
 }>()
 
 const emit = defineEmits<{
   'select-stage': [index: number]
   'update:table-view': [view: BenchmarkTableView]
   'toggle-config': []
+  'expand-details': []
   download: []
   rerun: []
 }>()
@@ -54,58 +58,105 @@ const emit = defineEmits<{
 const detailsOpen = ref(false)
 
 watch(
-  () => [props.config, props.reportTime] as const,
+  () => props.run.id,
   () => {
     detailsOpen.value = false
   },
 )
 
-const isAgent = computed(() => props.config.mode === 'agent')
-const modeLabel = computed(() => MODE_NAMES[props.config.mode])
-const modeTag = computed(() => MODE_TAG_MAP[props.config.mode])
-const summary = computed(() => summarizeRows(props.observedRows))
-const selectedRow = computed(() => props.observedRows[props.selectedIndex])
-const resultNote = computed(() => buildResultNote(props.config, props.observedRows))
+function toggleDetails(): void {
+  detailsOpen.value = !detailsOpen.value
+  if (detailsOpen.value) {
+    emit('expand-details')
+  }
+}
 
-const statusTagType = computed<'info' | 'success' | 'warning'>(() => {
-  if (props.running) return 'info'
-  return props.status === '已停止' ? 'warning' : 'success'
-})
+const summary = computed(() => props.run.summary)
+const modeLabel = computed(() => MODE_NAMES[props.run.mode] ?? props.run.mode)
+const modeTag = computed(() => MODE_TAG_MAP[props.run.mode])
+const selectedRow = computed(() => props.observedRows[props.selectedIndex])
+const resultNote = computed(() => buildResultNote(props.run, props.observedRows))
+
+const statusMeta = computed(
+  () => RUN_STATUS_MAP[props.run.status] ?? { label: props.run.status, type: 'default' as const },
+)
 
 const statusText = computed(() =>
-  props.running ? `测试中 ${props.progress}%` : props.status,
+  props.run.status === 'running' ? `测试中 ${props.progress}%` : statusMeta.value.label,
 )
 
 const configMetaSummary = computed(() => {
+  const cfg = props.run.config
   const parts = [
-    `${formatCompactToken(props.config.context)} / ${formatCompactToken(props.config.output)} Token`,
-    props.config.stream ? '流式' : '非流式',
+    `${formatCompactToken(cfg.input_tokens)} / ${formatCompactToken(cfg.max_output_tokens)} Token`,
+    cfg.stream ? '流式' : '非流式',
   ]
-  if (props.config.mode === 'ramp') {
-    parts.push(`并发 ${props.config.start} → ${props.config.max}`)
-  } else if (props.config.mode === 'fixed') {
-    parts.push(`固定 ${props.config.concurrency} 并发`)
-  } else {
-    parts.push(`${props.config.sessions} 会话 × ${props.config.turns} 轮`)
+  if (props.run.mode === 'ramp' && cfg.ramp) {
+    parts.push(`并发 ${cfg.ramp.start} → ${cfg.ramp.max}`)
+  } else if (props.run.mode === 'fixed' && cfg.fixed) {
+    parts.push(`固定 ${cfg.fixed.concurrency} 并发`)
+  } else if (props.run.mode === 'agent' && cfg.agent) {
+    parts.push(`${cfg.agent.sessions} 会话 × ${cfg.agent.turns} 轮`)
   }
-  if (props.reportTime) parts.push(props.reportTime)
+  if (props.reportTime && props.reportTime !== '—') parts.push(props.reportTime)
   return parts.join(' · ')
 })
 
-const successRate = computed(() =>
-  summary.value.requests ? (summary.value.succeeded / summary.value.requests) * 100 : null,
+const successRatePercent = computed(() =>
+  summary.value?.success_rate != null ? summary.value.success_rate * 100 : null,
 )
 
 const successRateClass = computed(() => {
-  if (successRate.value == null) return 'text-secondary'
-  if (successRate.value >= 99) return 'text-success-text'
-  if (successRate.value >= 95) return 'text-warning-text'
+  if (successRatePercent.value == null) return 'text-secondary'
+  if (successRatePercent.value >= 99) return 'text-success-text'
+  if (successRatePercent.value >= 95) return 'text-warning-text'
   return 'text-error-text'
+})
+
+const inputUsageIncomplete = computed(() => {
+  const s = summary.value
+  return Boolean(s && s.succeeded > 0 && s.input_tokens_known < s.succeeded)
+})
+
+const outputUsageIncomplete = computed(() => {
+  const s = summary.value
+  return Boolean(s && s.succeeded > 0 && s.output_tokens_known < s.succeeded)
+})
+
+const showIncompleteAlert = computed(
+  () => props.incomplete || props.run.status === 'failed',
+)
+
+const incompleteAlertMessage = computed(
+  () =>
+    props.incompleteReason ||
+    props.run.error_message ||
+    '执行过程中断，最后一次落库之后的增量数据可能缺失。',
+)
+
+const failures = computed(() => summary.value?.failures ?? [])
+
+const hasGatewayFailureHint = computed(() =>
+  failures.value.some(
+    (item) =>
+      item.last_detail?.includes('upstream_timeout') ||
+      item.last_detail?.includes('no_available_endpoint'),
+  ),
+)
+
+const landing = computed(() => summary.value?.landing ?? null)
+
+const hasLandingData = computed(() => {
+  const value = landing.value
+  return Boolean(
+    value &&
+      (value.by_endpoint.length > 0 || value.failover_requests > 0 || value.unmatched_requests > 0),
+  )
 })
 
 const stageOptions = computed<SelectOption[]>(() =>
   props.observedRows.map((row, idx) => ({
-    label: `${isAgent.value ? `第 ${row.round} 轮 · ` : ''}${formatTimeRange(row)}`,
+    label: formatStageRangeLabel(props.run.mode, row),
     value: idx,
   })),
 )
@@ -114,31 +165,32 @@ const showStagePills = computed(
   () => props.observedRows.length > 1 && props.observedRows.length <= 10,
 )
 
-const resultUnit = computed(() => {
-  if (isAgent.value) return ' 轮对话'
-  return props.config.mode === 'ramp' ? ' 个阶段' : ' 个时间段'
+const waitingHeading = computed(() => {
+  switch (props.run.status) {
+    case 'queued':
+      return '正在排队等待执行器领取'
+    case 'running':
+      return '正在采集测试数据'
+    case 'stopping':
+      return '正在停止并取消在途请求'
+    case 'failed':
+      return '执行器异常中断'
+    case 'stopped':
+      return '测试已停止'
+    default:
+      return '暂无时间窗口数据'
+  }
 })
-
-const waitingProgress = computed(() =>
-  Math.min(100, Math.round(props.progress * Math.max(1, props.totalStageCount))),
-)
 
 const waitingNote = computed(() => {
-  if (!props.running) return '尚未完成任何时段，可点击“再次测试”重新准备。'
-  return isAgent.value
-    ? '首轮对话完成后，将显示性能指标和趋势。'
-    : '首个时段完成后，将显示性能指标和趋势。'
+  if (props.run.status === 'queued') return '任务已创建，执行器领取后将自动开始发压并刷新指标。'
+  if (props.run.status === 'running') return '首个时间窗口落库后，将展示性能指标与趋势曲线。'
+  if (props.run.status === 'stopping') return '等待在途请求收尾，完成后将定稿测试报告。'
+  if (props.run.status === 'failed') return incompleteAlertMessage.value
+  return '尚未产出完整时间窗口，可点击「再次测试」重新配置并运行。'
 })
 
-const detailSnapshot = computed(() =>
-  buildDetailSnapshot(
-    props.config,
-    props.observedRows,
-    selectedRow.value,
-    props.status,
-    props.totalStageCount,
-  ),
-)
+const detailSnapshot = computed(() => buildDetailSnapshot(props.run, props.observedRows))
 
 const latencySeries: readonly BenchmarkChartSeries[] = [
   { key: 'ttft50', label: 'P50', colorToken: 'blue' },
@@ -166,10 +218,14 @@ const latencyLegendStyles: Record<50 | 90 | 95 | 99, { color: string; style: str
   99: { color: 'rgb(var(--n-warning-color))', style: 'dotted' },
 }
 
+const latencyEmptyText = computed(() =>
+  props.run.config.stream ? '暂无首 Token 延迟样本' : '非流式输出不采集首 Token 延迟',
+)
+
 const speedEmptyText = computed(() =>
-  !props.config.stream
+  !props.run.config.stream
     ? '非流式输出不采集生成速度'
-    : '输出不足两个 Token，无法计算生成速度',
+    : '输出不足两个 Token 或暂无有效样本',
 )
 
 function stepStage(delta: -1 | 1): void {
@@ -181,7 +237,7 @@ function stepStage(delta: -1 | 1): void {
 
 <template>
   <div class="flex flex-1 flex-col gap-[1.2rem]">
-    <!-- 顶部栏(对齐 dashboard/statistics 页头风格，克制紧凑) -->
+    <!-- 顶部栏 -->
     <header class="overflow-hidden rounded-[.8rem] bg-fill-1">
       <div class="flex flex-wrap items-center justify-between gap-[1.2rem] px-[2rem] py-[1.4rem]">
         <div class="flex min-w-0 flex-wrap items-center gap-[.8rem]">
@@ -204,14 +260,14 @@ function stepStage(delta: -1 | 1): void {
           <span class="h-[1.4rem] w-[.1rem] bg-line-strong" />
 
           <h2 class="m-0 truncate text-lg font-semibold leading-snug text-strong">
-            {{ config.model }}
+            {{ run.model_snapshot.name }}
           </h2>
 
           <n-tag size="small" :bordered="false" :type="modeTag.type" :color="modeTag.color">
             {{ modeLabel }}
           </n-tag>
 
-          <n-tag :type="statusTagType" size="small" :bordered="false">
+          <n-tag :type="statusMeta.type" size="small" :bordered="false">
             {{ statusText }}
           </n-tag>
 
@@ -235,6 +291,8 @@ function stepStage(delta: -1 | 1): void {
           <n-button
             :type="running ? 'error' : 'primary'"
             size="small"
+            :loading="stopping"
+            :disabled="stopping"
             @click="emit('rerun')"
           >
             <template #icon>
@@ -243,7 +301,7 @@ function stepStage(delta: -1 | 1): void {
                 <RefreshOutline v-else />
               </n-icon>
             </template>
-            {{ running ? '停止测试' : '再次测试' }}
+            {{ stopping ? '停止中…' : running ? '停止测试' : '再次测试' }}
           </n-button>
         </div>
       </div>
@@ -252,29 +310,60 @@ function stepStage(delta: -1 | 1): void {
         v-if="running"
         type="line"
         :percentage="progress"
+        :processing="run.status === 'queued' || run.status === 'running'"
         :show-indicator="false"
         :height="3"
         :border-radius="0"
       />
     </header>
 
-    <!-- 全程汇总 4 卡: 完全对齐 dashboard / statistics 的纯排版 KPI 风格(无图标徽章、无套娃框) -->
+    <!-- 异常中断 / 数据不完整 / 客户端发压受限告警 -->
+    <n-alert
+      v-if="showIncompleteAlert"
+      type="error"
+      :bordered="false"
+      :title="`数据不完整 · ${runErrorKindLabel(run.error_kind)}`"
+    >
+      {{ incompleteAlertMessage }}
+    </n-alert>
+
+    <n-alert
+      v-if="summary?.client_limited"
+      type="warning"
+      :bordered="false"
+      title="发压端受限提示"
+    >
+      发压端事件循环出现过饱和（client_limited），测得性能数据可能受发压客户端瓶颈影响，不能直接归因于模型本身。
+    </n-alert>
+
+    <!-- 全程汇总 4 卡: 直接读取后端 summary（不可测值 null 统一显示 '—'） -->
     <section
       class="grid grid-cols-2 gap-[1.2rem]"
       :class="configCollapsed ? 'xl:grid-cols-4' : '2xl:grid-cols-4'"
     >
       <div class="rounded-[.8rem] bg-fill-1 px-[2rem] py-[1.6rem]">
-        <div class="text-xs text-secondary">全程输出吞吐</div>
+        <div class="flex items-center justify-between gap-[.6rem]">
+          <span class="text-xs text-secondary">全程输出吞吐</span>
+          <n-tooltip v-if="outputUsageIncomplete" trigger="hover">
+            <template #trigger>
+              <n-tag size="tiny" type="warning" :bordered="false">不完整</n-tag>
+            </template>
+            仅 {{ formatNumber(summary?.output_tokens_known) }} / {{ formatNumber(summary?.succeeded) }} 条成功请求上报了输出用量
+            <template v-if="summary && summary.usage_estimated > 0">
+              （含 {{ formatNumber(summary.usage_estimated) }} 条估算）
+            </template>
+          </n-tooltip>
+        </div>
         <div class="mt-[.4rem] flex items-baseline gap-[.4rem] tabular-nums">
           <span class="text-[2.2rem] font-semibold leading-tight text-strong">
-            {{ observedRows.length ? formatNumber(summary.outputThroughput, 1) : '—' }}
+            {{ formatNumber(summary?.output_throughput, 1) }}
           </span>
-          <span v-if="observedRows.length && summary.outputThroughput != null" class="text-xs text-secondary">
+          <span v-if="summary?.output_throughput != null" class="text-xs text-secondary">
             tok/s
           </span>
         </div>
         <div class="mt-[.6rem] text-xs text-secondary tabular-nums">
-          输出 {{ observedRows.length ? formatNumber(summary.outputTokens) : '—' }} Token · 均 {{ formatNumber(summary.meanOutput) }}
+          输出 {{ formatNumber(summary?.output_tokens) }} Token · 均 {{ formatNumber(summary?.avg_output_tokens) }}
         </div>
       </div>
 
@@ -282,14 +371,14 @@ function stepStage(delta: -1 | 1): void {
         <div class="text-xs text-secondary">首 Token 延迟 P95</div>
         <div class="mt-[.4rem] flex items-baseline gap-[.4rem] tabular-nums">
           <span class="text-[2.2rem] font-semibold leading-tight text-strong">
-            {{ observedRows.length && summary.ttft95 != null ? formatNumber(summary.ttft95) : '—' }}
+            {{ formatNumber(summary?.ttft_ms?.p95) }}
           </span>
-          <span v-if="observedRows.length && summary.ttft95 != null" class="text-xs text-secondary">
+          <span v-if="summary?.ttft_ms?.p95 != null" class="text-xs text-secondary">
             ms
           </span>
         </div>
         <div class="mt-[.6rem] text-xs text-secondary tabular-nums">
-          平均响应 {{ summary.meanResponseMs == null ? '—' : `${formatNumber(summary.meanResponseMs)} ms` }}
+          平均响应 {{ summary?.mean_total_ms == null ? '—' : `${formatNumber(summary.mean_total_ms)} ms` }}
         </div>
       </div>
 
@@ -297,29 +386,42 @@ function stepStage(delta: -1 | 1): void {
         <div class="text-xs text-secondary">总请求次数</div>
         <div class="mt-[.4rem] flex items-baseline gap-[.4rem] tabular-nums">
           <span class="text-[2.2rem] font-semibold leading-tight text-strong">
-            {{ observedRows.length ? formatNumber(summary.requests) : '—' }}
+            {{ summary ? formatNumber(summary.requests) : '—' }}
           </span>
-          <span v-if="observedRows.length" class="text-xs text-secondary">次</span>
+          <span v-if="summary != null" class="text-xs text-secondary">次</span>
         </div>
         <div class="mt-[.6rem] text-xs text-secondary tabular-nums">
           成功率
           <span class="ml-[.4rem] font-medium" :class="successRateClass">
-            {{ successRate == null ? '—' : `${formatNumber(successRate, 1)}%` }}
+            {{ formatPercent(summary?.success_rate) }}
+          </span>
+          <span v-if="summary && summary.cancelled > 0" class="ml-[.6rem]">
+            · 取消 {{ formatNumber(summary.cancelled) }}
+          </span>
+          <span v-if="summary && summary.inflight > 0" class="ml-[.6rem]">
+            · 在途 {{ formatNumber(summary.inflight) }}
           </span>
         </div>
       </div>
 
       <div class="rounded-[.8rem] bg-fill-1 px-[2rem] py-[1.6rem]">
-        <div class="text-xs text-secondary">测试时长</div>
+        <div class="flex items-center justify-between gap-[.6rem]">
+          <span class="text-xs text-secondary">测试时长</span>
+          <n-tooltip v-if="inputUsageIncomplete" trigger="hover">
+            <template #trigger>
+              <n-tag size="tiny" type="warning" :bordered="false">不完整</n-tag>
+            </template>
+            仅 {{ formatNumber(summary?.input_tokens_known) }} / {{ formatNumber(summary?.succeeded) }} 条成功请求上报了输入用量
+          </n-tooltip>
+        </div>
         <div class="mt-[.4rem] text-[2.2rem] font-semibold leading-tight text-strong tabular-nums">
-          {{
-            observedRows.length
-              ? formatDuration(observedRows[observedRows.length - 1]!.to)
-              : '—'
-          }}
+          {{ formatDuration(summary?.elapsed_seconds) }}
         </div>
         <div class="mt-[.6rem] text-xs text-secondary tabular-nums">
-          输入 {{ observedRows.length ? formatNumber(summary.inputTokens) : '—' }} Token · 均 {{ formatNumber(summary.meanInput) }}
+          输入 {{ formatNumber(summary?.input_tokens) }} Token · 均 {{ formatNumber(summary?.avg_input_tokens) }}
+          <template v-if="summary?.cached_token_rate != null">
+            · 缓存 {{ formatPercent(summary.cached_token_rate) }}
+          </template>
         </div>
       </div>
     </section>
@@ -330,13 +432,14 @@ function stepStage(delta: -1 | 1): void {
       class="flex flex-1 flex-col items-center justify-center gap-[1.2rem] rounded-[.8rem] bg-fill-1 px-[2.4rem] py-[6rem] text-center"
     >
       <div class="text-lg font-semibold text-strong">
-        {{ running ? '正在采集测试数据' : '测试已停止' }}
+        {{ waitingHeading }}
       </div>
-      <div class="text-sm text-secondary">{{ waitingNote }}</div>
+      <div class="max-w-[44rem] text-sm text-secondary">{{ waitingNote }}</div>
       <div v-if="running" class="w-full max-w-[28rem] pt-[.8rem]">
         <n-progress
           type="line"
-          :percentage="waitingProgress"
+          :percentage="progress"
+          :processing="true"
           :show-indicator="false"
           :height="5"
           :border-radius="4"
@@ -344,10 +447,10 @@ function stepStage(delta: -1 | 1): void {
       </div>
     </section>
 
-    <!-- 性能趋势(安静控制条 + 2×2 图表网格) + 时段明细 -->
+    <!-- 性能趋势 + 时段明细 -->
     <template v-else>
       <section class="flex flex-col gap-[1.2rem]">
-        <!-- 趋势控制条: 整合阶段切换与安静的拐点摘要，去掉高亮装饰横幅 -->
+        <!-- 趋势控制条 -->
         <div class="rounded-[.8rem] bg-fill-1 px-[2rem] py-[1.2rem]">
           <div class="flex flex-wrap items-center justify-between gap-[1rem]">
             <div class="flex min-w-0 flex-wrap items-baseline gap-x-[1.2rem] gap-y-[.4rem]">
@@ -374,7 +477,7 @@ function stepStage(delta: -1 | 1): void {
                 :options="stageOptions"
                 :clearable="false"
                 size="small"
-                class="!w-[17rem]"
+                class="!w-[18rem]"
                 @update:value="(val: number) => emit('select-stage', val)"
               />
               <n-button
@@ -397,7 +500,7 @@ function stepStage(delta: -1 | 1): void {
           >
             <button
               v-for="row in observedRows"
-              :key="row.index"
+              :key="row.sequence"
               type="button"
               class="bench-stage-tab cursor-pointer rounded-[.5rem] border-0 px-[.9rem] py-[.35rem] text-xs tabular-nums transition-colors"
               :class="
@@ -407,7 +510,7 @@ function stepStage(delta: -1 | 1): void {
               "
               @click="emit('select-stage', row.index)"
             >
-              {{ formatStageName(config, row) }}
+              {{ formatStageName(run.mode, row) }}
             </button>
           </div>
         </div>
@@ -445,7 +548,7 @@ function stepStage(delta: -1 | 1): void {
               :series="latencySeries"
               unit="ms"
               :selected-index="selectedIndex"
-              empty-text="非流式输出不采集首 Token 延迟"
+              :empty-text="latencyEmptyText"
               @select="(idx) => emit('select-stage', idx)"
             />
           </div>
@@ -458,7 +561,7 @@ function stepStage(delta: -1 | 1): void {
                 <span class="text-xl font-semibold leading-tight text-strong">
                   {{ formatNumber(selectedRow?.tps, 1) }}
                 </span>
-                <span class="text-xs text-secondary">tok/s</span>
+                <span v-if="selectedRow?.tps != null" class="text-xs text-secondary">tok/s</span>
               </div>
             </div>
             <BenchmarkChart
@@ -466,7 +569,7 @@ function stepStage(delta: -1 | 1): void {
               :series="throughputSeries"
               unit="tok/s"
               :selected-index="selectedIndex"
-              empty-text="等待时段结果"
+              empty-text="等待有效输出样本"
               @select="(idx) => emit('select-stage', idx)"
             />
           </div>
@@ -500,7 +603,7 @@ function stepStage(delta: -1 | 1): void {
                 <span class="text-xl font-semibold leading-tight text-strong">
                   {{ formatNumber(selectedRow?.concurrency) }}
                 </span>
-                <span class="text-xs text-secondary">个会话</span>
+                <span v-if="selectedRow?.concurrency != null" class="text-xs text-secondary">个会话</span>
               </div>
             </div>
             <BenchmarkChart
@@ -532,7 +635,7 @@ function stepStage(delta: -1 | 1): void {
             </n-radio-group>
           </div>
           <span class="text-xs text-secondary tabular-nums">
-            已完成 {{ observedRows.length }} / {{ totalStageCount }}{{ resultUnit }}
+            共 {{ observedRows.length }} 个时间窗口
           </span>
         </div>
 
@@ -540,13 +643,85 @@ function stepStage(delta: -1 | 1): void {
       </section>
     </template>
 
-    <!-- 底部可折叠「测试详情」与统计口径(无框清晰键值对) -->
+    <!-- 失败归因与端点落点分布（仅存在数据时渲染） -->
+    <section
+      v-if="failures.length || hasLandingData"
+      class="grid grid-cols-1 gap-[1.2rem]"
+      :class="failures.length && hasLandingData ? 'xl:grid-cols-2' : ''"
+    >
+      <div v-if="failures.length" class="flex flex-col gap-[1rem] rounded-[.8rem] bg-fill-1 p-[2rem]">
+        <div class="flex items-center justify-between gap-[1rem]">
+          <span class="text-sm font-semibold text-strong">失败归因</span>
+          <span class="text-xs text-error-text tabular-nums">
+            共 {{ formatNumber(summary?.failed) }} 次失败
+          </span>
+        </div>
+
+        <div class="flex flex-col divide-y divide-line">
+          <div
+            v-for="(bucket, idx) in failures"
+            :key="`${bucket.error_kind}-${bucket.http_status ?? 'none'}-${idx}`"
+            class="flex flex-col gap-[.35rem] py-[.9rem] first:pt-0 last:pb-0"
+          >
+            <div class="flex items-center justify-between gap-[1rem]">
+              <div class="flex items-center gap-[.6rem]">
+                <span class="text-xs font-medium text-strong">
+                  {{ failureKindLabel(bucket.error_kind) }}
+                </span>
+                <n-tag v-if="bucket.http_status != null" size="tiny" type="error" :bordered="false">
+                  HTTP {{ bucket.http_status }}
+                </n-tag>
+              </div>
+              <span class="text-xs font-semibold text-error-text tabular-nums">
+                {{ formatNumber(bucket.count) }} 次
+              </span>
+            </div>
+            <div v-if="bucket.last_detail" class="break-all text-xs text-secondary">
+              {{ bucket.last_detail }}
+            </div>
+          </div>
+        </div>
+
+        <div v-if="hasGatewayFailureHint" class="rounded-[.6rem] bg-fill-2 px-[1.2rem] py-[.8rem] text-xs text-secondary">
+          检测到上游超时或无可用端点，建议对照下方「测试详情」中的网关超时与端点熔断配置排查。
+        </div>
+      </div>
+
+      <div v-if="hasLandingData && landing" class="flex flex-col gap-[1rem] rounded-[.8rem] bg-fill-1 p-[2rem]">
+        <div class="flex items-center justify-between gap-[1rem]">
+          <span class="text-sm font-semibold text-strong">端点落点分布</span>
+          <div class="flex items-center gap-[1rem] text-xs text-secondary tabular-nums">
+            <span>故障切换 {{ formatNumber(landing.failover_requests) }} 次</span>
+            <span v-if="landing.unmatched_requests > 0">
+              未匹配日志 {{ formatNumber(landing.unmatched_requests) }} 次
+            </span>
+          </div>
+        </div>
+
+        <dl class="m-0 grid grid-cols-1 gap-[.8rem] sm:grid-cols-2">
+          <div
+            v-for="ep in landing.by_endpoint"
+            :key="ep.endpoint_id"
+            class="flex items-center justify-between gap-[1rem] rounded-[.6rem] bg-fill-2 px-[1.2rem] py-[.9rem]"
+          >
+            <dt class="truncate text-xs text-default" :title="ep.endpoint_name">
+              {{ ep.endpoint_name }}
+            </dt>
+            <dd class="m-0 shrink-0 text-xs font-semibold text-strong tabular-nums">
+              {{ formatNumber(ep.requests) }} 次
+            </dd>
+          </div>
+        </dl>
+      </div>
+    </section>
+
+    <!-- 底部可折叠「测试详情」与后端下发的统计口径 -->
     <section class="rounded-[.8rem] bg-fill-1 px-[2rem] py-[1.6rem]">
       <button
         type="button"
         class="flex w-full cursor-pointer items-center justify-between border-0 bg-transparent p-0 text-left text-sm font-semibold text-strong"
         :aria-expanded="detailsOpen"
-        @click="detailsOpen = !detailsOpen"
+        @click="toggleDetails"
       >
         <span class="inline-flex items-center gap-[.6rem]">
           <n-icon :size="15" class="text-icon transition-transform duration-200" :class="{ 'rotate-90': detailsOpen }">
@@ -554,7 +729,7 @@ function stepStage(delta: -1 | 1): void {
           </n-icon>
           <span>测试详情</span>
         </span>
-        <span class="text-xs font-normal text-secondary">参数快照与统计口径</span>
+        <span class="text-xs font-normal text-secondary">模型快照、网关策略与统计口径</span>
       </button>
 
       <div
@@ -568,17 +743,18 @@ function stepStage(delta: -1 | 1): void {
             :class="item.wide ? 'col-span-2 sm:col-span-3 lg:col-span-4' : ''"
           >
             <dt class="text-xs text-secondary">{{ item.label }}</dt>
-            <dd class="m-0 mt-[.35rem] text-sm font-medium text-strong tabular-nums">
+            <dd class="m-0 mt-[.35rem] break-words text-sm font-medium text-strong tabular-nums">
               {{ item.value }}
             </dd>
           </div>
         </dl>
 
-        <div class="border-t border-line pt-[1.4rem]">
+        <div v-if="definitions.length" class="border-t border-line pt-[1.4rem]">
           <div class="mb-[.8rem] text-xs font-semibold text-strong">统计口径说明</div>
           <ul class="m-0 flex flex-col gap-[.6rem] pl-[1.6rem] text-xs leading-relaxed text-secondary">
-            <li v-if="isAgent" class="text-default">{{ AGENT_BENCHMARK_DEFINITION }}</li>
-            <li v-for="(item, idx) in BENCHMARK_DEFINITIONS" :key="idx">{{ item }}</li>
+            <li v-for="item in definitions" :key="item.name">
+              <strong class="font-medium text-default">{{ item.name }}：</strong>{{ item.definition }}
+            </li>
           </ul>
         </div>
       </div>

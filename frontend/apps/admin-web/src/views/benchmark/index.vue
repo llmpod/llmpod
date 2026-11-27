@@ -11,46 +11,48 @@ const {
   HistoryPage,
   HistoryRefresh,
   HistoryColumn,
-  HistorySearch,
   StagePerfTable,
   StageUsageTable,
   icons,
   activeTab,
+  modelsLoading,
+  modelsError,
+  selectedModel,
+  currentRun,
   hasRun,
   running,
+  starting,
+  stopping,
   configCollapsed,
   progress,
-  status,
   reportTime,
+  reportDefinitions,
+  reportIncomplete,
+  reportIncompleteReason,
   tableView,
   formError,
   restoredFeedback,
   downloading,
+  startButtonDisabled,
   configSnapshot,
-  appliedConfig,
   planPreview,
-  allRows,
   observedRows,
   activeStageIndex,
-  historyParam,
-  historyHasActiveQuery,
-  historyModeFilterOptions,
+  refreshModels,
   startOrStopTest,
-  previewExample,
   resetConfig,
   createNewTest,
   handleRerunOrStop,
   toggleConfigCollapsed,
   selectStage,
   setTableView,
-  onHistoryModeChange,
-  resetHistory,
+  ensureDefinitionsLoaded,
   downloadCurrentReport,
 } = useController()
 </script>
 
 <template>
-  <div class="benchmark-page">
+  <div class="benchmark-page" :class="{ 'benchmark-page--fill': activeTab === 'test' }">
     <n-tabs
       v-model:value="activeTab"
       size="large"
@@ -58,7 +60,7 @@ const {
       animated
       class="benchmark-tabs"
     >
-      <n-tab-pane name="test" tab="基准测试" class="benchmark-pane">
+      <n-tab-pane name="test" tab="基准测试" class="benchmark-pane benchmark-pane--test">
         <div
           class="bench-workspace"
           :class="{ 'bench-workspace--report': hasRun }"
@@ -85,7 +87,7 @@ const {
                 <n-button
                   quaternary
                   size="tiny"
-                  :disabled="running"
+                  :disabled="running || starting"
                   @click="resetConfig"
                 >
                   <template #icon>
@@ -141,6 +143,8 @@ const {
                 <n-button
                   block
                   :type="running ? 'error' : 'primary'"
+                  :loading="starting || stopping"
+                  :disabled="startButtonDisabled"
                   @click="startOrStopTest"
                 >
                   <template #icon>
@@ -148,13 +152,13 @@ const {
                       <component :is="running ? icons.StopOutline : icons.PlayOutline" />
                     </n-icon>
                   </template>
-                  {{ running ? '停止测试' : '开始测试' }}
+                  {{ stopping ? '停止中…' : running ? '停止测试' : '开始测试' }}
                 </n-button>
               </footer>
             </div>
           </aside>
 
-          <!-- 右侧主工作区: 准备态 ↔ 报告态带方向滑动过渡(对齐 node-pool / quick-setup) -->
+          <!-- 右侧主工作区: 准备态 ↔ 报告态带方向滑动过渡 -->
           <section class="bench-main">
             <Transition
               :name="hasRun ? 'bench-view-forward' : 'bench-view-back'"
@@ -162,29 +166,34 @@ const {
               :duration="200"
             >
               <BenchmarkReady
-                v-if="!hasRun"
+                v-if="!hasRun || !currentRun"
                 key="ready"
                 :config="configSnapshot"
-                :running="running"
-                @preview="previewExample"
+                :model="selectedModel"
+                :models-loading="modelsLoading"
+                :models-error="modelsError"
+                @retry-models="refreshModels()"
               />
               <BenchmarkReport
                 v-else
                 key="report"
-                :config="appliedConfig"
+                :run="currentRun"
                 :running="running"
+                :stopping="stopping"
                 :config-collapsed="configCollapsed"
                 :progress="progress"
-                :status="status"
                 :report-time="reportTime"
                 :observed-rows="observedRows"
-                :total-stage-count="allRows.length"
                 :selected-index="activeStageIndex"
                 :table-view="tableView"
                 :downloading="downloading"
+                :definitions="reportDefinitions"
+                :incomplete="reportIncomplete"
+                :incomplete-reason="reportIncompleteReason"
                 @select-stage="selectStage"
                 @update:table-view="setTableView"
                 @toggle-config="toggleConfigCollapsed"
+                @expand-details="ensureDefinitionsLoaded"
                 @download="downloadCurrentReport"
                 @rerun="handleRerunOrStop"
               >
@@ -210,28 +219,16 @@ const {
         </div>
       </n-tab-pane>
 
-      <!-- 测试记录页: 对齐管理端其它表格页，同时在大屏下占满视口剩余高度 -->
+      <!-- 测试记录页: 完全对齐管理端其它表格页(model-release / logs / user)，不强行拉满卡片高度 -->
       <n-tab-pane name="history" tab="测试记录" class="benchmark-pane">
-        <LmCard class="bench-history-card">
-          <LmTableGroup class="bench-history-group">
+        <LmCard>
+          <LmTableGroup>
             <template #header-left>
               <n-button type="primary" :disabled="running" @click="createNewTest">
                 新建测试
               </n-button>
             </template>
             <template #header-right>
-              <LmSelect
-                :value="historyParam.mode"
-                :options="historyModeFilterOptions"
-                placeholder="测试类型"
-                class="!w-[14rem]"
-                @update:value="onHistoryModeChange"
-              />
-              <HistorySearch
-                field="keyword"
-                placeholder="搜索模型名称"
-                class="!w-[18rem]"
-              />
               <HistoryRefresh />
               <HistoryColumn />
             </template>
@@ -239,16 +236,9 @@ const {
               <HistoryTable>
                 <template #empty>
                   <LmTableEmpty
-                    v-if="!historyHasActiveQuery"
-                    description="还没有测试记录,新建一个开始测试"
+                    description="还没有测试记录，新建一个开始测试"
                     action-text="新建测试"
                     @action="createNewTest"
-                  />
-                  <LmTableEmpty
-                    v-else
-                    description="未找到匹配的结果"
-                    action-text="清空筛选"
-                    @action="resetHistory"
                   />
                 </template>
               </HistoryTable>
@@ -264,13 +254,35 @@ const {
 </template>
 
 <style scoped lang="scss">
-/* 顺应 LmLayout 内容区弹性列: flex: 1 0 auto 保证短内容(准备态/记录页)在大屏铺满视口,
-   长内容(报告态)按实际高度自然撑开并将页脚推到页面最底，绝不收缩重叠页脚 */
+/* 仅在「基准测试」页签启用整屏弹性拉伸(准备态铺满视口、报告态按内容自然撑开)；
+   「测试记录」页签遵循管理端表格页标准自然高度，避免干扰 useTable 的 useAutoMaxHeight 测量 */
 .benchmark-page {
   display: flex;
-  flex: 1 0 auto;
   flex-direction: column;
   min-width: 0;
+
+  &--fill {
+    flex: 1 0 auto;
+
+    .benchmark-tabs {
+      flex: 1 0 auto;
+
+      /* 仅「基准测试」页签保留 flex 列容器与 overflow-y: visible，撑满视口并支持报告态左侧栏 sticky */
+      > :deep(.n-tabs-pane-wrapper) {
+        display: flex;
+        flex: 1 0 auto;
+        flex-direction: column;
+        overflow-x: clip;
+        overflow-y: visible;
+      }
+
+      :deep(.benchmark-pane--test) {
+        display: flex;
+        flex: 1 0 auto;
+        flex-direction: column;
+      }
+    }
+  }
 }
 
 .benchmark-tabs {
@@ -279,7 +291,6 @@ const {
   --n-bar-color: var(--c-primary-text);
 
   display: flex;
-  flex: 1 0 auto;
   flex-direction: column;
 
   > :deep(.n-tabs-nav) {
@@ -287,19 +298,7 @@ const {
     border-radius: 0.8rem;
   }
 
-  /* overflow-x: clip 裁切 animated 页签水平滑动溢出，同时不建立滚动容器，确保内部 sticky 生效 */
-  > :deep(.n-tabs-pane-wrapper) {
-    display: flex;
-    flex: 1 0 auto;
-    flex-direction: column;
-    overflow-x: clip;
-    overflow-y: visible;
-  }
-
   :deep(.benchmark-pane) {
-    display: flex;
-    flex: 1 0 auto;
-    flex-direction: column;
     padding-top: 1.2rem;
   }
 }
@@ -361,22 +360,6 @@ const {
   min-width: 0;
 }
 
-.bench-history-card {
-  display: flex;
-  flex: 1 0 auto;
-  flex-direction: column;
-
-  :deep(.n-card__content) {
-    display: flex;
-    flex: 1 0 auto;
-    flex-direction: column;
-  }
-}
-
-.bench-history-group {
-  flex: 1;
-}
-
 @media (min-width: 1024px) {
   .bench-workspace {
     flex-direction: row;
@@ -422,7 +405,7 @@ const {
   }
 }
 
-/* 准备态 ↔ 报告态方向滑动过渡(对齐 node-pool / quick-setup 节奏) */
+/* 准备态 ↔ 报告态方向滑动过渡 */
 .bench-view-forward-enter-active,
 .bench-view-forward-leave-active,
 .bench-view-back-enter-active,

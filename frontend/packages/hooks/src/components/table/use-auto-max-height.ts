@@ -5,6 +5,13 @@ import type { Ref } from 'vue'
 const MIN_BODY_HEIGHT = 240
 
 /**
+ * 首帧未完成实测前的保守视口裁切值:
+ * 避免预加载数据的表格在 <n-tabs animated> 切页首帧(onAnimationEnter 同步量高、
+ * 早于 onMounted 响应补丁)以未裁切全高撑破外层滚动容器,导致 300ms 临时滚动条闪现抖动。
+ */
+const INITIAL_MAX_HEIGHT = 'calc(100vh - 380px)'
+
+/**
  * 表格视口自适应最大高度:测量「表格到滚动容器可视区顶的偏移」与
  * 「表格底到滚动容器可视内容底之间的全部下方占位」,生成 calc(100vh - Npx),
  * 让表格恰好占满剩余可视区、页面不产生整体滚动。
@@ -20,8 +27,11 @@ const MIN_BODY_HEIGHT = 240
  * 测量依然准确;取整用 ceil 宁短勿溢出,避免亚像素误差顶出滚动条。
  * 重算时机:挂载后 + 窗口 resize + 表格自身/页面根元素尺寸变化(ResizeObserver)。
  */
-export function useAutoMaxHeight(rootRef: Ref<HTMLElement | null>) {
-  const maxHeight = ref<string | undefined>(undefined)
+export function useAutoMaxHeight(
+  rootRef: Ref<HTMLElement | null>,
+  options?: { initialMaxHeight?: string; onChange?: (value: string) => void },
+) {
+  const maxHeight = ref<string | undefined>(options?.initialMaxHeight ?? INITIAL_MAX_HEIGHT)
 
   let resizeObserver: ResizeObserver | null = null
   let rafId = 0
@@ -59,16 +69,26 @@ export function useAutoMaxHeight(rootRef: Ref<HTMLElement | null>) {
     const scroller = findScrollAncestor(el)
 
     // 1) 表格底到滚动容器(不含)之间的下方占位:逐级累加「父级内容盒底 - 当前子元素底」
+    //    Naive UI <n-tabs animated> 切页动画期间会给 .n-tabs-pane-wrapper 临时锁死
+    //    inline height/maxHeight(取离场/入场页签高度较大值);若把该动画锁定的多余高度
+    //    计入 below,会触发「表体收缩 → 差值增大 → ResizeObserver 再次收缩」的正反馈,
+    //    导致切页动画期间表格骤缩到 MIN_BODY_HEIGHT(240px)。
     let below = 0
     let child: HTMLElement = el
     for (let parent = el.parentElement; parent; parent = parent.parentElement) {
       if (parent === scroller) break
       const style = window.getComputedStyle(parent)
-      const contentBottom =
-        parent.getBoundingClientRect().bottom -
-        (parseFloat(style.paddingBottom) || 0) -
-        (parseFloat(style.borderBottomWidth) || 0)
-      below += contentBottom - child.getBoundingClientRect().bottom
+      const paddingBottom = parseFloat(style.paddingBottom) || 0
+      const borderBottom = parseFloat(style.borderBottomWidth) || 0
+      const isAnimatedTabWrapper =
+        parent.classList.contains('n-tabs-pane-wrapper') &&
+        (parent.style.height !== '' || parent.style.maxHeight !== '')
+      if (isAnimatedTabWrapper) {
+        below += paddingBottom + borderBottom
+      } else {
+        const contentBottom = parent.getBoundingClientRect().bottom - paddingBottom - borderBottom
+        below += Math.max(0, contentBottom - child.getBoundingClientRect().bottom)
+      }
       child = parent
     }
 
@@ -87,20 +107,28 @@ export function useAutoMaxHeight(rootRef: Ref<HTMLElement | null>) {
       // 2) 容器内、表格所在顶层子元素之后的所有下方占位:
       //    a. 顶层子元素自身的尾部 padding/margin(表格在它内部,尾部留白在表格之下);
       //    b. 其后所有在流兄弟(页脚等),从最靠上兄弟的顶部量到可视内容底。
-      //       兄弟之前的空隙(如页脚 mt-auto 弹性 margin)会被表格增高吸收,不计入。
+      //       兄弟之前的空隙(如页脚 mt-auto 弹性 margin)会被表格增高吸收,不计入;
+      //       若首帧未裁切或切页动画把页脚顶出可视底,则按兄弟自身占用高度兜底,避免先多算再回弹。
       const childStyle = window.getComputedStyle(child)
       let belowInScroller =
         (parseFloat(childStyle.paddingBottom) || 0) + (parseFloat(childStyle.marginBottom) || 0)
       let minSiblingTopInside = Number.POSITIVE_INFINITY
+      let maxSiblingBottomInside = Number.NEGATIVE_INFINITY
       for (let sib = child.nextElementSibling; sib; sib = sib.nextElementSibling) {
         const style = window.getComputedStyle(sib)
         if (style.position === 'absolute' || style.position === 'fixed') continue
         if (style.display === 'none') continue
-        const sibTopInside = sib.getBoundingClientRect().top - scrollerRect.top + scrollTop
+        const sibRect = sib.getBoundingClientRect()
+        const sibTopInside = sibRect.top - scrollerRect.top + scrollTop
+        const sibBottomInside =
+          sibRect.bottom - scrollerRect.top + scrollTop + (parseFloat(style.marginBottom) || 0)
         if (sibTopInside < minSiblingTopInside) minSiblingTopInside = sibTopInside
+        if (sibBottomInside > maxSiblingBottomInside) maxSiblingBottomInside = sibBottomInside
       }
       if (minSiblingTopInside !== Number.POSITIVE_INFINITY) {
-        belowInScroller += Math.max(0, contentBottomInside - minSiblingTopInside)
+        const visibleFoot = Math.max(0, contentBottomInside - minSiblingTopInside)
+        const intrinsicFoot = Math.max(0, maxSiblingBottomInside - minSiblingTopInside)
+        belowInScroller += Math.max(visibleFoot, intrinsicFoot)
       }
 
       const offsetInside = el.getBoundingClientRect().top - scrollerRect.top + scrollTop
@@ -111,7 +139,9 @@ export function useAutoMaxHeight(rootRef: Ref<HTMLElement | null>) {
     if (!Number.isFinite(available)) return
 
     const bodyHeight = Math.max(available - headerHeight(el), MIN_BODY_HEIGHT)
-    maxHeight.value = `calc(100vh - ${Math.ceil(window.innerHeight + 20 - bodyHeight)}px)`
+    const nextValue = `calc(100vh - ${Math.ceil(window.innerHeight + 20 - bodyHeight)}px)`
+    maxHeight.value = nextValue
+    options?.onChange?.(nextValue)
   }
 
   function schedule(): void {

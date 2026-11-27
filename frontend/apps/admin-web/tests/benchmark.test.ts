@@ -1,8 +1,9 @@
 // @vitest-environment happy-dom
 import { defineComponent, h, nextTick, reactive } from 'vue'
-import { mount } from '@vue/test-utils'
+import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { HttpError } from '@repo/http-client'
 
 const mockRoute = reactive<{ query: Record<string, string | undefined>; name: string }>({
   query: {},
@@ -24,11 +25,22 @@ vi.mock('vue-router', async (importOriginal) => {
   }
 })
 
+vi.mock('@/api/benchmark', () => ({
+  listBenchmarkModels: vi.fn(),
+  createBenchmarkRun: vi.fn(),
+  listBenchmarkRuns: vi.fn(),
+  getBenchmarkRun: vi.fn(),
+  getBenchmarkRunIntervals: vi.fn(),
+  stopBenchmarkRun: vi.fn(),
+  deleteBenchmarkRun: vi.fn(),
+  getBenchmarkRunReport: vi.fn(),
+}))
+
 vi.mock('@/views/benchmark/reportExport', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/views/benchmark/reportExport')>()
   return {
     ...actual,
-    triggerReportDownload: vi.fn(() => 'quickstart-chat-ramp-benchmark-1.html'),
+    triggerReportDownload: vi.fn(() => 'quickstart-chat-ramp-benchmark-101.html'),
   }
 })
 
@@ -36,6 +48,7 @@ vi.mock('@repo/hooks', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@repo/hooks')>()
   return {
     ...actual,
+    useConfirm: vi.fn(),
     message: {
       success: vi.fn(),
       error: vi.fn(),
@@ -45,7 +58,22 @@ vi.mock('@repo/hooks', async (importOriginal) => {
   }
 })
 
-import { message } from '@repo/hooks'
+import { ConfirmCancelError, message, useConfirm } from '@repo/hooks'
+import {
+  createBenchmarkRun,
+  deleteBenchmarkRun,
+  getBenchmarkRun,
+  getBenchmarkRunIntervals,
+  getBenchmarkRunReport,
+  listBenchmarkModels,
+  listBenchmarkRuns,
+  stopBenchmarkRun,
+  type BenchmarkIntervalData,
+  type BenchmarkModelSnapshot,
+  type BenchmarkReportData,
+  type BenchmarkRunData,
+  type BenchmarkRunSummary,
+} from '@/api/benchmark'
 import { allMenus } from '@/layouts/menus'
 import { routes } from '@/router/routes'
 import { PUBLIC_MENUS, useAuthStore } from '@/store/auth'
@@ -54,26 +82,267 @@ import BenchmarkChart from '@/views/benchmark/components/BenchmarkChart.vue'
 import { useController } from '@/views/benchmark/useController'
 import {
   agentLoad,
+  BENCHMARK_POLL_INTERVAL_MS,
   BENCHMARK_STORAGE_KEY,
   buildConfigPlanPreview,
+  buildCreateRunPayload,
   buildDetailSnapshot,
+  buildModelOptions,
+  buildModelProfile,
   buildPlanningSummary,
   buildResultNote,
+  computeAfterSequence,
   DEFAULT_BENCHMARK_CONFIG,
+  formatDateTime,
   formatDuration,
   formatHistoryRow,
-  latencyPercentile,
-  makeBenchmarkRows,
-  meanRequestSpeed,
+  formatPercent,
+  intervalToStageRow,
+  isModelBenchmarkable,
+  mergeIntervals,
   MODE_TAG_MAP,
   normalizeSavedConfig,
+  pickDefaultModelId,
   resetBenchmarkStore,
+  runToFormConfig,
   stagesFor,
-  summarizeRows,
   useStore,
   validateBenchmarkConfig,
   type BenchmarkConfig,
 } from '@/views/benchmark/useStore'
+
+// === Fixtures（严格对齐 2026-11-27-benchmark-center-api.md） ===
+
+function makeLocalModel(overrides: Partial<BenchmarkModelSnapshot> = {}): BenchmarkModelSnapshot {
+  return {
+    route_id: 6,
+    name: 'quickstart-chat',
+    model_type: 'llm',
+    description: null,
+    tags: [],
+    source: 'local',
+    context_length: 32768,
+    failover_enabled: true,
+    failover_max_retries: 2,
+    executable_context: 32768,
+    context_source: '发布配置与部署运行时配置',
+    bindings: [
+      {
+        endpoint_id: 11,
+        name: 'quickstart-vllm-ep',
+        protocol: 'openai',
+        upstream_type: 'local',
+        binding_enabled: true,
+        endpoint_enabled: true,
+        benchmarkable: true,
+        weight: 100,
+        priority: 1,
+        health_status: 'healthy',
+        engine_type: 'vllm',
+        served_model: 'Qwen2.5-7B-Instruct',
+        context_window: 32768,
+        runtime_context: 32768,
+        provider_name: null,
+        capabilities: ['tools'],
+        deployment_id: 3,
+      },
+    ],
+    deployments: [
+      {
+        deployment_id: 3,
+        name: 'quickstart-vllm',
+        status: 'running',
+        engine: 'vllm',
+        cluster_id: 1,
+        cluster_name: '推理集群 A',
+        ready_replicas: 2,
+        total_replicas: 2,
+        tp: 1,
+        pp: 1,
+        ep: 1,
+        max_model_len: 32768,
+        image: 'vllm/vllm-openai',
+        image_tag: 'v0.6.4',
+        gpu_models: [{ name: 'NVIDIA L40S', count: 2 }],
+        vram_per_gpu_gb: [48],
+        allocated_vram_gb: 96,
+        node_hostnames: ['gpu-node-01', 'gpu-node-02'],
+        endpoint_ids: [11],
+        quantization: 'AWQ',
+        weight_format: 'safetensors',
+        size_gb: 4.7,
+        native_context: 131072,
+      },
+    ],
+    gateway: {
+      upstream_ttfb_timeout_seconds: 60,
+      upstream_nonstream_timeout_seconds: 120,
+      upstream_failure_threshold: 3,
+      upstream_cooldown_seconds: 30,
+      affinity_enabled: true,
+    },
+    ...overrides,
+  }
+}
+
+function makeExternalModel(
+  overrides: Partial<BenchmarkModelSnapshot> = {},
+): BenchmarkModelSnapshot {
+  return {
+    route_id: 9,
+    name: 'cloud-anthropic-only',
+    model_type: 'llm',
+    description: null,
+    tags: ['思考'],
+    source: 'external',
+    context_length: 128000,
+    failover_enabled: false,
+    failover_max_retries: 0,
+    executable_context: null,
+    context_source: '未登记',
+    bindings: [
+      {
+        endpoint_id: 21,
+        name: 'claude-upstream',
+        protocol: 'anthropic',
+        upstream_type: 'external',
+        binding_enabled: true,
+        endpoint_enabled: true,
+        benchmarkable: false,
+        weight: 100,
+        priority: 0,
+        health_status: 'healthy',
+        engine_type: null,
+        served_model: 'claude-3-7',
+        context_window: 128000,
+        runtime_context: null,
+        provider_name: '云服务',
+        capabilities: ['工具调用'],
+        deployment_id: null,
+      },
+    ],
+    deployments: [],
+    gateway: null,
+    ...overrides,
+  }
+}
+
+function makeSummary(overrides: Partial<BenchmarkRunSummary> = {}): BenchmarkRunSummary {
+  return {
+    requests: 120,
+    succeeded: 118,
+    failed: 2,
+    cancelled: 0,
+    inflight: 0,
+    success_rate: 118 / 120,
+    input_tokens: 1184000,
+    output_tokens: 52000,
+    cached_tokens: 120000,
+    input_tokens_known: 118,
+    output_tokens_known: 118,
+    cached_tokens_known: 118,
+    usage_estimated: 0,
+    avg_input_tokens: 10033.9,
+    avg_output_tokens: 440.7,
+    cached_token_rate: 0.1014,
+    elapsed_seconds: 120,
+    ttft_ms: { p50: 180, p90: 260, p95: 310, p99: 420 },
+    avg_generation_speed: 48.6,
+    output_throughput: 433.3,
+    mean_total_ms: 9400,
+    active_conversations_peak: 8,
+    failures: [],
+    landing: {
+      by_endpoint: [{ endpoint_id: 11, endpoint_name: 'quickstart-vllm-ep', requests: 120 }],
+      failover_requests: 0,
+      unmatched_requests: 0,
+    },
+    progress: 100,
+    client_limited: false,
+    ...overrides,
+  }
+}
+
+function makeInterval(
+  sequence: number,
+  overrides: Partial<BenchmarkIntervalData> = {},
+): BenchmarkIntervalData {
+  return {
+    sequence,
+    revision: 1,
+    start_ms: sequence * 30_000,
+    end_ms: (sequence + 1) * 30_000,
+    stage_index: sequence,
+    target_concurrency: 4 + sequence * 4,
+    active_conversations_peak: 4 + sequence * 4,
+    stats: {
+      requests: 30,
+      succeeded: 30,
+      failed: 0,
+      cancelled: 0,
+      input_tokens: 300_900,
+      output_tokens: 13_200,
+      input_tokens_known: 30,
+      output_tokens_known: 30,
+      usage_estimated: 0,
+      avg_input_tokens: 10_030,
+      avg_output_tokens: 440,
+      ttft_ms: { p50: 170 + sequence * 20, p90: 240 + sequence * 25, p95: 290 + sequence * 30, p99: 380 + sequence * 35 },
+      avg_generation_speed: 50 - sequence * 3,
+      output_throughput: 440 + sequence * 120,
+      mean_total_ms: 8800 + sequence * 400,
+      success_rate: 1,
+    },
+    ...overrides,
+  }
+}
+
+function makeRun(overrides: Partial<BenchmarkRunData> = {}): BenchmarkRunData {
+  return {
+    id: 101,
+    mode: 'ramp',
+    status: 'completed',
+    created_by_user_id: 1,
+    created_by_username: 'admin',
+    config: {
+      model_id: 6,
+      mode: 'ramp',
+      input_tokens: 10000,
+      max_output_tokens: 512,
+      stream: true,
+      ramp: { start: 4, step: 4, max: 32, stage_seconds: 30 },
+    },
+    model_snapshot: makeLocalModel(),
+    statistics_version: 'v1',
+    planned_duration_seconds: 240,
+    planned_requests: null,
+    summary: makeSummary(),
+    timeline: [makeInterval(0), makeInterval(1)],
+    error_kind: null,
+    error_message: null,
+    executor_info: { hostname: 'bench-worker-1', pid: 4210, version: '1.0.0' },
+    started_at: '2026-11-27T02:00:00Z',
+    finished_at: '2026-11-27T02:04:00Z',
+    created_at: '2026-11-27T01:59:58Z',
+    heartbeat_at: '2026-11-27T02:04:00Z',
+    ...overrides,
+  }
+}
+
+function makeReport(overrides: Partial<BenchmarkReportData> = {}): BenchmarkReportData {
+  const run = overrides.run ?? makeRun()
+  return {
+    run,
+    intervals: [makeInterval(0), makeInterval(1)],
+    definitions: [
+      { name: '首 Token 延迟 TTFT', definition: '从发出请求到收到首个流式片段的耗时，非流式为 null。' },
+      { name: '输出吞吐量', definition: '成功请求输出 Token 合计除以统计时长。' },
+    ],
+    incomplete: false,
+    incomplete_reason: null,
+    ...overrides,
+  }
+}
 
 function mountController() {
   let controller!: ReturnType<typeof useController>
@@ -95,6 +364,17 @@ beforeEach(() => {
   Object.keys(mockRoute.query).forEach((key) => {
     delete mockRoute.query[key]
   })
+
+  vi.mocked(listBenchmarkModels).mockResolvedValue([makeLocalModel(), makeExternalModel()])
+  vi.mocked(listBenchmarkRuns).mockResolvedValue({
+    items: [makeRun()],
+    total: 1,
+    page: 1,
+    page_size: 20,
+    total_pages: 1,
+  })
+  vi.mocked(getBenchmarkRunReport).mockResolvedValue(makeReport())
+  vi.mocked(useConfirm).mockResolvedValue(undefined)
 })
 
 afterEach(() => {
@@ -122,319 +402,565 @@ describe('管理端菜单、路由与权限注册', () => {
   })
 })
 
-describe('benchmark useStore 纯函数与数据行为', () => {
-  it('validateBenchmarkConfig 覆盖三类模式的合法与非法边界', () => {
-    expect(validateBenchmarkConfig(DEFAULT_BENCHMARK_CONFIG)).toBe('')
-    expect(validateBenchmarkConfig({ ...DEFAULT_BENCHMARK_CONFIG, context: 0 })).toContain(
-      '1–128,000',
+describe('benchmark useStore 纯函数与契约映射', () => {
+  it('模型快照判定、默认选型、下拉选项与画像构造正确', () => {
+    const local = makeLocalModel()
+    const ext = makeExternalModel()
+    expect(isModelBenchmarkable(local)).toBe(true)
+    expect(isModelBenchmarkable(ext)).toBe(false)
+    expect(pickDefaultModelId([ext, local], null)).toBe(6)
+    expect(pickDefaultModelId([ext, local], 9)).toBe(9)
+    expect(pickDefaultModelId([ext, local], 999)).toBe(6)
+
+    const options = buildModelOptions([local, ext])
+    expect(options[0]).toEqual({ label: 'quickstart-chat（本地）', value: 6 })
+    expect(options[1]).toEqual({ label: 'cloud-anthropic-only（外部 · 不可压测）', value: 9 })
+
+    const localProfile = buildModelProfile(local)
+    expect(localProfile.source).toBe('本地部署')
+    expect(localProfile.fields.find(([k]) => k === 'GPU 配置')?.[1]).toBe('NVIDIA L40S × 2')
+    expect(localProfile.details.some(([k, v]) => k === '流式首字节超时' && v === '60 秒')).toBe(true)
+
+    const extProfile = buildModelProfile(ext)
+    expect(extProfile.source).toBe('外部服务')
+    expect(extProfile.benchmarkable).toBe(false)
+    expect(extProfile.fields.find(([k]) => k === '可执行上下文')?.[1]).toBe('未登记')
+  })
+
+  it('validateBenchmarkConfig 覆盖三类模式边界、不可压测模型与上下文容量 +48 余量校验', () => {
+    const local = makeLocalModel({ executable_context: 2048, context_source: '部署运行时配置' })
+    const unbenchmarkable = makeExternalModel()
+    const validBase: BenchmarkConfig = {
+      ...DEFAULT_BENCHMARK_CONFIG,
+      modelId: 6,
+      context: 1000,
+      output: 512,
+    }
+
+    expect(validateBenchmarkConfig(validBase, local)).toBe('')
+    // 精确等于 executable_context (1488 + 512 + 48 = 2048) 放行，超 1 个 token 拦截
+    expect(validateBenchmarkConfig({ ...validBase, context: 1488, output: 512 }, local)).toBe('')
+    expect(validateBenchmarkConfig({ ...validBase, context: 1489, output: 512 }, local)).toContain(
+      '2,048',
     )
-    expect(validateBenchmarkConfig({ ...DEFAULT_BENCHMARK_CONFIG, output: 20000 })).toContain(
-      '1–16,000',
+    // executable_context 为 null 时跳过上限校验
+    const unlimitedLocal = makeLocalModel({ executable_context: null })
+    expect(validateBenchmarkConfig({ ...validBase, context: 100000, output: 8000 }, unlimitedLocal)).toBe('')
+
+    // 无可压测端点直接拒绝
+    expect(validateBenchmarkConfig({ ...validBase, modelId: 9 }, unbenchmarkable)).toContain(
+      'OpenAI 协议端点',
     )
-    expect(validateBenchmarkConfig({ ...DEFAULT_BENCHMARK_CONFIG, start: 16, max: 8 })).toContain(
+    expect(validateBenchmarkConfig({ ...validBase, modelId: null })).toContain('测试模型')
+    expect(validateBenchmarkConfig({ ...validBase, context: 0 }, unlimitedLocal)).toContain('1–128,000')
+    expect(validateBenchmarkConfig({ ...validBase, output: 20000 }, unlimitedLocal)).toContain('1–16,000')
+    expect(validateBenchmarkConfig({ ...validBase, start: 16, max: 8 }, unlimitedLocal)).toContain(
       '最高并发不能小于起始并发',
     )
-    expect(validateBenchmarkConfig({ ...DEFAULT_BENCHMARK_CONFIG, max: 256 })).toContain('128')
-    expect(validateBenchmarkConfig({ ...DEFAULT_BENCHMARK_CONFIG, stageTime: 700 })).toContain(
-      '600 秒',
-    )
+    expect(validateBenchmarkConfig({ ...validBase, max: 256 }, unlimitedLocal)).toContain('128')
+    expect(validateBenchmarkConfig({ ...validBase, stageTime: 700 }, unlimitedLocal)).toContain('600 秒')
     expect(
-      validateBenchmarkConfig({ ...DEFAULT_BENCHMARK_CONFIG, mode: 'fixed', duration: 4000 }),
+      validateBenchmarkConfig({ ...validBase, mode: 'fixed', duration: 4000 }, unlimitedLocal),
     ).toContain('3,600 秒')
     expect(
-      validateBenchmarkConfig({
-        ...DEFAULT_BENCHMARK_CONFIG,
-        mode: 'agent',
-        sessions: 4,
-        sessionConcurrency: 6,
-      }),
+      validateBenchmarkConfig(
+        { ...validBase, mode: 'agent', sessions: 4, sessionConcurrency: 6 },
+        unlimitedLocal,
+      ),
     ).toContain('不超过总会话数和 128')
     expect(
-      validateBenchmarkConfig({
-        ...DEFAULT_BENCHMARK_CONFIG,
-        mode: 'agent',
-        tools: true,
-        toolCalls: 9,
-      }),
+      validateBenchmarkConfig(
+        { ...validBase, mode: 'agent', tools: true, toolCalls: 9 },
+        unlimitedLocal,
+      ),
     ).toContain('1–8')
   })
 
-  it('normalizeSavedConfig 兼容旧模式名并拦截非法持久化数据', () => {
-    expect(normalizeSavedConfig({ mode: 'basic', concurrency: 4, duration: 180 })?.mode).toBe(
-      'fixed',
-    )
-    expect(normalizeSavedConfig({ mode: 'soak', concurrency: 4, duration: 180 })?.mode).toBe(
-      'fixed',
-    )
+  it('buildCreateRunPayload 严格只传当前 mode 对应分支，runToFormConfig 可完整还原', () => {
+    const fixedPayload = buildCreateRunPayload({
+      ...DEFAULT_BENCHMARK_CONFIG,
+      modelId: 6,
+      mode: 'fixed',
+      concurrency: 8,
+      duration: 180,
+    })
+    expect(fixedPayload).toEqual({
+      model_id: 6,
+      mode: 'fixed',
+      input_tokens: 10000,
+      max_output_tokens: 512,
+      stream: true,
+      fixed: { concurrency: 8, duration_seconds: 180 },
+    })
+    expect('ramp' in fixedPayload).toBe(false)
+    expect('agent' in fixedPayload).toBe(false)
+
+    const rampPayload = buildCreateRunPayload({
+      ...DEFAULT_BENCHMARK_CONFIG,
+      modelId: 6,
+      mode: 'ramp',
+      start: 4,
+      step: 6,
+      max: 17,
+      stageTime: 45,
+    })
+    expect(rampPayload.ramp).toEqual({ start: 4, step: 6, max: 17, stage_seconds: 45 })
+    expect('fixed' in rampPayload).toBe(false)
+    expect('agent' in rampPayload).toBe(false)
+
+    const agentPayload = buildCreateRunPayload({
+      ...DEFAULT_BENCHMARK_CONFIG,
+      modelId: 6,
+      mode: 'agent',
+      sessions: 12,
+      sessionConcurrency: 3,
+      turns: 4,
+      tools: true,
+      toolCalls: 2,
+      toolOutput: 800,
+      prefixMode: 'vary',
+      thinking: true,
+      effort: 'high',
+    })
+    expect(agentPayload.agent).toEqual({
+      sessions: 12,
+      concurrency: 3,
+      turns: 4,
+      tools: { enabled: true, round_trips: 2, result_tokens: 800 },
+      prefix_cache: 'vary',
+      thinking: { enabled: true, effort: 'high' },
+    })
+    expect('fixed' in agentPayload).toBe(false)
+    expect('ramp' in agentPayload).toBe(false)
+
+    const agentRun = makeRun({
+      mode: 'agent',
+      config: agentPayload,
+    })
+    const restored = runToFormConfig(agentRun)
+    expect(restored.modelId).toBe(6)
+    expect(restored.mode).toBe('agent')
+    expect(restored.sessions).toBe(12)
+    expect(restored.sessionConcurrency).toBe(3)
+    expect(restored.prefixMode).toBe('vary')
+    expect(restored.thinking).toBe(true)
+    expect(restored.effort).toBe('high')
+  })
+
+  it('normalizeSavedConfig 兼容旧模式名与旧字符串 model 字段，并拦截非法值', () => {
+    const legacy = normalizeSavedConfig({ model: 'quickstart-chat', mode: 'soak', concurrency: 4, duration: 180 })
+    expect(legacy?.mode).toBe('fixed')
+    expect(legacy?.modelId).toBeNull()
+    expect(legacy?.concurrency).toBe(4)
+    expect(normalizeSavedConfig({ mode: 'basic', modelId: 6 })?.modelId).toBe(6)
     expect(normalizeSavedConfig({ context: -10 })).toBeNull()
     expect(normalizeSavedConfig(null)).toBeNull()
   })
 
-  it('默认阶梯测试模拟指标与汇总数值准确，非流式/单 token 边界正确置空', () => {
-    const rows = makeBenchmarkRows(DEFAULT_BENCHMARK_CONFIG)
-    expect(rows).toHaveLength(8)
-    const summary = summarizeRows(rows)
-    expect(summary.requests).toBe(289)
-    expect(summary.succeeded).toBe(289)
-    expect(summary.inputTokens).toBe(2897196)
-    expect(summary.outputTokens).toBe(117807)
-    expect(summary.ttft95).toBe(770)
-    expect(summary.outputThroughput).toBeCloseTo(490.86, 1)
-    expect(formatDuration(summary.seconds)).toBe('4 分钟')
+  it('增量窗口游标 computeAfterSequence、按 (sequence, revision) 合并与空窗 null 保持正确', () => {
+    expect(computeAfterSequence([])).toBe(-1)
+    expect(computeAfterSequence([makeInterval(0)])).toBe(-1)
+    expect(computeAfterSequence([makeInterval(0), makeInterval(1)])).toBe(0)
+    expect(computeAfterSequence([makeInterval(0), makeInterval(1), makeInterval(2)])).toBe(1)
 
-    const nonStreamRows = makeBenchmarkRows({ ...DEFAULT_BENCHMARK_CONFIG, stream: false })
-    expect(nonStreamRows[0]?.ttft50).toBeNull()
-    expect(nonStreamRows[0]?.speed).toBeNull()
+    const initial = [makeInterval(0, { revision: 2 }), makeInterval(1, { revision: 1 })]
+    const same = mergeIntervals(initial, [makeInterval(1, { revision: 1 })])
+    expect(same.changed).toBe(false)
+    expect(same.intervals).toBe(initial)
 
-    const singleTokenRows = makeBenchmarkRows({ ...DEFAULT_BENCHMARK_CONFIG, output: 1 })
-    expect(singleTokenRows[0]?.ttft95).not.toBeNull()
-    expect(singleTokenRows[0]?.speed).toBeNull()
+    const updated = mergeIntervals(initial, [
+      makeInterval(1, { revision: 2 }),
+      makeInterval(2, { revision: 1 }),
+    ])
+    expect(updated.changed).toBe(true)
+    expect(updated.intervals.map((item) => `${item.sequence}:${item.revision}`)).toEqual([
+      '0:2',
+      '1:2',
+      '2:1',
+    ])
+
+    // 空窗口（无结束请求）：null 保持为 null，绝不伪造 0
+    const emptyWindow = makeInterval(3, {
+      active_conversations_peak: null,
+      stats: {
+        requests: 0,
+        succeeded: 0,
+        failed: 0,
+        cancelled: 0,
+        input_tokens: null,
+        output_tokens: null,
+        input_tokens_known: 0,
+        output_tokens_known: 0,
+        usage_estimated: 0,
+        avg_input_tokens: null,
+        avg_output_tokens: null,
+        ttft_ms: null,
+        avg_generation_speed: null,
+        output_throughput: null,
+        mean_total_ms: null,
+        success_rate: null,
+      },
+    })
+    const row = intervalToStageRow(emptyWindow, 3)
+    expect(row.concurrency).toBeNull()
+    expect(row.ttft95).toBeNull()
+    expect(row.speed).toBeNull()
+    expect(row.tps).toBeNull()
+    expect(row.success).toBeNull()
+    expect(row.requests).toBe(0)
   })
 
-  it('计划计算、分位数、速度均值、结果备注与快照输出正确', () => {
-    expect(stagesFor(DEFAULT_BENCHMARK_CONFIG)).toEqual([4, 8, 12, 16, 20, 24, 28, 32])
+  it('计划计算、结果备注、详情快照、格式化与 9 列历史行映射准确', () => {
+    expect(stagesFor({ ...DEFAULT_BENCHMARK_CONFIG, start: 4, step: 6, max: 17 })).toEqual([
+      4, 10, 16, 17,
+    ])
     const agentConfig: BenchmarkConfig = {
       ...DEFAULT_BENCHMARK_CONFIG,
+      modelId: 6,
       mode: 'agent',
       sessions: 10,
       sessionConcurrency: 2,
       turns: 5,
       tools: true,
       toolCalls: 2,
-      thinking: true,
-      effort: 'high',
     }
     const load = agentLoad(agentConfig)
     expect(load.plannedRequests).toBe(150)
     expect(load.plannedTools).toBe(100)
-    expect(buildPlanningSummary(agentConfig)?.stats[0]).toEqual(['计划模型请求', '150 次'])
-    expect(buildConfigPlanPreview(agentConfig).agentFormula).toBe('10 会话 × 5 轮 × (2 + 1) 次')
-
+    expect(buildPlanningSummary(agentConfig)?.stats[0]).toEqual([
+      '计划模型请求',
+      '150 次',
+    ])
+    // 上下文超过模型上限时，计划预览仍正常产出，由左侧配置栏承担超限提示
     expect(
-      latencyPercentile(
-        [
-          { ms: 100, count: 5 },
-          { ms: 200, count: 5 },
-        ],
-        90,
-      ),
-    ).toBe(200)
-    expect(
-      meanRequestSpeed([{ outputTokens: 11, generationMs: 1000, count: 2 }]),
-    ).toBeCloseTo(10, 4)
-
-    const rampRows = makeBenchmarkRows(DEFAULT_BENCHMARK_CONFIG)
-    const note = buildResultNote(DEFAULT_BENCHMARK_CONFIG, rampRows)
-    expect(note?.[0]).toBe('最后两级变化')
-    expect(note?.[1]).toContain('并发 28 → 32')
-
-    const snapshot = buildDetailSnapshot(
-      agentConfig,
-      makeBenchmarkRows(agentConfig),
-      makeBenchmarkRows(agentConfig)[0],
-      '已完成',
-      5,
+      buildPlanningSummary({ ...DEFAULT_BENCHMARK_CONFIG, modelId: 6, context: 10000, output: 512 }),
+    ).not.toBeNull()
+    expect(buildConfigPlanPreview(agentConfig, makeLocalModel()).agentFormula).toBe(
+      '10 会话 × 5 轮 × (2 + 1) 次',
     )
-    expect(snapshot.some((item) => item.label === '平均思考 / 正文输出')).toBe(true)
-  })
 
-  it('useStore requestHistory(含筛选与分页)、prependHistory 与 subscribe 通知联动', async () => {
-    const store = useStore()
-    const initial = await store.requestHistory()
-    expect(initial.total).toBe(3)
-    expect(initial.data[0]?.concurrencyText).toBe('4 → 32')
-    expect(initial.data[0]?.mode).toBe('ramp')
-    expect(initial.data[1]?.mode).toBe('fixed')
+    expect(formatPercent(null)).toBe('—')
+    expect(formatPercent(0.985)).toBe('98.5%')
+    expect(formatDuration(null)).toBe('—')
+    expect(formatDuration(240)).toBe('4 分钟')
+    expect(formatDateTime(null)).toBe('—')
+    expect(formatDateTime('2026-11-27T02:04:00Z')).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/)
 
-    // 三种测试类型分别配置不同颜色的标签样式
+    const run = makeRun()
+    const rows = [makeInterval(0), makeInterval(1)].map(intervalToStageRow)
+    const note = buildResultNote(run, rows)
+    expect(note?.[0]).toBe('最后两级变化')
+    expect(note?.[1]).toContain('并发 4 → 8')
+
+    const snapshot = buildDetailSnapshot(run, rows)
+    expect(snapshot.some((item) => item.label === '统计口径版本' && item.value === 'v1')).toBe(true)
+    expect(snapshot.some((item) => item.label === '流式首字节超时' && item.value === '60 秒')).toBe(
+      true,
+    )
+
+    // 列表 9 列映射（含 queued summary=null 边界）
+    const completedRow = formatHistoryRow(run)
+    expect(completedRow.model).toBe('quickstart-chat')
+    expect(completedRow.concurrencyText).toBe('4 → 32')
+    expect(completedRow.durationText).toBe('2 分钟')
+    expect(completedRow.requestsText).toBe('120')
+    expect(completedRow.successRateText).toBe('98.3%')
+    expect(completedRow.throughputText).toBe('433.3')
+    expect(completedRow.ttft95Text).toBe('310 ms')
+
+    const queuedRow = formatHistoryRow(
+      makeRun({ status: 'queued', summary: null, finished_at: null }),
+    )
+    expect(queuedRow.durationText).toBe('—')
+    expect(queuedRow.requestsText).toBe('—')
+    expect(queuedRow.successRateText).toBe('—')
+    expect(queuedRow.ttft95Text).toBe('—')
+    expect(queuedRow.time).toBe('—')
+
+    // 三种测试类型标签区分色相
     const modeKeys = [
       MODE_TAG_MAP.ramp.type ?? MODE_TAG_MAP.ramp.color?.textColor,
       MODE_TAG_MAP.fixed.type ?? MODE_TAG_MAP.fixed.color?.textColor,
       MODE_TAG_MAP.agent.type ?? MODE_TAG_MAP.agent.color?.textColor,
     ]
     expect(new Set(modeKeys).size).toBe(3)
+  })
 
-    // 按测试类型与关键字过滤
-    const fixedOnly = await store.requestHistory({ mode: 'fixed' })
-    expect(fixedOnly.total).toBe(2)
-    expect(fixedOnly.data.every((row) => row.record.config.mode === 'fixed')).toBe(true)
-
-    const keywordOnly = await store.requestHistory({ keyword: '阶梯' })
-    expect(keywordOnly.total).toBe(1)
-
-    // 分页切片
-    const paged = await store.requestHistory({ page: 2, pageSize: 2 })
-    expect(paged.total).toBe(3)
-    expect(paged.data).toHaveLength(1)
+  it('useStore requestHistory 透传分页参数与 signal，写操作触发 subscribe 通知', async () => {
+    const store = useStore()
+    const controller = new AbortController()
+    const res = await store.requestHistory({ page: 2, pageSize: 10 }, { signal: controller.signal })
+    expect(listBenchmarkRuns).toHaveBeenCalledWith(
+      { page: 2, page_size: 10 },
+      { signal: controller.signal },
+    )
+    expect(res.total).toBe(1)
+    expect(res.data[0]?.id).toBe(101)
 
     const listener = vi.fn()
     const unsubscribe = store.subscribe(listener)
-    const created = store.prependHistory({
-      config: { ...DEFAULT_BENCHMARK_CONFIG, mode: 'fixed', concurrency: 6, duration: 180 },
-      progress: 100,
-      status: '已完成',
-      time: '今天 15:00',
-    })
-    expect(listener).toHaveBeenCalledTimes(1)
-    expect(formatHistoryRow(created).concurrencyText).toBe('6')
+    vi.mocked(createBenchmarkRun).mockResolvedValue(makeRun({ id: 102, status: 'queued' }))
+    vi.mocked(stopBenchmarkRun).mockResolvedValue(makeRun({ id: 102, status: 'stopped' }))
+    vi.mocked(deleteBenchmarkRun).mockResolvedValue(undefined)
 
-    const next = await store.requestHistory()
-    expect(next.total).toBe(4)
-    expect(next.data[0]?.id).toBe(created.id)
+    await store.createRun({
+      model_id: 6,
+      mode: 'fixed',
+      input_tokens: 1000,
+      max_output_tokens: 256,
+      stream: true,
+      fixed: { concurrency: 2, duration_seconds: 60 },
+    })
+    await store.stopRun(102)
+    await store.deleteRun(102)
+    expect(listener).toHaveBeenCalledTimes(3)
 
     unsubscribe()
-    store.prependHistory({
-      config: DEFAULT_BENCHMARK_CONFIG,
-      progress: 50,
-      status: '已停止',
-      time: '今天 15:05',
-    })
-    expect(listener).toHaveBeenCalledTimes(1)
+    await store.deleteRun(102)
+    expect(listener).toHaveBeenCalledTimes(3)
   })
 })
 
 describe('benchmark reportExport 报告构建', () => {
-  it('生成包含汇总、模型、矢量图表、配置、口径和两张明细表的完整 HTML，并对特殊字符转义', () => {
-    const html = buildReportHtml(
-      {
-        id: 'test-1',
-        config: { ...DEFAULT_BENCHMARK_CONFIG },
-        progress: 100,
-        status: '已完成',
-        time: '<script>alert(1)</script>',
-      },
-      '#1261a8',
-    )
+  it('直接消费 GET /report 数据源，包含告警、失败归因、端点落点、后端统计口径与 XSS 转义', () => {
+    const report = makeReport({
+      run: makeRun({
+        model_snapshot: makeLocalModel({ name: '<script>alert(1)</script>' }),
+        summary: makeSummary({
+          client_limited: true,
+          failures: [
+            {
+              error_kind: 'http_status',
+              http_status: 504,
+              count: 2,
+              last_detail: 'upstream_timeout',
+            },
+          ],
+        }),
+      }),
+      incomplete: true,
+      incomplete_reason: '控制平面重启导致中断',
+    })
+    const html = buildReportHtml(report, '#1261a8')
     expect(html).toContain('基准测试报告')
-    expect(html).toContain('289 次')
-    expect(html).toContain('时段明细 / 性能指标')
-    expect(html).toContain('时段明细 / 请求用量')
+    expect(html).toContain('120 次')
+    expect(html).toContain('客户端发压受限提示')
+    expect(html).toContain('数据不完整')
+    expect(html).toContain('失败归因')
+    expect(html).toContain('upstream_timeout')
+    expect(html).toContain('端点落点分布')
+    expect(html).toContain('首 Token 延迟 TTFT')
     expect(html).toContain('<svg ')
     expect(html).not.toContain('<script>alert(1)</script>')
     expect(html).toContain('&lt;script&gt;alert(1)&lt;/script&gt;')
   })
-
-  it('配置非法时抛出错误', () => {
-    expect(() =>
-      buildReportHtml({
-        id: 'bad',
-        config: { ...DEFAULT_BENCHMARK_CONFIG, context: 0 },
-        progress: 100,
-        status: '已完成',
-        time: '今天',
-      }),
-    ).toThrow('1–128,000')
-  })
 })
 
-describe('benchmark useController 交互编排', () => {
-  it('校验失败阻止启动并弹错；合法启动折叠配置并定时推进直至自动完成入库', async () => {
+describe('benchmark useController 交互编排、2 秒增量轮询与错误处理', () => {
+  it('挂载拉取模型目录并选中默认可压测模型；启动 → 2 秒增量轮询 → 终态拉取完整报告', async () => {
     vi.useFakeTimers()
-    const { wrapper, controller } = mountController()
+    const queuedRun = makeRun({ id: 201, status: 'queued', summary: null, timeline: [] })
+    const runningRun1 = makeRun({
+      id: 201,
+      status: 'running',
+      summary: makeSummary({ progress: 30 }),
+    })
+    const runningRun2 = makeRun({
+      id: 201,
+      status: 'running',
+      summary: makeSummary({ progress: 65 }),
+    })
+    const completedRun = makeRun({
+      id: 201,
+      status: 'completed',
+      summary: makeSummary({ progress: 100 }),
+    })
+    const finalReport = makeReport({ run: completedRun })
 
-    controller.formModel.context = 0
-    controller.startOrStopTest()
-    expect(controller.running.value).toBe(false)
+    vi.mocked(createBenchmarkRun).mockResolvedValue(queuedRun)
+    vi.mocked(getBenchmarkRun)
+      .mockResolvedValueOnce(runningRun1)
+      .mockResolvedValueOnce(runningRun2)
+      .mockResolvedValueOnce(completedRun)
+    vi.mocked(getBenchmarkRunIntervals)
+      .mockResolvedValueOnce([makeInterval(0, { revision: 1 })])
+      .mockResolvedValueOnce([makeInterval(0, { revision: 2 }), makeInterval(1, { revision: 1 })])
+      .mockResolvedValueOnce([makeInterval(1, { revision: 2 })])
+    vi.mocked(getBenchmarkRunReport).mockResolvedValue(finalReport)
+
+    const { wrapper, controller } = mountController()
+    await flushPromises()
+
+    expect(controller.formModel.modelId).toBe(6)
     expect(controller.hasRun.value).toBe(false)
+
+    // 参数越界拦截，不发请求
+    controller.formModel.context = 0
+    await controller.startOrStopTest()
+    expect(createBenchmarkRun).not.toHaveBeenCalled()
     expect(message.error).toHaveBeenCalledWith('上下文长度请输入 1–128,000 的整数。')
 
+    // 恢复合法参数并启动
     controller.formModel.context = 10000
-    controller.startOrStopTest()
+    await controller.startOrStopTest()
+    expect(createBenchmarkRun).toHaveBeenCalledTimes(1)
+    const [payload, opts] = vi.mocked(createBenchmarkRun).mock.calls[0]!
+    expect(payload.model_id).toBe(6)
+    expect(payload.mode).toBe('ramp')
+    expect('fixed' in payload).toBe(false)
+    expect(opts?.idempotencyKey).toBeTruthy()
+    expect((opts?.idempotencyKey ?? '').length).toBeLessThanOrEqual(64)
     expect(controller.running.value).toBe(true)
-    expect(controller.hasRun.value).toBe(true)
     expect(controller.configCollapsed.value).toBe(true)
 
-    // 推进 20 次 × 220ms 至 100% 完成
-    vi.advanceTimersByTime(220 * 20)
-    await nextTick()
+    // 第 1 次轮询（after_sequence = -1）
+    await vi.advanceTimersByTimeAsync(BENCHMARK_POLL_INTERVAL_MS)
+    expect(getBenchmarkRunIntervals).toHaveBeenNthCalledWith(1, 201, -1, expect.any(Object))
+    expect(controller.observedRows.value).toHaveLength(1)
+    expect(controller.progress.value).toBe(30)
 
+    // 第 2 次轮询（仅 1 个未关闭尾窗，after_sequence 仍为 -1）
+    await vi.advanceTimersByTimeAsync(BENCHMARK_POLL_INTERVAL_MS)
+    expect(getBenchmarkRunIntervals).toHaveBeenNthCalledWith(2, 201, -1, expect.any(Object))
+    expect(controller.observedRows.value).toHaveLength(2)
+
+    // 第 3 次轮询（window 0 已关闭，after_sequence 推进为 0；状态进入 completed 触发终态 /report）
+    await vi.advanceTimersByTimeAsync(BENCHMARK_POLL_INTERVAL_MS)
+    expect(getBenchmarkRunIntervals).toHaveBeenNthCalledWith(3, 201, 0, expect.any(Object))
+    expect(getBenchmarkRunReport).toHaveBeenCalledWith(201, expect.any(Object))
     expect(controller.running.value).toBe(false)
-    expect(controller.status.value).toBe('已完成')
-    expect(controller.progress.value).toBe(100)
-    expect(controller.observedRows.value).toHaveLength(8)
-    expect(controller.historyRecords.value).toHaveLength(4)
+    expect(controller.status.value).toBe('completed')
+    expect(controller.reportDefinitions.value).toHaveLength(2)
     expect(message.success).toHaveBeenCalledWith('基准测试已完成')
-    expect(localStorage.getItem(BENCHMARK_STORAGE_KEY)).toContain('"context":10000')
+    expect(localStorage.getItem(BENCHMARK_STORAGE_KEY)).toContain('"modelId":6')
 
     wrapper.unmount()
   })
 
-  it('运行中途点击停止：标记为已停止、保留已完成时段并写入历史', async () => {
+  it('停止测试区分 queued→stopped 与 running→stopping→stopped 两条状态机路径', async () => {
     vi.useFakeTimers()
+    const runningRun = makeRun({
+      id: 301,
+      status: 'running',
+      summary: makeSummary({ progress: 40 }),
+    })
+    const stoppingRun = makeRun({
+      id: 301,
+      status: 'stopping',
+      summary: makeSummary({ progress: 40 }),
+    })
+    const stoppedRun = makeRun({
+      id: 301,
+      status: 'stopped',
+      summary: makeSummary({ progress: 40, cancelled: 3 }),
+    })
+    vi.mocked(createBenchmarkRun).mockResolvedValue(runningRun)
+    vi.mocked(stopBenchmarkRun).mockResolvedValue(stoppingRun)
+    vi.mocked(getBenchmarkRun).mockResolvedValue(stoppedRun)
+    vi.mocked(getBenchmarkRunIntervals).mockResolvedValue([makeInterval(0)])
+    vi.mocked(getBenchmarkRunReport).mockResolvedValue(makeReport({ run: stoppedRun }))
+
     const { wrapper, controller } = mountController()
+    await flushPromises()
 
-    controller.startOrStopTest()
-    vi.advanceTimersByTime(220 * 5) // 25% -> 8 个阶段中完成 2 个
-    controller.startOrStopTest()
-    await nextTick()
+    await controller.startOrStopTest()
+    expect(controller.status.value).toBe('running')
 
+    // 点击停止：服务端返回 stopping，继续轮询直至 stopped
+    await controller.startOrStopTest()
+    expect(stopBenchmarkRun).toHaveBeenCalledWith(301)
+    expect(controller.status.value).toBe('stopping')
+    expect(controller.stopping.value).toBe(true)
+
+    await vi.advanceTimersByTimeAsync(BENCHMARK_POLL_INTERVAL_MS)
+    expect(controller.status.value).toBe('stopped')
     expect(controller.running.value).toBe(false)
-    expect(controller.status.value).toBe('已停止')
-    expect(controller.progress.value).toBe(25)
-    expect(controller.observedRows.value).toHaveLength(2)
-    expect(controller.historyRecords.value[0]?.status).toBe('已停止')
     expect(message.info).toHaveBeenCalledWith('已停止基准测试')
 
     wrapper.unmount()
   })
 
-  it('查看报告、历史恢复重测、切换时段/表格视图、新建测试与高级设置折叠联动', async () => {
+  it('挂载检测到进行中的 run 时自动恢复监控；错误码 CONFLICT/VALIDATION_ERROR/403 正确分支', async () => {
+    const activeRun = makeRun({
+      id: 401,
+      status: 'running',
+      summary: makeSummary({ progress: 50 }),
+    })
+    vi.mocked(listBenchmarkRuns).mockResolvedValueOnce({
+      items: [activeRun],
+      total: 1,
+      page: 1,
+      page_size: 20,
+      total_pages: 1,
+    }).mockResolvedValue({
+      items: [activeRun],
+      total: 1,
+      page: 1,
+      page_size: 1,
+      total_pages: 1,
+    })
+    vi.mocked(getBenchmarkRunReport).mockResolvedValue(makeReport({ run: activeRun }))
+
     const { wrapper, controller } = mountController()
+    await flushPromises()
+    expect(controller.currentRun.value?.id).toBe(401)
+    expect(controller.running.value).toBe(true)
+    wrapper.unmount()
 
-    controller.formModel.mode = 'agent'
-    await nextTick()
-    controller.advancedOpen.value = true
-    controller.formModel.mode = 'fixed'
-    await nextTick()
-    expect(controller.advancedOpen.value).toBe(false)
+    // CONFLICT / 403 错误分支验证
+    vi.clearAllMocks()
+    vi.mocked(listBenchmarkModels).mockResolvedValue([makeLocalModel()])
+    vi.mocked(listBenchmarkRuns).mockResolvedValue({
+      items: [],
+      total: 0,
+      page: 1,
+      page_size: 20,
+      total_pages: 0,
+    })
+    const { wrapper: wrapper2, controller: controller2 } = mountController()
+    await flushPromises()
 
-    // 查看报告: 不新增历史记录
-    controller.previewExample()
+    vi.mocked(createBenchmarkRun).mockRejectedValueOnce(
+      new HttpError({ type: 'http', status: 409, code: 'CONFLICT', message: '已有基准测试正在运行' }),
+    )
+    await controller2.startOrStopTest()
+    expect(controller2.formError.value).toBe('已有基准测试正在运行')
+    expect(message.error).toHaveBeenCalledWith('已有基准测试正在运行')
+    expect(controller2.starting.value).toBe(false)
+
+    // 403 已由 http 中间件统一弹窗，controller 不重复弹
+    vi.mocked(message.error).mockClear()
+    vi.mocked(createBenchmarkRun).mockRejectedValueOnce(
+      new HttpError({ type: 'http', status: 403, code: 'PERMISSION_DENIED', message: '无权限' }),
+    )
+    await controller2.startOrStopTest()
+    expect(message.error).not.toHaveBeenCalled()
+
+    wrapper2.unmount()
+  })
+
+  it('历史查看、重测（含模型已下线提醒）、终态删除（含取消确认）、下载报告成功与失败分支', async () => {
+    const { wrapper, controller } = mountController()
+    await flushPromises()
+
+    // 查看历史报告
+    const completedRun = makeRun({ id: 501, status: 'completed' })
+    vi.mocked(getBenchmarkRunReport).mockResolvedValue(makeReport({ run: completedRun }))
+    await controller.openRun(501)
     expect(controller.hasRun.value).toBe(true)
-    expect(controller.configCollapsed.value).toBe(true)
-    expect(controller.historyRecords.value).toHaveLength(3)
+    expect(controller.currentRun.value?.id).toBe(501)
+    expect(controller.reportDefinitions.value).toHaveLength(2)
 
-    // 切换时段与明细表视图
-    controller.selectStage(2)
-    expect(controller.activeStageIndex.value).toBe(2)
-    controller.selectStage(999)
-    expect(controller.activeStageIndex.value).toBe(2)
+    // 切换时段与表格视图
+    controller.selectStage(0)
+    expect(controller.activeStageIndex.value).toBe(0)
     controller.setTableView('requests')
     expect(controller.tableView.value).toBe('requests')
-
-    // 展开/收起配置
     controller.toggleConfigCollapsed()
     expect(controller.configCollapsed.value).toBe(false)
 
-    // 切历史页签并验证类型筛选、点击重测
-    controller.activeTab.value = 'history'
-    expect(mockReplace).toHaveBeenCalledWith({ query: { tab: 'history' } })
-    controller.onHistoryModeChange('fixed')
-    expect(controller.historyParam.mode).toBe('fixed')
-    controller.onHistoryModeChange(null)
-    expect(controller.historyParam.mode).toBe('')
-    const secondRecord = controller.historyRecords.value[1]!
-    controller.restoreRecord(secondRecord, true)
-    expect(controller.hasRun.value).toBe(false)
-    expect(controller.configCollapsed.value).toBe(false)
-    expect(controller.formModel.mode).toBe('fixed')
-    expect(controller.formModel.concurrency).toBe(1)
-    expect(message.success).toHaveBeenCalledWith('已恢复配置')
-
-    // 重置与新建测试
-    controller.resetConfig()
-    expect(controller.formModel.mode).toBe('ramp')
-    controller.createNewTest()
-    expect(controller.hasRun.value).toBe(false)
-
-    wrapper.unmount()
-  })
-
-  it('下载报告成功与失败错误分支均正确提示且不崩溃', () => {
-    const { wrapper, controller } = mountController()
-    controller.previewExample()
-
-    controller.downloadCurrentReport()
+    // 下载报告成功 & 失败
+    await controller.downloadCurrentReport()
     expect(triggerReportDownload).toHaveBeenCalledTimes(1)
     expect(message.success).toHaveBeenCalledWith('基准测试报告已下载')
     expect(controller.downloading.value).toBe(false)
@@ -442,43 +968,91 @@ describe('benchmark useController 交互编排', () => {
     vi.mocked(triggerReportDownload).mockImplementationOnce(() => {
       throw new Error('disk full')
     })
-    controller.downloadCurrentReport()
-    expect(message.error).toHaveBeenCalledWith('报告生成失败，请重试')
+    await controller.downloadCurrentReport()
+    expect(message.error).toHaveBeenCalledWith('disk full')
     expect(controller.downloading.value).toBe(false)
+
+    // 删除非终态被拒
+    await controller.deleteHistoryRun(formatHistoryRow(makeRun({ id: 502, status: 'running' })))
+    expect(useConfirm).not.toHaveBeenCalled()
+    expect(message.warning).toHaveBeenCalledWith('请先停止再删除')
+
+    // 删除终态：取消确认不调用接口
+    vi.mocked(useConfirm).mockRejectedValueOnce(new ConfirmCancelError())
+    await controller.deleteHistoryRun(formatHistoryRow(completedRun))
+    expect(deleteBenchmarkRun).not.toHaveBeenCalled()
+
+    // 删除终态：确认后调用 delete 接口并清空当前打开的同 ID 报告
+    vi.mocked(useConfirm).mockResolvedValueOnce(undefined)
+    vi.mocked(deleteBenchmarkRun).mockResolvedValueOnce(undefined)
+    await controller.deleteHistoryRun(formatHistoryRow(completedRun))
+    expect(deleteBenchmarkRun).toHaveBeenCalledWith(501)
+    expect(controller.hasRun.value).toBe(false)
+    expect(message.success).toHaveBeenCalledWith('已删除测试记录')
+
+    // 重测：原模型已下线时恢复参数并提示重新确认模型
+    const offlineModelRun = makeRun({
+      id: 503,
+      mode: 'fixed',
+      config: {
+        model_id: 999,
+        mode: 'fixed',
+        input_tokens: 4096,
+        max_output_tokens: 256,
+        stream: false,
+        fixed: { concurrency: 6, duration_seconds: 90 },
+      },
+      model_snapshot: makeLocalModel({ route_id: 999, name: 'deleted-model' }),
+    })
+    controller.restoreRunConfig(offlineModelRun)
+    expect(controller.formModel.mode).toBe('fixed')
+    expect(controller.formModel.concurrency).toBe(6)
+    expect(controller.formModel.modelId).toBe(6)
+    expect(message.warning).toHaveBeenCalledWith(
+      '原测试模型已下线或不可用，已恢复测试参数，请确认目标模型',
+    )
+
+    // 切页签同步路由
+    controller.activeTab.value = 'history'
+    expect(mockReplace).toHaveBeenCalledWith({ query: { tab: 'history' } })
 
     wrapper.unmount()
   })
 })
 
 describe('BenchmarkChart 柱状图与折线图渲染', () => {
-  it('bars=true 时渲染 8 根带青色填充类与有效高度的柱体 rect', () => {
-    const rows = makeBenchmarkRows(DEFAULT_BENCHMARK_CONFIG)
+  it('bars=true 时渲染带青色填充类的柱体 rect；空窗口 null 不渲染伪造柱体', () => {
+    const rows = [
+      intervalToStageRow(makeInterval(0), 0),
+      intervalToStageRow(makeInterval(1, { active_conversations_peak: null }), 1),
+      intervalToStageRow(makeInterval(2), 2),
+    ]
     const wrapper = mount(BenchmarkChart, {
       props: {
         rows,
         series: [{ key: 'concurrency', label: '对话并发峰值', colorToken: 'teal' }],
         unit: '个',
         bars: true,
-        selectedIndex: 7,
+        selectedIndex: 2,
         emptyText: '等待时段结果',
       },
     })
     const bars = wrapper.findAll('svg rect.bench-fill--teal')
-    expect(bars).toHaveLength(8)
-    expect(bars[7]?.classes()).toContain('bench-bar--active')
-    expect(bars[7]?.attributes('opacity')).toBeUndefined()
-    expect(Number(bars[7]?.attributes('height'))).toBeGreaterThan(0)
+    expect(bars).toHaveLength(2)
+    expect(bars[1]?.classes()).toContain('bench-bar--active')
+    expect(bars[1]?.attributes('opacity')).toBeUndefined()
+    expect(Number(bars[1]?.attributes('height'))).toBeGreaterThan(0)
     wrapper.unmount()
   })
 
   it('折线图渲染渐变面积与高亮空心点，无有效样本时渲染空态提示', () => {
-    const rows = makeBenchmarkRows(DEFAULT_BENCHMARK_CONFIG)
+    const rows = [intervalToStageRow(makeInterval(0), 0), intervalToStageRow(makeInterval(1), 1)]
     const lineWrapper = mount(BenchmarkChart, {
       props: {
         rows,
         series: [{ key: 'tps', label: '输出吞吐量', colorToken: 'primary' }],
         unit: 'tok/s',
-        selectedIndex: 3,
+        selectedIndex: 1,
         emptyText: '等待时段结果',
       },
     })

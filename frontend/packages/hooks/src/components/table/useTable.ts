@@ -318,6 +318,8 @@ export function useTable<
 
   // === 5 个短名组件(defineComponent 闭包捕获 state/ctx) ===
   const cardConfig = config.card ?? {}
+  // 跨 tab 卸载/重挂记忆上次实测高度,二次切入首帧即与最终高度零误差对齐
+  let lastAutoMaxHeight: string | undefined
 
   const LmTable = defineComponent({
     name: 'UseTableLmTable',
@@ -332,7 +334,12 @@ export function useTable<
     },
     setup(props, { attrs, slots }) {
       const rootRef = ref<HTMLElement | null>(null)
-      const { maxHeight: autoMaxHeight } = useAutoMaxHeight(rootRef)
+      const { maxHeight: autoMaxHeight } = useAutoMaxHeight(rootRef, {
+        initialMaxHeight: lastAutoMaxHeight,
+        onChange: (value) => {
+          lastAutoMaxHeight = value
+        },
+      })
       const { isMobile } = useBreakpoint()
       return () => {
         // 窄屏卡片形态(≤767px):列定义转 label-value 卡片,数据/分页/选择复用上下文;

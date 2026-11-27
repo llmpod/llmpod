@@ -1,4 +1,4 @@
-import { computed, h, onBeforeUnmount, ref, watch, type ComputedRef } from 'vue'
+import { computed, h, onBeforeUnmount, onMounted, ref, watch, type ComputedRef } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { NIcon, NTag, type DataTableColumns } from 'naive-ui'
 import {
@@ -10,12 +10,14 @@ import {
 } from '@vicons/ionicons5'
 import { LmTableGroup, type LmSelectAction } from '@repo/naive-ui'
 import {
+  ConfirmCancelError,
   FormCustom,
   FormGroup,
   FormInputNumber,
   FormSelect,
   FormSwitch,
   message,
+  useConfirm,
   useForm,
   useOperate,
   useTable,
@@ -24,34 +26,50 @@ import {
   type FormSchema,
   type UseFormReturn,
 } from '@repo/hooks'
+import { isHttpError } from '@repo/http-client'
 import { triggerReportDownload } from './reportExport'
 import {
+  BENCHMARK_POLL_INTERVAL_MS,
   BENCHMARK_STORAGE_KEY,
   buildConfigPlanPreview,
+  buildCreateRunPayload,
+  buildModelOptions,
+  computeAfterSequence,
   CONTEXT_PRESETS,
   DEFAULT_BENCHMARK_CONFIG,
   EFFORT_OPTIONS,
   formatCompactToken,
+  formatDateTime,
   formatNumber,
-  formatTimeRange,
-  HISTORY_MODE_FILTER_OPTIONS,
-  makeBenchmarkRows,
+  formatStageRangeLabel,
+  generateIdempotencyKey,
+  intervalToStageRow,
+  isActiveStatus,
+  isModelBenchmarkable,
+  isTerminalStatus,
+  mergeIntervals,
   MODE_TAG_MAP,
-  MODEL_OPTIONS,
-  MODEL_PROFILES,
+  MODEL_SOURCE_LABELS,
   normalizeSavedConfig,
   OUTPUT_PRESETS,
+  pickDefaultModelId,
   PREFIX_MODE_OPTIONS,
+  RUN_STATUS_MAP,
+  runToFormConfig,
   useStore,
   validateBenchmarkConfig,
   type BenchmarkConfig,
-  type BenchmarkHistoryRecord,
+  type BenchmarkDefinitionItem,
   type BenchmarkHistoryRow,
+  type BenchmarkIntervalData,
   type BenchmarkMode,
+  type BenchmarkModelSnapshot,
+  type BenchmarkRunData,
+  type BenchmarkRunId,
   type BenchmarkStageRow,
-  type BenchmarkStatus,
   type BenchmarkTab,
   type BenchmarkTableView,
+  type BenchmarkUiStatus,
   type HistoryQueryParams,
 } from './useStore'
 
@@ -88,17 +106,66 @@ function scrollContentToTop(): void {
   if (scroller) scroller.scrollTop = 0
 }
 
-function successRateToneClass(rate: number): string {
+function successRateToneClass(rate: number | null): string {
+  if (rate == null) return 'text-secondary'
   if (rate >= 99) return 'text-success-text'
   if (rate >= 95) return 'text-warning-text'
   return 'text-error-text'
+}
+
+function extractErrorInfo(
+  error: unknown,
+  fallback: string,
+): {
+  code: string | number | undefined
+  status: number | undefined
+  message: string
+  silent: boolean
+} {
+  if (error instanceof ConfirmCancelError) {
+    return { code: undefined, status: undefined, message: '', silent: true }
+  }
+  if (isHttpError(error)) {
+    const silent =
+      error.type === 'cancel' || error.status === 401 || error.status === 403
+    return {
+      code: error.code,
+      status: error.status,
+      message: error.message || fallback,
+      silent,
+    }
+  }
+  if (error instanceof Error) {
+    return {
+      code: undefined,
+      status: undefined,
+      message: error.message || fallback,
+      silent: false,
+    }
+  }
+  return { code: undefined, status: undefined, message: fallback, silent: false }
 }
 
 export function useController() {
   const route = useRoute()
   const router = useRouter()
   const { themeConfig } = useTheme()
-  const { historyRecords, requestHistory, prependHistory, subscribe } = useStore()
+  const {
+    models,
+    modelsLoading,
+    modelsError,
+    loadModels,
+    requestHistory,
+    fetchLatestRun,
+    createRun,
+    fetchRunDetail,
+    fetchRunIntervals,
+    stopRun,
+    deleteRun,
+    fetchRunReport,
+    notifyHistory,
+    subscribe,
+  } = useStore()
 
   // === 页签路由双向同步(?tab=history 直达「测试记录」) ===
   const activeTab = computed<BenchmarkTab>({
@@ -111,33 +178,57 @@ export function useController() {
     },
   })
 
-  // === 核心运行与视图状态 ===
-  const hasRun = ref(false)
-  const running = ref(false)
+  // === 当前运行与报告视图状态 ===
+  const currentRun = ref<BenchmarkRunData | null>(null)
+  const rawIntervals = ref<BenchmarkIntervalData[]>([])
+  const reportDefinitions = ref<BenchmarkDefinitionItem[]>([])
+  const reportIncomplete = ref(false)
+  const reportIncompleteReason = ref<string | null>(null)
+
   const configCollapsed = ref(false)
-  const progress = ref(0)
-  const status = ref<BenchmarkStatus>('待开始')
-  const reportTime = ref('')
   const selectedStage = ref<number | null>(null)
   const tableView = ref<BenchmarkTableView>('performance')
   const advancedOpen = ref(false)
   const formError = ref('')
   const restoredFeedback = ref(false)
+  const starting = ref(false)
+  const stopping = ref(false)
+  const loadingRun = ref(false)
   const downloading = ref(false)
-  const appliedConfig = ref<BenchmarkConfig>({ ...DEFAULT_BENCHMARK_CONFIG })
 
-  let runTimer: ReturnType<typeof setInterval> | null = null
+  const hasRun = computed(() => currentRun.value !== null)
+  const status = computed<BenchmarkUiStatus>(() => currentRun.value?.status ?? 'idle')
+  const running = computed(() => isActiveStatus(status.value))
+  const stoppingState = computed(() => status.value === 'stopping' || stopping.value)
+  const progress = computed(() => currentRun.value?.summary?.progress ?? 0)
+  const reportTime = computed(() => {
+    const run = currentRun.value
+    if (!run) return ''
+    return formatDateTime(run.finished_at ?? run.started_at ?? run.created_at)
+  })
 
-  function clearRunTimer(): void {
-    if (runTimer !== null) {
-      clearInterval(runTimer)
-      runTimer = null
+  // === 2 秒轮询与取消控制 ===
+  let pollTimer: ReturnType<typeof setTimeout> | null = null
+  let pollToken = 0
+  let pollAbort: AbortController | null = null
+  let initAbort: AbortController | null = null
+
+  function stopPolling(): void {
+    pollToken += 1
+    if (pollTimer !== null) {
+      clearTimeout(pollTimer)
+      pollTimer = null
+    }
+    if (pollAbort) {
+      pollAbort.abort()
+      pollAbort = null
     }
   }
 
-  // === 左侧测试配置表单(useForm 驱动，克制紧凑) ===
+  // === 左侧测试配置表单(useForm 驱动) ===
   const initialConfig = readPersistedConfig()
-  const isLocked = computed(() => running.value)
+  const isLocked = computed(() => running.value || starting.value)
+  const modelOptions = computed(() => buildModelOptions(models.value))
 
   function renderInlineLabelWithPresets(
     title: string,
@@ -156,7 +247,7 @@ export function useController() {
             'button',
             {
               type: 'button',
-              disabled: running.value,
+              disabled: isLocked.value,
               'aria-pressed': String(active),
               class: [
                 'cursor-pointer rounded-[.4rem] border-0 px-[.55rem] py-[.15rem] text-xs leading-snug tabular-nums transition-colors disabled:cursor-not-allowed disabled:opacity-50',
@@ -191,21 +282,31 @@ export function useController() {
         const isRamp = model.mode === 'ramp'
         const isFixed = model.mode === 'fixed'
         const isAgent = model.mode === 'agent'
-        const modelProfile = MODEL_PROFILES[model.model]
+        const currentModel = models.value.find((item) => item.route_id === model.modelId) ?? null
+        const sourceText = currentModel
+          ? MODEL_SOURCE_LABELS[currentModel.source] ?? currentModel.source
+          : modelsLoading.value
+            ? '加载中…'
+            : '未选择'
 
         return [
-          FormSelect('模型', 'model', MODEL_OPTIONS, {
-            disabled: isLocked,
-            attrs: { clearable: false },
+          FormSelect('模型', 'modelId', modelOptions.value, {
+            disabled: computed(() => isLocked.value || modelsLoading.value),
+            attrs: {
+              clearable: false,
+              filterable: true,
+              loading: modelsLoading.value,
+              placeholder: models.value.length ? '选择已发布的文本模型' : '暂无可用模型',
+            },
             slots: {
               label: () =>
                 h('div', { class: 'flex w-full items-center justify-between gap-[.6rem]' }, [
                   h('span', { class: 'text-default' }, '模型'),
-                  h('span', { class: 'text-xs text-secondary' }, modelProfile?.source ?? '当前网关'),
+                  h('span', { class: 'text-xs text-secondary' }, sourceText),
                 ]),
             },
           }),
-          // 三段式分段控件(克制无多余装饰图标)
+          // 三段式分段控件
           FormCustom(({ model: current, setValues: update }: FormRenderContext<BenchmarkConfig>) =>
             h('div', { class: 'mb-[1.3rem]' }, [
               h('div', { class: 'mb-[.55rem] text-xs text-default' }, '测试类型'),
@@ -224,7 +325,7 @@ export function useController() {
                       type: 'button',
                       role: 'radio',
                       'aria-checked': String(active),
-                      disabled: running.value,
+                      disabled: isLocked.value,
                       class: [
                         'cursor-pointer rounded-[.45rem] border-0 py-[.55rem] text-xs transition-all disabled:cursor-not-allowed disabled:opacity-50',
                         active
@@ -448,7 +549,19 @@ export function useController() {
   const { LmForm: ConfigForm, setValues } = formApi
   const formModel = formApi.params()
   const configSnapshot = computed<BenchmarkConfig>(() => ({ ...formModel }))
-  const planPreview = computed(() => buildConfigPlanPreview(formModel))
+  const selectedModel = computed<BenchmarkModelSnapshot | null>(
+    () => models.value.find((item) => item.route_id === formModel.modelId) ?? null,
+  )
+  const planPreview = computed(() => buildConfigPlanPreview(formModel, selectedModel.value))
+  const startButtonDisabled = computed(() => {
+    if (running.value) return stoppingState.value
+    return (
+      starting.value ||
+      modelsLoading.value ||
+      !selectedModel.value ||
+      !isModelBenchmarkable(selectedModel.value)
+    )
+  })
 
   watch(
     () => formModel.mode,
@@ -458,9 +571,9 @@ export function useController() {
   )
 
   watch(
-    configSnapshot,
-    (next) => {
-      const error = validateBenchmarkConfig(next)
+    [configSnapshot, selectedModel],
+    ([next, model]) => {
+      const error = validateBenchmarkConfig(next, model, { allowEmptyModel: !models.value.length })
       if (!error) {
         formError.value = ''
         writePersistedConfig(next)
@@ -469,16 +582,10 @@ export function useController() {
     { deep: true },
   )
 
-  // === 报告派生计算 ===
-  const allRows = computed<BenchmarkStageRow[]>(() =>
-    hasRun.value ? makeBenchmarkRows(appliedConfig.value) : [],
+  // === 报告时间窗口派生 ===
+  const observedRows = computed<BenchmarkStageRow[]>(() =>
+    rawIntervals.value.map(intervalToStageRow),
   )
-
-  const observedRows = computed<BenchmarkStageRow[]>(() => {
-    if (!hasRun.value) return []
-    const count = Math.floor((allRows.value.length * progress.value) / 100)
-    return allRows.value.slice(0, count)
-  })
 
   const activeStageIndex = computed<number>(() => {
     const count = observedRows.value.length
@@ -505,8 +612,8 @@ export function useController() {
 
   // === 时段明细表(useTable × 2: 性能指标双层表头 / 请求用量) ===
   function renderStageButton(row: BenchmarkStageRow) {
-    const isAgent = appliedConfig.value.mode === 'agent'
-    const label = `${isAgent ? `第 ${row.round} 轮 · ` : ''}${formatTimeRange(row)}`
+    const mode = currentRun.value?.mode ?? formModel.mode
+    const label = formatStageRangeLabel(mode, row)
     const selected = row.index === activeStageIndex.value
     return h(
       'button',
@@ -540,9 +647,9 @@ export function useController() {
 
   const perfColumns: DataTableColumns<BenchmarkStageRow> = [
     {
-      title: () => (appliedConfig.value.mode === 'agent' ? '轮次 / 时间段' : '时间段'),
+      title: '时间段',
       key: 'timeRange',
-      minWidth: 140,
+      minWidth: 150,
       render: renderStageButton,
     },
     {
@@ -612,42 +719,54 @@ export function useController() {
         h(
           'span',
           { class: ['font-medium', successRateToneClass(row.success)] },
-          `${formatNumber(row.success, 1)}%`,
+          row.success == null ? '—' : `${formatNumber(row.success, 1)}%`,
         ),
     },
   ]
 
   const usageColumns: DataTableColumns<BenchmarkStageRow> = [
     {
-      title: () => (appliedConfig.value.mode === 'agent' ? '轮次 / 时间段' : '时间段'),
+      title: '时间段',
       key: 'timeRange',
-      minWidth: 140,
+      minWidth: 150,
       render: renderStageButton,
     },
     {
       title: '请求次数',
       key: 'requests',
       align: 'right',
-      width: 96,
+      width: 90,
       render: (row) => formatNumber(row.requests),
     },
     {
       title: '成功',
       key: 'succeeded',
       align: 'right',
-      width: 86,
+      width: 80,
       render: (row) => h('span', { class: 'text-success-text' }, formatNumber(row.succeeded)),
     },
     {
       title: '失败',
       key: 'failed',
       align: 'right',
-      width: 86,
+      width: 80,
       render: (row) =>
         h(
           'span',
           { class: row.failed > 0 ? 'font-medium text-error-text' : 'text-secondary' },
           formatNumber(row.failed),
+        ),
+    },
+    {
+      title: '取消',
+      key: 'cancelled',
+      align: 'right',
+      width: 76,
+      render: (row) =>
+        h(
+          'span',
+          { class: row.cancelled > 0 ? 'text-warning-text' : 'text-secondary' },
+          formatNumber(row.cancelled),
         ),
     },
     {
@@ -676,14 +795,14 @@ export function useController() {
   const { LmTable: StagePerfTable, setData: setPerfTableData } = useTable<BenchmarkStageRow>({
     request: async () => ({ data: [], total: 0 }),
     columns: perfColumns,
-    rowKey: 'index',
+    rowKey: 'sequence',
     immediate: false,
     config: {
       pagination: false,
       card: { enabled: false },
       tableProps: {
         ...stageTableCommonProps,
-        scrollX: 880,
+        scrollX: 900,
       },
     },
   })
@@ -691,14 +810,14 @@ export function useController() {
   const { LmTable: StageUsageTable, setData: setUsageTableData } = useTable<BenchmarkStageRow>({
     request: async () => ({ data: [], total: 0 }),
     columns: usageColumns,
-    rowKey: 'index',
+    rowKey: 'sequence',
     immediate: false,
     config: {
       pagination: false,
       card: { enabled: false },
       tableProps: {
         ...stageTableCommonProps,
-        scrollX: 780,
+        scrollX: 860,
       },
     },
   })
@@ -712,22 +831,43 @@ export function useController() {
     { immediate: true },
   )
 
-  // === 测试记录表 ===
+  // === 测试记录表（严格对齐接口文档 GET /runs?page=&page_size= 与 9 列字段） ===
   const historyActions: LmSelectAction<BenchmarkHistoryRow>[] = [
     {
       title: '查看',
-      disabled: () => running.value,
-      onClick: (row) => restoreRecord(row.record, false),
+      disabled: () => loadingRun.value,
+      onClick: (row) => {
+        void openRun(row.id)
+      },
+    },
+    {
+      title: '停止',
+      danger: true,
+      show: (row) => row.status === 'queued' || row.status === 'running',
+      disabled: () => stopping.value,
+      onClick: (row) => {
+        void stopRunById(row.id)
+      },
     },
     {
       title: '下载',
-      disabled: () => running.value || downloading.value,
-      onClick: (row) => downloadReport(row.record),
+      disabled: () => downloading.value,
+      onClick: (row) => {
+        void downloadReportByRunId(row.id)
+      },
     },
     {
       title: '重测',
       disabled: () => running.value,
-      onClick: (row) => restoreRecord(row.record, true),
+      onClick: (row) => restoreRunConfig(row.run),
+    },
+    {
+      title: '删除',
+      danger: true,
+      show: (row) => isTerminalStatus(row.status),
+      onClick: (row) => {
+        void deleteHistoryRun(row)
+      },
     },
   ]
 
@@ -736,22 +876,16 @@ export function useController() {
     LmPage: HistoryPage,
     LmRefresh: HistoryRefresh,
     LmColumn: HistoryColumn,
-    LmSearch: HistorySearch,
-    param: historyParam,
-    hasActiveQuery: historyHasActiveQuery,
     refresh: refreshHistory,
-    search: searchHistory,
-    reset: resetHistory,
   } = useTable<BenchmarkHistoryRow, HistoryQueryParams>({
     request: requestHistory,
-    param: { mode: '', keyword: '' },
     rowKey: 'id',
     config: {
-      pagination: { pageSize: 10 },
+      pagination: { pageSize: 20 },
       columnSetting: { storageKey: 'llmpod:admin:benchmark-history' },
       tableProps: {
         flexHeight: false,
-        scrollX: 1080,
+        scrollX: 1388,
         class: 'tabular-nums',
       },
     },
@@ -759,7 +893,7 @@ export function useController() {
       {
         title: '模型',
         key: 'model',
-        minWidth: 155,
+        minWidth: 180,
         hideable: false,
         render: (row) =>
           h('div', { class: 'flex items-center gap-[.6rem]' }, [
@@ -770,7 +904,7 @@ export function useController() {
       {
         title: '测试类型',
         key: 'mode',
-        width: 118,
+        minWidth: 130,
         render: (row) => {
           const tag = MODE_TAG_MAP[row.mode]
           return h(
@@ -785,193 +919,384 @@ export function useController() {
           )
         },
       },
-      { title: '配置并发', key: 'concurrencyText', width: 78, align: 'right' },
-      { title: '实际时长', key: 'durationText', width: 76, align: 'right' },
-      { title: '总请求数', key: 'requestsText', width: 76, align: 'right' },
+      { title: '配置并发', key: 'concurrencyText', minWidth: 92, align: 'right' },
+      { title: '实际时长', key: 'durationText', minWidth: 92, align: 'right' },
+      { title: '总请求数', key: 'requestsText', minWidth: 92, align: 'right' },
       {
         title: '成功率',
         key: 'successRateText',
-        width: 74,
+        minWidth: 88,
         align: 'right',
-        render: (row) => {
-          const parsed = Number.parseFloat(row.successRateText)
-          const tone = Number.isFinite(parsed) ? successRateToneClass(parsed) : 'text-secondary'
-          return h('span', { class: ['font-medium', tone] }, row.successRateText)
-        },
+        render: (row) =>
+          h(
+            'span',
+            { class: ['font-medium', successRateToneClass(row.successRateValue)] },
+            row.successRateText,
+          ),
       },
       {
         title: '输出吞吐 (tok/s)',
         key: 'throughputText',
-        width: 128,
+        minWidth: 136,
         align: 'right',
         render: (row) => h('span', { class: 'font-semibold text-strong' }, row.throughputText),
       },
-      { title: '首 Token P95', key: 'ttft95Text', width: 104, align: 'right' },
+      { title: '首 Token P95', key: 'ttft95Text', minWidth: 112, align: 'right' },
       {
         title: '状态',
         key: 'status',
-        width: 72,
-        render: (row) =>
-          h(
+        minWidth: 94,
+        render: (row) => {
+          const meta = RUN_STATUS_MAP[row.status] ?? { label: row.status, type: 'default' }
+          return h(
             NTag,
             {
               size: 'small',
               bordered: false,
-              type: row.status === '已停止' ? 'warning' : 'success',
+              type: meta.type,
             },
-            { default: () => row.status },
-          ),
+            { default: () => meta.label },
+          )
+        },
       },
       {
         title: '结束时间',
         key: 'time',
-        width: 94,
+        minWidth: 168,
         render: (row) => h('span', { class: 'text-secondary tabular-nums' }, row.time),
       },
-      useOperate<BenchmarkHistoryRow>(historyActions, { width: 126 }),
+      useOperate<BenchmarkHistoryRow>(historyActions, { width: 204 }),
     ],
   })
-
-  function onHistoryModeChange(value: '' | BenchmarkMode | null): void {
-    historyParam.mode = value ?? ''
-    void searchHistory()
-  }
 
   const unsubscribeHistory = subscribe(() => {
     void refreshHistory()
   })
 
-  // === 核心交互动作 ===
-  function finishRun(stopped: boolean): void {
-    clearRunTimer()
-    running.value = false
-    const finalStatus: Exclude<BenchmarkStatus, '待开始'> = stopped ? '已停止' : '已完成'
-    status.value = finalStatus
-    reportTime.value = new Date().toLocaleString('zh-CN', { hour12: false })
-    if (!stopped) progress.value = 100
+  // === 核心接口联动：模型目录、创建、轮询、停止、删除、报告 ===
 
-    prependHistory({
-      config: { ...appliedConfig.value },
-      progress: progress.value,
-      status: finalStatus,
-      time: reportTime.value,
-    })
-
-    if (stopped) message.info('已停止基准测试')
-    else message.success('基准测试已完成')
+  async function refreshModels(signal?: AbortSignal): Promise<void> {
+    try {
+      const list = await loadModels(signal)
+      const nextModelId = pickDefaultModelId(list, formModel.modelId)
+      if (nextModelId !== formModel.modelId) {
+        setValues({ modelId: nextModelId })
+      }
+    } catch (error) {
+      const info = extractErrorInfo(error, '加载模型目录失败')
+      if (!info.silent) message.error(info.message)
+    }
   }
 
-  function startOrStopTest(): void {
-    if (running.value) {
-      finishRun(true)
+  async function finalizeRunReport(
+    runId: BenchmarkRunId,
+    token: number,
+    toastOnTerminal?: 'completed' | 'stopped' | 'failed',
+  ): Promise<void> {
+    try {
+      const report = await fetchRunReport(runId, { silentError: true })
+      if (token !== pollToken) return
+      currentRun.value = report.run
+      rawIntervals.value = report.intervals ?? []
+      reportDefinitions.value = report.definitions ?? []
+      reportIncomplete.value = report.incomplete
+      reportIncompleteReason.value = report.incomplete_reason
+      notifyHistory()
+      if (toastOnTerminal === 'completed') {
+        message.success('基准测试已完成')
+      } else if (toastOnTerminal === 'stopped') {
+        message.info('已停止基准测试')
+      } else if (toastOnTerminal === 'failed') {
+        message.error(report.incomplete_reason || report.run.error_message || '基准测试执行异常中断')
+      }
+    } catch (error) {
+      if (token !== pollToken) return
+      notifyHistory()
+      const info = extractErrorInfo(error, '拉取最终报告失败')
+      if (!info.silent) message.error(info.message)
+    }
+  }
+
+  async function pollOnce(runId: BenchmarkRunId, token: number): Promise<void> {
+    if (token !== pollToken) return
+    const abort = new AbortController()
+    pollAbort = abort
+    const afterSeq = computeAfterSequence(rawIntervals.value)
+    try {
+      const [detail, deltaIntervals] = await Promise.all([
+        fetchRunDetail(runId, { signal: abort.signal, silentError: true }),
+        fetchRunIntervals(runId, afterSeq, { signal: abort.signal, silentError: true }),
+      ])
+      if (token !== pollToken) return
+      currentRun.value = detail
+      const merged = mergeIntervals(rawIntervals.value, deltaIntervals)
+      if (merged.changed) {
+        rawIntervals.value = merged.intervals
+      }
+      if (isTerminalStatus(detail.status)) {
+        pollTimer = null
+        pollAbort = null
+        await finalizeRunReport(runId, token, detail.status)
+        return
+      }
+      pollTimer = setTimeout(() => {
+        void pollOnce(runId, token)
+      }, BENCHMARK_POLL_INTERVAL_MS)
+    } catch (error) {
+      if (token !== pollToken) return
+      const info = extractErrorInfo(error, '轮询测试状态失败')
+      if (info.code === 'NOT_FOUND') {
+        stopPolling()
+        if (!info.silent) message.error(info.message)
+        return
+      }
+      if (isHttpError(error) && error.type === 'cancel') return
+      // 瞬时网络错误时按 2 秒周期自动重试，不中断界面
+      pollTimer = setTimeout(() => {
+        void pollOnce(runId, token)
+      }, BENCHMARK_POLL_INTERVAL_MS)
+    }
+  }
+
+  function startPolling(runId: BenchmarkRunId, immediate = false): void {
+    stopPolling()
+    const token = pollToken
+    if (immediate) {
+      void pollOnce(runId, token)
       return
     }
+    pollTimer = setTimeout(() => {
+      void pollOnce(runId, token)
+    }, BENCHMARK_POLL_INTERVAL_MS)
+  }
+
+  async function openRun(runId: BenchmarkRunId, switchToTestTab = true): Promise<void> {
+    if (loadingRun.value) return
+    stopPolling()
+    const token = pollToken
+    loadingRun.value = true
+    try {
+      const report = await fetchRunReport(runId, { silentError: true })
+      if (token !== pollToken) return
+      currentRun.value = report.run
+      rawIntervals.value = report.intervals ?? []
+      reportDefinitions.value = report.definitions ?? []
+      reportIncomplete.value = report.incomplete
+      reportIncompleteReason.value = report.incomplete_reason
+      selectedStage.value = null
+      restoredFeedback.value = false
+      formError.value = ''
+      configCollapsed.value = true
+
+      // 同步左侧配置展示（若历史模型仍在目录中则选中，否则保留当前表单所选模型）
+      const restored = runToFormConfig(report.run)
+      const modelExists = models.value.some((item) => item.route_id === restored.modelId)
+      setValues({
+        ...restored,
+        modelId: modelExists ? restored.modelId : formModel.modelId,
+      })
+
+      if (switchToTestTab) {
+        activeTab.value = 'test'
+        scrollContentToTop()
+      }
+
+      if (isActiveStatus(report.run.status)) {
+        startPolling(report.run.id, false)
+      }
+    } catch (error) {
+      const info = extractErrorInfo(error, '加载基准测试报告失败')
+      if (!info.silent) message.error(info.message)
+    } finally {
+      loadingRun.value = false
+    }
+  }
+
+  async function ensureDefinitionsLoaded(): Promise<void> {
+    if (reportDefinitions.value.length > 0 || !currentRun.value) return
+    try {
+      const report = await fetchRunReport(currentRun.value.id, { silentError: true })
+      if (currentRun.value?.id === report.run.id) {
+        reportDefinitions.value = report.definitions ?? []
+      }
+    } catch {
+      // 展开统计口径时拉取失败静默忽略，终态后会再拉完整报告
+    }
+  }
+
+  async function stopRunById(runId: BenchmarkRunId): Promise<void> {
+    if (stopping.value) return
+    stopping.value = true
+    try {
+      const updated = await stopRun(runId)
+      if (currentRun.value?.id === runId) {
+        currentRun.value = updated
+        if (isTerminalStatus(updated.status)) {
+          stopPolling()
+          await finalizeRunReport(runId, pollToken, updated.status)
+        } else {
+          message.info('已发送停止请求，正在取消在途请求')
+          if (pollTimer === null && !pollAbort) {
+            startPolling(runId, false)
+          }
+        }
+      } else {
+        message.info(updated.status === 'stopped' ? '已停止基准测试' : '已发送停止请求')
+      }
+    } catch (error) {
+      const info = extractErrorInfo(error, '停止基准测试失败')
+      if (!info.silent) message.error(info.message)
+    } finally {
+      stopping.value = false
+    }
+  }
+
+  async function startOrStopTest(): Promise<void> {
+    if (running.value && currentRun.value) {
+      if (stoppingState.value) return
+      await stopRunById(currentRun.value.id)
+      return
+    }
+    if (starting.value) return
+
     const candidate: BenchmarkConfig = { ...formModel }
-    const error = validateBenchmarkConfig(candidate)
+    const error = validateBenchmarkConfig(candidate, selectedModel.value)
     formError.value = error
     if (error) {
       message.error(error)
       return
     }
-    hasRun.value = true
-    appliedConfig.value = candidate
-    running.value = true
-    progress.value = 0
-    status.value = '待开始'
-    selectedStage.value = null
-    reportTime.value = ''
-    restoredFeedback.value = false
-    configCollapsed.value = true
-    writePersistedConfig(candidate)
-    scrollContentToTop()
 
-    clearRunTimer()
-    runTimer = setInterval(() => {
-      progress.value = Math.min(100, progress.value + 5)
-      if (progress.value >= 100) {
-        finishRun(false)
+    starting.value = true
+    try {
+      const payload = buildCreateRunPayload(candidate)
+      const created = await createRun(payload, { idempotencyKey: generateIdempotencyKey() })
+      writePersistedConfig(candidate)
+      stopPolling()
+      currentRun.value = created
+      rawIntervals.value = created.timeline ?? []
+      reportDefinitions.value = []
+      reportIncomplete.value = false
+      reportIncompleteReason.value = null
+      selectedStage.value = null
+      restoredFeedback.value = false
+      formError.value = ''
+      configCollapsed.value = true
+      scrollContentToTop()
+
+      if (isActiveStatus(created.status)) {
+        startPolling(created.id, false)
+      } else {
+        await finalizeRunReport(created.id, pollToken, created.status)
       }
-    }, 220)
+    } catch (err) {
+      const info = extractErrorInfo(err, '启动基准测试失败')
+      if (info.code === 'VALIDATION_ERROR' || info.code === 'CONFLICT') {
+        formError.value = info.message
+      }
+      if (info.code === 'CONFLICT') {
+        notifyHistory()
+      }
+      if (!info.silent) message.error(info.message)
+    } finally {
+      starting.value = false
+    }
   }
 
-  function restoreRecord(record: BenchmarkHistoryRecord, rerun: boolean): void {
+  function restoreRunConfig(run: BenchmarkRunData): void {
     if (running.value) return
-    hasRun.value = !rerun
-    appliedConfig.value = { ...record.config }
-    status.value = rerun ? '待开始' : record.status
-    progress.value = rerun ? 0 : record.progress
+    stopPolling()
+    const restored = runToFormConfig(run)
+    const modelExists = models.value.some((item) => item.route_id === restored.modelId)
+    const nextModelId = modelExists ? restored.modelId : pickDefaultModelId(models.value, null)
+
+    currentRun.value = null
+    rawIntervals.value = []
+    reportDefinitions.value = []
+    reportIncomplete.value = false
+    reportIncompleteReason.value = null
     selectedStage.value = null
-    reportTime.value = rerun ? '' : record.time || new Date().toLocaleString('zh-CN', { hour12: false })
     formError.value = ''
-    restoredFeedback.value = rerun
-    setValues({ ...record.config })
-    configCollapsed.value = !rerun
+    restoredFeedback.value = true
+    setValues({ ...restored, modelId: nextModelId })
+    configCollapsed.value = false
     activeTab.value = 'test'
     scrollContentToTop()
-    if (rerun) message.success('已恢复配置')
+
+    if (modelExists) {
+      message.success('已恢复配置')
+    } else {
+      message.warning('原测试模型已下线或不可用，已恢复测试参数，请确认目标模型')
+    }
   }
 
-  function previewExample(): void {
-    if (running.value) return
-    const candidate: BenchmarkConfig = { ...formModel }
-    const error = validateBenchmarkConfig(candidate)
-    formError.value = error
-    if (error) {
-      message.error(error)
+  async function deleteHistoryRun(row: BenchmarkHistoryRow): Promise<void> {
+    if (!isTerminalStatus(row.status)) {
+      message.warning('请先停止再删除')
       return
     }
-    restoreRecord(
-      {
-        id: 'bench-preview',
-        config: candidate,
-        progress: 100,
-        status: '已完成',
-        time: new Date().toLocaleString('zh-CN', { hour12: false }),
-      },
-      false,
-    )
+    try {
+      await useConfirm({
+        title: '删除测试记录',
+        content: `确定删除「${row.model}」的基准测试记录吗？删除后不可恢复。`,
+        confirmText: '删除',
+        cancelText: '取消',
+      })
+      await deleteRun(row.id)
+      if (currentRun.value?.id === row.id) {
+        stopPolling()
+        currentRun.value = null
+        rawIntervals.value = []
+        reportDefinitions.value = []
+        reportIncomplete.value = false
+        reportIncompleteReason.value = null
+        configCollapsed.value = false
+      }
+      message.success('已删除测试记录')
+    } catch (error) {
+      const info = extractErrorInfo(error, '删除测试记录失败')
+      if (!info.silent) message.error(info.message)
+    }
   }
 
   function resetConfig(): void {
-    if (running.value) return
-    setValues({ ...DEFAULT_BENCHMARK_CONFIG })
+    if (running.value || starting.value) return
+    const defaultModelId = pickDefaultModelId(models.value, formModel.modelId)
+    const nextConfig: BenchmarkConfig = { ...DEFAULT_BENCHMARK_CONFIG, modelId: defaultModelId }
+    setValues(nextConfig)
     advancedOpen.value = false
     formError.value = ''
     restoredFeedback.value = false
-    writePersistedConfig(DEFAULT_BENCHMARK_CONFIG)
+    writePersistedConfig(nextConfig)
   }
 
   function createNewTest(): void {
     if (running.value) return
-    hasRun.value = false
-    status.value = '待开始'
-    progress.value = 0
+    stopPolling()
+    const defaultModelId = pickDefaultModelId(models.value, formModel.modelId)
+    currentRun.value = null
+    rawIntervals.value = []
+    reportDefinitions.value = []
+    reportIncomplete.value = false
+    reportIncompleteReason.value = null
     selectedStage.value = null
-    reportTime.value = ''
     formError.value = ''
     restoredFeedback.value = false
-    setValues({ ...DEFAULT_BENCHMARK_CONFIG })
+    setValues({ ...DEFAULT_BENCHMARK_CONFIG, modelId: defaultModelId })
     advancedOpen.value = false
     configCollapsed.value = false
     activeTab.value = 'test'
     scrollContentToTop()
   }
 
-  function handleRerunOrStop(): void {
+  async function handleRerunOrStop(): Promise<void> {
+    if (!currentRun.value) return
     if (running.value) {
-      finishRun(true)
+      if (stoppingState.value) return
+      await stopRunById(currentRun.value.id)
       return
     }
-    restoreRecord(
-      {
-        id: 'bench-rerun',
-        config: { ...appliedConfig.value },
-        progress: progress.value,
-        status: status.value === '已停止' ? '已停止' : '已完成',
-        time: reportTime.value,
-      },
-      true,
-    )
+    restoreRunConfig(currentRun.value)
   }
 
   function toggleConfigCollapsed(): void {
@@ -983,32 +1308,47 @@ export function useController() {
     tableView.value = view
   }
 
-  function downloadReport(record: BenchmarkHistoryRecord): void {
-    if (running.value || downloading.value) return
+  async function downloadReportByRunId(runId: BenchmarkRunId): Promise<void> {
+    if (downloading.value) return
     downloading.value = true
     try {
-      triggerReportDownload(record, themeConfig.value.primary)
+      const report = await fetchRunReport(runId, { silentError: true })
+      triggerReportDownload(report, themeConfig.value.primary)
       message.success('基准测试报告已下载')
-    } catch {
-      message.error('报告生成失败，请重试')
+    } catch (error) {
+      const info = extractErrorInfo(error, '报告生成失败，请重试')
+      if (!info.silent) message.error(info.message)
     } finally {
       downloading.value = false
     }
   }
 
-  function downloadCurrentReport(): void {
-    if (running.value || !hasRun.value) return
-    downloadReport({
-      id: 'bench-current',
-      config: { ...appliedConfig.value },
-      progress: progress.value,
-      status: status.value === '已停止' ? '已停止' : '已完成',
-      time: reportTime.value || new Date().toLocaleString('zh-CN', { hour12: false }),
-    })
+  async function downloadCurrentReport(): Promise<void> {
+    if (!currentRun.value || running.value) return
+    await downloadReportByRunId(currentRun.value.id)
   }
 
+  onMounted(async () => {
+    initAbort = new AbortController()
+    const signal = initAbort.signal
+    await refreshModels(signal)
+    if (signal.aborted || hasRun.value) return
+    // 若后端存在未结束的 run（刷新页面或他人发起），自动挂载并恢复 2 秒轮询
+    try {
+      const latest = await fetchLatestRun(signal)
+      if (signal.aborted || hasRun.value) return
+      if (latest && isActiveStatus(latest.status)) {
+        await openRun(latest.id, activeTab.value === 'test')
+      }
+    } catch {
+      // 探测运行中任务失败静默忽略，不影响准备态正常使用
+    }
+  })
+
   onBeforeUnmount(() => {
-    clearRunTimer()
+    stopPolling()
+    initAbort?.abort()
+    initAbort = null
     unsubscribeHistory()
   })
 
@@ -1020,10 +1360,9 @@ export function useController() {
     HistoryPage,
     HistoryRefresh,
     HistoryColumn,
-    HistorySearch,
     StagePerfTable,
     StageUsageTable,
-    // 图标导出(供 index.vue 渲染层零多余 import)
+    // 图标导出
     icons: {
       ArrowUndoOutline,
       InformationCircleOutline,
@@ -1032,41 +1371,49 @@ export function useController() {
     },
     // 状态与选项
     activeTab,
+    models,
+    modelsLoading,
+    modelsError,
+    selectedModel,
+    currentRun,
     hasRun,
     running,
+    starting,
+    stopping: stoppingState,
+    loadingRun,
     configCollapsed,
     progress,
     status,
     reportTime,
+    reportDefinitions,
+    reportIncomplete,
+    reportIncompleteReason,
     tableView,
     advancedOpen,
     formError,
     restoredFeedback,
     downloading,
+    startButtonDisabled,
     formModel,
     configSnapshot,
-    appliedConfig,
     planPreview,
-    allRows,
     observedRows,
     activeStageIndex,
-    historyRecords,
-    historyParam,
-    historyHasActiveQuery,
-    historyModeFilterOptions: HISTORY_MODE_FILTER_OPTIONS,
     // 交互方法
+    refreshModels,
     startOrStopTest,
-    previewExample,
+    openRun,
+    ensureDefinitionsLoaded,
+    stopRunById,
+    deleteHistoryRun,
     resetConfig,
     createNewTest,
-    restoreRecord,
+    restoreRunConfig,
     handleRerunOrStop,
     toggleConfigCollapsed,
     selectStage,
     setTableView,
-    onHistoryModeChange,
-    resetHistory,
-    downloadReport,
+    downloadReportByRunId,
     downloadCurrentReport,
   }
 }

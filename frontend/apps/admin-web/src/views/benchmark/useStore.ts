@@ -1,17 +1,65 @@
 import { ref } from 'vue'
 import type { SelectOption, TagProps } from 'naive-ui'
+import type { TableRequestContext } from '@repo/hooks'
+import {
+  createBenchmarkRun,
+  deleteBenchmarkRun,
+  getBenchmarkRun,
+  getBenchmarkRunIntervals,
+  getBenchmarkRunReport,
+  listBenchmarkModels,
+  listBenchmarkRuns,
+  stopBenchmarkRun,
+  type BenchmarkBindingSnapshot,
+  type BenchmarkDefinitionItem,
+  type BenchmarkDeploymentSnapshot,
+  type BenchmarkFailureBucket,
+  type BenchmarkIntervalData,
+  type BenchmarkLanding,
+  type BenchmarkMode,
+  type BenchmarkModelSnapshot,
+  type BenchmarkModelSource,
+  type BenchmarkReportData,
+  type BenchmarkRequestOptions,
+  type BenchmarkRunData,
+  type BenchmarkRunDetailData,
+  type BenchmarkRunId,
+  type BenchmarkRunStatus,
+  type BenchmarkRunSummary,
+  type CreateBenchmarkRunOptions,
+  type CreateBenchmarkRunPayload,
+  type PrefixCacheMode,
+  type ThinkingEffort,
+} from '@/api/benchmark'
 
-export type BenchmarkMode = 'ramp' | 'fixed' | 'agent'
-export type BenchmarkModelId = 'quickstart-chat' | 'long-context-chat'
-export type PrefixCacheMode = 'reuse' | 'vary'
-export type ThinkingEffort = 'low' | 'medium' | 'high'
-export type BenchmarkStatus = '待开始' | '已完成' | '已停止'
+export type {
+  BenchmarkBindingSnapshot,
+  BenchmarkDefinitionItem,
+  BenchmarkDeploymentSnapshot,
+  BenchmarkFailureBucket,
+  BenchmarkIntervalData,
+  BenchmarkLanding,
+  BenchmarkMode,
+  BenchmarkModelSnapshot,
+  BenchmarkModelSource,
+  BenchmarkReportData,
+  BenchmarkRunData,
+  BenchmarkRunDetailData,
+  BenchmarkRunId,
+  BenchmarkRunStatus,
+  BenchmarkRunSummary,
+  CreateBenchmarkRunPayload,
+  PrefixCacheMode,
+  ThinkingEffort,
+}
+
+export type BenchmarkUiStatus = 'idle' | BenchmarkRunStatus
 export type BenchmarkTableView = 'performance' | 'requests'
 export type BenchmarkTab = 'test' | 'history'
 export type BenchmarkPercentile = 50 | 90 | 95 | 99
 
 export interface BenchmarkConfig {
-  model: BenchmarkModelId
+  modelId: number | null
   mode: BenchmarkMode
   context: number
   output: number
@@ -34,90 +82,67 @@ export interface BenchmarkConfig {
 }
 
 export interface BenchmarkModelProfile {
-  id: BenchmarkModelId
-  optionLabel: string
+  routeId: number
+  name: string
   source: string
+  sourceType: BenchmarkModelSource
+  benchmarkable: boolean
+  benchmarkableCount: number
+  totalBindings: number
   detailLabel: string
   fields: ReadonlyArray<readonly [string, string]>
   details: ReadonlyArray<readonly [string, string | null]>
 }
 
-export interface LatencySample {
-  ms: number
-  count: number
-}
-
-export interface GenerationSample {
-  outputTokens: number
-  generationMs: number
-  count: number
-}
-
 export interface BenchmarkStageRow {
   index: number
-  label: string
-  round: number
-  toolExecutions: number
+  sequence: number
+  revision: number
+  stageIndex: number | null
+  targetConcurrency: number | null
   from: number
   to: number
-  concurrency: number
   seconds: number
-  actualInput: number
-  actualOutput: number
-  reasoningTokens: number
+  concurrency: number | null
   requests: number
-  failed: number
   succeeded: number
-  success: number
-  tps: number
+  failed: number
+  cancelled: number
+  /** 成功率（0–100 百分数）；无有效样本为 null */
+  success: number | null
+  actualInput: number | null
+  actualOutput: number | null
+  inputTokens: number | null
+  outputTokens: number | null
+  inputTokensKnown: number
+  outputTokensKnown: number
+  usageEstimated: number
+  tps: number | null
   ttft50: number | null
   ttft90: number | null
   ttft95: number | null
   ttft99: number | null
-  latencySamples: LatencySample[]
-  tpot: number | null
-  total: number
-  reqps: number
-  generationSamples: GenerationSample[]
+  total: number | null
   speed: number | null
 }
 
-export interface BenchmarkSummary {
-  requests: number
-  succeeded: number
-  inputTokens: number
-  outputTokens: number
-  seconds: number
-  outputThroughput: number | null
-  ttft95: number | null
-  meanInput: number | null
-  meanOutput: number | null
-  meanResponseMs: number | null
-}
-
-export interface BenchmarkHistoryRecord {
-  id: string
-  config: BenchmarkConfig
-  progress: number
-  status: Exclude<BenchmarkStatus, '待开始'>
-  time: string
-}
-
 export interface BenchmarkHistoryRow {
-  id: string
-  record: BenchmarkHistoryRecord
-  model: BenchmarkModelId
+  id: BenchmarkRunId
+  run: BenchmarkRunData
+  model: string
   mode: BenchmarkMode
   modeLabel: string
   streamLabel: string
   concurrencyText: string
   durationText: string
   requestsText: string
+  successRateValue: number | null
   successRateText: string
   throughputText: string
   ttft95Text: string
-  status: Exclude<BenchmarkStatus, '待开始'>
+  status: BenchmarkRunStatus
   time: string
+  createdAtText: string
 }
 
 export interface PlanningStage {
@@ -139,8 +164,6 @@ export interface AgentLoadEstimate {
   plannedRequests: number
   plannedTools: number
   input: number
-  cacheScale: number
-  thinkingScale: number
 }
 
 export interface DetailSnapshotItem {
@@ -149,20 +172,100 @@ export interface DetailSnapshotItem {
   wide?: boolean
 }
 
+export interface BenchmarkModeTagConfig {
+  label: string
+  type?: TagProps['type']
+  color?: TagProps['color']
+}
+
+export interface BenchmarkStatusMeta {
+  label: string
+  type: NonNullable<TagProps['type']>
+}
+
 export const BENCHMARK_STORAGE_KEY = 'llmpod:admin:benchmark-config'
 
+/** 创建 run 时为聊天模板预留的上下文余量（见接口文档 4.2 #5） */
+export const CONTEXT_TEMPLATE_MARGIN = 48
+
+/** 运行期轮询间隔（毫秒，与后端落库周期 2s 对齐） */
+export const BENCHMARK_POLL_INTERVAL_MS = 2000
+
 export const BENCHMARK_PERCENTILES: readonly BenchmarkPercentile[] = [50, 90, 95, 99]
+
+export const TERMINAL_RUN_STATUSES: ReadonlySet<BenchmarkRunStatus> = new Set([
+  'completed',
+  'stopped',
+  'failed',
+])
+
+export const ACTIVE_RUN_STATUSES: ReadonlySet<BenchmarkRunStatus> = new Set([
+  'queued',
+  'running',
+  'stopping',
+])
+
+export function isTerminalStatus(status: BenchmarkUiStatus): status is 'completed' | 'stopped' | 'failed' {
+  return status !== 'idle' && TERMINAL_RUN_STATUSES.has(status)
+}
+
+export function isActiveStatus(status: BenchmarkUiStatus): status is 'queued' | 'running' | 'stopping' {
+  return status !== 'idle' && ACTIVE_RUN_STATUSES.has(status)
+}
+
+export const RUN_STATUS_MAP: Record<BenchmarkUiStatus, BenchmarkStatusMeta> = {
+  idle: { label: '待开始', type: 'default' },
+  queued: { label: '排队中', type: 'info' },
+  running: { label: '测试中', type: 'info' },
+  stopping: { label: '停止中', type: 'warning' },
+  stopped: { label: '已停止', type: 'warning' },
+  completed: { label: '已完成', type: 'success' },
+  failed: { label: '异常中断', type: 'error' },
+}
+
+export const FAILURE_KIND_LABELS: Record<string, string> = {
+  http_status: '网关非 2xx 响应',
+  timeout: '执行器超时',
+  connect: '网关连接失败',
+  protocol: '协议/流中断',
+  tool_protocol: '工具调用协议异常',
+  context_limit: '超出上下文上限',
+  executor_error: '执行器内部错误',
+}
+
+export const RUN_ERROR_KIND_LABELS: Record<string, string> = {
+  executor_lost: '控制平面重启导致中断',
+  executor_hung: '执行器心跳超时卡死',
+  executor_error: '执行器内部错误',
+}
+
+export const MODEL_SOURCE_LABELS: Record<BenchmarkModelSource, string> = {
+  local: '本地部署',
+  external: '外部服务',
+  mixed: '混合部署',
+}
+
+export const MODEL_SOURCE_SHORT: Record<BenchmarkModelSource, string> = {
+  local: '本地',
+  external: '外部',
+  mixed: '混合',
+}
+
+export const PROTOCOL_LABELS: Record<string, string> = {
+  openai: 'OpenAI 兼容',
+  anthropic: 'Anthropic',
+}
+
+export const HEALTH_STATUS_LABELS: Record<string, string> = {
+  healthy: '健康',
+  degraded: '降级',
+  down: '不可用',
+}
 
 export const MODE_NAMES: Record<BenchmarkMode, string> = {
   ramp: '阶梯压力测试',
   fixed: '固定并发测试',
   agent: 'Coding Agent 测试',
-}
-
-export interface BenchmarkModeTagConfig {
-  label: string
-  type?: TagProps['type']
-  color?: TagProps['color']
 }
 
 /** 测试类型标签配色: 三种类型区分色相,全走主题语义或明暗自适应设计 token */
@@ -193,67 +296,10 @@ export const EFFORT_LABELS: Record<ThinkingEffort, string> = {
 export const CONTEXT_PRESETS: readonly number[] = [1000, 10000, 20000, 32000, 64000]
 export const OUTPUT_PRESETS: readonly number[] = [256, 512, 1000, 2000]
 
-/** 字段结构对齐 LLMPod 发布、端点、部署、模型及集群拓扑接口; 当前为前端演示模型画像 */
-export const MODEL_PROFILES: Record<BenchmarkModelId, BenchmarkModelProfile> = {
-  'quickstart-chat': {
-    id: 'quickstart-chat',
-    optionLabel: 'quickstart-chat（本地）',
-    source: '本地部署',
-    detailLabel: '查看部署详情',
-    fields: [
-      ['推理引擎', 'vLLM'],
-      ['GPU 配置', 'NVIDIA L40S × 2'],
-      ['部署上下文', '32,768 Token'],
-      ['就绪副本', '2 / 2'],
-      ['单副本并行', 'TP 1 / PP 1 / EP 1'],
-      ['量化方式', 'AWQ'],
-    ],
-    details: [
-      ['部署名称', 'quickstart-vllm'],
-      ['所属集群', '推理集群 A'],
-      ['运行节点', 'gpu-node-01、gpu-node-02'],
-      ['单卡显存', '48 GB'],
-      ['模型原生上下文', '131,072 Token'],
-      ['权重格式 / 大小', 'safetensors / 4.7 GB'],
-      ['容器镜像', 'vllm/vllm-openai'],
-      ['镜像版本', null],
-    ],
-  },
-  'long-context-chat': {
-    id: 'long-context-chat',
-    optionLabel: 'long-context-chat（外部）',
-    source: '外部服务',
-    detailLabel: '查看模型详情',
-    fields: [
-      ['供应商', '云服务'],
-      ['上游模型', 'long-context-v1'],
-      ['最大上下文（登记）', '128,000 Token'],
-      ['接入协议', 'OpenAI 兼容'],
-      ['模型类型', '文本生成'],
-      ['能力标签', '思考 / 工具调用'],
-    ],
-    details: [
-      ['发布状态', '已发布'],
-      ['端点名称', '长上下文服务'],
-      ['上下文来源', '网关发布配置'],
-    ],
-  },
-}
-
-export const MODEL_OPTIONS: SelectOption[] = Object.values(MODEL_PROFILES).map((profile) => ({
-  label: profile.optionLabel,
-  value: profile.id,
-}))
-
 export const MODE_OPTIONS: SelectOption[] = [
   { label: MODE_NAMES.ramp, value: 'ramp' },
   { label: MODE_NAMES.fixed, value: 'fixed' },
   { label: MODE_NAMES.agent, value: 'agent' },
-]
-
-export const HISTORY_MODE_FILTER_OPTIONS: SelectOption[] = [
-  { label: '全部类型', value: '' },
-  ...MODE_OPTIONS,
 ]
 
 export const PREFIX_MODE_OPTIONS: SelectOption[] = [
@@ -268,7 +314,7 @@ export const EFFORT_OPTIONS: SelectOption[] = [
 ]
 
 export const DEFAULT_BENCHMARK_CONFIG: BenchmarkConfig = {
-  model: 'quickstart-chat',
+  modelId: null,
   mode: 'ramp',
   context: 10000,
   output: 512,
@@ -290,18 +336,7 @@ export const DEFAULT_BENCHMARK_CONFIG: BenchmarkConfig = {
   effort: 'medium',
 }
 
-export const AGENT_BENCHMARK_DEFINITION =
-  '总会话数决定工作量，并发会话数仅限制同时运行的会话。每轮按固定脚本串行执行工具往返，N 次工具往返对应 N + 1 次模型请求，工具调用另计。计划总量不含重试，提前停止时实际请求数会减少。指标按单次模型请求统计。'
-
-export const BENCHMARK_DEFINITIONS: readonly string[] = [
-  '每张图使用相同的时间轴；图上方的数字均对应当前选中的时段。首 Token 延迟、生成速度按该时段完成的有效请求统计。',
-  '首 Token 延迟：从发送请求到收到第一个生成片段，包含思考内容。P50、P90、P95、P99 分别表示 50%、90%、95%、99% 的样本不超过该耗时。测试记录中的 P95 合并全程已完成时段的有效请求样本计算。',
-  '平均生成速度：先计算每个成功请求的（输出 Token 数 − 1）÷ 首个至最后一个 Token 的时间，再取算术平均。非流式或输出不足两个 Token 时不统计。',
-  '输出吞吐量：该时段成功请求的输出 Token 合计 ÷ 时段长度。对话并发数为该时段同时活跃会话数的峰值。',
-  '全程汇总包含全部已完成时段；单请求平均输入、输出和响应耗时按成功请求数加权计算，不随时段选择变化。',
-  '总请求次数包含成功和失败的模型请求，不含工具执行次数。Token 总量按已完成时段的成功请求累计：输入包含重复发送的上下文和工具返回，输出包含思考内容。',
-  '最大输出是单次模型请求的上限，Think 开启时包含思考 Token，实际输出可能提前结束。',
-]
+// === 基础格式化函数（不可测值 null 一律显示 '—'，不显示假零） ===
 
 export function formatCompactToken(value: number): string {
   return value >= 1000 && value % 1000 === 0 ? `${value / 1000}K` : String(value)
@@ -315,11 +350,29 @@ export function formatNumber(value: number | null | undefined, digits = 0): stri
   })
 }
 
-export function formatDuration(seconds: number): string {
+export function formatPercent(rate0to1: number | null | undefined, digits = 1): string {
+  if (rate0to1 == null || !Number.isFinite(rate0to1)) return '—'
+  return `${formatNumber(rate0to1 * 100, digits)}%`
+}
+
+export function formatDuration(seconds: number | null | undefined): string {
+  if (seconds == null || !Number.isFinite(seconds)) return '—'
   if (seconds < 60) {
     return `${formatNumber(seconds, seconds % 1 ? 1 : 0)} 秒`
   }
   return `${formatNumber(seconds / 60, seconds % 60 ? 1 : 0)} 分钟`
+}
+
+/** ISO8601（UTC）→ 本地时区 YYYY-MM-DD HH:mm:ss；空值 '—'，非法原样返回 */
+export function formatDateTime(value: string | null | undefined): string {
+  if (!value) return '—'
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return value
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return (
+    `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ` +
+    `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
+  )
 }
 
 export function formatTimeRange(row: Pick<BenchmarkStageRow, 'from' | 'to'>): string {
@@ -329,20 +382,288 @@ export function formatTimeRange(row: Pick<BenchmarkStageRow, 'from' | 'to'>): st
 }
 
 export function formatStageName(
-  config: BenchmarkConfig,
-  row: Pick<BenchmarkStageRow, 'round' | 'concurrency' | 'from' | 'to'>,
+  mode: BenchmarkMode,
+  row: Pick<BenchmarkStageRow, 'stageIndex' | 'targetConcurrency' | 'from' | 'to'>,
 ): string {
-  if (config.mode === 'agent') return `第 ${row.round} 轮`
-  if (config.mode === 'ramp') return `并发 ${row.concurrency}`
+  if (mode === 'ramp') {
+    if (row.stageIndex != null && row.targetConcurrency != null) {
+      return `并发 ${row.targetConcurrency}`
+    }
+    return `排空 ${formatTimeRange(row)}`
+  }
   return formatTimeRange(row)
 }
+
+export function formatStageRangeLabel(
+  mode: BenchmarkMode,
+  row: Pick<BenchmarkStageRow, 'stageIndex' | 'targetConcurrency' | 'from' | 'to'>,
+): string {
+  if (mode === 'ramp') {
+    if (row.stageIndex != null && row.targetConcurrency != null) {
+      return `并发 ${row.targetConcurrency} · ${formatTimeRange(row)}`
+    }
+    return `排空 · ${formatTimeRange(row)}`
+  }
+  return formatTimeRange(row)
+}
+
+export function failureKindLabel(kind: string): string {
+  return FAILURE_KIND_LABELS[kind] ?? kind
+}
+
+export function runErrorKindLabel(kind: string | null | undefined): string {
+  if (!kind) return '执行异常'
+  return RUN_ERROR_KIND_LABELS[kind] ?? kind
+}
+
+// === 模型快照解析与展示画像 ===
+
+/** 判断模型是否至少存在一个可压测（启用且 openai 协议）的绑定端点 */
+export function isModelBenchmarkable(snapshot: BenchmarkModelSnapshot | null | undefined): boolean {
+  return Boolean(snapshot?.bindings?.some((binding) => binding.benchmarkable))
+}
+
+/** 选出默认模型 ID：优先沿用有效偏好，其次首个可压测模型，再回退首个模型 */
+export function pickDefaultModelId(
+  models: readonly BenchmarkModelSnapshot[],
+  preferredId?: number | null,
+): number | null {
+  if (preferredId != null && models.some((item) => item.route_id === preferredId)) {
+    return preferredId
+  }
+  const firstBenchmarkable = models.find((item) => isModelBenchmarkable(item))
+  return firstBenchmarkable?.route_id ?? models[0]?.route_id ?? null
+}
+
+/** 构造模型下拉选项 */
+export function buildModelOptions(models: readonly BenchmarkModelSnapshot[]): SelectOption[] {
+  return models.map((item) => {
+    const sourceShort = MODEL_SOURCE_SHORT[item.source] ?? item.source
+    const suffix = isModelBenchmarkable(item) ? sourceShort : `${sourceShort} · 不可压测`
+    return {
+      label: `${item.name}（${suffix}）`,
+      value: item.route_id,
+    }
+  })
+}
+
+function joinUnique(values: Array<string | null | undefined>, separator = ' / '): string | null {
+  const unique = Array.from(
+    new Set(values.map((item) => item?.trim()).filter((item): item is string => Boolean(item))),
+  )
+  return unique.length ? unique.join(separator) : null
+}
+
+function summarizeGpuModels(deployments: readonly BenchmarkDeploymentSnapshot[]): string | null {
+  const counts = new Map<string, number>()
+  for (const dep of deployments) {
+    for (const gpu of dep.gpu_models ?? []) {
+      counts.set(gpu.name, (counts.get(gpu.name) ?? 0) + gpu.count)
+    }
+  }
+  if (!counts.size) return null
+  return Array.from(counts.entries())
+    .map(([name, count]) => `${name} × ${count}`)
+    .join('、')
+}
+
+function summarizeParallelism(deployments: readonly BenchmarkDeploymentSnapshot[]): string | null {
+  const first = deployments[0]
+  if (!first) return null
+  if (first.tp == null && first.pp == null && first.ep == null) return null
+  return `TP ${first.tp ?? '—'} / PP ${first.pp ?? '—'} / EP ${first.ep ?? '—'}`
+}
+
+function buildGatewayDetails(
+  snapshot: BenchmarkModelSnapshot,
+): Array<readonly [string, string | null]> {
+  const gw = snapshot.gateway
+  if (!gw) return []
+  const items: Array<readonly [string, string | null]> = [
+    [
+      '流式首字节超时',
+      gw.upstream_ttfb_timeout_seconds != null ? `${gw.upstream_ttfb_timeout_seconds} 秒` : null,
+    ],
+    [
+      '非流式总超时',
+      gw.upstream_nonstream_timeout_seconds != null
+        ? `${gw.upstream_nonstream_timeout_seconds} 秒`
+        : null,
+    ],
+    [
+      '上游熔断策略',
+      gw.upstream_failure_threshold != null || gw.upstream_cooldown_seconds != null
+        ? `连续失败 ${gw.upstream_failure_threshold ?? '—'} 次冷却 ${gw.upstream_cooldown_seconds ?? '—'} 秒`
+        : null,
+    ],
+    ['会话亲和', gw.affinity_enabled ? '开启' : '关闭'],
+  ]
+  return items
+}
+
+/** 根据后端模型快照构造展示画像（目录预览、报告页与导出共用） */
+export function buildModelProfile(snapshot: BenchmarkModelSnapshot): BenchmarkModelProfile {
+  const bindings = snapshot.bindings ?? []
+  const deployments = snapshot.deployments ?? []
+  const benchmarkableBindings = bindings.filter((item) => item.benchmarkable)
+  const benchmarkableCount = benchmarkableBindings.length
+  const sourceLabel = MODEL_SOURCE_LABELS[snapshot.source] ?? snapshot.source
+  const executableContextText =
+    snapshot.executable_context != null
+      ? `${formatNumber(snapshot.executable_context)} Token`
+      : '未登记'
+  const failoverText = snapshot.failover_enabled
+    ? `开启（最多 ${snapshot.failover_max_retries} 次）`
+    : '关闭'
+  const endpointSummary = joinUnique(
+    bindings.map((item) => {
+      const protocol = PROTOCOL_LABELS[item.protocol] ?? item.protocol
+      const health = HEALTH_STATUS_LABELS[item.health_status] ?? item.health_status
+      return `${item.name}（${protocol} · ${health}）`
+    }),
+    '、',
+  )
+
+  if (deployments.length > 0) {
+    const readySum = deployments.reduce((sum, dep) => sum + dep.ready_replicas, 0)
+    const totalSum = deployments.reduce((sum, dep) => sum + dep.total_replicas, 0)
+    const vramPerGpu = Array.from(
+      new Set(deployments.flatMap((dep) => dep.vram_per_gpu_gb ?? []).filter((v) => v != null)),
+    )
+    const allocatedList = deployments
+      .map((dep) => dep.allocated_vram_gb)
+      .filter((v): v is number => v != null && Number.isFinite(v))
+    const allocatedSum = allocatedList.length
+      ? allocatedList.reduce((sum, val) => sum + val, 0)
+      : null
+    const nativeContexts = Array.from(
+      new Set(
+        deployments
+          .map((dep) => dep.native_context)
+          .filter((v): v is number => v != null && Number.isFinite(v)),
+      ),
+    )
+    const weightInfo = joinUnique(
+      deployments.map((dep) => {
+        if (!dep.weight_format && dep.size_gb == null) return null
+        const sizeText =
+          dep.size_gb != null ? `${formatNumber(dep.size_gb, dep.size_gb % 1 ? 1 : 0)} GB` : null
+        return [dep.weight_format, sizeText].filter(Boolean).join(' / ')
+      }),
+      '、',
+    )
+
+    const fields: Array<readonly [string, string]> = [
+      ['推理引擎', joinUnique(deployments.map((dep) => dep.engine)) ?? '—'],
+      ['GPU 配置', summarizeGpuModels(deployments) ?? '—'],
+      ['可执行上下文', executableContextText],
+      ['就绪副本', `${readySum} / ${totalSum}`],
+      ['单副本并行', summarizeParallelism(deployments) ?? '—'],
+      ['量化方式', joinUnique(deployments.map((dep) => dep.quantization)) ?? '—'],
+    ]
+
+    const details: Array<readonly [string, string | null]> = [
+      ['部署名称', joinUnique(deployments.map((dep) => dep.name), '、')],
+      ['所属集群', joinUnique(deployments.map((dep) => dep.cluster_name), '、')],
+      [
+        '运行节点',
+        joinUnique(
+          deployments.flatMap((dep) => dep.node_hostnames ?? []),
+          '、',
+        ),
+      ],
+      [
+        '单卡显存',
+        vramPerGpu.length
+          ? vramPerGpu.map((v) => `${formatNumber(v, v % 1 ? 1 : 0)} GB`).join(' / ')
+          : null,
+      ],
+      [
+        '显存分配合计',
+        allocatedSum != null
+          ? `${formatNumber(allocatedSum, allocatedSum % 1 ? 1 : 0)} GB`
+          : null,
+      ],
+      [
+        '模型原生上下文',
+        nativeContexts.length
+          ? nativeContexts.map((v) => `${formatNumber(v)} Token`).join(' / ')
+          : null,
+      ],
+      ['权重格式 / 大小', weightInfo],
+      ['容器镜像', joinUnique(deployments.map((dep) => dep.image), '、')],
+      ['镜像版本', joinUnique(deployments.map((dep) => dep.image_tag), '、')],
+      ['上下文来源', snapshot.context_source || null],
+      ['可压测端点', `${benchmarkableCount} / ${bindings.length}`],
+      ['绑定端点', endpointSummary],
+      ['故障切换', failoverText],
+      ...buildGatewayDetails(snapshot),
+    ]
+
+    return {
+      routeId: snapshot.route_id,
+      name: snapshot.name,
+      source: sourceLabel,
+      sourceType: snapshot.source,
+      benchmarkable: benchmarkableCount > 0,
+      benchmarkableCount,
+      totalBindings: bindings.length,
+      detailLabel: '查看部署详情',
+      fields,
+      details,
+    }
+  }
+
+  const refBindings = benchmarkableBindings.length ? benchmarkableBindings : bindings
+  const capabilities = joinUnique(
+    [...refBindings.flatMap((item) => item.capabilities ?? []), ...(snapshot.tags ?? [])],
+    ' / ',
+  )
+  const fields: Array<readonly [string, string]> = [
+    ['供应商', joinUnique(refBindings.map((item) => item.provider_name)) ?? '—'],
+    ['上游模型', joinUnique(refBindings.map((item) => item.served_model)) ?? '—'],
+    ['可执行上下文', executableContextText],
+    [
+      '接入协议',
+      joinUnique(refBindings.map((item) => PROTOCOL_LABELS[item.protocol] ?? item.protocol)) ?? '—',
+    ],
+    ['可压测端点', `${benchmarkableCount} / ${bindings.length}`],
+    ['登记能力标签', capabilities ?? '—'],
+  ]
+
+  const details: Array<readonly [string, string | null]> = [
+    ['上下文来源', snapshot.context_source || null],
+    [
+      '发布上下文',
+      snapshot.context_length != null ? `${formatNumber(snapshot.context_length)} Token` : null,
+    ],
+    ['绑定端点', endpointSummary],
+    ['故障切换', failoverText],
+    ...buildGatewayDetails(snapshot),
+  ]
+
+  return {
+    routeId: snapshot.route_id,
+    name: snapshot.name,
+    source: sourceLabel,
+    sourceType: snapshot.source,
+    benchmarkable: benchmarkableCount > 0,
+    benchmarkableCount,
+    totalBindings: bindings.length,
+    detailLabel: '查看模型详情',
+    fields,
+    details,
+  }
+}
+
+// === 计划估算与配置校验 ===
 
 export function stagesFor(config: BenchmarkConfig): number[] {
   if (config.mode === 'agent') {
     return Array.from({ length: config.turns }, () => config.sessionConcurrency)
   }
   if (config.mode !== 'ramp') {
-    return Array.from({ length: 8 }, () => config.concurrency)
+    return Array.from({ length: Math.max(1, Math.ceil(config.duration / 10)) }, () => config.concurrency)
   }
   const stages: number[] = []
   for (let current = config.start; current < config.max; current += config.step) {
@@ -362,11 +683,6 @@ export function agentLoad(config: BenchmarkConfig, roundIndex = 0): AgentLoadEst
     ? roundIndex * (config.output * 0.8 * (toolCalls + 1) + toolTokens) + toolTokens / 2
     : 0
   const requestsPerSession = turns * (toolCalls + 1)
-  const thinkingScaleMap: Record<ThinkingEffort, number> = {
-    low: 1.12,
-    medium: 1.35,
-    high: 1.7,
-  }
   return {
     turns,
     toolCalls,
@@ -375,19 +691,28 @@ export function agentLoad(config: BenchmarkConfig, roundIndex = 0): AgentLoadEst
     plannedRequests: active ? config.sessions * requestsPerSession : 0,
     plannedTools: active ? config.sessions * turns * toolCalls : 0,
     input: config.context + historyTokens + (toolCalls ? 256 : 0),
-    cacheScale: active && config.prefixMode === 'reuse' && roundIndex > 0 ? 0.6 : 1,
-    thinkingScale: thinking ? thinkingScaleMap[config.effort] : 1,
   }
 }
 
-export function validateBenchmarkConfig(config: Partial<BenchmarkConfig>): string {
-  if (
-    !config.mode ||
-    !Object.hasOwn(MODE_NAMES, config.mode) ||
-    !config.model ||
-    !Object.hasOwn(MODEL_PROFILES, config.model)
-  ) {
-    return '请选择有效的模型与测试类型。'
+export interface ValidateConfigOptions {
+  allowEmptyModel?: boolean
+}
+
+export function validateBenchmarkConfig(
+  config: Partial<BenchmarkConfig>,
+  selectedModel?: BenchmarkModelSnapshot | null,
+  options?: ValidateConfigOptions,
+): string {
+  if (!config.mode || !Object.hasOwn(MODE_NAMES, config.mode)) {
+    return '请选择有效的测试类型。'
+  }
+  if (!options?.allowEmptyModel) {
+    if (typeof config.modelId !== 'number' || !Number.isInteger(config.modelId) || config.modelId < 1) {
+      return '请选择有效的测试模型。'
+    }
+    if (selectedModel && !isModelBenchmarkable(selectedModel)) {
+      return '当前模型没有可压测的 OpenAI 协议端点，无法开始测试。'
+    }
   }
   if (typeof config.stream !== 'boolean') return '请选择有效的输出方式。'
   if (
@@ -405,6 +730,13 @@ export function validateBenchmarkConfig(config: Partial<BenchmarkConfig>): strin
     config.output > 16000
   ) {
     return '输出上限请输入 1–16,000 的整数。'
+  }
+
+  if (selectedModel && selectedModel.executable_context != null) {
+    const requiredTokens = config.context + config.output + CONTEXT_TEMPLATE_MARGIN
+    if (requiredTokens > selectedModel.executable_context) {
+      return `输入与输出上限加 ${CONTEXT_TEMPLATE_MARGIN} 模板余量（${formatNumber(requiredTokens)}）超过可执行上下文上限 ${formatNumber(selectedModel.executable_context)}（${selectedModel.context_source}）。`
+    }
   }
 
   if (config.mode === 'agent') {
@@ -473,7 +805,8 @@ export function validateBenchmarkConfig(config: Partial<BenchmarkConfig>): strin
   if (config.mode === 'ramp' && (config.max as number) < (config.start as number)) {
     return '最高并发不能小于起始并发。'
   }
-  const peakConcurrency = config.mode === 'ramp' ? (config.max as number) : (config.concurrency as number)
+  const peakConcurrency =
+    config.mode === 'ramp' ? (config.max as number) : (config.concurrency as number)
   if (peakConcurrency > 128) return '最高支持 128 并发。'
   if (config.mode === 'ramp' && (config.step as number) > 128) return '每级增加不能超过 128。'
   if (config.mode === 'ramp' && (config.stageTime as number) > 600) {
@@ -489,18 +822,120 @@ export function normalizeSavedConfig(incoming: unknown): BenchmarkConfig | null 
   if (!incoming || typeof incoming !== 'object') return null
   const raw = incoming as Record<string, unknown>
   const rawMode = raw.mode
-  const normalizedMode =
-    rawMode === 'basic' || rawMode === 'soak' ? 'fixed' : rawMode
-  const candidate = {
+  const normalizedMode = rawMode === 'basic' || rawMode === 'soak' ? 'fixed' : rawMode
+  const rawModelId = raw.modelId
+  const normalizedModelId =
+    typeof rawModelId === 'number' && Number.isInteger(rawModelId) && rawModelId >= 1
+      ? rawModelId
+      : null
+  const picked: Record<string, unknown> = { ...DEFAULT_BENCHMARK_CONFIG }
+  for (const key of Object.keys(DEFAULT_BENCHMARK_CONFIG)) {
+    if (key in raw) picked[key] = raw[key]
+  }
+  picked.modelId = normalizedModelId
+  picked.mode = normalizedMode
+  const candidate = picked as unknown as BenchmarkConfig
+  return validateBenchmarkConfig(candidate, undefined, { allowEmptyModel: true }) ? null : candidate
+}
+
+/** 构造 POST /runs 请求体：仅附带与 mode 对应的单一分支 */
+export function buildCreateRunPayload(config: BenchmarkConfig): CreateBenchmarkRunPayload {
+  if (config.modelId == null || !Number.isInteger(config.modelId) || config.modelId < 1) {
+    throw new Error('请选择有效的测试模型。')
+  }
+  const base = {
+    model_id: config.modelId,
+    mode: config.mode,
+    input_tokens: config.context,
+    max_output_tokens: config.output,
+    stream: config.stream,
+  }
+  if (config.mode === 'fixed') {
+    return {
+      ...base,
+      fixed: {
+        concurrency: config.concurrency,
+        duration_seconds: config.duration,
+      },
+    }
+  }
+  if (config.mode === 'ramp') {
+    return {
+      ...base,
+      ramp: {
+        start: config.start,
+        step: config.step,
+        max: config.max,
+        stage_seconds: config.stageTime,
+      },
+    }
+  }
+  return {
+    ...base,
+    agent: {
+      sessions: config.sessions,
+      concurrency: config.sessionConcurrency,
+      turns: config.turns,
+      tools: {
+        enabled: config.tools,
+        round_trips: config.toolCalls,
+        result_tokens: config.toolOutput,
+      },
+      prefix_cache: config.prefixMode,
+      thinking: {
+        enabled: config.thinking,
+        effort: config.effort,
+      },
+    },
+  }
+}
+
+/** 从后端 run 冻结配置还原前端表单配置 */
+export function runToFormConfig(run: BenchmarkRunData): BenchmarkConfig {
+  const cfg = run.config
+  const next: BenchmarkConfig = {
     ...DEFAULT_BENCHMARK_CONFIG,
-    ...raw,
-    mode: normalizedMode,
-  } as BenchmarkConfig
-  return validateBenchmarkConfig(candidate) ? null : candidate
+    modelId: cfg.model_id ?? run.model_snapshot.route_id ?? null,
+    mode: run.mode,
+    context: cfg.input_tokens ?? DEFAULT_BENCHMARK_CONFIG.context,
+    output: cfg.max_output_tokens ?? DEFAULT_BENCHMARK_CONFIG.output,
+    stream: typeof cfg.stream === 'boolean' ? cfg.stream : DEFAULT_BENCHMARK_CONFIG.stream,
+  }
+  if (cfg.fixed) {
+    next.concurrency = cfg.fixed.concurrency
+    next.duration = cfg.fixed.duration_seconds
+  }
+  if (cfg.ramp) {
+    next.start = cfg.ramp.start
+    next.step = cfg.ramp.step
+    next.max = cfg.ramp.max
+    next.stageTime = cfg.ramp.stage_seconds
+  }
+  if (cfg.agent) {
+    next.sessions = cfg.agent.sessions
+    next.sessionConcurrency = cfg.agent.concurrency
+    next.turns = cfg.agent.turns
+    next.tools = cfg.agent.tools?.enabled ?? DEFAULT_BENCHMARK_CONFIG.tools
+    next.toolCalls = cfg.agent.tools?.round_trips ?? DEFAULT_BENCHMARK_CONFIG.toolCalls
+    next.toolOutput = cfg.agent.tools?.result_tokens ?? DEFAULT_BENCHMARK_CONFIG.toolOutput
+    next.prefixMode = cfg.agent.prefix_cache ?? DEFAULT_BENCHMARK_CONFIG.prefixMode
+    next.thinking = cfg.agent.thinking?.enabled ?? DEFAULT_BENCHMARK_CONFIG.thinking
+    next.effort = cfg.agent.thinking?.effort ?? DEFAULT_BENCHMARK_CONFIG.effort
+  }
+  return next
+}
+
+/** 生成幂等键（保证 ≤ 64 字符） */
+export function generateIdempotencyKey(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID()
+  }
+  return `bench-${Date.now()}-${Math.random().toString(36).slice(2, 12)}`
 }
 
 export function buildPlanningSummary(config: BenchmarkConfig): PlanningSummary | null {
-  if (validateBenchmarkConfig(config)) return null
+  // 计划预览仅依赖模式/并发/时长等数值本身是否可计算，不受模型可压测或上下文上限阻断
+  if (validateBenchmarkConfig(config, undefined, { allowEmptyModel: true })) return null
   if (config.mode === 'agent') {
     const load = agentLoad(config)
     return {
@@ -533,18 +968,21 @@ export function buildPlanningSummary(config: BenchmarkConfig): PlanningSummary |
       ['最高并发', `${config.max} 个`],
     ],
     stages: stages.map((value, index) => ({ index, value })),
-    caption: `每级 ${formatDuration(config.stageTime)} · 并发 ${config.start} → ${config.max}${stages.length > 8 ? ' · 图中展示关键阶段' : ''}`,
+    caption: `每级 ${formatDuration(config.stageTime)} · 并发 ${config.start} → ${config.max}${stages.length > 10 ? ' · 图中展示关键阶段' : ''}`,
   }
 }
 
-export function buildConfigPlanPreview(config: BenchmarkConfig): {
+export function buildConfigPlanPreview(
+  config: BenchmarkConfig,
+  selectedModel?: BenchmarkModelSnapshot | null,
+): {
   error: string
   loadText: string
   durationNote: string
   agentPlannedRequests: number
   agentFormula: string
 } {
-  const error = validateBenchmarkConfig(config)
+  const error = validateBenchmarkConfig(config, selectedModel)
   if (error) {
     return {
       error,
@@ -582,247 +1020,125 @@ export function buildConfigPlanPreview(config: BenchmarkConfig): {
   }
 }
 
-export function meanRequestSpeed(samples: readonly GenerationSample[]): number | null {
-  let weightedSpeed = 0
-  let totalCount = 0
-  for (const sample of samples) {
-    if (sample.outputTokens < 2 || sample.generationMs <= 0 || sample.count <= 0) continue
-    weightedSpeed += (((sample.outputTokens - 1) * 1000) / sample.generationMs) * sample.count
-    totalCount += sample.count
-  }
-  return totalCount ? weightedSpeed / totalCount : null
+// === 时间窗口增量合并与行映射 ===
+
+/** 计算轮询游标 after_sequence：传最后一个已关闭窗口的序号，不足 2 窗传 -1 */
+export function computeAfterSequence(intervals: readonly BenchmarkIntervalData[]): number {
+  if (intervals.length < 2) return -1
+  return intervals[intervals.length - 2]!.sequence
 }
 
-export function latencyPercentile(
-  samples: readonly LatencySample[],
-  percentile: number,
-): number | null {
-  const sorted = samples
-    .filter(
-      (sample) =>
-        Number.isFinite(sample.ms) &&
-        sample.ms >= 0 &&
-        Number.isInteger(sample.count) &&
-        sample.count > 0,
-    )
-    .sort((left, right) => left.ms - right.ms)
-  const totalCount = sorted.reduce((sum, sample) => sum + sample.count, 0)
-  if (!totalCount) return null
-  const rank = Math.ceil((totalCount * percentile) / 100)
-  let cumulative = 0
-  for (const sample of sorted) {
-    cumulative += sample.count
-    if (cumulative >= rank) return sample.ms
+/** 按 (sequence, revision) 合并窗口增量；无实质变化时保留原数组引用避免无意义重绘 */
+export function mergeIntervals(
+  existing: readonly BenchmarkIntervalData[],
+  incoming: readonly BenchmarkIntervalData[],
+): { intervals: BenchmarkIntervalData[]; changed: boolean } {
+  if (!incoming.length) {
+    return { intervals: existing as BenchmarkIntervalData[], changed: false }
   }
-  return null
-}
-
-export function makeBenchmarkRows(config: BenchmarkConfig): BenchmarkStageRow[] {
-  const isAgent = config.mode === 'agent'
-  const jitterSamples = [1, 1.015, 0.992, 1.008, 0.987, 1.003, 0.996, 1.01]
-  const reasoningShareMap: Record<ThinkingEffort, number> = {
-    low: 0.2,
-    medium: 0.45,
-    high: 0.65,
+  const bySeq = new Map<number, BenchmarkIntervalData>()
+  for (const item of existing) {
+    bySeq.set(item.sequence, item)
   }
-  const stages = stagesFor(config)
-  let elapsed = 0
-
-  return stages.map((concurrency, stageIndex) => {
-    const load = agentLoad(config, stageIndex)
-    const factor =
-      (1 + Math.max(0, load.input / 10000 - 1) * 0.18) *
-      (config.model === 'long-context-chat' ? 1.2 : 1)
-    const jitter = config.mode === 'ramp' ? 1 : jitterSamples[stageIndex % jitterSamples.length]!
-    const firstToken = Math.round(
-      (165 + 795 * Math.pow(concurrency / 32, 2.6)) *
-        factor *
-        jitter *
-        load.cacheScale *
-        load.thinkingScale,
-    )
-    const anchorTtft50 = Math.round(firstToken * 0.62)
-    const anchorTtft90 = Math.round(firstToken * 0.88)
-    const anchorTtft95 = firstToken
-    const anchorTtft99 = Math.round(firstToken * (1.28 + concurrency / 320))
-    const decodeTime =
-      ((18.6 + 22 * Math.pow(concurrency / 28, 1.8)) *
-        Math.sqrt(factor) *
-        Math.sqrt(load.thinkingScale)) /
-      jitter
-    const actualInput = Math.round(load.input + 24 + (stageIndex % 3))
-    const actualOutput = Math.min(
-      config.output,
-      Math.max(
-        1,
-        Math.round(config.output * (0.76 + (stageIndex % 3) * 0.04) * Math.sqrt(load.thinkingScale)),
-      ),
-    )
-    const reasoningTokens = load.thinking
-      ? Math.round(actualOutput * reasoningShareMap[config.effort])
-      : 0
-    const total = Math.round(firstToken + (actualOutput - 1) * decodeTime)
-    const seconds = isAgent
-      ? (Math.ceil(config.sessions / concurrency) * (load.toolCalls + 1) * Math.max(total, 1)) /
-        1000
-      : config.mode === 'ramp'
-        ? config.stageTime
-        : config.duration / 8
-    const requests = isAgent
-      ? config.sessions * (load.toolCalls + 1)
-      : Math.max(1, Math.round(((concurrency * seconds * 1000) / Math.max(total, 1)) * 0.92))
-    const failed = Math.round(requests * Math.min(0.15, Math.max(0, (concurrency - 20) / 1500)))
-    const succeeded = requests - failed
-
-    const anchors: Array<[number, number]> = [
-      [0, firstToken * 0.3],
-      [50, anchorTtft50],
-      [90, anchorTtft90],
-      [95, anchorTtft95],
-      [99, anchorTtft99],
-      [100, anchorTtft99 * 1.08],
-    ]
-    const latencySamples: LatencySample[] = config.stream
-      ? Array.from({ length: 100 }, (_, bucketIndex) => {
-          const pct = bucketIndex + 1
-          const upperIndex = anchors.findIndex(([rank]) => rank >= pct)
-          const [lowPct, lowMs] = anchors[upperIndex - 1]!
-          const [highPct, highMs] = anchors[upperIndex]!
-          return {
-            ms: Math.round(lowMs + ((highMs - lowMs) * (pct - lowPct)) / (highPct - lowPct)),
-            count:
-              Math.floor((succeeded * pct) / 100) - Math.floor((succeeded * bucketIndex) / 100),
-          }
-        }).filter((sample) => sample.count > 0)
-      : []
-
-    const ttft50 = latencyPercentile(latencySamples, 50)
-    const ttft90 = latencyPercentile(latencySamples, 90)
-    const ttft95 = latencyPercentile(latencySamples, 95)
-    const ttft99 = latencyPercentile(latencySamples, 99)
-
-    const tpot = config.stream && actualOutput > 1 ? decodeTime : null
-    const generationSamples: GenerationSample[] =
-      tpot == null
-        ? []
-        : [0.88, 0.95, 1, 1.07, 1.18].map((scale, bucketIndex) => ({
-            outputTokens: actualOutput,
-            generationMs: (actualOutput - 1) * tpot * scale,
-            count: Math.floor(succeeded / 5) + (bucketIndex < succeeded % 5 ? 1 : 0),
-          }))
-
-    const from = elapsed
-    elapsed += seconds
-
-    return {
-      index: stageIndex,
-      label: isAgent
-        ? String(stageIndex + 1)
-        : config.mode === 'ramp'
-          ? String(concurrency)
-          : String(elapsed),
-      round: stageIndex + 1,
-      toolExecutions: isAgent ? config.sessions * load.toolCalls : 0,
-      from,
-      to: elapsed,
-      concurrency,
-      seconds,
-      actualInput,
-      actualOutput,
-      reasoningTokens,
-      requests,
-      failed,
-      succeeded,
-      success: (succeeded / requests) * 100,
-      tps: (succeeded * actualOutput) / seconds,
-      ttft50,
-      ttft90,
-      ttft95,
-      ttft99,
-      latencySamples,
-      tpot,
-      total,
-      reqps: succeeded / seconds,
-      generationSamples,
-      speed: meanRequestSpeed(generationSamples),
+  let changed = false
+  for (const item of incoming) {
+    const prev = bySeq.get(item.sequence)
+    if (!prev || prev.revision !== item.revision) {
+      bySeq.set(item.sequence, item)
+      changed = true
     }
-  })
-}
-
-export function rowsForProgress(config: BenchmarkConfig, progress = 100): BenchmarkStageRow[] {
-  const rows = makeBenchmarkRows(config)
-  return rows.slice(0, Math.floor((rows.length * progress) / 100))
-}
-
-export function summarizeRows(rows: readonly BenchmarkStageRow[]): BenchmarkSummary {
-  let requests = 0
-  let succeeded = 0
-  let inputTokens = 0
-  let outputTokens = 0
-  let responseMs = 0
-  let seconds = 0
-
-  for (const row of rows) {
-    requests += row.requests
-    succeeded += row.succeeded
-    inputTokens += row.succeeded * row.actualInput
-    outputTokens += row.succeeded * row.actualOutput
-    responseMs += row.succeeded * row.total
-    seconds += row.seconds
   }
+  if (!changed) {
+    return { intervals: existing as BenchmarkIntervalData[], changed: false }
+  }
+  const sorted = Array.from(bySeq.values()).sort((left, right) => left.sequence - right.sequence)
+  return { intervals: sorted, changed: true }
+}
 
+/** 将后端时间窗口转为前端图表/表格统一行结构（严守 null → null，不伪造 0） */
+export function intervalToStageRow(
+  interval: BenchmarkIntervalData,
+  index: number,
+): BenchmarkStageRow {
+  const stats = interval.stats
+  const from = interval.start_ms / 1000
+  const to = interval.end_ms / 1000
   return {
-    requests,
-    succeeded,
-    inputTokens,
-    outputTokens,
-    seconds,
-    outputThroughput: seconds ? outputTokens / seconds : null,
-    ttft95: latencyPercentile(
-      rows.flatMap((row) => row.latencySamples),
-      95,
-    ),
-    meanInput: succeeded ? inputTokens / succeeded : null,
-    meanOutput: succeeded ? outputTokens / succeeded : null,
-    meanResponseMs: succeeded ? responseMs / succeeded : null,
+    index,
+    sequence: interval.sequence,
+    revision: interval.revision,
+    stageIndex: interval.stage_index,
+    targetConcurrency: interval.target_concurrency,
+    from,
+    to,
+    seconds: Math.max(0, to - from),
+    concurrency: interval.active_conversations_peak,
+    requests: stats.requests,
+    succeeded: stats.succeeded,
+    failed: stats.failed,
+    cancelled: stats.cancelled,
+    success: stats.success_rate != null ? stats.success_rate * 100 : null,
+    actualInput: stats.avg_input_tokens,
+    actualOutput: stats.avg_output_tokens,
+    inputTokens: stats.input_tokens,
+    outputTokens: stats.output_tokens,
+    inputTokensKnown: stats.input_tokens_known,
+    outputTokensKnown: stats.output_tokens_known,
+    usageEstimated: stats.usage_estimated,
+    tps: stats.output_throughput,
+    ttft50: stats.ttft_ms?.p50 ?? null,
+    ttft90: stats.ttft_ms?.p90 ?? null,
+    ttft95: stats.ttft_ms?.p95 ?? null,
+    ttft99: stats.ttft_ms?.p99 ?? null,
+    total: stats.mean_total_ms,
+    speed: stats.avg_generation_speed,
   }
 }
 
 export function buildStepChangeText(
-  config: BenchmarkConfig,
+  stream: boolean,
   rows: readonly BenchmarkStageRow[],
   percentile: BenchmarkPercentile = 95,
 ): string {
-  const current = rows[rows.length - 1]
-  const previous = rows[rows.length - 2]
+  const stageRows = rows.filter((row) => row.stageIndex != null)
+  const current = stageRows[stageRows.length - 1]
+  const previous = stageRows[stageRows.length - 2]
   if (!current || !previous) return ''
-  const throughputDelta = (current.tps / previous.tps - 1) * 100
+  if (current.tps == null || previous.tps == null || previous.tps <= 0) return ''
   const ttftKey = `ttft${percentile}` as const
-  const currentLatency = config.stream ? (current[ttftKey] ?? current.total) : current.total
-  const previousLatency = config.stream ? (previous[ttftKey] ?? previous.total) : previous.total
+  const currentLatency = stream ? (current[ttftKey] ?? current.total) : current.total
+  const previousLatency = stream ? (previous[ttftKey] ?? previous.total) : previous.total
+  if (currentLatency == null || previousLatency == null || previousLatency <= 0) return ''
+  const throughputDelta = (current.tps / previous.tps - 1) * 100
   const latencyDelta = (currentLatency / previousLatency - 1) * 100
-  const latencyLabel = config.stream ? `首 Token 延迟 P${percentile}` : '平均完整响应耗时'
-  return `并发 ${previous.concurrency} → ${current.concurrency}：吞吐${throughputDelta >= 0 ? '提升 ' : '下降 '}${formatNumber(Math.abs(throughputDelta), 1)}%，${latencyLabel} ${latencyDelta >= 0 ? '增加 ' : '减少 '}${formatNumber(Math.abs(latencyDelta), 1)}%`
+  const latencyLabel = stream && current[ttftKey] != null ? `首 Token 延迟 P${percentile}` : '平均完整响应耗时'
+  const prevConc = previous.targetConcurrency ?? previous.concurrency
+  const currConc = current.targetConcurrency ?? current.concurrency
+  return `并发 ${formatNumber(prevConc)} → ${formatNumber(currConc)}：吞吐${throughputDelta >= 0 ? '提升 ' : '下降 '}${formatNumber(Math.abs(throughputDelta), 1)}%，${latencyLabel} ${latencyDelta >= 0 ? '增加 ' : '减少 '}${formatNumber(Math.abs(latencyDelta), 1)}%`
 }
 
 export function buildResultNote(
-  config: BenchmarkConfig,
+  run: BenchmarkRunData | null,
   rows: readonly BenchmarkStageRow[],
   percentile: BenchmarkPercentile = 95,
 ): [string, string] | null {
-  if (!rows.length) return null
-  if (config.mode === 'agent') {
-    const requests = rows.reduce((sum, row) => sum + row.requests, 0)
-    const tools = rows.reduce((sum, row) => sum + row.toolExecutions, 0)
+  if (!run || !rows.length) return null
+  if (run.mode === 'agent') {
+    const actual = run.summary?.requests ?? rows.reduce((sum, row) => sum + row.requests, 0)
+    const planned = run.planned_requests
     return [
       '实际模型请求',
-      `${formatNumber(requests)} / ${formatNumber(agentLoad(config).plannedRequests)} 次${config.tools ? `，工具调用 ${formatNumber(tools)} 次` : ''}`,
+      planned != null
+        ? `${formatNumber(actual)} / ${formatNumber(planned)} 次`
+        : `${formatNumber(actual)} 次`,
     ]
   }
-  if (config.mode === 'ramp') {
-    return rows.length > 1 ? ['最后两级变化', buildStepChangeText(config, rows, percentile)] : null
+  if (run.mode === 'ramp') {
+    const text = buildStepChangeText(run.config.stream, rows, percentile)
+    return text ? ['最后两级变化', text] : null
   }
-  const values = rows.map((row) => row.tps)
+  const values = rows.map((row) => row.tps).filter((val): val is number => val != null)
+  if (!values.length) return null
   const text =
     values.length > 1
       ? `${formatNumber(Math.min(...values), 1)}–${formatNumber(Math.max(...values), 1)} tok/s`
@@ -831,90 +1147,127 @@ export function buildResultNote(
 }
 
 export function buildDetailSnapshot(
-  config: BenchmarkConfig,
+  run: BenchmarkRunData,
   rows: readonly BenchmarkStageRow[],
-  selectedRow: BenchmarkStageRow | undefined,
-  status: BenchmarkStatus,
-  totalStageCount: number,
 ): DetailSnapshotItem[] {
-  const profile = MODEL_PROFILES[config.model]
-  const isAgent = config.mode === 'agent'
-  const resultUnit = isAgent ? ' 轮对话' : config.mode === 'ramp' ? ' 个阶段' : ' 个时间段'
+  const profile = buildModelProfile(run.model_snapshot)
+  const cfg = run.config
+  const summary = run.summary
   const items: DetailSnapshotItem[] = [
-    { label: '模型', value: config.model },
+    { label: '模型', value: run.model_snapshot.name },
     { label: '模型来源', value: profile.source },
+    { label: '创建人', value: run.created_by_username ?? '—' },
+    { label: '统计口径版本', value: run.statistics_version || '—' },
+    { label: '开始时间', value: formatDateTime(run.started_at) },
+    { label: '结束时间', value: formatDateTime(run.finished_at) },
     {
-      label: '初始输入 / 单次最大输出',
-      value: `${formatNumber(config.context)} / ${formatNumber(config.output)} Token`,
+      label: '目标输入 / 单次最大输出',
+      value: `${formatNumber(cfg.input_tokens)} / ${formatNumber(cfg.max_output_tokens)} Token`,
     },
-    { label: '输出方式', value: config.stream ? '流式输出' : '非流式输出' },
-    ...profile.fields.map(([label, value]) => ({ label, value })),
-    ...profile.details.map(([label, value]) => ({ label, value: value ?? '未提供' })),
+    { label: '输出方式', value: cfg.stream ? '流式输出' : '非流式输出' },
   ]
 
-  if (isAgent) {
-    const load = agentLoad(config)
+  if (run.mode === 'agent' && cfg.agent) {
+    const agent = cfg.agent
     items.push(
-      { label: '会话总量 / 并发', value: `${config.sessions} 个 / ${config.sessionConcurrency} 个` },
+      { label: '会话总量 / 并发', value: `${agent.sessions} 个 / ${agent.concurrency} 个` },
+      { label: '每会话轮数', value: `${agent.turns} 轮` },
       {
-        label: '工具使用',
-        value: config.tools
-          ? `每轮 ${config.toolCalls} 次，每次返回 ${formatNumber(config.toolOutput)} Token`
+        label: '工具往返',
+        value: agent.tools?.enabled
+          ? `每轮 ${agent.tools.round_trips} 次，每次返回 ${formatNumber(agent.tools.result_tokens)} Token`
           : '关闭',
       },
-      { label: '对话轮数', value: `${load.turns} 轮 / 会话` },
       {
-        label: '前缀缓存',
+        label: '前缀缓存策略',
         value:
-          config.turns > 1
-            ? config.prefixMode === 'reuse'
-              ? '复用前缀 · 预期命中'
-              : '更换前缀 · 预期不命中'
-            : '未指定',
+          agent.turns > 1
+            ? agent.prefix_cache === 'reuse'
+              ? '复用前缀（reuse）'
+              : '更换前缀（vary）'
+            : '单轮不适用',
       },
       {
-        label: 'Think',
-        value: config.thinking ? `开启 · ${EFFORT_LABELS[config.effort]}等级` : '关闭',
+        label: 'Think 思考模式',
+        value: agent.thinking?.enabled
+          ? `开启 · ${EFFORT_LABELS[agent.thinking.effort] ?? agent.thinking.effort}等级`
+          : '关闭',
       },
       {
         label: '计划模型请求',
-        value: `${formatNumber(load.plannedRequests)} 次（每会话 ${load.requestsPerSession} 次）`,
+        value: run.planned_requests != null ? `${formatNumber(run.planned_requests)} 次` : '—',
       },
-      { label: '计划工具调用', value: `${formatNumber(load.plannedTools)} 次` },
-      { label: '实际缓存命中', value: '未采集' },
     )
-    if (config.thinking) {
-      items.push({
-        label: '平均思考 / 正文输出',
-        value: selectedRow
-          ? `${formatNumber(selectedRow.reasoningTokens)} / ${formatNumber(selectedRow.actualOutput - selectedRow.reasoningTokens)} Token`
-          : '—',
-      })
-    }
-  } else {
+  } else if (run.mode === 'ramp' && cfg.ramp) {
     items.push(
       {
-        label: '压力设置',
-        value:
-          config.mode === 'ramp'
-            ? `${config.start} 起始，每级增加 ${config.step}，最高 ${config.max}`
-            : `固定 ${config.concurrency} 并发`,
+        label: '压力阶梯',
+        value: `${cfg.ramp.start} 起始，每级 +${cfg.ramp.step}，最高 ${cfg.ramp.max}`,
       },
-      {
-        label: '计划时长',
-        value:
-          config.mode === 'ramp'
-            ? `${totalStageCount} 阶段 × ${formatDuration(config.stageTime)}`
-            : formatDuration(config.duration),
-      },
+      { label: '每级时长', value: formatDuration(cfg.ramp.stage_seconds) },
+      { label: '计划总时长', value: formatDuration(run.planned_duration_seconds) },
+    )
+  } else if (run.mode === 'fixed' && cfg.fixed) {
+    items.push(
+      { label: '固定并发', value: `${cfg.fixed.concurrency} 个` },
+      { label: '计划时长', value: formatDuration(run.planned_duration_seconds ?? cfg.fixed.duration_seconds) },
     )
   }
 
-  if (status === '已停止') {
-    items.push({ label: '报告范围', value: `仅含已完成的 ${rows.length}${resultUnit}` })
+  if (summary) {
+    items.push(
+      {
+        label: '全程对话并发峰值',
+        value:
+          summary.active_conversations_peak != null
+            ? `${formatNumber(summary.active_conversations_peak)} 个`
+            : '—',
+      },
+      {
+        label: '全程平均生成速度',
+        value:
+          summary.avg_generation_speed != null
+            ? `${formatNumber(summary.avg_generation_speed, 1)} tok/s`
+            : '—',
+      },
+      {
+        label: '缓存命中 Token / 命中率',
+        value:
+          summary.cached_tokens != null || summary.cached_token_rate != null
+            ? `${formatNumber(summary.cached_tokens)} Token（${formatPercent(summary.cached_token_rate)}）`
+            : '—',
+      },
+      {
+        label: '请求分布（成/败/取消）',
+        value: `${formatNumber(summary.succeeded)} / ${formatNumber(summary.failed)} / ${formatNumber(summary.cancelled)}`,
+      },
+    )
+    if (summary.usage_estimated > 0) {
+      items.push({
+        label: '估算用量请求数',
+        value: `${formatNumber(summary.usage_estimated)} 次`,
+      })
+    }
   }
 
-  const note = buildResultNote(config, rows)
+  items.push(
+    ...profile.fields.map(([label, value]) => ({ label, value })),
+    ...profile.details.map(([label, value]) => ({ label, value: value ?? '—' })),
+  )
+
+  if (run.executor_info) {
+    const host = run.executor_info.hostname ?? run.executor_info.host
+    const parts = [
+      host ? `主机 ${host}` : null,
+      run.executor_info.pid != null ? `PID ${run.executor_info.pid}` : null,
+      run.executor_info.version ? `v${run.executor_info.version}` : null,
+    ].filter(Boolean)
+    if (parts.length) {
+      items.push({ label: '执行器信息', value: parts.join(' · ') })
+    }
+  }
+
+  const note = buildResultNote(run, rows)
   if (note) {
     items.push({ label: note[0], value: note[1], wide: true })
   }
@@ -922,125 +1275,141 @@ export function buildDetailSnapshot(
   return items
 }
 
-export function formatHistoryRow(record: BenchmarkHistoryRecord): BenchmarkHistoryRow {
-  const config = record.config
-  const rows = rowsForProgress(config, record.progress)
-  const totals = summarizeRows(rows)
-  const concurrencyText =
-    config.mode === 'agent'
-      ? String(config.sessionConcurrency)
-      : config.mode === 'ramp'
-        ? `${config.start} → ${config.max}`
-        : String(config.concurrency)
+/** 列表行映射（严格对齐接口文档第 6 节的 9 列口径） */
+export function formatHistoryRow(run: BenchmarkRunData): BenchmarkHistoryRow {
+  const cfg = run.config
+  const summary = run.summary
+  let concurrencyText = '—'
+  if (run.mode === 'fixed' && cfg.fixed) {
+    concurrencyText = String(cfg.fixed.concurrency)
+  } else if (run.mode === 'ramp' && cfg.ramp) {
+    concurrencyText = `${cfg.ramp.start} → ${cfg.ramp.max}`
+  } else if (run.mode === 'agent' && cfg.agent) {
+    concurrencyText = String(cfg.agent.concurrency)
+  }
+
   return {
-    id: record.id,
-    record,
-    model: config.model,
-    mode: config.mode,
-    modeLabel: MODE_NAMES[config.mode],
-    streamLabel: config.stream ? '流式' : '非流式',
+    id: run.id,
+    run,
+    model: run.model_snapshot.name,
+    mode: run.mode,
+    modeLabel: MODE_NAMES[run.mode] ?? run.mode,
+    streamLabel: cfg.stream ? '流式' : '非流式',
     concurrencyText,
-    durationText: rows.length ? formatDuration(totals.seconds) : '—',
-    requestsText: rows.length ? formatNumber(totals.requests) : '—',
-    successRateText: totals.requests
-      ? `${formatNumber((totals.succeeded / totals.requests) * 100, 1)}%`
-      : '—',
-    throughputText: formatNumber(totals.outputThroughput, 1),
-    ttft95Text: totals.ttft95 == null ? '—' : `${formatNumber(totals.ttft95)} ms`,
-    status: record.status,
-    time: record.time,
+    durationText: formatDuration(summary?.elapsed_seconds),
+    requestsText: summary ? formatNumber(summary.requests) : '—',
+    successRateValue: summary?.success_rate != null ? summary.success_rate * 100 : null,
+    successRateText: formatPercent(summary?.success_rate),
+    throughputText: formatNumber(summary?.output_throughput, 1),
+    ttft95Text:
+      summary?.ttft_ms?.p95 == null ? '—' : `${formatNumber(summary.ttft_ms.p95)} ms`,
+    status: run.status,
+    time: formatDateTime(run.finished_at),
+    createdAtText: formatDateTime(run.created_at),
   }
 }
 
-function createInitialHistory(): BenchmarkHistoryRecord[] {
-  return [
-    {
-      id: 'bench-seed-1',
-      config: { ...DEFAULT_BENCHMARK_CONFIG },
-      progress: 100,
-      status: '已完成',
-      time: '今天 14:32',
-    },
-    {
-      id: 'bench-seed-2',
-      config: { ...DEFAULT_BENCHMARK_CONFIG, mode: 'fixed', concurrency: 1, duration: 120 },
-      progress: 100,
-      status: '已完成',
-      time: '今天 14:18',
-    },
-    {
-      id: 'bench-seed-3',
-      config: { ...DEFAULT_BENCHMARK_CONFIG, mode: 'fixed', concurrency: 8, duration: 600 },
-      progress: 100,
-      status: '已完成',
-      time: '今天 13:40',
-    },
-  ]
-}
+// === 模块级共享状态与变更订阅 ===
 
-const historyRecords = ref<BenchmarkHistoryRecord[]>(createInitialHistory())
-let nextRecordSequence = 4
+const models = ref<BenchmarkModelSnapshot[]>([])
+const modelsLoading = ref(false)
+const modelsError = ref('')
 const listeners = new Set<() => void>()
 
 function notify(): void {
   listeners.forEach((listener) => listener())
 }
 
-/** 单测复位用:恢复内置历史记录并清空订阅以外的序列号 */
+/** 单测复位用：清空模型缓存与加载状态 */
 export function resetBenchmarkStore(): void {
-  historyRecords.value = createInitialHistory()
-  nextRecordSequence = 4
-  notify()
+  models.value = []
+  modelsLoading.value = false
+  modelsError.value = ''
 }
 
 export interface HistoryQueryParams {
   page?: number
   pageSize?: number
-  mode?: '' | BenchmarkMode
-  keyword?: string
 }
 
 export function useStore() {
-  const requestHistory = async (params: HistoryQueryParams = {}) => {
-    const modeFilter = params.mode ?? ''
-    const keyword = (params.keyword ?? '').trim().toLowerCase()
-    const filtered = historyRecords.value.map(formatHistoryRow).filter((row) => {
-      if (modeFilter && row.record.config.mode !== modeFilter) return false
-      if (
-        keyword &&
-        !row.model.toLowerCase().includes(keyword) &&
-        !row.modeLabel.toLowerCase().includes(keyword)
-      ) {
-        return false
-      }
-      return true
-    })
-    const total = filtered.length
-    const page = params.page ?? 1
-    const pageSize = params.pageSize ?? 20
-    const startIndex = (page - 1) * pageSize
-    return {
-      data: filtered.slice(startIndex, startIndex + pageSize),
-      total,
+  const loadModels = async (signal?: AbortSignal): Promise<BenchmarkModelSnapshot[]> => {
+    modelsLoading.value = true
+    modelsError.value = ''
+    try {
+      const list = await listBenchmarkModels({ signal, silentError: true })
+      models.value = Array.isArray(list) ? list : []
+      return models.value
+    } catch (error) {
+      const msg = error instanceof Error && error.message ? error.message : '加载模型目录失败'
+      modelsError.value = msg
+      throw error
+    } finally {
+      modelsLoading.value = false
     }
   }
 
-  const prependHistory = (payload: {
-    config: BenchmarkConfig
-    progress: number
-    status: Exclude<BenchmarkStatus, '待开始'>
-    time: string
-  }): BenchmarkHistoryRecord => {
-    const record: BenchmarkHistoryRecord = {
-      id: `bench-run-${nextRecordSequence++}`,
-      config: { ...payload.config },
-      progress: payload.progress,
-      status: payload.status,
-      time: payload.time,
+  const requestHistory = async (
+    params: HistoryQueryParams = {},
+    ctx?: TableRequestContext,
+  ): Promise<{ data: BenchmarkHistoryRow[]; total: number }> => {
+    const res = await listBenchmarkRuns(
+      {
+        page: params.page ?? 1,
+        page_size: params.pageSize ?? 20,
+      },
+      { signal: ctx?.signal },
+    )
+    const items = Array.isArray(res?.items) ? res.items : []
+    return {
+      data: items.map(formatHistoryRow),
+      total: res?.total ?? items.length,
     }
-    historyRecords.value = [record, ...historyRecords.value]
+  }
+
+  const fetchLatestRun = async (signal?: AbortSignal): Promise<BenchmarkRunData | null> => {
+    const res = await listBenchmarkRuns({ page: 1, page_size: 1 }, { signal, silentError: true })
+    return res?.items?.[0] ?? null
+  }
+
+  const createRun = async (
+    payload: CreateBenchmarkRunPayload,
+    options?: CreateBenchmarkRunOptions,
+  ): Promise<BenchmarkRunData> => {
+    const created = await createBenchmarkRun(payload, options)
     notify()
-    return record
+    return created
+  }
+
+  const fetchRunDetail = (
+    runId: BenchmarkRunId,
+    options?: BenchmarkRequestOptions,
+  ): Promise<BenchmarkRunDetailData> => getBenchmarkRun(runId, options)
+
+  const fetchRunIntervals = (
+    runId: BenchmarkRunId,
+    afterSequence = -1,
+    options?: BenchmarkRequestOptions,
+  ): Promise<BenchmarkIntervalData[]> => getBenchmarkRunIntervals(runId, afterSequence, options)
+
+  const stopRun = async (runId: BenchmarkRunId): Promise<BenchmarkRunData> => {
+    const updated = await stopBenchmarkRun(runId)
+    notify()
+    return updated
+  }
+
+  const deleteRun = async (runId: BenchmarkRunId): Promise<void> => {
+    await deleteBenchmarkRun(runId)
+    notify()
+  }
+
+  const fetchRunReport = (
+    runId: BenchmarkRunId,
+    options?: BenchmarkRequestOptions,
+  ): Promise<BenchmarkReportData> => getBenchmarkRunReport(runId, options)
+
+  const notifyHistory = (): void => {
+    notify()
   }
 
   const subscribe = (listener: () => void): (() => void) => {
@@ -1051,9 +1420,19 @@ export function useStore() {
   }
 
   return {
-    historyRecords,
+    models,
+    modelsLoading,
+    modelsError,
+    loadModels,
     requestHistory,
-    prependHistory,
+    fetchLatestRun,
+    createRun,
+    fetchRunDetail,
+    fetchRunIntervals,
+    stopRun,
+    deleteRun,
+    fetchRunReport,
+    notifyHistory,
     subscribe,
   }
 }
