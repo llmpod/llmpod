@@ -72,6 +72,9 @@ SYSTEM_PROMPT = (
 
 # 错误类别（追加到驱动的那四个之上）
 ERROR_TOOL_PROTOCOL = "tool_protocol"
+# 工具调用的参数被输出上限截断：与「模型给的东西格式不对」分开记，报告里看的人需要知道
+# 该调大 max_output_tokens，而不是去查请求格式
+ERROR_TOOL_TRUNCATED = "tool_truncated"
 ERROR_CONTEXT_LIMIT = "context_limit"
 
 # vary 策略下注入每条 user 输入开头的会话噪声长度（token）。够长以保证各会话前缀不同、
@@ -84,7 +87,7 @@ NOISE_TOKENS = 24
 # 聊天模板的固定开销，4.2 是每条消息的结构包装（tool_calls 消息的 JSON 包装更重）。
 # 估算得保守些：预算判「没超」而引擎判超，每个请求都会 400。
 FIXED_PROMPT_OVERHEAD_TOKENS = 160  # 工具定义 + 聊天模板
-_MESSAGE_OVERHEAD_TOKENS = 12  # 每条消息的角色标记、分隔符、tool_calls 的 JSON 包装
+MESSAGE_OVERHEAD_TOKENS = 12  # 每条消息的角色标记、分隔符、tool_calls 的 JSON 包装
 
 # 发送函数：与驱动同形，由执行器注入（单测换成假的）
 Send = Callable[[list[dict], dict | str | None, RequestSample, CallResult], Awaitable[None]]
@@ -151,12 +154,12 @@ async def run_session(
     collector.session_started(now_ms())
     try:
         history.messages.append({"role": "system", "content": SYSTEM_PROMPT})
-        history.estimated_tokens += estimate_text_tokens(SYSTEM_PROMPT) + _MESSAGE_OVERHEAD_TOKENS
+        history.estimated_tokens += estimate_text_tokens(SYSTEM_PROMPT) + MESSAGE_OVERHEAD_TOKENS
 
         for turn_index in range(config.turns):
             user_text = _user_input(generator, plan, turn_index)
             history.messages.append({"role": "user", "content": user_text})
-            history.estimated_tokens += estimate_text_tokens(user_text) + _MESSAGE_OVERHEAD_TOKENS
+            history.estimated_tokens += estimate_text_tokens(user_text) + MESSAGE_OVERHEAD_TOKENS
 
             # 每轮：前 N 次强制工具，最后一次禁止工具取最终回答
             for call_index in range(round_trips + 1):
@@ -176,7 +179,7 @@ async def run_session(
 
                 result = CallResult()
                 try:
-                    await send(history.messages, _choice_for(is_tool_call, tools_enabled), sample, result)
+                    await send(history.messages, _choice_for(is_tool_call), sample, result)
                 except asyncio.CancelledError:
                     # send 已把样本记为「已取消」；登记后把取消传出去，让会话任务结束
                     collector.record(sample)
@@ -196,7 +199,8 @@ async def run_session(
                 # 强制工具的调用：先解析工具协议，定型后再登记
                 protocol_error = _check_tool_protocol(result)
                 if protocol_error is not None:
-                    _mark_failed(sample, ERROR_TOOL_PROTOCOL, protocol_error)
+                    error_kind, detail = protocol_error
+                    _mark_failed(sample, error_kind, detail)
                     collector.record(sample)
                     outcome.terminated_early = True
                     return outcome
@@ -208,29 +212,45 @@ async def run_session(
                     )
                     outcome.tool_executions += 1
                     history.messages.append({"role": "tool", "tool_call_id": call.id, "content": tool_output})
-                    history.estimated_tokens += estimate_text_tokens(tool_output) + _MESSAGE_OVERHEAD_TOKENS
+                    history.estimated_tokens += estimate_text_tokens(tool_output) + MESSAGE_OVERHEAD_TOKENS
         return outcome
     finally:
         collector.session_ended(now_ms())
 
 
-def _check_tool_protocol(result: CallResult) -> str | None:
+def _check_tool_protocol(result: CallResult) -> tuple[str, str] | None:
     """强制工具的调用返回后，检查它是否按工具协议给出了可执行的调用。
 
-    返回 None 表示合规；否则返回失败说明。要求：至少一个调用、每个调用有名字、
-    参数是合法的 JSON 对象。缺失 id 不算错——回填时用空 id，由模型侧决定是否接受。
+    返回 None 表示合规；否则返回 (错误类别, 失败说明)。要求：至少一个调用、每个调用有
+    名字、参数是合法的 JSON 对象。缺失 id 不算错——回填时用空 id，由模型侧决定是否接受。
+
+    参数解析不出来且这次响应是被输出上限截断的（``finish_reason = length``），说明模型
+    还没写完就被掐断了，归 ``tool_truncated``；其余归 ``tool_protocol``。两类混在一起
+    时看报告的人会以为请求格式写错了，实际只需要调大输出上限。
     """
     if not result.tool_calls:
-        return "模型没有按 tool_choice 返回工具调用"
+        if result.finish_reason == "length":
+            return ERROR_TOOL_TRUNCATED, "输出被上限截断，模型没来得及给出工具调用"
+        return ERROR_TOOL_PROTOCOL, "模型没有按 tool_choice 返回工具调用"
+    truncated = result.finish_reason == "length"
     for call in result.tool_calls:
         if not call.name:
-            return "工具调用缺少函数名"
+            if truncated:
+                return ERROR_TOOL_TRUNCATED, "输出被上限截断，工具调用不完整（缺少函数名）"
+            return ERROR_TOOL_PROTOCOL, "工具调用缺少函数名"
         try:
             parsed = json.loads(call.arguments) if call.arguments else {}
         except ValueError:
-            return f"工具参数不是合法 JSON: {call.arguments[:120]!r}"
+            if truncated:
+                return (
+                    ERROR_TOOL_TRUNCATED,
+                    f"输出被上限截断，工具参数不完整: {call.arguments[:120]!r}",
+                )
+            return ERROR_TOOL_PROTOCOL, f"工具参数不是合法 JSON: {call.arguments[:120]!r}"
         if not isinstance(parsed, dict):
-            return f"工具参数不是 JSON 对象: {call.arguments[:120]!r}"
+            if truncated:
+                return ERROR_TOOL_TRUNCATED, f"输出被上限截断，工具参数不是完整的 JSON 对象: {call.arguments[:120]!r}"
+            return ERROR_TOOL_PROTOCOL, f"工具参数不是 JSON 对象: {call.arguments[:120]!r}"
     return None
 
 
@@ -270,15 +290,17 @@ def _user_input(generator: LoadGenerator, plan: SessionPlan, turn_index: int) ->
     return text
 
 
-def _choice_for(is_tool_call: bool, tools_enabled: bool) -> dict | str | None:
+def _choice_for(is_tool_call: bool) -> dict | str:
     """这次调用的 tool_choice。
 
     强制工具的调用：``{"type": "function", "function": {"name": ...}}``；最终回答：
-    ``"none"``。工具关闭时全程 ``"none"``（请求里仍带工具定义，模型只是不被允许调用）。
+    ``"none"``。工具关闭时全程 ``"none"``——请求里仍带工具定义（上下文预算的固定开销
+    按它计入），但明确禁止模型调用；不发 ``"none"`` 的话，官方默认是 ``"auto"``，
+    模型可以自行决定发起工具调用，这类调用会被当成最终回答，报告里看不出异常。
     """
     if is_tool_call:
         return FORCE_TOOL_CHOICE
-    return "none" if tools_enabled else None
+    return "none"
 
 
 def _within_budget(history: _History, plan: SessionPlan) -> bool:
@@ -290,7 +312,7 @@ def _within_budget(history: _History, plan: SessionPlan) -> bool:
 
 def _append_assistant_text(history: _History, content: str) -> None:
     history.messages.append({"role": "assistant", "content": content})
-    history.estimated_tokens += estimate_text_tokens(content) + _MESSAGE_OVERHEAD_TOKENS
+    history.estimated_tokens += estimate_text_tokens(content) + MESSAGE_OVERHEAD_TOKENS
 
 
 def _append_assistant_tool_calls(history: _History, calls: list) -> None:
@@ -307,7 +329,7 @@ def _append_assistant_tool_calls(history: _History, calls: list) -> None:
     )
     history.estimated_tokens += (
         sum(estimate_text_tokens(call.arguments) + estimate_text_tokens(call.name) for call in calls)
-        + _MESSAGE_OVERHEAD_TOKENS
+        + MESSAGE_OVERHEAD_TOKENS
     )
 
 
@@ -320,6 +342,7 @@ __all__ = [
     "TOOL_NAME",
     "TOOL_DEFINITION",
     "ERROR_TOOL_PROTOCOL",
+    "ERROR_TOOL_TRUNCATED",
     "ERROR_CONTEXT_LIMIT",
     "SessionPlan",
     "SessionOutcome",

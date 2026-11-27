@@ -42,7 +42,7 @@ class FakeSend:
     def __init__(self, *, tool_calls: int = 1, fail_at: set[tuple[int, int]] | None = None, mode: str = "ok") -> None:
         self.tool_calls_per_call = tool_calls
         self.fail_at = fail_at or set()  # (turn, call) → 这次调用 HTTP 失败
-        self.mode = mode  # ok | no_tools | bad_json | text_tool_call
+        self.mode = mode  # ok | no_tools | bad_json | truncated | text_tool_call
         self.seen: list[dict] = []  # 每次调用的 {messages, tool_choice, n_messages}
 
     async def __call__(self, messages, tool_choice, sample: RequestSample, result: CallResult) -> None:
@@ -63,6 +63,17 @@ class FakeSend:
         sample.usage_source = "protocol"
         sample.finish_reason = "tool_calls" if isinstance(tool_choice, dict) else "stop"
         if isinstance(tool_choice, dict):  # 强制工具
+            if self.mode == "truncated":
+                sample.finish_reason = "length"
+                result.finish_reason = "length"
+                result.tool_calls.append(
+                    type(
+                        "T",
+                        (),
+                        {"id": "call-trunc", "name": ses.TOOL_NAME, "arguments": '{"query": "为什么no bread flat we am'},
+                    )()
+                )
+                return
             if self.mode == "no_tools":
                 result.content = "我不需要工具"
                 return
@@ -166,8 +177,9 @@ class TestCallCounts:
         outcome, _ = await _run(_plan(config=config), send)
         assert outcome.calls == 5  # 单会话
         assert outcome.tool_executions == 0
-        # 请求里不带工具定义也没有 tool_choice
-        assert all(s["tool_choice"] is None for s in send.seen)
+        # 工具定义照发（上下文预算的固定开销按它计入），但调用必须明确禁止：
+        # 不发 "none" 的话官方默认是 "auto"，模型可以自行发起工具调用
+        assert all(s["tool_choice"] == "none" for s in send.seen)
 
     async def test_round_trips_change_counts_linearly(self):
         config = AgentConfig(tools={"round_trips": 4})
@@ -305,6 +317,20 @@ class TestTermination:
         assert summary.succeeded == 0, "工具参数不合法的调用不能被算成成功"
         assert summary.failures[0].error_kind == "tool_protocol"
 
+    async def test_truncated_tool_arguments_are_reported_as_truncation_not_bad_format(self):
+        """参数没写完、且响应被输出上限截断（finish_reason=length）：记 tool_truncated。
+
+        真机上见过：小模型把输入逐词抄进参数，写到上限被掐断。两类失败混在一起时看报告的
+        人会以为请求格式写错了，实际只需要调大输出上限。
+        """
+        send = FakeSend(mode="truncated")
+        outcome, collector = await _run(_plan(), send)
+        assert outcome.terminated_early is True
+        summary = collector.summary(elapsed_ms=1000, inflight=0)
+        assert summary.failed == 1
+        assert summary.failures[0].error_kind == "tool_truncated"
+        assert "被上限截断" in summary.failures[0].last_detail
+
     async def test_tool_call_as_text_in_final_answer_is_not_a_failure(self):
         """真机上见过：tool_choice=none 时小模型把工具调用当文本吐出。协议上这是合法的
         最终回答，如实记成功，会话继续。"""
@@ -371,8 +397,8 @@ class TestContextLimit:
         """预算里含工具定义与聊天模板的固定开销：上限刚好等于「固定开销 + 首次调用」时放行，
         再少 1 个 token 就拦——差出来的正是固定开销。"""
         generator = LoadGenerator(seed=1, input_tokens=64)
-        system = estimate_text_tokens(ses.SYSTEM_PROMPT) + ses._MESSAGE_OVERHEAD_TOKENS
-        user = estimate_text_tokens(generator.turn_input(0, 0)) + ses._MESSAGE_OVERHEAD_TOKENS
+        system = estimate_text_tokens(ses.SYSTEM_PROMPT) + ses.MESSAGE_OVERHEAD_TOKENS
+        user = estimate_text_tokens(generator.turn_input(0, 0)) + ses.MESSAGE_OVERHEAD_TOKENS
         just_enough = ses.FIXED_PROMPT_OVERHEAD_TOKENS + system + user + 64
 
         send = FakeSend()

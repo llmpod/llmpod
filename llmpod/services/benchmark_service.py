@@ -33,6 +33,7 @@ from llmpod.apps.manager.benchmark.contract import (
     changed_rows,
 )
 from llmpod.apps.manager.benchmark.loadgen import LOADGEN_VERSION, TOKEN_ESTIMATE_NOTE
+from llmpod.apps.manager.benchmark.session import MESSAGE_OVERHEAD_TOKENS
 from llmpod.config.enums import ModelType
 from llmpod.config.settings import settings
 from llmpod.core.exceptions import Conflict, LLMPodValidationError, NotFound
@@ -399,15 +400,38 @@ def _constraint_name_of(exc: IntegrityError) -> str | None:
 CHAT_TEMPLATE_RESERVE_TOKENS = 48
 
 
+def _agent_tool_round_tokens(config: BenchmarkConfig) -> int:
+    """Coding Agent 第一轮内因工具往返累积进会话历史的 token 数；非 agent 或工具关闭为 0。
+
+    每次工具往返 = 模型写一次工具调用参数（输出）+ 工具返回的一段内容（进历史）。调用参数
+    按「输出全用在参数上」的保守口径算，工具返回按配置的目标 token 数算，每条消息再加
+    会话执行器记账用的结构开销。
+    """
+    agent = config.agent
+    if agent is None or not agent.tools.enabled:
+        return 0
+    per_round_trip = config.max_output_tokens + agent.tools.result_tokens
+    return agent.tools.round_trips * (per_round_trip + MESSAGE_OVERHEAD_TOKENS)
+
+
 def _validate_context(config: BenchmarkConfig, snapshot: BenchmarkModelSnapshot) -> None:
-    """输入长度 + 聊天模板余量 + 输出上限不得超过模型的可信上下文上限；上限未登记时不校验数值。"""
+    """请求体积不得超过模型的可信上下文上限；上限未登记时不校验数值。
+
+    单请求口径：输入 + 聊天模板余量 + 输出上限。agent 模式还要把第一轮内工具往返累积进
+    历史的体积算进去：只校验单请求的话，「输入 1000 + 工具返回 1000」这种配置能建出来，
+    但在 2048 上下文的模型上每个会话都会死在第一次工具往返之后，整个 run 跑不成。
+    """
     limit = snapshot.executable_context
     if limit is None:
         return
-    needed = config.input_tokens + config.max_output_tokens
+    tool_round = _agent_tool_round_tokens(config)
+    needed = config.input_tokens + config.max_output_tokens + tool_round
     if needed + CHAT_TEMPLATE_RESERVE_TOKENS > limit:
+        parts = f"输入 {config.input_tokens} + 输出上限 {config.max_output_tokens}"
+        if tool_round:
+            parts += f" + 第一轮工具往返约 {tool_round}"
         raise LLMPodValidationError(
-            f"输入 {config.input_tokens} + 输出上限 {config.max_output_tokens} 共 {needed} token，"
+            f"{parts} 共 {needed} token，"
             f"加上聊天模板约 {CHAT_TEMPLATE_RESERVE_TOKENS} token 的开销后超过该模型的上下文上限 "
             f"{limit}（依据：{snapshot.context_source}）"
         )

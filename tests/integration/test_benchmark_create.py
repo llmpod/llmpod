@@ -225,6 +225,55 @@ class TestContextCapacity:
         with pytest.raises(LLMPodValidationError, match="聊天模板"):
             await _create(db, _body(input_tokens=16, max_output_tokens=1984))
 
+    async def test_agent_tool_round_trips_count_against_the_limit(self):
+        """agent 模式：第一轮内工具往返累积进历史的体积也要算。
+
+        真机上见过：「输入 1000 + 每次工具返回 1000」在 2048 上下文的模型上能建出来，
+        但每个会话都死在第一次工具往返之后（run 34/45）。只校验单请求会漏掉这部分。
+        """
+        db = FakeSession()
+        _seed_route(db, context_length=2048)
+        with pytest.raises(LLMPodValidationError, match="第一轮工具往返"):
+            await _create(
+                db,
+                _body(
+                    mode="agent",
+                    input_tokens=1000,
+                    max_output_tokens=256,
+                    agent={"tools": {"enabled": True, "round_trips": 2, "result_tokens": 1000}},
+                ),
+            )
+
+    async def test_agent_with_small_tool_results_fits(self):
+        """工具返回足够小：第一轮放得下就放行。"""
+        db = FakeSession()
+        _seed_route(db, context_length=2048)
+        run, _ = await _create(
+            db,
+            _body(
+                mode="agent",
+                input_tokens=200,
+                max_output_tokens=100,
+                agent={"tools": {"enabled": True, "round_trips": 2, "result_tokens": 100}},
+            ),
+        )
+        assert run.status == "queued"
+
+    async def test_agent_with_tools_disabled_uses_the_single_request_rule(self):
+        """工具关闭：没有工具往返要累积，按单请求口径校验。"""
+        db = FakeSession()
+        _seed_route(db, context_length=2048)
+        run, _ = await _create(
+            db,
+            _body(
+                mode="agent",
+                input_tokens=1600,
+                max_output_tokens=256,
+                agent={"tools": {"enabled": False}},
+            ),
+        )
+        assert run.status == "queued"
+
     async def test_unregistered_limit_skips_the_check(self):
         """上下文上限未登记：不校验数值，报告里标注来源。"""
         db = FakeSession()

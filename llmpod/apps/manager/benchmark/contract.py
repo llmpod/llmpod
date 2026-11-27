@@ -413,7 +413,7 @@ class RequestSample:
     is_tool_call: bool = False
     # 结果
     status: str = "succeeded"  # succeeded | failed | cancelled
-    error_kind: str | None = None  # http_status | timeout | connect | protocol | context_limit | tool_protocol
+    error_kind: str | None = None  # http_status | timeout | connect | protocol | context_limit | tool_protocol | tool_truncated
     http_status: int | None = None
     error_detail: str | None = None
     # 计时（相对 run 起点的毫秒偏移）
