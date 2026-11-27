@@ -502,9 +502,6 @@
     "sglang:0.5.20": {
       "parser_auto": true
     },
-    "sglang:0.5.23": {
-      "parser_auto": true
-    },
     "sglang:0.5.21": {
       "parser_auto": true
     },
@@ -1200,29 +1197,6 @@
         }
       },
       "notes": "驱动 ≥575"
-    },
-    {
-      "id": "sglang-rocm-mi",
-      "engine": "sglang",
-      "arch": "rocm",
-      "gpu_model": [
-        "*MI300*",
-        "*MI325*",
-        "*MI350*",
-        "*MI355*"
-      ],
-      "driver": null,
-      "driver_required": false,
-      "engine_version": "0.5.23",
-      "image": "lmsysorg/sglang:v0.5.23-rocm10-mi30x",
-      "default": true,
-      "gpu_model_required": true,
-      "params": {
-        "env": {
-          "HF_HUB_OFFLINE": "1"
-        }
-      },
-      "notes": "仅数据中心 MI 系列：官方 ROCm 镜像的架构清单不含 gfx1201（RDNA4），该卡上必然判无匹配镜像（补型号名也无用，镜像里没有对应 kernel）；MI 卡本身还需采集器补型号名映射才能被本条目匹配到"
     },
     {
       "id": "sglang-nvidia-default",

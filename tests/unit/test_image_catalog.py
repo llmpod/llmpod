@@ -873,17 +873,12 @@ class TestRocmEntries:
         assert entry.image == "vllm/vllm-openai-rocm:v0.32.0"
         assert entry.default is False
 
-    def test_sglang_rocm_only_matches_data_center_series(self):
-        """SGLang 条目只声明该批镜像真正支持的 MI 系列；RDNA4 卡判为无匹配镜像。
-
-        官方 ROCm 镜像的架构清单只有数据中心系列与下一代，不含 gfx1201——让 R9700
-        命中会产生一个「选完必然起不来」的死条目。
-        """
+    def test_sglang_rocm_has_no_entry(self):
+        """SGLang 在 AMD 上暂无条目：官方 ROCm 镜像未经实测，先整体下架，
+        待实测验证后再恢复（vLLM 仍是 AMD 上的可用引擎）。"""
         assert image_catalog.pick_entry(engine="sglang", arch="rocm", gpu_model="AMD Radeon AI PRO R9700") is None
-        assert image_catalog.pick_entry(engine="sglang", arch="rocm", gpu_model="AMD Instinct MI300X") is not None
-        # 型号未知时也不放行：窄条目宁可判无镜像，也不要把 SGLang 落到一张不支持它的卡上
+        assert image_catalog.pick_entry(engine="sglang", arch="rocm", gpu_model="AMD Instinct MI300X") is None
         assert image_catalog.pick_entry(engine="sglang", arch="rocm", gpu_model=None) is None
-        assert image_catalog.pick_entry(engine="sglang", arch="rocm", gpu_model="") is None
 
     def test_rocm_entries_have_engine_vocab(self):
         """目录一致性：每个条目的引擎版本都要有参数词表（缺词表会在启动期才拒启）。"""
