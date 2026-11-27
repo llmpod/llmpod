@@ -6,7 +6,7 @@
 
 from datetime import datetime
 
-from sqlalchemy import CheckConstraint, DateTime, Index, Integer, String, Text, text
+from sqlalchemy import BigInteger, CheckConstraint, DateTime, Index, Integer, String, Text, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -54,11 +54,14 @@ class BenchmarkRun(Base, IntIdMixin, TimestampMixin):
         server_default=text("'[]'::jsonb"),
         comment="时间窗口数组（每元素一窗的元数据与聚合；尾窗随落库周期刷新，终态冻结）",
     )
+    # 两个计划值都是从配置乘出来的（请求数 = 会话 × 轮 × 每轮调用数；时长 = 阶段数 × 每级秒数），
+    # 配置项不设上限，所以用 64 位：32 位只能存到约 21 亿，会话数与轮数稍大就溢出，创建时被
+    # 数据库以「integer out of range」拒绝
     planned_requests: Mapped[int | None] = mapped_column(
-        Integer, nullable=True, comment="计划请求数（仅 agent；其余模式为 NULL）"
+        BigInteger, nullable=True, comment="计划请求数（仅 agent；其余模式为 NULL）"
     )
     planned_duration_seconds: Mapped[int | None] = mapped_column(
-        Integer, nullable=True, comment="计划时长秒数（仅 ramp / fixed；agent 为 NULL）"
+        BigInteger, nullable=True, comment="计划时长秒数（仅 ramp / fixed；agent 为 NULL）"
     )
     error_kind: Mapped[str | None] = mapped_column(
         String(32), nullable=True, comment="失败原因类别：executor_lost | executor_hung | executor_error"

@@ -25,16 +25,10 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 # 统计口径版本：随 run 落库、随报告返回。口径变更时递增，旧报告按其自带版本解释。
 STATISTICS_VERSION = "v1"
 
-# 取值上限（与产品原型的交互约束一致）
-MAX_CONCURRENCY = 128
-MAX_INPUT_TOKENS = 128_000
-MAX_OUTPUT_TOKENS = 16_000
-MAX_RAMP_STAGE_SECONDS = 600
-MAX_FIXED_DURATION_SECONDS = 3600
-MAX_AGENT_SESSIONS = 1000
-MAX_AGENT_TURNS = 20
-MAX_AGENT_TOOL_ROUND_TRIPS = 8
-MAX_AGENT_TOOL_RESULT_TOKENS = 16_000
+# 使用者可填的数值（并发、时长、token 数、会话数、轮数、往返次数）不设上限，只要求至少为 1：
+# 压多大的规模由使用者按被测模型的承受能力决定。真正起约束作用的是两处事实上的边界——
+# 发压端自己的承载能力（事件循环饱和时汇总里标 client_limited），以及创建时
+# 「输入 + 输出 + 聊天模板余量 ≤ 模型上下文上限」的校验。
 
 
 # ---------------------------------------------------------------------------
@@ -45,10 +39,10 @@ class RampConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    start: int = Field(4, ge=1, le=MAX_CONCURRENCY, description="起始并发")
-    step: int = Field(4, ge=1, le=MAX_CONCURRENCY, description="每阶段增加的并发")
-    max: int = Field(32, ge=1, le=MAX_CONCURRENCY, description="并发上限（末阶段）")
-    stage_seconds: int = Field(30, ge=1, le=MAX_RAMP_STAGE_SECONDS, description="每阶段时长（秒）")
+    start: int = Field(4, ge=1, description="起始并发")
+    step: int = Field(4, ge=1, description="每阶段增加的并发")
+    max: int = Field(32, ge=1, description="并发上限（末阶段）")
+    stage_seconds: int = Field(30, ge=1, description="每阶段时长（秒）")
 
     @model_validator(mode="after")
     def _max_not_below_start(self) -> Self:
@@ -72,8 +66,8 @@ class FixedConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    concurrency: int = Field(1, ge=1, le=MAX_CONCURRENCY, description="目标并发")
-    duration_seconds: int = Field(120, ge=1, le=MAX_FIXED_DURATION_SECONDS, description="计划时长（秒）")
+    concurrency: int = Field(1, ge=1, description="目标并发")
+    duration_seconds: int = Field(120, ge=1, description="计划时长（秒）")
 
 
 class AgentToolsConfig(BaseModel):
@@ -82,8 +76,8 @@ class AgentToolsConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     enabled: bool = Field(True, description="是否启用工具往返")
-    round_trips: int = Field(2, ge=1, le=MAX_AGENT_TOOL_ROUND_TRIPS, description="每轮工具往返次数")
-    result_tokens: int = Field(1000, ge=1, le=MAX_AGENT_TOOL_RESULT_TOKENS, description="每次工具返回的目标 token 数")
+    round_trips: int = Field(2, ge=1, description="每轮工具往返次数")
+    result_tokens: int = Field(1000, ge=1, description="每次工具返回的目标 token 数")
 
 
 class AgentThinkingConfig(BaseModel):
@@ -100,9 +94,9 @@ class AgentConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    sessions: int = Field(10, ge=1, le=MAX_AGENT_SESSIONS, description="总会话数")
-    concurrency: int = Field(2, ge=1, le=MAX_CONCURRENCY, description="同时活跃的会话数上限")
-    turns: int = Field(5, ge=1, le=MAX_AGENT_TURNS, description="每个会话的轮数")
+    sessions: int = Field(10, ge=1, description="总会话数")
+    concurrency: int = Field(2, ge=1, description="同时活跃的会话数上限")
+    turns: int = Field(5, ge=1, description="每个会话的轮数")
     tools: AgentToolsConfig = Field(default_factory=AgentToolsConfig, description="工具往返配置")
     prefix_cache: Literal["reuse", "vary"] = Field("reuse", description="前缀策略：reuse=连续 / vary=不连续")
     thinking: AgentThinkingConfig = Field(default_factory=AgentThinkingConfig, description="思考配置")
@@ -144,10 +138,8 @@ class _ConfigFields(BaseModel):
 
     model_id: int = Field(..., ge=1, description="已发布文本模型的 ID（→ route.id）")
     mode: BenchmarkMode = Field(..., description="测试模式：ramp / fixed / agent")
-    input_tokens: int = Field(
-        10000, ge=1, le=MAX_INPUT_TOKENS, description="目标输入 token 数（按估算构造，实测以 usage 为准）"
-    )
-    max_output_tokens: int = Field(512, ge=1, le=MAX_OUTPUT_TOKENS, description="每次调用的输出 token 上限")
+    input_tokens: int = Field(10000, ge=1, description="目标输入 token 数（按估算构造，实测以 usage 为准）")
+    max_output_tokens: int = Field(512, ge=1, description="每次调用的输出 token 上限")
     stream: bool = Field(True, description="是否流式")
     ramp: RampConfig | None = Field(None, description="阶梯压力参数（仅 mode=ramp）")
     fixed: FixedConfig | None = Field(None, description="固定并发参数（仅 mode=fixed）")
@@ -668,9 +660,6 @@ def nearest_rank(sorted_values: list[float], percentile: float) -> float | None:
 __all__ = [
     "STATISTICS_VERSION",
     "STATISTIC_DEFINITIONS",
-    "MAX_CONCURRENCY",
-    "MAX_INPUT_TOKENS",
-    "MAX_OUTPUT_TOKENS",
     "changed_rows",
     "connection_pool_size",
     "RampConfig",

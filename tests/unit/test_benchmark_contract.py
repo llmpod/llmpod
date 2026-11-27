@@ -1,4 +1,4 @@
-"""基准测试契约模型：取值范围 / 交叉约束 / 模式分支互斥 / 冻结配置补全 / 百分位。"""
+"""基准测试契约模型：数值下限 / 交叉约束 / 模式分支互斥 / 冻结配置补全 / 百分位。"""
 
 from __future__ import annotations
 
@@ -43,48 +43,95 @@ class TestRampStages:
         with pytest.raises(ValidationError, match="不能低于起始并发"):
             RampConfig(start=10, step=4, max=8)
 
-    def test_bounds(self):
+    def test_lower_bound_is_one(self):
+        """并发与每级时长至少为 1：0 或负数会让调度器除零或空转。"""
         with pytest.raises(ValidationError):
             RampConfig(start=0)
         with pytest.raises(ValidationError):
-            RampConfig(max=129)
+            RampConfig(step=0)
         with pytest.raises(ValidationError):
-            RampConfig(stage_seconds=601)
+            RampConfig(max=0)
+        with pytest.raises(ValidationError):
+            RampConfig(stage_seconds=0)
+
+    def test_no_upper_bound_on_concurrency_or_stage_seconds(self):
+        """并发与每级时长没有上限：原先 128 并发 / 每级 600 秒的封顶已去掉，压多大由使用者定。"""
+        config = RampConfig(start=1, step=5000, max=1_000_000, stage_seconds=999_999)
+        assert config.max == 1_000_000
+        assert config.stage_seconds == 999_999
+        # 原先的边界值：曾经「恰好 128 通过、129 被拒」，现在 129 也必须通过
+        assert RampConfig(max=129).max == 129
+        assert RampConfig(stage_seconds=601).stage_seconds == 601
 
 
 class TestRangeLimits:
-    """取值上限按产品原型的交互约束。"""
+    """使用者可填的数值不设上限，只要求至少为 1。"""
 
     @pytest.mark.parametrize(
         ("field", "value"),
         [
             ("input_tokens", 0),
-            ("input_tokens", 128_001),
             ("max_output_tokens", 0),
-            ("max_output_tokens", 16_001),
+            ("input_tokens", -1),
+            ("max_output_tokens", -1),
         ],
     )
-    def test_common_fields_out_of_range(self, field, value):
+    def test_common_fields_reject_zero_and_negative(self, field, value):
         with pytest.raises(ValidationError):
             _ramp_request(**{field: value})
 
-    def test_common_fields_at_limits_accepted(self):
-        request = _ramp_request(input_tokens=128_000, max_output_tokens=16_000)
-        assert request.input_tokens == 128_000
+    def test_common_fields_have_no_upper_bound(self):
+        """原先的封顶（输入 128000 / 输出 16000 token）已去掉：远超它的值也要能通过。
 
-    def test_fixed_duration_bound(self):
-        request = CreateBenchmarkRunRequest(model_id=1, mode="fixed", fixed={"duration_seconds": 3600})
-        assert request.fixed.duration_seconds == 3600
+        输入长度是否超出模型上下文由创建时的上下文校验负责，那里才知道被测模型的上限；
+        在契约里写死一个数字既挡不住真正的问题，又限制了长上下文模型。
+        """
+        request = _ramp_request(input_tokens=10_000_000, max_output_tokens=5_000_000)
+        assert request.input_tokens == 10_000_000
+        assert request.max_output_tokens == 5_000_000
+
+    def test_fixed_has_no_upper_bound(self):
+        """固定并发的并发与计划时长都没有上限（原先 128 并发 / 3600 秒）。"""
+        request = CreateBenchmarkRunRequest(
+            model_id=1, mode="fixed", fixed={"concurrency": 999_999, "duration_seconds": 10**7}
+        )
+        assert request.fixed.concurrency == 999_999
+        assert request.fixed.duration_seconds == 10**7
+
+    def test_fixed_rejects_zero(self):
         with pytest.raises(ValidationError):
-            CreateBenchmarkRunRequest(model_id=1, mode="fixed", fixed={"duration_seconds": 3601})
+            CreateBenchmarkRunRequest(model_id=1, mode="fixed", fixed={"concurrency": 0})
+        with pytest.raises(ValidationError):
+            CreateBenchmarkRunRequest(model_id=1, mode="fixed", fixed={"duration_seconds": 0})
 
     def test_agent_concurrency_not_above_sessions(self):
+        """并发会话数不能超过总会话数：这是两个字段之间的交叉约束，不是数值上限。"""
         with pytest.raises(ValidationError, match="并发会话数不能超过总会话数"):
             CreateBenchmarkRunRequest(model_id=1, mode="agent", agent={"sessions": 2, "concurrency": 3})
 
-    def test_agent_sessions_bound(self):
+    def test_agent_has_no_upper_bound(self):
+        """会话数、并发、轮数、每轮往返次数、工具返回 token 数都没有上限。"""
+        request = CreateBenchmarkRunRequest(
+            model_id=1,
+            mode="agent",
+            agent={
+                "sessions": 10**6,
+                "concurrency": 10**5,
+                "turns": 9999,
+                "tools": {"round_trips": 999, "result_tokens": 10**6},
+            },
+        )
+        assert request.agent.sessions == 10**6
+        assert request.agent.concurrency == 10**5
+        assert request.agent.turns == 9999
+        assert request.agent.tools.round_trips == 999
+        assert request.agent.tools.result_tokens == 10**6
+
+    def test_agent_rejects_zero(self):
         with pytest.raises(ValidationError):
-            CreateBenchmarkRunRequest(model_id=1, mode="agent", agent={"sessions": 1001})
+            CreateBenchmarkRunRequest(model_id=1, mode="agent", agent={"sessions": 0})
+        with pytest.raises(ValidationError):
+            CreateBenchmarkRunRequest(model_id=1, mode="agent", agent={"turns": 0})
 
     def test_unknown_fields_rejected(self):
         with pytest.raises(ValidationError):
