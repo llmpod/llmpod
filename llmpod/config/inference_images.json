@@ -140,6 +140,40 @@
       ],
       "pooling_flags": "runner_convert"
     },
+    "vllm:0.31.0": {
+      "tool_parsers": [
+        "hermes",
+        "qwen3_coder",
+        "qwen3_xml",
+        "deepseek_v3",
+        "llama3_json",
+        "mistral",
+        "pythonic"
+      ],
+      "reasoning_parsers": [
+        "deepseek_r1",
+        "granite",
+        "qwen3"
+      ],
+      "pooling_flags": "runner_convert"
+    },
+    "vllm:0.33.0": {
+      "tool_parsers": [
+        "hermes",
+        "qwen3_coder",
+        "qwen3_xml",
+        "deepseek_v3",
+        "llama3_json",
+        "mistral",
+        "pythonic"
+      ],
+      "reasoning_parsers": [
+        "deepseek_r1",
+        "granite",
+        "qwen3"
+      ],
+      "pooling_flags": "runner_convert"
+    },
     "vllm:0.34.0": {
       "tool_parsers": [
         "hermes",
@@ -1066,6 +1100,104 @@
       "engine_version": "0.34.0",
       "image": "vllm/vllm-openai-rocm:v0.34.0",
       "default": true,
+      "notes": "加速算子仅覆盖 gfx942/950，其余架构走通用 kernel"
+    },
+    {
+      "id": "vllm-rocm-0251",
+      "engine": "vllm",
+      "arch": "rocm",
+      "gpu_model": [
+        "*"
+      ],
+      "driver": null,
+      "driver_required": false,
+      "engine_version": "0.25.1",
+      "image": "vllm/vllm-openai-rocm:v0.25.1",
+      "default": false,
+      "notes": "加速算子仅覆盖 gfx942/950，其余架构走通用 kernel"
+    },
+    {
+      "id": "vllm-rocm-0260",
+      "engine": "vllm",
+      "arch": "rocm",
+      "gpu_model": [
+        "*"
+      ],
+      "driver": null,
+      "driver_required": false,
+      "engine_version": "0.26.0",
+      "image": "vllm/vllm-openai-rocm:v0.26.0",
+      "default": false,
+      "notes": "加速算子仅覆盖 gfx942/950，其余架构走通用 kernel"
+    },
+    {
+      "id": "vllm-rocm-0271",
+      "engine": "vllm",
+      "arch": "rocm",
+      "gpu_model": [
+        "*"
+      ],
+      "driver": null,
+      "driver_required": false,
+      "engine_version": "0.27.1",
+      "image": "vllm/vllm-openai-rocm:v0.27.1",
+      "default": false,
+      "notes": "加速算子仅覆盖 gfx942/950，其余架构走通用 kernel"
+    },
+    {
+      "id": "vllm-rocm-0280",
+      "engine": "vllm",
+      "arch": "rocm",
+      "gpu_model": [
+        "*"
+      ],
+      "driver": null,
+      "driver_required": false,
+      "engine_version": "0.28.0",
+      "image": "vllm/vllm-openai-rocm:v0.28.0",
+      "default": false,
+      "notes": "加速算子仅覆盖 gfx942/950，其余架构走通用 kernel"
+    },
+    {
+      "id": "vllm-rocm-0290",
+      "engine": "vllm",
+      "arch": "rocm",
+      "gpu_model": [
+        "*"
+      ],
+      "driver": null,
+      "driver_required": false,
+      "engine_version": "0.29.0",
+      "image": "vllm/vllm-openai-rocm:v0.29.0",
+      "default": false,
+      "notes": "加速算子仅覆盖 gfx942/950，其余架构走通用 kernel"
+    },
+    {
+      "id": "vllm-rocm-0310",
+      "engine": "vllm",
+      "arch": "rocm",
+      "gpu_model": [
+        "*"
+      ],
+      "driver": null,
+      "driver_required": false,
+      "engine_version": "0.31.0",
+      "image": "vllm/vllm-openai-rocm:v0.31.0",
+      "default": false,
+      "notes": "加速算子仅覆盖 gfx942/950，其余架构走通用 kernel"
+    },
+    {
+      "id": "vllm-rocm-0330",
+      "engine": "vllm",
+      "arch": "rocm",
+      "gpu_model": [
+        "*"
+      ],
+      "driver": null,
+      "driver_required": false,
+      "engine_version": "0.33.0",
+      "image": "vllm/vllm-openai-rocm:v0.33.0",
+      "default": false,
       "notes": "加速算子仅覆盖 gfx942/950，其余架构走通用 kernel"
     },
     {

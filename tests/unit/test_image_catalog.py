@@ -873,6 +873,16 @@ class TestRocmEntries:
         assert entry.image == "vllm/vllm-openai-rocm:v0.32.0"
         assert entry.default is False
 
+    def test_vllm_rocm_025_plus_versions_all_selectable(self):
+        """0.25 以上每个版本都有通用镜像条目（tag 均已核实存在于 Docker Hub），
+        全部非 default（默认仍是 0.34.0）。"""
+        for version in ("0.25.1", "0.26.0", "0.27.1", "0.28.0", "0.29.0", "0.30.0", "0.31.0", "0.32.0", "0.33.0", "0.34.0"):
+            entry = image_catalog.pick_entry(engine="vllm", arch="rocm", engine_version=version)
+            assert entry is not None, version
+            assert entry.image == f"vllm/vllm-openai-rocm:v{version}", version
+            assert entry.default == (version == "0.34.0"), version
+            assert entry.gpu_model == ["*"], version
+
     def test_sglang_rocm_has_no_entry(self):
         """SGLang 在 AMD 上暂无条目：官方 ROCm 镜像未经实测，先整体下架，
         待实测验证后再恢复（vLLM 仍是 AMD 上的可用引擎）。"""
