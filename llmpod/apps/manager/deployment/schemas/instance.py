@@ -44,6 +44,13 @@ class InstanceSpec(BaseModel):
     # InstanceSpec 是 extra="forbid"，删字段会让 6 处读回点抛错。
     hip_indices: list[int] | None = None
 
+    # ---- 编排期回填 ----
+    # 实际启动镜像（build_run_spec 解析出的完整地址；随 spec JSONB 持久化，
+    # 详情 API 透出——前端按 image_tag 反查目录只能猜到第一条变体，与本字段
+    # 口径不一致即「向导选的镜像 ≠ 详情显示的镜像」）。重建 START payload 时
+    # 重算刷新；restart 重置轮清空。
+    resolved_image: str | None = None
+
     # ---- RankResolver.fill 填充 ----
     master_addr: str | None = None
     master_port: int | None = None

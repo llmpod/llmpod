@@ -293,6 +293,16 @@ class TestRestart:
         assert orch.ledger.get_reserved_for_deployment("dep-1") == {"g1": pytest.approx(_expected_vram())}
         assert len(session.all(DeploymentGpuAssignment)) == 1
 
+    async def test_restart_clears_resolved_image(self, orch, patched_db):
+        """重启重置轮清空上一轮实际镜像——新一轮未起容器前详情页不能显示旧值。"""
+        session = patched_db
+        _seed(session)
+        session._store[Instance]["i-0"].spec = {**_SPEC, "resolved_image": "registry/old:v1"}
+        await orch.restart("dep-1", trigger="user:1")
+
+        inst = await session.get(Instance, "i-0")
+        assert inst.spec.get("resolved_image") is None
+
     async def test_restart_cpu_lane_reserves_ram(self, orch, patched_db):
         """纯 CPU 部署实例（arch=cpu、无卡号）不被缺卡号守卫误拒：按节点重预留内存。"""
         session = patched_db

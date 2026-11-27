@@ -512,6 +512,8 @@ class DeploymentOrchestrator:
                 r.status = InstanceStatus.PENDING
                 r.container_id = None
                 r.last_error = None
+                # 清上一轮实际镜像：新一轮 START 重算前详情页不显示旧值
+                inst.resolved_image = None
                 r.spec = inst.model_dump()
             # 副本/引擎投影回初值：停止期间的 down/serving 是上一轮残影，新一轮容器
             # 阶段推进时投影链重算（此处不重算——分片刚回 PENDING，算了也是 provisioning）

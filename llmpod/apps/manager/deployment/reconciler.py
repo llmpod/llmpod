@@ -579,13 +579,14 @@ async def _ensure_start_tasks(
             if prev is not None and prev.status == TaskStatus.SUCCESS and irow.status not in INSTANCE_DEAD_STATUSES:
                 continue  # 已启动成功（幂等短路）
             inst = InstanceSpec.model_validate(irow.spec or {})
+            payload = _start_payload(dep, model, adapter, config, inst)
             task, need_dispatch, denial = await task_ops.ensure_task_row(
                 db,
                 resource_type=TaskResourceType.INSTANCE,
                 resource_key=rk,
                 node_id=irow.assigned_node,
                 task_type=TaskType.START_INSTANCE,
-                payload=_start_payload(dep, model, adapter, config, inst).model_dump(mode="json"),
+                payload=payload.model_dump(mode="json"),
                 # 看门狗不在此处指定，走任务类型默认值（START 为小时级）：readiness 已改成
                 # 「容器活着就一直等」，按 health_check 推算的上限会在 node 侧还在等的
                 # 时候先把它掐掉
@@ -599,8 +600,14 @@ async def _ensure_start_tasks(
                 ) or f"实例启动失败（超自动重试上限 {MAX_AUTO_ATTEMPTS}）"
                 break
             latest[rk] = task
+            # 编排期解析出的实际镜像写回 spec（详情页透出口径）：payload 重算即刷新，
+            # 不 gated 在 need_dispatch 上（active RUNNING 时不打扰容器，但口径仍要新）；
+            # 值未变不重写，避免每个 reconcile tick 白付一次 JSONB 序列化 + UPDATE
+            row = rows_by_id.get(irow.instance_id)
+            if row is not None and inst.resolved_image != payload.spec.image:
+                inst.resolved_image = payload.spec.image
+                row.spec = inst.model_dump(mode="json")
             if need_dispatch:
-                row = rows_by_id.get(irow.instance_id)
                 if row is not None:
                     if task.attempt > 1:
                         # 重试：清上一轮的容器态/错误，回到 PENDING 等本轮 STARTING

@@ -555,6 +555,75 @@ class TestEnsureStartTasksCrashRelaxation:
         assert latest is not None
 
 
+class TestEnsureStartTasksResolvedImage:
+    """_ensure_start_tasks 把编排期解析出的实际镜像写回 instance.spec（详情页透出口径）。"""
+
+    async def test_start_task_writes_resolved_image_to_spec(self, monkeypatch):
+        session = FakeSession()
+        dep = _dep(session, status="creating", phase="START_HEAD")
+        _model(session)
+        _inst(session, status="STARTING")
+        _patch_db(monkeypatch, session)
+
+        async def _fake_ensure_row(db, **kw):
+            new = Task(
+                id="t-new",
+                resource_type="INSTANCE",
+                resource_key=kw["resource_key"],
+                node_id=kw["node_id"],
+                type=kw["task_type"],
+                status=TaskStatus.PENDING,
+                attempt=1,
+                payload={},
+            )
+            session.preload(new)
+            return new, True, None
+
+        def _fake_payload(dep, model, adapter, config, inst):
+            from llmpod.tunnel.schemas import DeploySpec, StartInstancePayload
+
+            return StartInstancePayload(
+                deployment_id="dep1",
+                instance_id="i1",
+                rank=0,
+                role="full",
+                container_name="c1",
+                spec=DeploySpec(image="registry/vllm:rocm-2.9", name="c1"),
+            )
+
+        monkeypatch.setattr(reconciler, "_start_payload", _fake_payload)
+        monkeypatch.setattr(task_ops, "ensure_task_row", _fake_ensure_row)
+
+        async def _noop(t):
+            pass
+
+        monkeypatch.setattr(task_ops, "dispatch_task", _noop)
+
+        await reconciler._ensure_start_tasks(dep, None, None, _FakeAdapter(), session.all(Instance))
+
+        row = await session.get(Instance, "i1")
+        assert row.spec["resolved_image"] == "registry/vllm:rocm-2.9"
+
+    async def test_shortcircuited_instance_keeps_existing_spec(self, monkeypatch):
+        """幂等短路（READY + 历史 SUCCESS）不改写 spec——没重算 payload 就没新镜像可写。"""
+        session = FakeSession()
+        dep = _dep(session, status="creating", phase="START_HEAD")
+        _model(session)
+        _inst(session, status="READY", spec={"resolved_image": "old"})
+        _start_task(session, rank=0, status="SUCCESS")
+        _patch_db(monkeypatch, session)
+
+        async def _no_task(db, **kw):
+            raise AssertionError("短路分支不应建 task")
+
+        monkeypatch.setattr(task_ops, "ensure_task_row", _no_task)
+
+        await reconciler._ensure_start_tasks(dep, None, None, _FakeAdapter(), session.all(Instance))
+
+        row = await session.get(Instance, "i1")
+        assert row.spec["resolved_image"] == "old"
+
+
 class _FakeAdapter:
     """最小 adapter 桩（build_run_spec 路径走不到——payload 由 _fake_ensure_row 桩掉）。"""
 
