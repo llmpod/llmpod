@@ -11,6 +11,7 @@ import {
   ListOutline,
   PersonOutline,
   PricetagsOutline,
+  PulseOutline,
   ReceiptOutline,
   RocketOutline,
   ServerOutline,
@@ -107,6 +108,7 @@ export const allMenus: LayoutMenuGroup[] = [
       { label: '在线调试', name: 'playground', icon: TerminalOutline },
       { label: '模型市场', name: 'model-mark', icon: StorefrontOutline },
       { label: 'API Key', name: 'api-key', icon: KeyOutline },
+      { label: '基准测试', name: 'benchmark', icon: PulseOutline },
     ],
   },
   {

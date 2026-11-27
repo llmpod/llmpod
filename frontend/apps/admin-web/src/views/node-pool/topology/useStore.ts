@@ -41,6 +41,8 @@ export interface FlowGpu {
   nodeId: string
   /** 型号,如 RTX 4090 */
   name: string
+  /** 软件栈名(nvidia/cann/rocm/cpu;品牌图标兜底匹配用) */
+  arch?: string
   /** 显存总量 GB */
   memory: number
   /** 已用显存 GB(实时) */
@@ -197,6 +199,7 @@ function adaptTopology(raw: ClusterTopology): ClusterGraphData {
       uuid: item.uuid,
       nodeId: item.node_id,
       name: item.name,
+      arch: item.arch,
       memory: item.total_vram_gb,
       usedVramGb: item.used_vram_gb,
       availVramGb: item.available_vram_gb,

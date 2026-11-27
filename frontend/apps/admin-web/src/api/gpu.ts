@@ -40,7 +40,7 @@ export interface GpuData {
   index: number
   /** GPU 型号名称 */
   name: string
-  /** GPU 架构，如 ampere / hopper / ascend910 */
+  /** 软件栈名，如 nvidia / cann / rocm / cpu */
   arch: string
   /** 显存总量（GB） */
   total_vram_gb: number

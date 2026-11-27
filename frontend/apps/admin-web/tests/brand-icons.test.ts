@@ -71,8 +71,18 @@ describe('brandIcons 拓扑节点品牌图标匹配', () => {
     expect(nameOf(gpuBrandIcon('Atlas 300I Duo'))).toBe('BrandAscend')
   })
 
+  it('GPU:AMD 按 amd/rocm/instinct/radeon 关键词及 arch 兜底命中', () => {
+    expect(nameOf(gpuBrandIcon('AMD Radeon AI PRO R9700'))).toBe('BrandAmd')
+    expect(nameOf(gpuBrandIcon('AMD Instinct MI250X'))).toBe('BrandAmd')
+    expect(nameOf(gpuBrandIcon('Instinct MI300X'))).toBe('BrandAmd')
+    expect(nameOf(gpuBrandIcon('Radeon RX 9070 XT'))).toBe('BrandAmd')
+    expect(nameOf(gpuBrandIcon('ROCm Accelerator'))).toBe('BrandAmd')
+    // 型号未带品牌词时可由软件栈 arch=rocm 兜底命中
+    expect(nameOf(gpuBrandIcon('gfx1201', 'rocm'))).toBe('BrandAmd')
+  })
+
   it('GPU:未知型号返回 null;型号词不误伤异厂名称', () => {
-    expect(gpuBrandIcon('AMD Instinct MI250X')).toBeNull()
+    expect(gpuBrandIcon('Intel Arc A770')).toBeNull()
     expect(gpuBrandIcon('')).toBeNull()
     // Ascend 名称不应误命中 NVIDIA 型号词(a10 等)
     expect(nameOf(gpuBrandIcon('Ascend 910B'))).toBe('BrandAscend')

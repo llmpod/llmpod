@@ -24,7 +24,7 @@ export interface EngineOut {
   display_name: string
   /** 支持的权重格式:safetensors | gguf */
   supported_formats: string[]
-  /** 支持的软件栈:nvidia | cann | cpu(架构过滤的事实源) */
+  /** 支持的软件栈:nvidia | cann | rocm | cpu(架构过滤的事实源) */
   supported_gpu_archs: string[]
   /** 支持的模型类别:llm | embedding | rerank | multimodal | image | stt | tts */
   supported_categories: string[]

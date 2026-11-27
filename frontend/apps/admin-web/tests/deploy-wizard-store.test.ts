@@ -532,6 +532,39 @@ describe('GPU 可选性与禁选原因', () => {
     expect(store.inspectDisabledReason(gpuOf('gpu-no-image'))).toBe('无匹配镜像')
   })
 
+  it('missing_render_node 灰化不可选,优先取 grey_detail,缺失时回退后端口径文案', () => {
+    store.topology.value = makeTopology({
+      nodes: [makeNode('n1')],
+      gpus: [
+        makeGpu('gpu-amd-detail', 'n1', { name: 'AMD Radeon AI PRO R9700', arch: 'rocm' }),
+        makeGpu('gpu-amd-fallback', 'n1', { name: 'AMD Instinct MI300X', arch: 'rocm' }),
+      ],
+    })
+    store.inspect.value = makeInspect({
+      cluster_gpus: [
+        makeAssessed('gpu-amd-detail', 'n1', {
+          arch: 'rocm',
+          grey_reason: 'missing_render_node',
+          grey_detail: '未采集到渲染节点(/dev/dri/renderD*),请升级采集器并等待重新上报',
+        }),
+        makeAssessed('gpu-amd-fallback', 'n1', {
+          arch: 'rocm',
+          grey_reason: 'missing_render_node',
+          grey_detail: null,
+        }),
+      ],
+    })
+
+    expect(store.isGpuSelectable(gpuOf('gpu-amd-detail'))).toBe(false)
+    expect(store.inspectDisabledReason(gpuOf('gpu-amd-detail'))).toBe(
+      '未采集到渲染节点(/dev/dri/renderD*),请升级采集器并等待重新上报',
+    )
+    expect(store.isGpuSelectable(gpuOf('gpu-amd-fallback'))).toBe(false)
+    const fallbackReason = store.inspectDisabledReason(gpuOf('gpu-amd-fallback'))
+    expect(fallbackReason).toContain('等待节点重新上报')
+    expect(fallbackReason).toContain('需新版采集器')
+  })
+
   describe('nodeDisabledReason 节点不可选原因(node_support)', () => {
     function nodeOf(id: string): TopologyNode {
       const node = store.topology.value?.nodes.find((item) => item.id === id)

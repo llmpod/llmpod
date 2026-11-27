@@ -23,4 +23,14 @@ describe('窄屏(≤767px)全局保护样式', () => {
     expect(css).toContain('.n-descriptions-table-header')
     expect(css).toContain('width: auto')
   })
+
+  it('LmTableCard 标签列在定宽轨内允许自然换行,不因 nowrap 横向溢出重叠值列', () => {
+    const source = readSrc('../../src/components/table/LmTableCard.vue')
+    const match = source.match(/\.lm-table-card__label\s*\{([^}]*)\}/)
+    expect(match).not.toBeNull()
+    const block = match![1]
+    expect(block).toContain('min-width: 0')
+    expect(block).toContain('overflow-wrap: break-word')
+    expect(block).not.toContain('white-space: nowrap')
+  })
 })

@@ -190,6 +190,12 @@ const AscendIcon = brandIcon('BrandAscend', '0 42 142 162', [
   },
 ])
 
+/** AMD(Simple Icons 官方箭头标比例归一化至 24×24;品牌红 #ED1C24) */
+const AmdIcon = brandIcon('BrandAmd', '0 0 24 24', [
+  { d: 'M0 0h24v24l-6.6-6.6V6.6H6.6z', fill: '#ED1C24' },
+  { d: 'M6.6 7.8 0 14.4V24h9.6l6.6-6.6H6.6z', fill: '#ED1C24' },
+])
+
 // ---------- 匹配规则 ----------
 
 /** 推理引擎 / Serving:引擎 key、display name 或镜像名均可命中 */
@@ -237,6 +243,8 @@ const GPU_RULES: BrandRule[] = [
   },
   // 华为昇腾(含 Atlas 系列整机/模组)
   { icon: AscendIcon, keywords: ['ascend', '昇腾', 'atlas', '910b', '910c', '310p'] },
+  // AMD(含 ROCm 软件栈、Instinct 加速卡与 Radeon 系列)
+  { icon: AmdIcon, keywords: ['amd', 'rocm', 'instinct', 'radeon'] },
 ]
 
 /** 多段文本(名称/key/别名)合并后做小写包含匹配;全部为空返回 null */

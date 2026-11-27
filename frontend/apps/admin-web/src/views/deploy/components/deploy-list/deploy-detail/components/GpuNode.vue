@@ -8,8 +8,8 @@ import type { GpuNodeData } from '../graph'
 
 const props = defineProps<NodeProps>()
 const gpu = computed(() => props.data.record as GpuNodeData)
-/** GPU 厂商品牌图标(NVIDIA/昇腾),未命中回退通用芯片图标 */
-const icon = computed(() => gpuBrandIcon(gpu.value.name) ?? HardwareChipOutline)
+/** GPU 厂商品牌图标(NVIDIA/AMD/昇腾),未命中回退通用芯片图标 */
+const icon = computed(() => gpuBrandIcon(gpu.value.name, gpu.value.arch) ?? HardwareChipOutline)
 const statusDot = computed(() => GPU_STATUS_MAP[gpu.value.status]?.dot ?? 'bg-secondary')
 /** 显存占用百分比(已用/总量);总量为 0 时归 0 防除零 */
 const vramPercent = computed(() =>

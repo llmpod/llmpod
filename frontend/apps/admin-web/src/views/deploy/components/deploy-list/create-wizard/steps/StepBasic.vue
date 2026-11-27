@@ -88,8 +88,8 @@ const effectiveFormEngine = computed(() =>
 const imageVersionOptions = computed(() => buildImageVersionOptions(store.imageEntries.value))
 
 /**
- * 架构标签配色:nvidia 绿 / cann 橙(与蓝、青明显区分,两种色相互补不易看混)。
- * 直接消费运行时主题色变量(--n-success-color / --n-warning-color 是 RGB 串,须用 rgb()/rgba() 包裹),
+ * 架构标签配色:nvidia 绿 / cann 橙 / rocm 红(与蓝、青明显区分,三种色相直观对应厂商色且不易看混)。
+ * 直接消费运行时主题色变量(--n-success-color / --n-warning-color / --n-error-color 是 RGB 串,须用 rgb()/rgba() 包裹),
  * 字取实色、底取 10% 透明,明暗主题与主题色变更都自动跟随。
  */
 const ARCH_TAG_STYLE: Record<string, { background: string; color: string }> = {
@@ -101,9 +101,18 @@ const ARCH_TAG_STYLE: Record<string, { background: string; color: string }> = {
     background: 'rgba(var(--n-warning-color), 0.12)',
     color: 'rgb(var(--n-warning-color))',
   },
+  rocm: {
+    background: 'rgba(var(--n-error-color), 0.1)',
+    color: 'rgb(var(--n-error-color))',
+  },
 }
 
-/** 架构标签(VNode):彩色小 tag,文案为 arch 原值 */
+/** 架构标签文案覆盖:rocm 面向用户统一显示「AMD(rocm)」,其余架构保留 arch 原值 */
+const ARCH_TAG_LABEL: Record<string, string> = {
+  rocm: 'AMD(rocm)',
+}
+
+/** 架构标签(VNode):彩色小 tag,rocm 统一显示「AMD(rocm)」,其余显示 arch 原值 */
 function renderArchTag(arch: string): VNodeChild {
   const style = ARCH_TAG_STYLE[arch]
   return h(
@@ -115,7 +124,7 @@ function renderArchTag(arch: string): VNodeChild {
         ? { backgroundColor: style.background, color: style.color }
         : { backgroundColor: 'var(--c-fill-4)', color: 'var(--c-secondary)' },
     },
-    arch,
+    ARCH_TAG_LABEL[arch] ?? arch,
   )
 }
 
@@ -146,7 +155,11 @@ function renderDriverRequirement(option: ImageVersionOption): VNodeChild {
                 },
                 [
                   h('span', { class: 'text-secondary' }, row.group),
-                  h('span', null, formatDriver(row.driver)),
+                  h(
+                    'span',
+                    { class: 'shrink-0 whitespace-nowrap' },
+                    row.driver ? formatDriver(row.driver) : '不限',
+                  ),
                 ],
               ),
             ),

@@ -95,9 +95,9 @@ export interface InspectClusterGpu {
   total_vram_gb: number
   available_vram_gb: number
   status: GpuStatus
-  /** 灰化原因:arch_mismatch(架构不被引擎支持) | no_image(引擎/镜像对该卡型号/驱动/镜像 tag 无匹配) | offline(离线);null 表示可参与选卡 */
-  grey_reason: 'arch_mismatch' | 'no_image' | 'offline' | null
-  /** 灰化原因人读详情(no_image 时必填,其余可空);展示时优先于 grey_reason 文案 */
+  /** 灰化原因:arch_mismatch(架构不被引擎支持) | no_image(引擎/镜像对该卡型号/驱动/镜像 tag 无匹配) | offline(离线) | missing_render_node(AMD 卡缺渲染节点);null 表示可参与选卡 */
+  grey_reason: 'arch_mismatch' | 'no_image' | 'offline' | 'missing_render_node' | null
+  /** 灰化原因人读详情(no_image/missing_render_node 时必填,其余可空);展示时优先于 grey_reason 文案 */
   grey_detail: string | null
   /** 单卡(tp=1)即可承载;false 表示需多卡 TP */
   fit: boolean

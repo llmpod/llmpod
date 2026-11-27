@@ -1363,13 +1363,14 @@ export function useWizardStore() {
     arch_mismatch: '架构不匹配',
     no_image: '无匹配镜像',
     offline: '离线',
+    missing_render_node: 'AMD 卡缺少渲染节点,等待节点重新上报(需新版采集器)',
   }
 
   /** inspect 禁选原因(优先于拓扑原因展示);grey_detail 人读详情优先,缺省回退 grey_reason 文案 */
   function inspectDisabledReason(gpu: TopologyGpu): string | null {
     const assessed = inspectGpuMap.value.get(gpu.uuid)
     if (assessed?.grey_reason) {
-      return assessed.grey_detail ?? GREY_REASON_LABELS[assessed.grey_reason] ?? '不可用'
+      return assessed.grey_detail || GREY_REASON_LABELS[assessed.grey_reason] || '不可用'
     }
     const ownerSeq = replicaIndexOfUuid.value.get(gpu.uuid)
     if (ownerSeq !== undefined && ownerSeq !== activeReplicaIndex.value + 1) {

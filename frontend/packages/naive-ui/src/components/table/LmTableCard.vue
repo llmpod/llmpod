@@ -605,10 +605,13 @@ const VNodeBridge = defineComponent({
   align-items: baseline;
 }
 .lm-table-card__label {
-  /* 原 text-tertiary #c7c7c7 = 1.69:1,远低于正文 4.5:1 */
+  /* 原 text-tertiary #c7c7c7 = 1.69:1,远低于正文 4.5:1;
+     允许在 6.8rem 定宽轨内自然换行,避免带单位的长列标题(如「输出吞吐 (tok/s)」)横向溢出重叠值列 */
+  min-width: 0;
   color: var(--c-default);
   font-size: 1.2rem;
-  white-space: nowrap;
+  line-height: 1.4;
+  overflow-wrap: break-word;
 }
 .lm-table-card__value {
   margin: 0;

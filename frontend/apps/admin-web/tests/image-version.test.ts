@@ -56,10 +56,49 @@ describe('imageVersion 聚合(第 3 点:版本下拉显示架构标签与驱动�
     ])
   })
 
-  it('driverGroup:cann 通配机型不细分,其它架构一律用 arch 原值,glob 通配符去掉', () => {
+  it('rocm 带 MI 系列 / RDNA4 型号时参照昇腾按型号细分驱动要求', () => {
+    const options = buildImageVersionOptions([
+      entry({ id: 'a', arch: 'nvidia', gpu_model: ['*'], driver: '>=580' }),
+      entry({ id: 'b', arch: 'rocm', gpu_model: ['*MI300*', '*MI325*'], driver: '>=6.2' }),
+      entry({ id: 'c', arch: 'rocm', gpu_model: ['*R9700*', '*RX 9070*'], driver: null }),
+    ])
+
+    expect(options).toHaveLength(1)
+    expect(options[0].archs).toEqual(['nvidia', 'rocm'])
+    expect(options[0].drivers).toEqual([
+      { group: 'nvidia', driver: '>=580' },
+      { group: 'rocm MI300/MI325', driver: '>=6.2' },
+      { group: 'rocm R9700/RX 9070', driver: '' },
+    ])
+  })
+
+  it('同版本已有驱动要求时,缺 driver 的 rocm 通配条目也保留分组行(不与同组显式驱动重复)', () => {
+    const options = buildImageVersionOptions([
+      entry({ id: 'a', arch: 'nvidia', gpu_model: ['*'], driver: '>=580' }),
+      entry({ id: 'b', arch: 'rocm', gpu_model: ['*'], driver: null }),
+      entry({ id: 'c', arch: 'rocm', gpu_model: ['*MI300*'], driver: null }),
+      entry({ id: 'd', arch: 'rocm', gpu_model: ['*MI300*'], driver: '>=6.2' }),
+    ])
+
+    expect(options).toHaveLength(1)
+    expect(options[0].drivers).toEqual([
+      { group: 'nvidia', driver: '>=580' },
+      { group: 'rocm MI300', driver: '>=6.2' },
+      { group: 'rocm', driver: '' },
+    ])
+  })
+
+  it('driverGroup:cann/rocm 通配机型不细分、带具体型号按型号细分,其它架构用 arch 原值', () => {
     expect(driverGroup(entry({ arch: 'cann', gpu_model: ['*'] }))).toBe('cann')
     expect(driverGroup(entry({ arch: 'cann', gpu_model: ['*310P*'] }))).toBe('cann 310P')
     expect(driverGroup(entry({ arch: 'cann', gpu_model: ['*910B*', '*A2*'] }))).toBe('cann 910B/A2')
+    expect(driverGroup(entry({ arch: 'rocm', gpu_model: ['*'] }))).toBe('rocm')
+    expect(driverGroup(entry({ arch: 'rocm', gpu_model: ['*MI300*', '*MI250*'] }))).toBe(
+      'rocm MI300/MI250',
+    )
+    expect(driverGroup(entry({ arch: 'rocm', gpu_model: ['*Radeon*R9700*'] }))).toBe(
+      'rocm Radeon R9700',
+    )
     expect(driverGroup(entry({ arch: 'nvidia', gpu_model: ['A100'] }))).toBe('nvidia')
   })
 

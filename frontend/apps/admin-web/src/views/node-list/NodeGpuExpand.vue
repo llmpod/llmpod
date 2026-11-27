@@ -15,7 +15,7 @@ import {
  * 面板让展开区与父行形成从属层级;列义由表头一次交代,数据行不再重复灰色标签,
  * 多卡时同列纵向对齐、一眼可扫;数据直接取列表行聚合的 gpus,展开不再单独发请求;
  * 驱动版本/GPU 数量等汇总信息主表格行已有,此处不重复展示。
- * 型号列带厂商品牌图标(gpuBrandIcon 按型号匹配 NVIDIA/昇腾,未命中回退通用芯片图标)。
+ * 型号列带厂商品牌图标(gpuBrandIcon 按型号与软件栈匹配 NVIDIA/AMD/昇腾,未命中回退通用芯片图标)。
  * 显存/利用率列均为 文字在上 + 迷你进度条在下 的纵向结构,与主表格用量单元格一致:
  * 显存列展示 已用/总量 + 占用进度条;利用率列展示核心利用率 + 进度条(悬浮交代显存利用率/温度摘要);
  * runtime 为 null(节点离线或心跳未上报)时利用率渲染 —、显存列回退静态总量,不把缺数据当 0,
@@ -25,7 +25,7 @@ defineProps<{ gpus: GpuData[] }>()
 
 /** 单卡厂商品牌图标或通用芯片图标 */
 function iconOf(g: GpuData) {
-  return gpuBrandIcon(g.name) ?? HardwareChipOutline
+  return gpuBrandIcon(g.name, g.arch) ?? HardwareChipOutline
 }
 
 /** 利用率列悬浮摘要:核心/显存利用率 + 温度 */

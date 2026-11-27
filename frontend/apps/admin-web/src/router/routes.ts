@@ -93,6 +93,11 @@ export const routes: RouteRecordRaw[] = [
         component: () => import('@/views/api-key/index.vue'),
       },
       {
+        path: 'benchmark',
+        name: 'benchmark',
+        component: () => import('@/views/benchmark/index.vue'),
+      },
+      {
         path: 'logs',
         name: 'logs',
         component: () => import('@/views/logs/index.vue'),
