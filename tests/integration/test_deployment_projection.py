@@ -145,16 +145,31 @@ class TestProjectionChain:
 
         assert eng.status == "down" and rep.status == "down"
 
-    async def test_stopped_deployment_projects_down_to_endpoint(self):
-        """主动停止后：引擎/副本/端点一致收敛为 down，端点不得残留 healthy。"""
+    async def test_stopped_deployment_projects_stopped_to_replica_and_endpoint(self):
+        """主动停止后：副本/端点收敛为 stopped（计划内停止不是异常），引擎层仍按 down。"""
         session = FakeSession()
         dep, rep, eng, shards, ep = _mk_stack(session, dep_status="stopped", shard_statuses=("STOPPED",))
 
         await deployment_projection.project_upwards(session, dep.deployment_id)
 
         assert eng.status == "down"
-        assert rep.status == "down"
-        assert ep.health_status == "down"
+        assert rep.status == "stopped"
+        assert ep.health_status == "stopped"
+
+    async def test_stopped_deployment_restart_recovers_projection(self):
+        """停止部署重新 running 且分片 READY：投影恢复正常推导，不残留 stopped。"""
+        session = FakeSession()
+        dep, rep, eng, shards, ep = _mk_stack(session, dep_status="stopped", shard_statuses=("STOPPED",))
+        await deployment_projection.project_upwards(session, dep.deployment_id)
+
+        dep.status = "running"
+        for s in shards:
+            s.status = "READY"
+        await deployment_projection.project_upwards(session, dep.deployment_id)
+
+        assert rep.status == "serving"
+        assert ep.health_status == "healthy"
+        assert dep.health_status == "healthy"
 
     async def test_no_replica_rows_is_noop(self):
         """无副本行的旧数据：投影整体跳过，不误写端点/健康。"""

@@ -67,12 +67,14 @@ class ReplicaStatus(StrEnum):
     """model_deployment_replica.status：副本投影状态（DB CHECK 同名）。
 
     纯投影：份内全部引擎 ready ⇔ serving；任一引擎 down ⇒ down（份内配对作废，
-    整份判死）；其余 provisioning。写点在投影链。
+    整份判死）；其余 provisioning。写点在投影链。例外：部署停止（status=stopped）
+    时整层收敛 stopped（计划内停止不是故障），不走引擎推导。
     """
 
     PROVISIONING = "provisioning"  # 份内引擎未全部就绪
     SERVING = "serving"  # 份内全部引擎 ready，对外承担流量
     DOWN = "down"  # 任一引擎 down，端点摘流量
+    STOPPED = "stopped"  # 部署计划内停止（stopped 部署整层收敛此值，不走引擎推导）
 
 
 class DeploymentPhase(StrEnum):

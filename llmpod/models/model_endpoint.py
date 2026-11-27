@@ -81,7 +81,7 @@ class ModelEndpoint(Base, IntIdMixin, TimestampMixin):
         String(50),
         nullable=False,
         server_default="healthy",
-        comment="健康状态：healthy | degraded | down",
+        comment="健康状态：healthy | degraded | down | stopped（本地部署停止后投影收敛 stopped）",
     )
     last_synced_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True, comment="最近一次部署投影同步时间（外部端点恒 NULL）"
@@ -89,7 +89,7 @@ class ModelEndpoint(Base, IntIdMixin, TimestampMixin):
 
     __table_args__ = (
         CheckConstraint(
-            "health_status IN ('healthy', 'degraded', 'down')",
+            "health_status IN ('healthy', 'degraded', 'down', 'stopped')",
             name="ck_model_endpoint_health",
         ),
         # 一协议一条端点：本地 (deployment_id, replica_id, protocol) 唯一（一副本一

@@ -18,6 +18,8 @@
   整份判死）；其余 provisioning。
 - 端点 health = 所属副本 serving ⇔ healthy，否则 down（proxy 快照过滤摘/回流量，
   API 网关零改动）。
+- stopped 部署（计划内停止）：副本/端点整层收敛 stopped，不走引擎/副本推导——
+  停止不是故障，引擎层仍按容器状态推导。
 - 部署健康灯 = 全副本 serving ⇔ healthy；任一副本 down/provisioning 或宿主节点离线
   ⇒ degraded（仅 running 期维护；crash 计数不在投影范围——那是崩溃事件计数，无法
   从当前状态反推历史）。
@@ -137,9 +139,13 @@ async def project_upwards(db: AsyncSession, deployment_id: str) -> None:
         if e.status != target:
             e.status = target
 
+    # stopped 部署：计划内停止不是故障，副本/端点整层收敛 stopped，不走引擎推导
+    # （引擎层无此态，仍按容器状态推导；缩容等 running 期路径不受影响）
+    dep_stopped = dep.status == DeploymentStatus.STOPPED
+
     # 副本投影
     for r in replica_rows:
-        target = replica_status_from_engines(engines_by_rep.get(r.replica_id, []))
+        target = ReplicaStatus.STOPPED if dep_stopped else replica_status_from_engines(engines_by_rep.get(r.replica_id, []))
         if r.status != target:
             r.status = target
 
@@ -149,10 +155,15 @@ async def project_upwards(db: AsyncSession, deployment_id: str) -> None:
     )
     replica_status_by_id = {r.replica_id: r.status for r in replica_rows}
     for ep in endpoints:
-        rid = ep.model_deployment_replica_id
-        # restart 保留端点身份；FINALIZING 更新重分配的地址前，不得向旧端口送流量。
-        serving = dep.status == DeploymentStatus.RUNNING and replica_status_by_id.get(rid) == ReplicaStatus.SERVING
-        target = "healthy" if serving else "down"
+        if dep_stopped:
+            # 停止部署收敛 stopped 而非 down（计划内摘流 ≠ 故障）；数据面候选闸门
+            # health_status != "healthy" 对两者同样排除
+            target = "stopped"
+        else:
+            rid = ep.model_deployment_replica_id
+            # restart 保留端点身份；FINALIZING 更新重分配的地址前，不得向旧端口送流量。
+            serving = dep.status == DeploymentStatus.RUNNING and replica_status_by_id.get(rid) == ReplicaStatus.SERVING
+            target = "healthy" if serving else "down"
         if ep.health_status != target:
             ep.health_status = target
 

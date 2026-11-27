@@ -36,6 +36,7 @@ from sqlalchemy import CheckConstraint
 from llmpod.models import (
     Instance as InstanceTable,
     ModelDeployment,
+    ModelEndpoint,
 )
 
 
@@ -72,7 +73,14 @@ def test_instance_status_matches_check():
 
 def test_replica_layer_status_matches_checks():
     # ck_model_deployment_replica_status / ck_model_deployment_instance_status（四层投影层）
-    assert _values(ReplicaStatus) == {"provisioning", "serving", "down"}
+    assert _values(ReplicaStatus) == {"provisioning", "serving", "down", "stopped"}
+    # ck_model_endpoint_health（端点健康无枚举类，投影层散写字面量——用字面量集守门）
+    assert check_values(ModelEndpoint.__table__, "ck_model_endpoint_health") == {
+        "healthy",
+        "degraded",
+        "down",
+        "stopped",
+    }
     assert _values(EngineStatus) == {"provisioning", "starting", "ready", "down"}
 
 

@@ -38,7 +38,7 @@ class ModelDeploymentReplica(Base, TimestampMixin):
         String(50),
         nullable=False,
         server_default="provisioning",
-        comment="投影状态：provisioning | serving | down（份内全部引擎 ready ⇔ serving；任一死 ⇔ down）",
+        comment="投影状态：provisioning | serving | down | stopped（份内全部引擎 ready ⇔ serving；任一死 ⇔ down；部署停止整层收敛 stopped）",
     )
     spec: Mapped[dict] = mapped_column(
         JSONB,
@@ -50,7 +50,7 @@ class ModelDeploymentReplica(Base, TimestampMixin):
 
     __table_args__ = (
         CheckConstraint(
-            "status IN ('provisioning', 'serving', 'down')",
+            "status IN ('provisioning', 'serving', 'down', 'stopped')",
             name="ck_model_deployment_replica_status",
         ),
         CheckConstraint("seq >= 0", name="ck_model_deployment_replica_seq"),
