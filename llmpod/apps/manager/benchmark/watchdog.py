@@ -11,7 +11,8 @@ from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import func, update
 
-from llmpod.apps.manager.benchmark.executor import changed_rows, install_executor
+from llmpod.apps.manager.benchmark.contract import changed_rows
+from llmpod.apps.manager.benchmark.executor import install_executor
 from llmpod.config.settings import settings
 from llmpod.core.taskwatch import BackgroundTaskManager
 from llmpod.db import get_db_context

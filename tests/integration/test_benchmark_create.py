@@ -13,7 +13,7 @@ from llmpod.apps.manager.benchmark.contract import (
     BenchmarkModelSnapshot,
     CreateBenchmarkRunRequest,
 )
-from llmpod.apps.webserver.schemas.out_models import BenchmarkRunOut
+from llmpod.apps.webserver.schemas.out_models import BenchmarkRunDetailOut, BenchmarkRunOut
 from llmpod.core.exceptions import Conflict, LLMPodValidationError
 from llmpod.models import BenchmarkRun, ModelEndpoint, Route, RouteBinding
 from llmpod.services import benchmark_service as svc
@@ -319,6 +319,108 @@ class TestIdempotency:
         assert run.idempotency_key == "new"
 
 
+class TestUniqueConstraintConflicts:
+    """并发创建撞数据库唯一约束。
+
+    服务层「先查有没有在跑的测试、有没有同键记录」在两个请求同时到达时都会通过，后
+    提交的那个在 flush 时撞约束。这一层没有任何应用层检查挡在前面，只能靠把异常翻译
+    成明确的结果：单活约束 → 冲突；幂等约束 → 按幂等命中返回对方刚建的那条。
+    """
+
+    @staticmethod
+    def _db_flush_hits_constraint(constraint_name: str, *, winner: BenchmarkRun | None = None) -> FakeSession:
+        """flush 时抛出带 ``constraint_name`` 的 IntegrityError，形状与 asyncpg 驱动给出的一致。
+
+        ``winner`` 是「抢先提交的那个请求」建出来的行：抛约束之前先把它放进库，模拟对方
+        的事务已经提交——被测代码 rollback 之后按键回查要能查到它。
+        """
+        from sqlalchemy.exc import IntegrityError
+
+        db = FakeSession()
+        _seed_route(db)
+
+        class _AsyncpgError(Exception):
+            # 类体不是闭包，取不到外层参数：约束名在构造时赋值
+            def __init__(self, name: str):
+                super().__init__(name)
+                self.constraint_name = name
+
+        def orig():
+            error = IntegrityError("INSERT INTO benchmark_run ...", {}, None)
+            error.orig = Exception("duplicate key value violates unique constraint")
+            error.orig.__cause__ = _AsyncpgError(constraint_name)
+            return error
+
+        async def flush_then_unique_violation():
+            # 不把本请求的行写进库：真实的 flush 在撞约束时这一行从未落库。若先写再抛，
+            # 被测代码 rollback 后按键回查会查到它自己刚写的那行（桩的 rollback 不撤销已
+            # flush 的行），用例就变成了同义反复
+            if winner is not None:
+                # 对方的事务已提交：这一行在库里可见
+                db.preload(winner)
+            raise orig()
+
+        db.flush = flush_then_unique_violation
+        return db
+
+    async def test_single_active_conflict_is_reported_as_conflict(self):
+        """两个请求同时通过「没有在跑的测试」检查：后提交的得到冲突，不是裸 500。"""
+        db = self._db_flush_hits_constraint("uq_benchmark_run_single_active")
+        with pytest.raises(Conflict, match="已有基准测试正在运行"):
+            await _create(db)
+
+    async def test_same_key_race_returns_the_run_the_other_request_created(self):
+        """双击 / 传输层重试：后到的请求撞幂等键，按幂等命中返回对方建的那条。
+
+        不能提示「换一个键」——换了键重发会再压一轮，恰好绕开幂等键要防的事。
+        """
+        winner = BenchmarkRun(
+            id=7,
+            created_by_username="x",
+            mode="fixed",
+            status="queued",
+            config={},
+            model_snapshot={},
+            statistics_version="v1",
+            idempotency_key="same-key",
+        )
+        db = self._db_flush_hits_constraint("uq_benchmark_run_idempotency_key", winner=winner)
+        run, created = await _create(db, idempotency_key="same-key")
+        assert created is False, "同键并发不是新建，不能让调用方以为又发了一轮"
+        assert run is winner
+
+    async def test_same_key_race_without_visible_row_is_a_conflict(self):
+        """撞了幂等约束却查不到那一行（不应发生）：如实报冲突，不返回 None、不裸抛。"""
+        db = self._db_flush_hits_constraint("uq_benchmark_run_idempotency_key")
+        with pytest.raises(Conflict):
+            await _create(db, idempotency_key="same-key")
+
+    async def test_unknown_constraint_is_reraised_unchanged(self):
+        """不认识的约束原样上抛：由全局错误处理兜底，不被误报成这两种业务冲突之一。"""
+        from sqlalchemy.exc import IntegrityError
+
+        db = self._db_flush_hits_constraint("ck_benchmark_run_mode")
+        with pytest.raises(IntegrityError):
+            await _create(db)
+
+    async def test_constraint_name_is_read_from_the_asyncpg_cause(self):
+        """约束名从 ``orig.__cause__`` 上取——取错位置时所有冲突都会退化成裸 500。"""
+        from sqlalchemy.exc import IntegrityError
+
+        class _AsyncpgError(Exception):
+            constraint_name = "uq_benchmark_run_single_active"
+
+        error = IntegrityError("stmt", {}, None)
+        error.orig = Exception("duplicate key")
+        error.orig.__cause__ = _AsyncpgError()
+        assert svc._constraint_name_of(error) == "uq_benchmark_run_single_active"
+
+    async def test_constraint_name_is_none_when_the_shape_is_unexpected(self):
+        from sqlalchemy.exc import IntegrityError
+
+        assert svc._constraint_name_of(IntegrityError("stmt", {}, None)) is None
+
+
 class TestCreatedRunIsSerializable:
     """创建接口 flush 后直接把 run 序列化成响应：必须拿得出完整的形状。"""
 
@@ -333,9 +435,17 @@ class TestCreatedRunIsSerializable:
         dumped = BenchmarkRunOut.model_validate(run).model_dump()
         assert dumped["status"] == "queued"
         assert dumped["summary"] is None
-        assert dumped["timeline"] == []
         assert dumped["config"]["fixed"]["concurrency"] == 4
         assert "idempotency_key" not in dumped
+
+    def test_base_out_does_not_carry_the_time_windows(self):
+        """基础 Out 不带时间窗口：它也是列表的行模型，带上窗口每行多出几十 KB。
+
+        窗口只经详情与报告的 ``intervals`` 字段给一次，不在同一份响应里出现两遍。
+        """
+        assert "timeline" not in BenchmarkRunOut.model_fields
+        assert "intervals" not in BenchmarkRunOut.model_fields
+        assert "intervals" in BenchmarkRunDetailOut.model_fields
 
     async def test_timeline_is_an_empty_list_not_none_right_after_creation(self):
         """列上的 default=list 不回填到对象上——创建时必须显式给空数组。"""

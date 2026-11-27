@@ -3,9 +3,9 @@
 创建时的模型快照与目录端点共用同一份装配（:func:`assemble_model_snapshot`）——报告只读
 快照，模型改名、下线、改绑定都不影响历史报告。
 
-校验与状态迁移的写法都是「先取出行、在 Python 里判定、再改属性」：run 的状态只在
-本进程的执行器与用户操作之间流转，这样写语义等价于条件更新，又能被测试替身覆盖。
-数据库层面的两道约束（幂等键唯一、同一时刻至多一个未结束的测试）兜住并发。
+状态迁移用条件更新（按 id + 当前置状态才改，看影响行数）：执行器在另一个事务里随时可能写
+同一行，「读出来改属性再 flush」发出的 UPDATE 只按 id 定位，会把刚写好的终态覆盖掉。
+创建的互斥靠数据库的两道唯一约束兜底（幂等键、同一时刻至多一个未结束的测试）。
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ import logging
 import random
 from datetime import datetime, timezone
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 
 from llmpod.apps.manager.benchmark.contract import (
@@ -30,6 +30,7 @@ from llmpod.apps.manager.benchmark.contract import (
     GpuModelCount,
     LoadgenSpec,
     LocalDeploymentCard,
+    changed_rows,
 )
 from llmpod.apps.manager.benchmark.loadgen import LOADGEN_VERSION, TOKEN_ESTIMATE_NOTE
 from llmpod.config.enums import ModelType
@@ -215,8 +216,14 @@ def assemble_model_snapshot(
         if endpoint.deployment_id:
             endpoint_ids_by_deployment.setdefault(endpoint.deployment_id, []).append(endpoint.id)
 
+    # 只装配本路由的端点挂着的部署。``deployments`` 是整批路由共用的字典（目录接口一次
+    # 装配全部已发布模型），照着它遍历会把别的模型的部署卡——GPU 型号、显存、主机名——
+    # 带进本模型的快照；``endpoint_ids_by_deployment`` 是按本路由的绑定建起来的，以它为准
     cards: list[LocalDeploymentCard] = []
-    for deployment_id, deployment in deployments.items():
+    for deployment_id, endpoint_ids in endpoint_ids_by_deployment.items():
+        deployment = deployments.get(deployment_id)
+        if deployment is None:
+            continue
         gpus = [
             gpus_by_uuid[assignment.gpu_uuid]
             for assignment in assignments_by_deployment.get(deployment_id, [])
@@ -232,7 +239,7 @@ def assemble_model_snapshot(
             nodes={node_id: nodes_by_id[node_id] for node_id in node_ids if node_id in nodes_by_id},
             cluster_name=cluster_names.get(deployment.cluster_id) if deployment.cluster_id is not None else None,
             model=models_by_id.get(deployment.model_id),
-            endpoint_ids=endpoint_ids_by_deployment.get(deployment_id, []),
+            endpoint_ids=endpoint_ids,
         )
         cards.append(card)
 
@@ -448,9 +455,16 @@ async def _create_now(
         if constraint == _CONSTRAINT_SINGLE_ACTIVE:
             raise Conflict("已有基准测试正在运行，同一时刻只能运行一个，请等它结束或先停止它") from exc
         if constraint == _CONSTRAINT_IDEMPOTENCY:
-            raise Conflict("幂等键重复，请换一个 Idempotency-Key") from exc
+            # 不是「键用错了」，是同一个键的另一个请求抢先提交了：交给调用方按键回查，
+            # 按幂等命中返回已有的那条记录。在这里报「请换一个键」会让用户换键重发，
+            # 而那恰好再压一轮——正是幂等键要防的事
+            raise _IdempotencyRace() from exc
         raise
     return run
+
+
+class _IdempotencyRace(Exception):
+    """两个带同一个幂等键的请求几乎同时到达，另一个抢先提交了。"""
 
 
 async def create_benchmark_run(
@@ -464,7 +478,8 @@ async def create_benchmark_run(
     """创建一次基准测试。返回 (run, 是否新建)。
 
     幂等：带同一个 Idempotency-Key 的重复请求返回已有 run（不重复发压），此时第二个
-    返回值为 False。
+    返回值为 False。两个同键请求几乎同时到达（双击、传输层重试）时，后提交的那个撞
+    幂等键唯一约束，同样按幂等命中返回对方刚建的那条。
     """
     if not settings.benchmark_enabled:
         raise LLMPodValidationError("基准测试功能未开启（LLMPOD_BENCHMARK_ENABLED=false）")
@@ -510,14 +525,24 @@ async def create_benchmark_run(
     )
     _validate_context(config, snapshot)
     await _assert_no_active_run(db)
-    run = await _create_now(
-        db,
-        config=config,
-        snapshot=snapshot,
-        created_by_user_id=created_by_user_id,
-        created_by_username=created_by_username,
-        idempotency_key=idempotency_key,
-    )
+    try:
+        run = await _create_now(
+            db,
+            config=config,
+            snapshot=snapshot,
+            created_by_user_id=created_by_user_id,
+            created_by_username=created_by_username,
+            idempotency_key=idempotency_key,
+        )
+    except _IdempotencyRace:
+        # 另一个同键请求刚提交：回查它建的那条，按幂等命中返回（不重复发压）
+        existing = (
+            await db.execute(select(BenchmarkRun).where(BenchmarkRun.idempotency_key == idempotency_key))
+        ).scalar_one_or_none()
+        if existing is None:
+            # 理论上不会到这里：唯一约束生效说明那一行确实存在。查不到就如实报冲突
+            raise Conflict("幂等键重复，请稍后重试") from None
+        return existing, False
     return run, True
 
 
@@ -537,17 +562,34 @@ async def stop_benchmark_run(db, run_id: int) -> tuple[BenchmarkRun, bool]:
     幂等：queued 的直接 stopped（还没发任何请求）；running 的置 stopping，等执行器取消
     在途并定稿；已是 stopping 或终态的原样返回，不报错。重复停止时第二个返回值为
     False，路由层据此不再通知执行器。
+
+    两次状态迁移都是条件更新（按 id + 读到的那个状态才改）。不能「读出来改属性再
+    flush」：那样发出的是只按 id 定位的 UPDATE，而执行器在另一个事务里随时可能写这一
+    行——它刚定稿成 completed，这里会把终态覆盖回 stopping，之后没人再推进这一行，
+    要等看门狗按心跳超时把一次正常完成的测试误标成「执行器卡死」。条件更新没改到行
+    说明状态在读与写之间变过，按最新状态接着判断。
     """
     run = await get_benchmark_run(db, run_id)
     if run.status == BenchmarkRun.STATUS_QUEUED:
-        run.status = BenchmarkRun.STATUS_STOPPED
-        run.finished_at = _utcnow()
-        await db.flush()
-        return run, True
+        result = await db.execute(
+            update(BenchmarkRun)
+            .where(BenchmarkRun.id == run_id, BenchmarkRun.status == BenchmarkRun.STATUS_QUEUED)
+            .values(status=BenchmarkRun.STATUS_STOPPED, finished_at=_utcnow())
+        )
+        if changed_rows(result) == 1:
+            await db.refresh(run)
+            return run, True
+        # 没改到：恰在此间被执行器领走。用户确实点了停止，按最新状态接着判断
+        await db.refresh(run)
     if run.status == BenchmarkRun.STATUS_RUNNING:
-        run.status = BenchmarkRun.STATUS_STOPPING
-        await db.flush()
-        return run, True
+        result = await db.execute(
+            update(BenchmarkRun)
+            .where(BenchmarkRun.id == run_id, BenchmarkRun.status == BenchmarkRun.STATUS_RUNNING)
+            .values(status=BenchmarkRun.STATUS_STOPPING)
+        )
+        changed = changed_rows(result) == 1
+        await db.refresh(run)
+        return run, changed
     return run, False
 
 

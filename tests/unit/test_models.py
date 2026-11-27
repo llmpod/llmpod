@@ -58,8 +58,12 @@ class TestModelRegistration:
     def test_audit_log_table_exists(self):
         assert "audit_log" in Base.metadata.tables
 
-    def test_all_31_tables(self):
-        """验证模型表注册完整。"""
+    def test_all_tables_are_registered(self):
+        """对账单：全部 ORM 表都在这份手写清单里。
+
+        新增表时必须同步加进来——这个用例就是为了让漏登记在测试阶段报红，而不是等到
+        建表时才发现。
+        """
         table_names = set(Base.metadata.tables.keys())
         expected = {
             # 基础
@@ -102,6 +106,8 @@ class TestModelRegistration:
             "wallet",
             "balance_transaction",
             "balance_hold",
+            # 基准测试记录（配置与模型快照 + 汇总与时间窗口）
+            "benchmark_run",
         }
         assert table_names == expected
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import time
 
 import pytest
@@ -242,6 +243,77 @@ class TestStop:
         send = FakeSend(latency=0.005)
         task = asyncio.ensure_future(_pool(4, 2, send))
         await asyncio.wait_for(task, timeout=5)  # 不取消也能自己结束
+
+
+class TestUnexpectedError:
+    """一个会话抛出执行器自身的缺陷（不是模型失败）时，会话池怎么收场。"""
+
+    @staticmethod
+    def _record_on(loop, records: list[BaseException]) -> None:
+        """收起事件循环报告的「任务异常从未被取回」，用来断言没有异常被遗落。"""
+
+        def handler(_loop, context):
+            if "never retrieved" in str(context.get("message", "")):
+                records.append(context.get("exception"))
+
+        loop.set_exception_handler(handler)
+
+    async def test_one_failing_session_cancels_the_rest_before_raising(self):
+        """异常向上传，且其余在途会话先被取消并等完。
+
+        碰到第一个异常就直接抛的话，兄弟会话没人取消——它们会带着一个马上要关闭的
+        客户端继续发压，成为没人管的孤儿。
+        """
+        finished: list[int] = []
+        cancelled: list[int] = []
+
+        async def run_one(session_index: int) -> object:
+            try:
+                if session_index == 0:
+                    await asyncio.sleep(0.01)
+                    raise RuntimeError("会话执行器的缺陷")
+                await asyncio.sleep(5.0)
+                finished.append(session_index)
+            except asyncio.CancelledError:
+                cancelled.append(session_index)
+                raise
+            return None
+
+        pool = asyncio.ensure_future(run_session_pool(sessions=8, concurrency=4, run_one=run_one))
+        with pytest.raises(RuntimeError, match="会话执行器的缺陷"):
+            await pool
+
+        # 池协程返回时在途会话已经收完：没有残留任务，也没有会话「自己跑完」
+        orphans = [t for t in asyncio.all_tasks() if t is not asyncio.current_task() and not t.done()]
+        assert orphans == []
+        assert finished == [], "兄弟会话没被取消，自己跑完了"
+        assert sorted(cancelled) == [1, 2, 3], f"在途的三个兄弟会话都应被取消，实际：{cancelled}"
+
+    async def test_errors_from_every_finished_session_are_retrieved(self):
+        """同一批结束的会话里不止一个带异常：每个都要被取出来，不能遗落。
+
+        遗落的异常会在任务被回收时由事件循环报「Task exception was never retrieved」。
+        """
+        loop = asyncio.get_running_loop()
+        unretrieved: list[BaseException] = []
+        self._record_on(loop, unretrieved)
+
+        async def run_one(session_index: int) -> object:
+            await asyncio.sleep(0.01)
+            raise ValueError(f"会话 {session_index} 的缺陷")
+
+        try:
+            with pytest.raises(ValueError):
+                await run_session_pool(sessions=4, concurrency=4, run_one=run_one)
+            # 任务销毁时才检查异常有没有被取回：让循环跑几轮并回收
+            for _ in range(5):
+                await asyncio.sleep(0)
+            gc.collect()
+            for _ in range(5):
+                await asyncio.sleep(0)
+        finally:
+            loop.set_exception_handler(None)
+        assert unretrieved == [], f"有已结束会话的异常没被取回：{unretrieved!r}"
 
 
 class TestCountingSend:

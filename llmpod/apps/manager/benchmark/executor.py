@@ -42,6 +42,7 @@ from llmpod.apps.manager.benchmark.contract import (
     ExecutorTimeouts,
     LandingSummary,
     RequestSample,
+    changed_rows,
     connection_pool_size,
     nearest_rank,
 )
@@ -89,15 +90,6 @@ ACTIVE_STATUSES = (RunRow.STATUS_RUNNING, RunRow.STATUS_STOPPING)
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
-
-
-def changed_rows(result) -> int:
-    """条件更新实际改到的行数。结果对象没带 rowcount 或取到 None 时按 0 算。
-
-    执行器与看门狗都靠「是否恰好改到 1 行」判断一次状态迁移有没有成功，两边必须用
-    同一个口径，所以只在这里定义。
-    """
-    return int(getattr(result, "rowcount", 0) or 0)
 
 
 # ---------------------------------------------------------------------------
@@ -517,6 +509,12 @@ async def execute_run(claimed: ClaimedRun, *, stop_event: asyncio.Event) -> str 
     return RunRow.STATUS_STOPPED if await _finalize(state, claimed.run_id, stopped=outcome.stopped) else None
 
 
+# 领取失败后的重试间隔（秒）。领取失败时库里可能已经有排队的 run（比如控制平面刚
+# 重启后的首次领取就撞上数据库抖动）：不去重试的话它永远没人领，而「同一时刻只允许
+# 一个未结束的测试」又让它挡住所有后续创建，看门狗也不给排队中的 run 设超时。
+CLAIM_RETRY_SECONDS = 30.0
+
+
 class BenchmarkExecutor:
     """基准测试执行器（进程内单例）：领取循环 + 两个进程内事件。
 
@@ -545,13 +543,17 @@ class BenchmarkExecutor:
 
         循环每次启动（含崩溃后被监督重启）先领取一次再进入等待——覆盖「创建路由已
         置位事件、循环恰好在这一刻重启」的窗口。
+
+        领取抛异常（数据库瞬时不可用等）时等 ``CLAIM_RETRY_SECONDS`` 再试，而不是掉进
+        「只有新建才能唤醒」的休眠：否则失败那一刻库里若已有排队的 run，就再也没人来领。
         """
         while True:
             try:
                 claimed = await self._claim()
             except Exception:
-                log.exception("基准测试领取失败，稍后重试")
-                claimed = None
+                log.exception("基准测试领取失败，%s 秒后重试", CLAIM_RETRY_SECONDS)
+                await self._sleep_before_retry()
+                continue
             if claimed is None:
                 await self._wake.wait()
                 self._wake.clear()
@@ -563,11 +565,18 @@ class BenchmarkExecutor:
                 final_status = await execute_run(claimed, stop_event=self._stop)
             finally:
                 self.active_run_id = None
-                # 唤醒事件可能在上一个 run 执行期间被置位（期间又有人创建了新 run）
-                if not self._wake.is_set():
-                    self._wake.clear()
+                # 唤醒事件保留：上一个 run 执行期间可能又有人创建了新 run（事件已置位），
+                # 回到循环顶部先领取一次就能接上。这里不清空，清了会丢掉那次唤醒
             if final_status is not None:
                 log.info("基准测试 run %s 结束，终态 %s", claimed.run_id, final_status)
+
+    async def _sleep_before_retry(self) -> None:
+        """领取失败后等一个重试间隔。期间有人新建 run 则立即被唤醒，不必等满。"""
+        try:
+            await asyncio.wait_for(self._wake.wait(), timeout=CLAIM_RETRY_SECONDS)
+        except TimeoutError:
+            return
+        self._wake.clear()
 
     async def _claim(self) -> ClaimedRun | None:
         async with get_db_context() as db:
@@ -659,7 +668,11 @@ async def _run_phase(state: _RunState, run_id: int, *, stop_event: asyncio.Event
                 # 定不了稿
                 schedule_task.result()
         finally:
-            await _cancel_and_wait([flush_task, lag_task, stop_waiter])
+            # schedule_task 必须一并取消：外部取消（控制平面关停）落在上面的 wait 上时三个
+            # 分支都没跑过，没人取消它；而下面的 async with 随即关闭 httpx 客户端——孤儿
+            # 调度任务每次派发都抛「客户端已关闭」，补位循环是同步的，会变成热循环刷日志。
+            # 另外两条路径上它已被取消并等完，对一个已结束的任务调 cancel() 不做任何事
+            await _cancel_and_wait([schedule_task, flush_task, lag_task, stop_waiter])
         return _RunOutcome(stopped=stopped, lost=lost)
 
 

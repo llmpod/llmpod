@@ -446,6 +446,97 @@ class TestResilience:
         assert wired.store.rows[first]["status"] == "completed"
         assert wired.store.rows[second]["status"] == "completed"
 
+    async def test_claim_failure_is_retried_without_a_new_run(self, wired, monkeypatch):
+        """领取抛异常后必须自己重试，不能掉进「只有新建才能唤醒」的休眠。
+
+        失败那一刻库里若已有排队的 run（控制平面重启后的首次领取撞上数据库抖动），不
+        重试它就永远没人领；而「同一时刻只允许一个未结束的测试」又让它挡住所有后续创建，
+        看门狗也不给排队中的 run 设超时——整个功能就此不可用。
+        """
+        wired.server.on(PATH, _ok(ttfb=0.0, texts=["x"]))
+        run_id = wired.store.add(config=_config(), model_snapshot=_model_snapshot())
+        monkeypatch.setattr(ex, "CLAIM_RETRY_SECONDS", 0.05)
+
+        attempts = {"n": 0}
+        real_claim = ex.BenchmarkExecutor._claim
+
+        async def claim_fails_twice(self):
+            attempts["n"] += 1
+            if attempts["n"] <= 2:
+                raise RuntimeError("数据库瞬时断开")
+            return await real_claim(self)
+
+        monkeypatch.setattr(ex.BenchmarkExecutor, "_claim", claim_fails_twice)
+
+        executor = ex.BenchmarkExecutor()
+        task = asyncio.ensure_future(executor.run_forever())
+        try:
+            # 不通知任何新建事件：全靠失败后的自动重试
+            for _ in range(400):
+                await asyncio.sleep(0.02)
+                if wired.store.rows[run_id]["status"] in ("completed", "stopped", "failed"):
+                    break
+            assert attempts["n"] >= 3, f"领取只尝试了 {attempts['n']} 次，失败后没有重试"
+            assert wired.store.rows[run_id]["status"] == "completed"
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    async def test_new_run_wakes_the_claim_retry_wait_early(self, wired, monkeypatch):
+        """重试等待期间有人新建 run：立即被唤醒，不必等满重试间隔。"""
+        monkeypatch.setattr(ex, "CLAIM_RETRY_SECONDS", 30.0)
+        calls = {"n": 0}
+
+        async def claim_always_fails(self):
+            calls["n"] += 1
+            raise RuntimeError("数据库瞬时断开")
+
+        monkeypatch.setattr(ex.BenchmarkExecutor, "_claim", claim_always_fails)
+        executor = ex.BenchmarkExecutor()
+        task = asyncio.ensure_future(executor.run_forever())
+        try:
+            await asyncio.sleep(0.05)
+            first = calls["n"]
+            executor.notify_run_created()  # 重试等待中来了新建
+            await asyncio.sleep(0.05)
+            assert calls["n"] > first, "新建事件没有打断重试等待"
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    async def test_shutdown_cancels_the_scheduler_instead_of_orphaning_it(self, wired):
+        """控制平面关停（外部取消 run 协程）：调度任务必须一并取消。
+
+        关停落在三路等待上时，正常结束 / 停止 / 易主三个分支都没跑过。清理清单里漏掉
+        调度任务的话，它会带着一个已经关闭的 httpx 客户端继续派发——每次派发都抛异常，
+        补位循环又是同步的，变成热循环刷日志，直到进程退出。
+        """
+        wired.server.on(PATH, _slow(interval=0.2))
+        run_id = wired.store.add(
+            config=_config(fixed={"concurrency": 4, "duration_seconds": 60}), model_snapshot=_model_snapshot()
+        )
+        executor = ex.BenchmarkExecutor()
+        loop_task = asyncio.ensure_future(executor.run_forever())
+        executor.notify_run_created()
+        await asyncio.sleep(0.15)
+        assert executor.active_run_id == run_id
+        dispatched_before = len(wired.server.requests)
+
+        loop_task.cancel()  # 模拟 background_tasks.stop()
+        with pytest.raises(asyncio.CancelledError):
+            await loop_task
+
+        await asyncio.sleep(0.4)
+        orphans = [
+            t
+            for t in asyncio.all_tasks()
+            if t is not asyncio.current_task() and not t.done() and "run_closed_loop" in repr(t.get_coro())
+        ]
+        assert orphans == [], f"关停后调度任务成了孤儿：{orphans}"
+        assert len(wired.server.requests) == dispatched_before, "关停之后孤儿调度任务仍在派发请求"
+
 
 def _ok(ttfb: float, texts: list[str]) -> object:
     reply = srv.sse(ttfb=ttfb, texts=texts, interval=0.0)

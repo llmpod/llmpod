@@ -4,11 +4,12 @@
 ``get`` / ``add`` / ``flush`` / ``commit`` / ``rollback`` / ``delete``。属性写直接反映到存储
 实例（同 ref），契合 service 层「读出行→改属性→flush」的写法。
 
-另支持「字面量 update()」：``update(Entity).values(col=字面量)`` + 简单等值 where（如
-reset_frozen_state 的归零）。仅覆盖字面量赋值与等值过滤，不支持表达式（balance+delta）、
-func 聚合、RETURNING——需要这些的 service 请用 select+Python 或真实 PG 测。
+另支持「字面量 update()」：``update(Entity).values(col=字面量)`` + 等值 where（多个等值条件
+按 AND 逐条过滤，用于「按 id + 当前置状态才改」的条件更新）。仅覆盖字面量赋值与等值过滤，
+不支持表达式（balance+delta）、func 聚合、RETURNING——需要这些的 service 请用 select+Python
+或真实 PG 测。
 
-限制：不支持复合 where、func 聚合、带表达式的 bulk update()/delete()。
+限制：update()/delete() 不支持 OR、func 聚合与带表达式的赋值。
 """
 
 from __future__ import annotations
@@ -249,20 +250,23 @@ class FakeSession:
         if cls is None:
             return _FakeResult([])
         objs = list(self._store.get(cls, {}).values())
-        wc = stmt.whereclause
-        if wc is not None and hasattr(wc, "left") and hasattr(wc.left, "key"):
-            right = wc.right
+        # where 过滤：AND 链扁平化后逐条等值（与 select 路径同一套做法）。条件更新
+        # 「按 id + 当前置状态才改」依赖它：只有全部条件都成立的行才会被改到。
+        for cond in _flatten_conds(stmt.whereclause):
+            if not hasattr(cond, "left") or not hasattr(cond.left, "key"):
+                continue
+            right = cond.right
             val = getattr(right, "effective_value", None)
             if val is None:
                 val = getattr(right, "value", right)
-            objs = [o for o in objs if getattr(o, wc.left.key, None) == val]
+            objs = [o for o in objs if getattr(o, cond.left.key, None) == val]
         values = getattr(stmt, "_values", None) or {}
         for obj in objs:
             for col, val in values.items():
                 key = col.key if hasattr(col, "key") else col
                 val = getattr(val, "value", val)
                 setattr(obj, key, val)
-        return _FakeResult(objs)
+        return _FakeResult(objs, rowcount=len(objs))
 
     async def delete(self, obj):
         for d in self._store.values():
@@ -272,8 +276,11 @@ class FakeSession:
 
 
 class _FakeResult:
-    def __init__(self, objs):
+    def __init__(self, objs, *, rowcount: int | None = None):
         self._objs = list(objs)
+        # 写语句实际改到的行数：真实 CursorResult 对 UPDATE/DELETE 给生效行数，读语句给 -1。
+        # 未指定时按读语句处理（-1），条件更新「是否恰好改到一行」的判断才不会把读当成改。
+        self.rowcount = rowcount if rowcount is not None else -1
 
     def all(self):
         return self._objs

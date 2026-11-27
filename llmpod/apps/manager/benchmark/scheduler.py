@@ -275,8 +275,19 @@ async def run_session_pool(
             done, _pending = await asyncio.wait(inflight, return_when=asyncio.FIRST_COMPLETED)
             for task in done:
                 inflight.discard(task)
-                # 会话执行器自身的未预期异常不该被吞——它说明执行器有缺陷，向上传
-                task.result()
+            # 会话执行器自身的未预期异常不该被吞——它说明执行器有缺陷，向上传。但先把
+            # 这一批的结果都取出来、把其余在途会话收掉：碰到第一个异常就直接抛的话，
+            # 兄弟会话没人取消，会带着一个马上要关闭的客户端继续发压
+            first_error: BaseException | None = None
+            for task in done:
+                if task.cancelled():
+                    continue
+                error = task.exception()
+                if error is not None and first_error is None:
+                    first_error = error
+            if first_error is not None:
+                await _cancel_and_wait(inflight)
+                raise first_error
     except asyncio.CancelledError:
         await _cancel_and_wait(inflight)
         raise

@@ -67,6 +67,82 @@ class TestStop:
             await svc.stop_benchmark_run(FakeSession(), 99)
 
 
+class TestStopRaceWithExecutor:
+    """停止请求读到状态之后、写之前，执行器在另一个事务里改了这一行。
+
+    停止必须是条件更新：读到的是旧状态时一个行都不能改。否则执行器刚写好的终态会被
+    覆盖回 stopping——那时执行器已经退出，没人再推进，要等看门狗把一次正常完成的测试
+    误标成「执行器卡死」，期间还挡住所有新测试的创建。
+    """
+
+    @staticmethod
+    def _read_snapshot_then_store_becomes(status_in_store: str) -> FakeSession:
+        """被测代码读到的是 running（读那一刻的快照），但库里的行已是 ``status_in_store``。
+
+        钩子必须返回一个**副本**：直接改 store 里那个对象的话，被测代码手里的引用跟着变，
+        它读到的就不再是「旧状态」——旧实现也会因此走对分支，用例就守不住任何东西。
+        """
+        db = FakeSession()
+        db.preload(_run(status="running"))
+        snapshot = _run(status="running")
+        # 让副本的 id 与库里那行对得上（后续按 id 的条件更新要能定位到它）
+        snapshot.id = 1
+
+        async def get_returns_stale_snapshot(cls, pk, **kwargs):
+            # 执行器的事务在本事务读完之后提交
+            db.all(BenchmarkRun)[0].status = status_in_store
+            return snapshot
+
+        db.get = get_returns_stale_snapshot
+        return db
+
+    @pytest.mark.parametrize("final_status", ["completed", "stopped", "failed"])
+    async def test_terminal_state_written_by_executor_is_not_overwritten(self, final_status):
+        db = self._read_snapshot_then_store_becomes(final_status)
+        _snapshot, changed = await svc.stop_benchmark_run(db, 1)
+        assert changed is False, "执行器已写终态，停止不得声称改了状态"
+        assert db.all(BenchmarkRun)[0].status == final_status, "库里的终态被停止请求覆盖了"
+
+    async def test_queued_claimed_by_executor_is_stopped_as_running(self):
+        """读到的是 queued、写之前被执行器领走：用户确实点了停止，应当接着置为 stopping。"""
+        db = FakeSession()
+        db.preload(_run(status="running"))  # 库里：执行器刚领走
+        snapshot = _run(status="queued")  # 本事务读到的：还是排队中
+        snapshot.id = 1
+
+        async def get_returns_stale_snapshot(cls, pk, **kwargs):
+            return snapshot
+
+        async def refresh_rereads_the_row(obj, *args, **kwargs):
+            # 对齐真实 session：refresh 用库里的当前值覆盖对象属性。条件更新没改到行之后，
+            # 被测代码靠它看到最新状态，再决定走哪个分支
+            stored = db.all(BenchmarkRun)[0]
+            obj.status = stored.status
+
+        db.get = get_returns_stale_snapshot
+        db.refresh = refresh_rereads_the_row
+        _run_returned, changed = await svc.stop_benchmark_run(db, 1)
+        assert changed is True
+        assert db.all(BenchmarkRun)[0].status == "stopping"
+
+    async def test_never_sends_an_update_guarded_only_by_id(self):
+        """发出的每条 UPDATE 都必须带状态条件——只按 id 定位就会覆盖别的事务写的结果。"""
+        statements: list[object] = []
+        db = FakeSession()
+        db.preload(_run(status="running"))
+        original_execute = db.execute
+
+        async def recording_execute(stmt):
+            statements.append(stmt)
+            return await original_execute(stmt)
+
+        db.execute = recording_execute
+        await svc.stop_benchmark_run(db, 1)
+        assert len(statements) == 1
+        where_sql = str(statements[0].whereclause.compile(compile_kwargs={"literal_binds": True}))
+        assert "benchmark_run.status" in where_sql, f"UPDATE 的 WHERE 里没有状态条件: {where_sql}"
+
+
 class TestDelete:
     @pytest.mark.parametrize("status", ["completed", "stopped", "failed"])
     async def test_terminal_runs_can_be_deleted(self, status):

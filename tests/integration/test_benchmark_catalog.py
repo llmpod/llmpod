@@ -196,6 +196,95 @@ class TestSnapshotsForRoutes:
         assert snapshots[1].bindings[0].provider_name == "OpenAI"
         assert snapshots[2].bindings[0].provider_name == "SiliconFlow"
 
+    async def test_local_deployment_cards_stay_with_their_own_route(self):
+        """目录接口一次装配全部模型：每个模型只能带上自己端点挂着的本地部署卡。
+
+        ``deployments`` 等字典是整批共用的，装配时若照着它遍历，model-A 的快照会带上
+        model-B 的部署卡（GPU 型号、显存合计、主机名），纯外部的模型也会带上所有本地
+        部署的卡——这些随后被冻结进每个 run 的模型快照。
+        """
+        db = FakeSession()
+        route_a = _route(1, name="model-A")
+        route_b = _route(2, name="model-B")
+        route_c = _route(3, name="model-external-only")
+        for route in (route_a, route_b, route_c):
+            db.preload(route)
+        # 端点 11 → 部署 dep-A，端点 22 → 部署 dep-B，端点 33 → 外部
+        for binding_id, route_id, endpoint_id in ((1, 1, 11), (2, 2, 22), (3, 3, 33)):
+            db.preload(
+                RouteBinding(
+                    id=binding_id, route_id=route_id, endpoint_id=endpoint_id, weight=1, priority=0, enabled=True
+                )
+            )
+        # upstream_type 不是列：按 deployment_id 有没有值推导，不用也不能传
+        for endpoint_id, name, deployment_id, engine_type in (
+            (11, "ep-A", "dep-A", "vllm"),
+            (22, "ep-B", "dep-B", "vllm"),
+            (33, "ep-ext", None, "external"),
+        ):
+            db.preload(
+                ModelEndpoint(
+                    id=endpoint_id,
+                    name=name,
+                    engine_type=engine_type,
+                    protocol="openai",
+                    api_base="https://x/v1",
+                    served_model="m",
+                    deployment_id=deployment_id,
+                    context_window=None,
+                    health_status="healthy",
+                    enabled=True,
+                )
+            )
+        now = datetime.now(timezone.utc)
+        for suffix in ("A", "B"):
+            db.preload(
+                ModelDeployment(
+                    deployment_id=f"dep-{suffix}",
+                    cluster_id=None,
+                    name=f"部署-{suffix}",
+                    model_id=None,
+                    engine="vllm",
+                    status="running",
+                    spec={"topology": {"max_model_len": 8192}},
+                )
+            )
+            gpu_uuid = f"gpu-{suffix}"
+            db.preload(
+                Gpu(
+                    id=100 if suffix == "A" else 101,
+                    uuid=gpu_uuid,
+                    node_id="node-a",
+                    index=0,
+                    name="RTX 4090",
+                    arch="nvidia",
+                    total_vram_gb=24.0,
+                    status="online",
+                )
+            )
+            db.preload(
+                DeploymentGpuAssignment(
+                    id=200 if suffix == "A" else 201,
+                    deployment_id=f"dep-{suffix}",
+                    gpu_uuid=gpu_uuid,
+                    gpu_memory_utilization=0.9,
+                    allocated_vram_gb=21.0,
+                    resource_type="gpu",
+                    allocated_at=now,
+                )
+            )
+
+        snapshots = await svc.snapshots_for_routes(db, [route_a, route_b, route_c])
+
+        def cards_of(route: Route) -> list[str]:
+            return [card.deployment_id for card in snapshots[route.id].deployments]
+
+        assert cards_of(route_a) == ["dep-A"], "model-A 带上了别人的部署卡"
+        assert cards_of(route_b) == ["dep-B"], "model-B 带上了别人的部署卡"
+        assert cards_of(route_c) == [], "纯外部模型不该有任何本地部署卡"
+        assert snapshots[1].deployments[0].endpoint_ids == [11]
+        assert snapshots[2].deployments[0].endpoint_ids == [22]
+
     async def test_binding_to_deleted_endpoint_is_ignored(self):
         db = FakeSession()
         route = _route(1)

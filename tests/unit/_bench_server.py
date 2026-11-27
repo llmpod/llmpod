@@ -330,5 +330,16 @@ def wrong_content_type() -> Reply:
     return Reply(send)
 
 
+def non_json_body() -> Reply:
+    """200 但响应体根本不是 JSON（比如中间层回了 HTML 错误页）。"""
+
+    async def send(writer: asyncio.StreamWriter) -> None:
+        body = b"<html><body>502 Bad Gateway</body></html>"
+        head = "HTTP/1.1 200 X\r\ncontent-type: text/html\r\ncontent-length: %d\r\n\r\n" % len(body)
+        writer.write(head.encode() + body)
+
+    return Reply(send)
+
+
 def monotonic() -> float:
     return time.monotonic()

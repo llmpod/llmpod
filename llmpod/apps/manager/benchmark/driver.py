@@ -199,7 +199,14 @@ async def _execute_json(client: httpx.AsyncClient, payload: dict, sample: Reques
         sample.error_detail = await _error_detail(response)
         _mark_failed(sample, ERROR_HTTP_STATUS, sample.error_detail)
         return
-    parsed = parse_chat_completion(response.json())
+    try:
+        body = response.json()
+    except ValueError as e:
+        # 200 但响应体不是 JSON（网关/上游回了 HTML 错误页等）。不转成协议错误的话它会
+        # 逃出本函数的全部处理器：样本停在默认的「成功」，异常还会一路把整个 run 判成
+        # 执行器错误——这是上游的问题，不是执行器的缺陷
+        raise ProtocolShapeError(f"非流式响应不是合法 JSON: {e}") from e
+    parsed = parse_chat_completion(body)
     result.content = parsed.content
     result.reasoning = parsed.reasoning
     result.tool_calls = list(parsed.tool_calls)

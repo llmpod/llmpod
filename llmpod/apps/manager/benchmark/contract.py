@@ -644,6 +644,15 @@ def connection_pool_size(target_concurrency: int) -> int:
     return 2 * target_concurrency + 8
 
 
+def changed_rows(result) -> int:
+    """条件更新实际改到的行数。结果对象没带 rowcount 或取到 None 时按 0 算。
+
+    run 上的每一次状态迁移都是条件更新，发起方（执行器、看门狗、停止接口）都靠「是否
+    恰好改到 1 行」判断迁移有没有成功。三处必须用同一个口径，所以只在这里定义。
+    """
+    return int(getattr(result, "rowcount", 0) or 0)
+
+
 def nearest_rank(sorted_values: list[float], percentile: float) -> float | None:
     """nearest-rank 百分位：第 ``ceil(N × p / 100)`` 个（1 起）。空序列返回 None。
 
@@ -662,6 +671,8 @@ __all__ = [
     "MAX_CONCURRENCY",
     "MAX_INPUT_TOKENS",
     "MAX_OUTPUT_TOKENS",
+    "changed_rows",
+    "connection_pool_size",
     "RampConfig",
     "FixedConfig",
     "AgentToolsConfig",

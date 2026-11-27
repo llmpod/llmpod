@@ -241,6 +241,18 @@ class TestErrorPaths:
         sample = await _run(client, _spec())
         assert sample.error_kind == ERROR_PROTOCOL
 
+    async def test_non_streaming_non_json_body_is_protocol_error(self, server, client):
+        """非流式 200 但响应体不是 JSON：记协议失败，不让异常逃出驱动。
+
+        逃出去的话样本停在默认的「成功」——一次上游故障被算成成功；异常还会继续向上，
+        把整个 run 判成执行器错误。
+        """
+        server.on(PATH, _reply(srv.non_json_body()))
+        sample = await _run(client, _spec(stream=False))
+        assert sample.status == "failed"
+        assert sample.error_kind == ERROR_PROTOCOL
+        assert "不是合法 JSON" in sample.error_detail
+
     async def test_read_timeout(self, server, client):
         server.on(PATH, _reply(srv.hang(3.0)))
         async with httpx.AsyncClient(base_url=server.base_url, timeout=httpx.Timeout(0.15)) as short:
