@@ -27,8 +27,6 @@ def _plan(**overrides) -> ses.SessionPlan:
         session_index=0,
         config=AgentConfig(),
         max_output_tokens=64,
-        stream=True,
-        reasoning_effort=None,
         context_limit=None,
         uid_prefix="",
     )

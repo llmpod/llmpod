@@ -18,7 +18,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import dataclass
-from typing import Awaitable, Callable
+from typing import Awaitable, Callable, Iterable
 
 from llmpod.apps.manager.benchmark.contract import RequestSample
 from llmpod.apps.manager.benchmark.stats import FAILED, RunCollector
@@ -208,16 +208,21 @@ async def run_closed_loop(
         if inflight:
             await asyncio.gather(*inflight, return_exceptions=True)
     except asyncio.CancelledError:
-        await _cancel_and_wait(inflight)
+        await cancel_and_wait(inflight)
         raise
 
 
-async def _cancel_and_wait(tasks: set[asyncio.Task]) -> None:
-    """取消全部任务并等它们跑完收尾；本协程自己可能正被取消，所以屏蔽。"""
+async def cancel_and_wait(tasks: Iterable[asyncio.Task]) -> None:
+    """取消一组任务并等它们跑完收尾；本协程自己可能正被取消，所以用 shield 屏蔽。
+
+    已完成的任务直接跳过（gather 对它们本就会立刻返回），只为仍在收尾的任务等待。
+    """
+    tasks = list(tasks)
     for task in tasks:
         task.cancel()
-    if tasks:
-        await asyncio.shield(asyncio.gather(*tasks, return_exceptions=True))
+    pending = [task for task in tasks if not task.done()]
+    if pending:
+        await asyncio.shield(asyncio.gather(*pending, return_exceptions=True))
 
 
 # ---------------------------------------------------------------------------
@@ -286,10 +291,10 @@ async def run_session_pool(
                 if error is not None and first_error is None:
                     first_error = error
             if first_error is not None:
-                await _cancel_and_wait(inflight)
+                await cancel_and_wait(inflight)
                 raise first_error
     except asyncio.CancelledError:
-        await _cancel_and_wait(inflight)
+        await cancel_and_wait(inflight)
         raise
 
 

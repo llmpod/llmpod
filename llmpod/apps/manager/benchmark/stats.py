@@ -262,6 +262,8 @@ class RunCollector:
         self.window_ms = window_ms
         # 阶梯的阶段切换时刻（升序、不含 0）；固定并发 / agent 没有额外边界
         self._boundaries = sorted({b for b in (boundaries_ms or []) if b > 0})
+        # 窗口分界点（含起点 0）：定界只算一次，record() 每个样本都走这里，勿每次重建
+        self._edges = [0, *self._boundaries]
         self.total = SampleAccumulator()
         self._windows: dict[int, SampleAccumulator] = {}
         self._window_peaks: dict[int, int] = {}
@@ -282,7 +284,7 @@ class RunCollector:
         """
         if not self._boundaries:
             return index * self.window_ms, (index + 1) * self.window_ms
-        edges = [0, *self._boundaries]
+        edges = self._edges
         if index < len(edges) - 1:
             return edges[index], edges[index + 1]
         rest = index - (len(edges) - 1)
@@ -293,7 +295,7 @@ class RunCollector:
         """一个时刻落在哪个窗口。必须与 :meth:`_window_bounds` 互逆。"""
         if not self._boundaries:
             return int(offset_ms // self.window_ms)
-        edges = [0, *self._boundaries]
+        edges = self._edges
         # 落在最后一个边界之后（含）：排空期，按 window_ms 继续数
         if offset_ms >= edges[-1]:
             return (len(edges) - 1) + int((offset_ms - edges[-1]) // self.window_ms)

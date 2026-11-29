@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 
 from sqlalchemy import func, update
 
@@ -16,7 +16,8 @@ from llmpod.apps.manager.benchmark.executor import install_executor
 from llmpod.config.settings import settings
 from llmpod.core.taskwatch import BackgroundTaskManager
 from llmpod.db import get_db_context
-from llmpod.models.benchmark import BenchmarkRun
+from llmpod.models.benchmark import RUNNING_STATUSES, BenchmarkRun
+from llmpod.utils import now_utc
 
 log = logging.getLogger("llmpod.apps.manager.benchmark.watchdog")
 
@@ -30,13 +31,6 @@ WATCHDOG_INTERVAL_SECONDS = 10.0
 _LOST_MESSAGE = "控制平面重启，执行中断"
 _HUNG_MESSAGE = "执行器心跳停止，执行中断"
 
-# 执行器可能还在推进的两个状态
-_ACTIVE = (BenchmarkRun.STATUS_RUNNING, BenchmarkRun.STATUS_STOPPING)
-
-
-def _utcnow() -> datetime:
-    return datetime.now(timezone.utc)
-
 
 async def adopt_orphan_runs(db) -> int:
     """启动扫描：把遗留的 running / stopping 标 failed(executor_lost)。返回改动的行数。
@@ -47,12 +41,12 @@ async def adopt_orphan_runs(db) -> int:
     """
     result = await db.execute(
         update(BenchmarkRun)
-        .where(BenchmarkRun.status.in_(_ACTIVE))
+        .where(BenchmarkRun.status.in_(RUNNING_STATUSES))
         .values(
             status=BenchmarkRun.STATUS_FAILED,
             error_kind=ERROR_EXECUTOR_LOST,
             error_message=_LOST_MESSAGE,
-            finished_at=_utcnow(),
+            finished_at=now_utc(),
         )
     )
     changed = changed_rows(result)
@@ -71,13 +65,13 @@ async def mark_stale_runs(db, *, now: datetime | None = None, timeout_seconds: f
 
     ``now`` 与 ``timeout_seconds`` 仅供测试注入；运行时取当前时间与配置。
     """
-    current = now or _utcnow()
+    current = now or now_utc()
     seconds = timeout_seconds if timeout_seconds is not None else settings.benchmark_heartbeat_timeout_seconds
     stale_before = current - timedelta(seconds=seconds)
     result = await db.execute(
         update(BenchmarkRun)
         .where(
-            BenchmarkRun.status.in_(_ACTIVE),
+            BenchmarkRun.status.in_(RUNNING_STATUSES),
             func.coalesce(BenchmarkRun.heartbeat_at, BenchmarkRun.started_at) < stale_before,
         )
         .values(

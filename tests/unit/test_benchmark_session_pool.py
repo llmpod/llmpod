@@ -84,8 +84,6 @@ async def _pool(sessions: int, concurrency: int, send: FakeSend, **config_overri
             session_index=session_index,
             config=config,
             max_output_tokens=32,
-            stream=True,
-            reasoning_effort=None,
             context_limit=None,
             uid_prefix="",
         )
@@ -208,8 +206,6 @@ class TestStop:
                 session_index=session_index,
                 config=config,
                 max_output_tokens=32,
-                stream=True,
-                reasoning_effort=None,
                 context_limit=None,
                 uid_prefix="",
             )

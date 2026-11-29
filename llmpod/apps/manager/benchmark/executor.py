@@ -25,7 +25,6 @@ import socket
 import time
 from collections import deque
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from typing import Awaitable
 
 from sqlalchemy import select, update
@@ -54,6 +53,7 @@ from llmpod.apps.manager.benchmark.scheduler import (
     RampSchedule,
     RunCounters,
     SessionCounters,
+    cancel_and_wait,
     counting_send,
     run_closed_loop,
     run_session_pool,
@@ -63,8 +63,9 @@ from llmpod.apps.manager.benchmark.stats import RunCollector, landing_summary
 from llmpod.config.settings import settings
 from llmpod.db import get_db_context
 from llmpod.models import BenchmarkRun, RequestLog
-from llmpod.models.benchmark import BenchmarkRun as RunRow
+from llmpod.models.benchmark import RUNNING_STATUSES, BenchmarkRun as RunRow
 from llmpod.services.api_key_service import ensure_active_platform_key
+from llmpod.utils import now_utc
 
 log = logging.getLogger("llmpod.apps.manager.benchmark.executor")
 
@@ -83,13 +84,6 @@ LANDING_QUERY_BATCH = 1000
 
 # 执行器内部错误类别
 ERROR_EXECUTOR_ERROR = "executor_error"
-
-# 运行中的状态集合：落库与看门狗只认这些
-ACTIVE_STATUSES = (RunRow.STATUS_RUNNING, RunRow.STATUS_STOPPING)
-
-
-def _utcnow() -> datetime:
-    return datetime.now(timezone.utc)
 
 
 # ---------------------------------------------------------------------------
@@ -158,7 +152,7 @@ async def claim_next_run(db) -> ClaimedRun | None:
         version=llmpod.__version__,
         pool_size=connection_pool_size(_target_concurrency_of(row.config)),
     )
-    now = _utcnow()
+    now = now_utc()
     result = await db.execute(
         update(BenchmarkRun)
         .where(BenchmarkRun.id == row.id, BenchmarkRun.status == RunRow.STATUS_QUEUED)
@@ -194,8 +188,8 @@ async def _mark_failed(db, run_id: int, error_kind: str, message: str) -> bool:
     """把 run 标为失败。只有它仍在运行态时才改（不覆盖已有的终态）。"""
     result = await db.execute(
         update(BenchmarkRun)
-        .where(BenchmarkRun.id == run_id, BenchmarkRun.status.in_(ACTIVE_STATUSES))
-        .values(status=RunRow.STATUS_FAILED, error_kind=error_kind, error_message=message, finished_at=_utcnow())
+        .where(BenchmarkRun.id == run_id, BenchmarkRun.status.in_(RUNNING_STATUSES))
+        .values(status=RunRow.STATUS_FAILED, error_kind=error_kind, error_message=message, finished_at=now_utc())
     )
     return changed_rows(result) == 1
 
@@ -211,12 +205,12 @@ async def flush_progress(
     """周期落库：汇总、时间窗口、心跳。run 已不归本执行器管时抛 :class:`RunLost`。"""
     result = await db.execute(
         update(BenchmarkRun)
-        .where(BenchmarkRun.id == run_id, BenchmarkRun.status.in_(ACTIVE_STATUSES))
+        .where(BenchmarkRun.id == run_id, BenchmarkRun.status.in_(RUNNING_STATUSES))
         .values(
             summary=summary.model_dump(),
             timeline=[window.model_dump() for window in timeline],
             executor_info=executor_info.model_dump(),
-            heartbeat_at=_utcnow(),
+            heartbeat_at=now_utc(),
         )
     )
     if changed_rows(result) != 1:
@@ -252,7 +246,7 @@ async def finalize_run(db, run_id: int, outcome: FinalOutcome) -> bool:
         "summary": outcome.summary.model_dump(),
         "timeline": [window.model_dump() for window in outcome.timeline],
         "executor_info": outcome.executor_info.model_dump(),
-        "finished_at": _utcnow(),
+        "finished_at": now_utc(),
     }
     result = await db.execute(
         update(BenchmarkRun)
@@ -378,15 +372,6 @@ class _RunState:
     def inflight_requests(self) -> int:
         """在途的模型请求数。"""
         return self.session_counters.requests_inflight if self.is_agent else self.counters.inflight
-
-
-async def _cancel_and_wait(tasks: list[asyncio.Task]) -> None:
-    """取消一组任务并等它们跑完收尾。本协程自己可能正被取消，所以屏蔽。"""
-    for task in tasks:
-        task.cancel()
-    pending = [task for task in tasks if not task.done()]
-    if pending:
-        await asyncio.shield(asyncio.gather(*pending, return_exceptions=True))
 
 
 def _build_summary(state: _RunState, *, status: str, landing: LandingSummary | None = None) -> BenchmarkSummary:
@@ -655,10 +640,10 @@ async def _run_phase(state: _RunState, run_id: int, *, stop_event: asyncio.Event
                     lost = True
                 else:
                     raise RuntimeError("落库循环不应正常返回")
-                await _cancel_and_wait([schedule_task])
+                await cancel_and_wait([schedule_task])
             elif stop_waiter in done:
                 stopped = True
-                await _cancel_and_wait([schedule_task])
+                await cancel_and_wait([schedule_task])
             else:
                 # 调度自然结束：若此刻停止已落库，结局也按停止出
                 stopped = stop_event.is_set()
@@ -672,7 +657,7 @@ async def _run_phase(state: _RunState, run_id: int, *, stop_event: asyncio.Event
             # 分支都没跑过，没人取消它；而下面的 async with 随即关闭 httpx 客户端——孤儿
             # 调度任务每次派发都抛「客户端已关闭」，补位循环是同步的，会变成热循环刷日志。
             # 另外两条路径上它已被取消并等完，对一个已结束的任务调 cancel() 不做任何事
-            await _cancel_and_wait([schedule_task, flush_task, lag_task, stop_waiter])
+            await cancel_and_wait([schedule_task, flush_task, lag_task, stop_waiter])
         return _RunOutcome(stopped=stopped, lost=lost)
 
 
@@ -754,8 +739,6 @@ def _run_agent(
             session_index=session_index,
             config=agent,
             max_output_tokens=config.max_output_tokens,
-            stream=config.stream,
-            reasoning_effort=effort,
             context_limit=state.claimed.model.executable_context,
             uid_prefix="",
         )

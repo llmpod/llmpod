@@ -12,10 +12,10 @@ from __future__ import annotations
 
 import logging
 import random
-from datetime import datetime, timezone
 
 from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import defer
 
 from llmpod.apps.manager.benchmark.contract import (
     STATISTIC_DEFINITIONS,
@@ -52,23 +52,18 @@ from llmpod.models import (
     RouteBinding,
 )
 
+# 状态集合从 models.benchmark 单点引用：终态可删除；未结束（含排队）存在即不允许再创建
+from llmpod.models.benchmark import TERMINAL_STATUSES, UNFINISHED_STATUSES
+from llmpod.utils import now_utc
+
 log = logging.getLogger("llmpod.services.benchmark")
 
 # 已发布文本模型的筛选：只压 llm 类别
 _MODEL_TYPES = (ModelType.LLM.value,)
 
-# 终态集合：只有终态记录可删除
-TERMINAL_STATUSES = (BenchmarkRun.STATUS_STOPPED, BenchmarkRun.STATUS_COMPLETED, BenchmarkRun.STATUS_FAILED)
-# 未结束的状态集合：存在其中任何一个就不允许再创建
-ACTIVE_STATUSES = (BenchmarkRun.STATUS_QUEUED, BenchmarkRun.STATUS_RUNNING, BenchmarkRun.STATUS_STOPPING)
-
 # 唯一约束名 → 冲突原因（并发创建撞约束时据此给出明确文案）
 _CONSTRAINT_IDEMPOTENCY = "uq_benchmark_run_idempotency_key"
 _CONSTRAINT_SINGLE_ACTIVE = "uq_benchmark_run_single_active"
-
-
-def _utcnow() -> datetime:
-    return datetime.now(timezone.utc)
 
 
 # ---------------------------------------------------------------------------
@@ -440,7 +435,7 @@ def _validate_context(config: BenchmarkConfig, snapshot: BenchmarkModelSnapshot)
 async def _assert_no_active_run(db) -> None:
     """已有未结束的测试则拒绝创建。数据库的部分唯一索引兜住并发下的漏网。"""
     active = (
-        await db.execute(select(BenchmarkRun.id).where(BenchmarkRun.status.in_(ACTIVE_STATUSES)).limit(1))
+        await db.execute(select(BenchmarkRun.id).where(BenchmarkRun.status.in_(UNFINISHED_STATUSES)).limit(1))
     ).scalar_one_or_none()
     if active is not None:
         raise Conflict("已有基准测试正在运行，同一时刻只能运行一个，请等它结束或先停止它")
@@ -598,7 +593,7 @@ async def stop_benchmark_run(db, run_id: int) -> tuple[BenchmarkRun, bool]:
         result = await db.execute(
             update(BenchmarkRun)
             .where(BenchmarkRun.id == run_id, BenchmarkRun.status == BenchmarkRun.STATUS_QUEUED)
-            .values(status=BenchmarkRun.STATUS_STOPPED, finished_at=_utcnow())
+            .values(status=BenchmarkRun.STATUS_STOPPED, finished_at=now_utc())
         )
         if changed_rows(result) == 1:
             await db.refresh(run)
@@ -634,10 +629,18 @@ async def delete_benchmark_run(db, run_id: int) -> None:
 # 查询
 # ---------------------------------------------------------------------------
 async def list_benchmark_runs(db, *, page: int, page_size: int) -> tuple[list[BenchmarkRun], int]:
-    """记录列表（按 id 倒序）：(当页行, 总数)。"""
+    """记录列表（按 id 倒序）：(当页行, 总数)。
+
+    timeline 列不取：列表行的响应模型（BenchmarkRunOut）不含窗口数组，一小时的 run 每行
+    几十 KB JSONB，读了又丢纯属浪费。详情/报告另走 :func:`get_benchmark_run`，按主键取全列。
+    """
     total = (await db.execute(select(func.count()).select_from(BenchmarkRun))).scalar() or 0
     rows = await db.execute(
-        select(BenchmarkRun).order_by(BenchmarkRun.id.desc()).offset((page - 1) * page_size).limit(page_size)
+        select(BenchmarkRun)
+        .options(defer(BenchmarkRun.timeline))
+        .order_by(BenchmarkRun.id.desc())
+        .offset((page - 1) * page_size)
+        .limit(page_size)
     )
     return list(rows.scalars()), int(total or 0)
 

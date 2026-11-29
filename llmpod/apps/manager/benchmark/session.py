@@ -95,13 +95,15 @@ Send = Callable[[list[dict], dict | str | None, RequestSample, CallResult], Awai
 
 @dataclass(slots=True)
 class SessionPlan:
-    """一个会话的执行参数（来自冻结配置 + 会话序号）。"""
+    """一个会话的执行参数（来自冻结配置 + 会话序号）。
+
+    是否流式、思考等级不进计划：发送函数按冻结配置直接构造请求规格，计划里存副本
+    只会造成「两处定义、可能不同步」。
+    """
 
     session_index: int
     config: AgentConfig
     max_output_tokens: int
-    stream: bool
-    reasoning_effort: str | None  # thinking 开启时的等级；关闭为 None
     context_limit: int | None  # 可信上下文上限；未登记为 None（不检查预算）
     uid_prefix: str  # 样本 request_uid 的前缀，保证全 run 内唯一
 

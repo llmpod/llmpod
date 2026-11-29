@@ -115,3 +115,13 @@ class BenchmarkRun(Base, IntIdMixin, TimestampMixin):
 
     def __repr__(self) -> str:
         return f"<BenchmarkRun id={self.id} mode={self.mode!r} status={self.status!r}>"
+
+
+# 状态集合：唯一定义处，执行器 / 看门狗 / service 一律引用这里，勿在模块内再各写一份。
+# 两个「未结束」口径不同，分开命名：
+# 执行器还可能推进的（落库、心跳、终态写入只认这两个）
+RUNNING_STATUSES = (BenchmarkRun.STATUS_RUNNING, BenchmarkRun.STATUS_STOPPING)
+# 尚未终态的（含排队：存在其中任何一个就不允许再创建新测试）
+UNFINISHED_STATUSES = (BenchmarkRun.STATUS_QUEUED, *RUNNING_STATUSES)
+# 终态（只有终态记录可删除）
+TERMINAL_STATUSES = (BenchmarkRun.STATUS_STOPPED, BenchmarkRun.STATUS_COMPLETED, BenchmarkRun.STATUS_FAILED)

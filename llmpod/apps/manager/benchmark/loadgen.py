@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import random
 
-from llmpod.apps.proxyserver.pricing import _text_token_estimate
+from llmpod.apps.proxyserver.pricing import estimate_text_tokens
 
 # 构造器版本：生成方式变了就递增，随 run 的配置快照落库，旧报告据此知道自己用的哪版
 LOADGEN_VERSION = "g2"
@@ -200,11 +200,6 @@ def _check_vocabulary() -> None:
 
 
 _check_vocabulary()
-
-
-def estimate_text_tokens(text: str) -> int:
-    """文本的估算 token 数（与网关计费预估同一口径）。"""
-    return _text_token_estimate(text)
 
 
 class LoadGenerator:

@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -150,7 +150,7 @@ class _ConfigFields(BaseModel):
         """模式分支互斥：只允许与 mode 对应的分支出现，其余分支给了即校验失败。
 
         隐藏的其他模式参数不应影响执行——静默忽略会让使用者以为改了参数，
-        所以这里直接拒绝。缺省分支由 ``_fill_default_branch`` 按模式补默认值。
+        所以这里直接拒绝。缺省分支由 :meth:`BenchmarkConfig.from_request` 按模式补默认值。
         """
         given = set()
         if self.ramp is not None:
@@ -167,9 +167,7 @@ class _ConfigFields(BaseModel):
 
 
 class CreateBenchmarkRunRequest(_ConfigFields):
-    """创建基准测试的请求体。"""
-
-    model_config = ConfigDict(extra="forbid")
+    """创建基准测试的请求体。extra="forbid" 继承自 _ConfigFields。"""
 
 
 class ExecutorTimeouts(BaseModel):
@@ -194,9 +192,7 @@ class LoadgenSpec(BaseModel):
 
 
 class BenchmarkConfig(_ConfigFields):
-    """冻结后的完整配置（``benchmark_run.config`` 的形状）。"""
-
-    model_config = ConfigDict(extra="forbid")
+    """冻结后的完整配置（``benchmark_run.config`` 的形状）。extra="forbid" 继承自 _ConfigFields。"""
 
     timeouts: ExecutorTimeouts = Field(..., description="执行器超时")
     loadgen: LoadgenSpec = Field(..., description="负载构造参数")
@@ -248,7 +244,13 @@ class BenchmarkConfig(_ConfigFields):
         目标并发要到缺省分支补齐之后才确定，调用方在构造超时那一刻还不知道它。
         """
         fields = request.model_dump()
-        fields[request.mode] = fields[request.mode] or {}
+        # 缺省的模式分支补成空字典（校验后得到该分支的默认值），逐模式显式写
+        if request.mode == "ramp":
+            fields["ramp"] = fields["ramp"] or {}
+        elif request.mode == "fixed":
+            fields["fixed"] = fields["fixed"] or {}
+        else:
+            fields["agent"] = fields["agent"] or {}
         # 先按补齐后的分支确定目标并发，再定连接池大小
         provisional = cls(**fields, timeouts=timeouts, loadgen=loadgen)
         pool_size = connection_pool_size(provisional.target_concurrency)
@@ -384,13 +386,9 @@ class CallResult:
 
     content: str = ""  # 回答文本
     reasoning: str = ""  # 思考内容
-    tool_calls: list[ToolCall] = None  # type: ignore[assignment]  # 构造时给空列表
+    tool_calls: list[ToolCall] = field(default_factory=list)
     finish_reason: str | None = None
     usage: dict | None = None
-
-    def __post_init__(self) -> None:
-        if self.tool_calls is None:
-            self.tool_calls = []
 
 
 # ---------------------------------------------------------------------------
@@ -413,7 +411,9 @@ class RequestSample:
     is_tool_call: bool = False
     # 结果
     status: str = "succeeded"  # succeeded | failed | cancelled
-    error_kind: str | None = None  # http_status | timeout | connect | protocol | context_limit | tool_protocol | tool_truncated
+    error_kind: str | None = (
+        None  # http_status | timeout | connect | protocol | context_limit | tool_protocol | tool_truncated
+    )
     http_status: int | None = None
     error_detail: str | None = None
     # 计时（相对 run 起点的毫秒偏移）

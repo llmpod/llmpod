@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import json
 from dataclasses import dataclass
+from typing import Callable
 
 import httpx
 
@@ -186,7 +187,9 @@ async def _execute_stream(
         saw_done=saw_done,
         usage=result.usage,
         content_chars=content_chars,
-        input_estimate=_estimate_input_tokens(payload),
+        # 估算输入长度只在「上游没报 usage」时要用；agent 模式的 payload 带着整段会话
+        # 历史，每请求无条件重估会随轮次白白放大开销
+        input_estimate=lambda: _estimate_input_tokens(payload),
     )
 
 
@@ -227,9 +230,13 @@ def _settle_stream(
     saw_done: bool,
     usage: dict | None,
     content_chars: int,
-    input_estimate: int,
+    input_estimate: Callable[[], int],
 ) -> None:
-    """流结束后的判定：先看有没有走完，再看用量。"""
+    """流结束后的判定：先看有没有走完，再看用量。
+
+    ``input_estimate`` 是惰性求值的估算入口——只有落到「上游没报 usage 且已收到内容」
+    这一支才真正去算，避免正常带 usage 的路径白扫一遍请求体。
+    """
     if error_message is not None:
         _mark_failed(sample, ERROR_PROTOCOL, f"上游在流中报错：{error_message}")
         return
@@ -241,7 +248,7 @@ def _settle_stream(
     if usage is not None:
         _apply_protocol_usage(sample, usage)
     elif content_chars > 0:
-        _apply_estimated_usage(sample, input_estimate, estimate_text_tokens("x" * content_chars))
+        _apply_estimated_usage(sample, input_estimate(), estimate_text_tokens("x" * content_chars))
     else:
         # 走完了但既没有 usage 也没有任何内容：没有任何依据可估，记缺失
         sample.usage_source = "missing"
