@@ -294,3 +294,15 @@ class TestSnapshotsForRoutes:
         assert snapshots[1].bindings == []
         assert snapshots[1].executable_context == 32_000  # 只剩发布配置
         assert snapshots[1].context_source == "发布配置"
+
+
+class TestListBenchmarkModels:
+    async def test_multimodal_included_embedding_and_unpublished_excluded(self):
+        """目录收文本 + 多模态（都有 openai chat 端点），embedding 压不到、未发布的都不进目录。"""
+        db = FakeSession()
+        db.preload(_route(1, name="b-text", model_type="llm"))
+        db.preload(_route(2, name="a-vision", model_type="multimodal"))
+        db.preload(_route(3, name="c-embed", model_type="embedding"))
+        db.preload(_route(4, name="d-off", model_type="llm", status="unpublished"))
+        snapshots = await svc.list_benchmark_models(db)
+        assert [snapshot.name for snapshot in snapshots] == ["a-vision", "b-text"]

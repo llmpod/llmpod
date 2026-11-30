@@ -58,8 +58,13 @@ from llmpod.utils import now_utc
 
 log = logging.getLogger("llmpod.services.benchmark")
 
-# 已发布文本模型的筛选：只压 llm 类别
-_MODEL_TYPES = (ModelType.LLM.value,)
+# 目录查询与创建校验共用的类别门槛（唯一定义处，两处都判它，避免口径漂移）。
+# 基准测试只打 openai 协议的 /v1/chat/completions，因此放行有这个端点的生成类模型：
+# 文本模型（llm）和多模态模型（multimodal）。embedding / rerank / image / stt / tts
+# 没有 chat/completions 端点，打不到，故不进目录。
+# 多模态模型进来的负载仍是纯文本消息（见 loadgen.messages），测的是它的文本对话路径，
+# 不涉及图像输入与视觉编码器。
+_MODEL_TYPES = (ModelType.LLM.value, ModelType.MULTIMODAL.value)
 
 # 唯一约束名 → 冲突原因（并发创建撞约束时据此给出明确文案）
 _CONSTRAINT_IDEMPOTENCY = "uq_benchmark_run_idempotency_key"
@@ -360,7 +365,7 @@ async def snapshots_for_routes(db, routes: list[Route]) -> dict[int, BenchmarkMo
 
 
 async def list_benchmark_models(db) -> list[BenchmarkModelSnapshot]:
-    """模型目录：全部已发布的文本模型及其快照，按模型名排序。
+    """模型目录：全部已发布的文本 / 多模态模型及其快照，按模型名排序。
 
     目录端点直接返回快照——「能不能压」看快照里有没有可打端点，前端据此置灰。
     """
@@ -516,8 +521,10 @@ async def create_benchmark_run(
         raise LLMPodValidationError(f"用于基准测试的模型不存在: id={body.model_id}")
     if route.status != "published":
         raise LLMPodValidationError(f"模型「{route.name}」未发布，无法对其做基准测试")
-    if route.model_type != ModelType.LLM.value:
-        raise LLMPodValidationError(f"模型「{route.name}」不是文本模型，基准测试只支持文本模型")
+    if route.model_type not in _MODEL_TYPES:
+        raise LLMPodValidationError(
+            f"模型「{route.name}」的类别是 {route.model_type}，基准测试只支持文本模型和多模态模型"
+        )
 
     snapshot = (await snapshots_for_routes(db, [route]))[route.id]
     if not any(binding.benchmarkable for binding in snapshot.bindings):

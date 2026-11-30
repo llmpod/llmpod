@@ -136,7 +136,7 @@ class _ConfigFields(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    model_id: int = Field(..., ge=1, description="已发布文本模型的 ID（→ route.id）")
+    model_id: int = Field(..., ge=1, description="已发布的文本 / 多模态模型 ID（→ route.id）")
     mode: BenchmarkMode = Field(..., description="测试模式：ramp / fixed / agent")
     input_tokens: int = Field(10000, ge=1, description="目标输入 token 数（按估算构造，实测以 usage 为准）")
     max_output_tokens: int = Field(512, ge=1, description="每次调用的输出 token 上限")

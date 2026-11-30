@@ -214,7 +214,7 @@ class TestDisabledSwitch:
     async def test_create_with_missing_model_is_validation_error_not_not_found(self, admin_client, monkeypatch):
         """创建时模型不存在是校验失败，不是 404：NOT_FOUND 只留给「run 不存在」。
 
-        前端按 error_code 分支，这组创建校验（模型不存在 / 未发布 / 非文本模型）要落到
+        前端按 error_code 分支，这组创建校验（模型不存在 / 未发布 / 类别不支持）要落到
         同一个码上。走真实的服务函数：会话里没有这个模型。
         """
         from llmpod.apps.manager.benchmark import executor as ex

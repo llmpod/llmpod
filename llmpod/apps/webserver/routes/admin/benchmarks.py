@@ -51,7 +51,7 @@ async def list_models(
     _perm: None = Depends(require_permission(BENCHMARK_READ)),
     db: AsyncSession = Depends(get_db),
 ):
-    """已发布的文本模型及其安全摘要（路由绑定、本地部署卡、可否打 openai 协议、上下文上限）。
+    """已发布的文本模型和多模态模型及其安全摘要（路由绑定、本地部署卡、可否打 openai 协议、上下文上限）。
 
     不返回任何密钥。
     """

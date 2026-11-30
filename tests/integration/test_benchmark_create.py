@@ -158,7 +158,7 @@ class TestAgentMode:
 
 class TestModelChecks:
     async def test_missing_route(self):
-        """模型不存在与未发布、非文本模型同属创建校验，同用 VALIDATION_ERROR。"""
+        """模型不存在与未发布、类别不支持同属创建校验，同用 VALIDATION_ERROR。"""
         with pytest.raises(LLMPodValidationError, match="模型不存在"):
             await _create(FakeSession())
 
@@ -168,11 +168,21 @@ class TestModelChecks:
         with pytest.raises(LLMPodValidationError, match="未发布"):
             await _create(db)
 
-    async def test_non_text_route(self):
+    async def test_non_chat_category_route_rejected(self):
+        """embedding 没有 chat/completions 端点，压不到，按类别拒绝。"""
         db = FakeSession()
         _seed_route(db, model_type="embedding")
-        with pytest.raises(LLMPodValidationError, match="不是文本模型"):
+        with pytest.raises(LLMPodValidationError, match="只支持文本模型和多模态模型"):
             await _create(db)
+
+    async def test_multimodal_route_accepted(self):
+        """多模态与文本同属生成类，都有 openai chat 端点，创建校验要放行。"""
+        db = FakeSession()
+        _seed_route(db, model_type="multimodal")
+        run, created = await _create(db)
+        assert created is True
+        snapshot = BenchmarkModelSnapshot.model_validate(run.model_snapshot)
+        assert snapshot.model_type == "multimodal"
 
     async def test_no_benchmarkable_endpoint(self):
         """端点不是 openai 协议：如实拒绝。"""
