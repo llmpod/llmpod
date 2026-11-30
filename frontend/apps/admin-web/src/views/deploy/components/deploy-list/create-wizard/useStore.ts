@@ -761,6 +761,9 @@ export function useWizardStore() {
   async function loadImageVersions(engine: string) {
     if (imageEntriesEngine.value === engine) return
     const seq = ++imageVersionSeq
+    // 切换引擎时先清空旧目录缓存,避免加载期间下拉展示上一引擎版本或中途切回误命中旧缓存键
+    imageEntries.value = []
+    imageEntriesEngine.value = ''
     imageEntriesLoading.value = true
     try {
       const entries = await listInferenceImages({ engine })

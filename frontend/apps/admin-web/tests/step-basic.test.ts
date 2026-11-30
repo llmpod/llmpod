@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { nextTick } from 'vue'
 import { mount } from '@vue/test-utils'
-import { NTooltip } from 'naive-ui'
+import { NSelect, NTooltip } from 'naive-ui'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 vi.mock('@/api/cluster', () => ({ listClusters: vi.fn() }))
@@ -404,6 +404,145 @@ describe('StepBasic 镜像版本架构标签(第 9/11 点:AMD rocm 专属配色�
     ])
     expect(contentWrapper.text()).not.toContain('不限')
     contentWrapper.unmount()
+    wrapper.unmount()
+  })
+})
+
+describe('StepBasic 手动切换推理引擎', () => {
+  it('选完模型自动填充后,手动切换其它推理引擎立即清旧版本且不得渲染报错,并可校验通过进入下一步', async () => {
+    const engines = [
+      { engine: 'vllm', display_name: 'vLLM', deployable: true },
+      { engine: 'sglang', display_name: 'SGLang', deployable: true },
+    ] as unknown as typeof store.engines.value
+    store.engines.value = engines
+    vi.mocked(listInferenceEngines).mockResolvedValue(engines)
+
+    let resolveSglang!: (entries: ImageEntryOut[]) => void
+    vi.mocked(listInferenceImages).mockImplementation(({ engine }) => {
+      if (engine === 'sglang') {
+        return new Promise<ImageEntryOut[]>((resolve) => {
+          resolveSglang = resolve
+        })
+      }
+      return Promise.resolve([
+        makeImageEntry({ engine: 'vllm', engine_version: '0.9.5', image: 'reg/vllm:0.9.5', default: true }),
+      ])
+    })
+
+    const errors: unknown[] = []
+    store.form.modelId = 7
+    const wrapper = mount(StepBasic, {
+      attachTo: document.body,
+      global: {
+        config: {
+          errorHandler: (err) => {
+            errors.push(err)
+          },
+        },
+      },
+    })
+
+    // 等待模型推荐回填 vLLM 与 vLLM 镜像版本 0.9.5
+    await vi.waitFor(() => expect(store.imageEntries.value[0]?.engine_version).toBe('0.9.5'))
+    await settle()
+
+    // 找到「推理引擎」与「镜像版本」下拉(0=模型, 1=推理引擎, 2=镜像版本, 3=目标集群)
+    const selects = wrapper.findAllComponents(NSelect)
+    expect(selects.length).toBeGreaterThanOrEqual(4)
+    const engineSelect = selects[1]
+    const imageTagSelect = selects[2]
+    expect(engineSelect.props('value')).toBe('vllm')
+    expect(imageTagSelect.props('value')).toBe('0.9.5')
+
+    // 手动切换到 sglang:加载期间应立即清掉旧引擎版本与旧目录,不得报错
+    engineSelect.vm.$emit('update:value', 'sglang')
+    await settle()
+    expect(imageTagSelect.props('value')).toBeNull()
+    expect(store.imageEntries.value).toEqual([])
+    expect(errors).toEqual([])
+
+    // 新引擎目录返回后自动回填新引擎默认版本 0.4.6,校验通过可进入下一步
+    resolveSglang([
+      makeImageEntry({
+        id: 'sg-1',
+        engine: 'sglang',
+        engine_version: '0.4.6',
+        image: 'reg/sglang:0.4.6',
+        default: true,
+      }),
+    ])
+    await vi.waitFor(() => expect(store.imageEntries.value[0]?.engine_version).toBe('0.4.6'))
+    await settle()
+
+    expect(errors).toEqual([])
+    const validate = (wrapper.vm as unknown as { validate: () => Promise<boolean> }).validate
+    expect(await validate()).toBe(true)
+    expect(store.form.engine).toBe('sglang')
+    expect(store.form.imageTag).toBe('0.4.6')
+    wrapper.unmount()
+  })
+
+  it('切换到无目录或目录加载失败的引擎时,镜像版本置空且仍可校验通过', async () => {
+    const engines = [
+      { engine: 'vllm', display_name: 'vLLM', deployable: true },
+      { engine: 'llamacpp', display_name: 'llama.cpp', deployable: true },
+    ] as unknown as typeof store.engines.value
+    store.engines.value = engines
+    vi.mocked(listInferenceEngines).mockResolvedValue(engines)
+    vi.mocked(listInferenceImages).mockImplementation(async ({ engine }) => {
+      if (engine === 'llamacpp') throw new Error('catalog failed')
+      return [
+        makeImageEntry({ engine: 'vllm', engine_version: '0.9.5', image: 'reg/vllm:0.9.5', default: true }),
+      ]
+    })
+
+    const errors: unknown[] = []
+    store.form.modelId = 7
+    const wrapper = mount(StepBasic, {
+      attachTo: document.body,
+      global: {
+        config: {
+          errorHandler: (err) => {
+            errors.push(err)
+          },
+        },
+      },
+    })
+    await vi.waitFor(() => expect(store.imageEntries.value[0]?.engine_version).toBe('0.9.5'))
+    await settle()
+
+    const engineSelect = wrapper.findAllComponents(NSelect)[1]
+    engineSelect.vm.$emit('update:value', 'llamacpp')
+    await vi.waitFor(() => expect(store.imageEntriesLoading.value).toBe(false))
+    await settle()
+
+    expect(errors).toEqual([])
+    const validate = (wrapper.vm as unknown as { validate: () => Promise<boolean> }).validate
+    expect(await validate()).toBe(true)
+    expect(store.form.engine).toBe('llamacpp')
+    expect(store.form.imageTag).toBeNull()
+    wrapper.unmount()
+  })
+
+  it('已选镜像版本不在下拉选项中(naive-ui fallbackOption 缺 archs/drivers)时安全渲染不报错', async () => {
+    const errors: unknown[] = []
+    // 模拟回退或历史残留值不在当前 imageVersionOptions 中,naive-ui 会用 { label, value } 调用 renderLabel
+    store.form.engine = 'vllm'
+    store.form.imageTag = 'legacy-0.1.0'
+    const wrapper = mount(StepBasic, {
+      attachTo: document.body,
+      global: {
+        config: {
+          errorHandler: (err) => {
+            errors.push(err)
+          },
+        },
+      },
+    })
+    await settle()
+
+    expect(errors).toEqual([])
+    expect(document.body.textContent).toContain('legacy-0.1.0')
     wrapper.unmount()
   })
 })

@@ -33,7 +33,7 @@ const formApi = useForm<WizardFormValues>({
         disabled: !effectiveFormEngine.value,
         placeholder: effectiveFormEngine.value ? '留空按后端默认版本' : '请先选择模型与引擎',
         // 一行一版本:版本号 + 架构标签 + 末尾「驱动要求」(悬浮看各架构驱动下限);下拉项与已选项共用同一渲染
-        renderLabel: (option: ImageVersionOption) => renderVersionLabel(option),
+        renderLabel: (option: SelectVersionOption) => renderVersionLabel(option),
       },
     }),
     FormSelect('目标集群', 'clusterId', store.clusterOptions.value, {
@@ -124,13 +124,21 @@ function renderArchTag(arch: string): VNodeChild {
 }
 
 /**
+ * n-select 传给 renderLabel 的选项形态:正常选项为 ImageVersionOption;
+ * 当已选值不在当前 options 中时 naive-ui 会构造仅含 { label, value } 的 fallbackOption(无 archs/drivers),
+ * 渲染函数必须做空值兜底,避免切换引擎/目录未命中时崩溃打断表单渲染。
+ */
+type SelectVersionOption = Partial<ImageVersionOption> & { label?: string; value?: string }
+
+/**
  * 「驱动要求」入口:靠右显示,默认隐藏,仅鼠标悬浮到本选项行时出现(样式见下方全局块)。
  * 无下划线/虚线,纯文字 + 悬浮浮层(浮层内是按架构分组的驱动下限)。
  */
-function renderDriverRequirement(option: ImageVersionOption): VNodeChild {
+function renderDriverRequirement(option: SelectVersionOption): VNodeChild {
+  const drivers = option.drivers ?? []
   const trigger = h('span', { class: 'cursor-help whitespace-nowrap' }, '驱动要求')
   // 无驱动信息时不渲染入口(不留空位)
-  if (!option.drivers.length) return null
+  if (!drivers.length) return null
   return h('span', { class: 'deploy-image-version__driver ml-auto shrink-0' }, [
     h(
       NTooltip,
@@ -141,7 +149,7 @@ function renderDriverRequirement(option: ImageVersionOption): VNodeChild {
           h(
             'div',
             { class: 'flex flex-col gap-[.4rem] min-w-[16rem]' },
-            option.drivers.map((row) =>
+            drivers.map((row) =>
               h(
                 'div',
                 {
@@ -165,11 +173,12 @@ function renderDriverRequirement(option: ImageVersionOption): VNodeChild {
 }
 
 /** 版本下拉项渲染:版本号 + 架构彩色标签 + 悬浮显示的「驱动要求」;下拉项与已选回显共用 */
-function renderVersionLabel(option: ImageVersionOption): VNodeChild {
+function renderVersionLabel(option: SelectVersionOption): VNodeChild {
+  const archs = option.archs ?? []
   // w-full:让行撑满选项内容区,舍此 ml-auto 只能把「驱动要求」推到文字宽度处(紧贴 tag)
   return h('div', { class: 'deploy-image-version flex items-center gap-[.6rem] min-w-0 w-full' }, [
-    h('span', { class: 'shrink-0' }, option.label),
-    ...option.archs.map((arch) => renderArchTag(arch)),
+    h('span', { class: 'shrink-0' }, option.label ?? option.value ?? ''),
+    ...archs.map((arch) => renderArchTag(arch)),
     renderDriverRequirement(option),
   ])
 }
@@ -291,6 +300,10 @@ watch(effectiveFormEngine, async (engine, prevEngine) => {
   if (!engine) {
     model.imageTag = null
     return
+  }
+  // 切换引擎时立即清掉旧引擎的镜像版本,避免目录加载中/替换瞬态残留旧版本或误带到下一步
+  if (engine !== prevEngine) {
+    model.imageTag = null
   }
   await store.loadImageVersions(engine)
   // 竞态守卫:加载期间引擎又切换则丢弃本次默认回填(store 内请求序号已保证只认最后响应)

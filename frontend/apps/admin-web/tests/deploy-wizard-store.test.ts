@@ -218,6 +218,33 @@ describe('loadImageVersions 镜像目录加载', () => {
     expect(listInferenceImages).toHaveBeenCalledTimes(2)
     expect(store.imageEntries.value).toHaveLength(1)
   })
+
+  it('切换引擎时立即清空上一引擎目录与缓存键,避免加载期展示旧引擎版本或切回误命中旧缓存', async () => {
+    const vllmEntries = [makeImageEntry({ engine: 'vllm', engine_version: '0.9.5' })]
+    const sglangDeferred = deferred<ImageEntryOut[]>()
+    vi.mocked(listInferenceImages)
+      .mockResolvedValueOnce(vllmEntries)
+      .mockReturnValueOnce(sglangDeferred.promise)
+      .mockResolvedValueOnce(vllmEntries)
+
+    await store.loadImageVersions('vllm')
+    expect(store.imageEntries.value).toEqual(vllmEntries)
+
+    // 切到 sglang,请求未返回前旧目录已清空
+    const switching = store.loadImageVersions('sglang')
+    expect(store.imageEntries.value).toEqual([])
+    expect(store.imageEntriesLoading.value).toBe(true)
+
+    // 中途切回 vllm:缓存键已失效,会重新拉取而非误复用空目录
+    await store.loadImageVersions('vllm')
+    expect(listInferenceImages).toHaveBeenCalledTimes(3)
+    expect(store.imageEntries.value).toEqual(vllmEntries)
+
+    // 迟到的 sglang 响应被序号守卫丢弃
+    sglangDeferred.resolve([makeImageEntry({ engine: 'sglang', engine_version: '0.4.6' })])
+    await switching
+    expect(store.imageEntries.value).toEqual(vllmEntries)
+  })
 })
 
 // ---------- 引擎字典 ----------
