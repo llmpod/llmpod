@@ -409,13 +409,13 @@ defineExpose({
                     :value="editArgs[index - 1]"
                     :options="argOptions(editArgs[index - 1])"
                     :get-show="() => true"
-                    :disabled="commandLocked || store.isArgProtected(editArgs[index - 1])"
+                    :disabled="commandLocked || store.isArgRowProtected(index - 1)"
                     class="font-mono min-w-0"
                     placeholder="如 --max-model-len 4096 或 --trust-remote-code"
                     @update:value="store.setArg(index - 1, $event)"
                   />
                   <n-button
-                    v-if="!store.isArgProtected(editArgs[index - 1])"
+                    v-if="!store.isArgRowProtected(index - 1)"
                     quaternary
                     type="error"
                     class="shrink-0"

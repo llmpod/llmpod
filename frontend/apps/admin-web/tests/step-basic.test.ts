@@ -545,4 +545,74 @@ describe('StepBasic 手动切换推理引擎', () => {
     expect(document.body.textContent).toContain('legacy-0.1.0')
     wrapper.unmount()
   })
+
+  it('Step2 点「上一步」回退重挂载 StepBasic:不得重拉推荐覆盖用户手选的引擎、镜像版本与集群', async () => {
+    const engines = [
+      { engine: 'vllm', display_name: 'vLLM', deployable: true },
+      { engine: 'sglang', display_name: 'SGLang', deployable: true },
+    ] as unknown as typeof store.engines.value
+    store.engines.value = engines
+    store.clusterOptions.value = [
+      { label: 'gpu-shared(2节点)', value: 3, raw: {} },
+      { label: 'gpu-extra(4节点)', value: 5, raw: {} },
+    ] as typeof store.clusterOptions.value
+    vi.mocked(listInferenceEngines).mockResolvedValue(engines)
+    vi.mocked(listInferenceImages).mockImplementation(async ({ engine }) =>
+      engine === 'sglang'
+        ? [makeImageEntry({ id: 'sg-1', engine: 'sglang', engine_version: '0.4.7', image: 'reg/sglang:0.4.7', default: true })]
+        : [makeImageEntry({ engine: 'vllm', engine_version: '0.9.5', image: 'reg/vllm:0.9.5', default: true })],
+    )
+
+    // 首次进入 Step1:选模型自动回填 vLLM + 集群 3
+    store.form.modelId = 7
+    const first = mount(StepBasic, { attachTo: document.body })
+    await vi.waitFor(() => expect(store.imageEntries.value[0]?.engine_version).toBe('0.9.5'))
+    await settle()
+
+    // 用户手动改选 SGLang + 集群 5 并推进到 Step2(validate + 卸载 StepBasic)
+    const selects = first.findAllComponents(NSelect)
+    selects[1].vm.$emit('update:value', 'sglang')
+    await vi.waitFor(() => expect(store.imageEntries.value[0]?.engine_version).toBe('0.4.7'))
+    selects[3].vm.$emit('update:value', 5)
+    await settle()
+    expect(await (first.vm as unknown as { validate: () => Promise<boolean> }).validate()).toBe(true)
+    first.unmount()
+
+    // 模拟 Step2 点「上一步」重挂载 StepBasic:不得重拉推荐覆盖用户手选
+    vi.mocked(inspectDeployment).mockClear()
+    const remounted = mount(StepBasic, { attachTo: document.body })
+    await settle()
+    expect(inspectDeployment).not.toHaveBeenCalled()
+    const remountedSelects = remounted.findAllComponents(NSelect)
+    expect(remountedSelects[1].props('value')).toBe('sglang')
+    expect(remountedSelects[2].props('value')).toBe('0.4.7')
+    expect(remountedSelects[3].props('value')).toBe(5)
+    remounted.unmount()
+  })
+
+  it('quick-setup 预填目标集群挂载 Step1:推荐回填引擎但保留预填集群,切换模型后按新模型覆盖', async () => {
+    store.modelOptions.value = [
+      { label: 'Qwen2.5-7B', value: 7, raw: {} },
+      { label: 'Qwen3-32B', value: 8, raw: {} },
+    ] as typeof store.modelOptions.value
+    store.clusterOptions.value = [
+      { label: 'gpu-shared(2节点)', value: 3, raw: {} },
+      { label: 'quick-cluster(1节点)', value: 9, raw: {} },
+    ] as typeof store.clusterOptions.value
+    store.form.modelId = 7
+    store.form.clusterId = 9
+    const wrapper = mount(StepBasic, { attachTo: document.body })
+    await vi.waitFor(() => expect(store.imageEntries.value.length).toBeGreaterThan(0))
+    await settle()
+
+    const selects = wrapper.findAllComponents(NSelect)
+    expect(selects[1].props('value')).toBe('vllm')
+    // 预填的集群 9 不被推荐集群 3 覆盖
+    expect(selects[3].props('value')).toBe(9)
+
+    // 用户主动切换模型 7 → 8:按新模型推荐回填集群 3
+    selects[0].vm.$emit('update:value', 8)
+    await vi.waitFor(() => expect(selects[3].props('value')).toBe(3))
+    wrapper.unmount()
+  })
 })

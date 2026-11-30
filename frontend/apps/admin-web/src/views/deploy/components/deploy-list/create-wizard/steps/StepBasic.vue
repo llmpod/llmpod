@@ -183,29 +183,12 @@ function renderVersionLabel(option: SelectVersionOption): VNodeChild {
   ])
 }
 
-/** 平台解析出的镜像:三层解析回显优先,进 Step2 前退回推荐镜像(镜像地址框的自动预填源) */
-const resolvedImage = computed(
-  () => store.inspect.value?.resolved?.image ?? store.inspect.value?.recommendation?.image ?? '',
-)
-
-// 自动预填镜像地址:字段为空或仍是上次自动值时覆盖,保留用户手改;仅改动过才作为 spec.image 提交。
-// 输入框已移到 Step3「高级参数」,此处只负责把预检解析结果写进表单值(store.autoImage 记自动值基线)。
-// store.form.image 必须与基线同步写入:Step1 期间(controller 切步前 await 基础预检)解析结果会按
-// 手选的镜像版本刷新,只写组件局部副本会让 store 里留下「上一个自动值」——基线已更新,旧值就被
-// imageOverride 误判成用户手改,后续预检与提交都带上旧推荐 image(image 优先于 image_tag),
-// 用户手选的镜像版本被静默丢弃。
+// 同步 store 侧自动预填的镜像地址到本步骤表单副本:自动预填逻辑已下沉到 store 层(Step2/Step3 期间
+// StepBasic 已卸载时也能按预检解析结果刷新 store.form.image),此处保持副本一致避免 validate 写回旧值
 watch(
-  resolvedImage,
+  () => store.form.image,
   (image) => {
-    if (!image) return
-    const model = params()
-    if (model.image.trim() && model.image !== store.autoImage.value) return
-    model.image = image
-    // store 侧仍为空或上一个自动值时一并写入,保证基线与表单值同源
-    if (!store.form.image.trim() || store.form.image === store.autoImage.value) {
-      store.form.image = image
-    }
-    store.autoImage.value = image
+    params().image = image
   },
   { immediate: true },
 )
@@ -253,19 +236,23 @@ watch(
 
 // 选定模型即请求推荐,按返回自动回填推理引擎/目标集群;失败静默(HTTP 层已提示),可手选。
 // 最大上下文已移至 Step2「选择算力」编辑:调整后走全量预检重估显存,推荐值由派生拓扑回退兜底。
-// immediate:挂载时已有模型(如 quick-setup 预填)也触发一次推荐;正常新建流程初始 modelId 为 null 直接早退
+// immediate:挂载时已有模型(如 quick-setup/模型管理入口预填)且尚未推荐过才触发一次推荐;
+// Step2 点「上一步」回退重挂载时 store.recommendedModelId 已匹配该模型,跳过重检避免覆盖用户手选的引擎/集群/镜像版本。
 watch(
   () => params().modelId,
-  async (modelId) => {
+  async (modelId, prevModelId) => {
     if (modelId === null) return
+    const isInitialMount = prevModelId === undefined
+    if (isInitialMount && store.recommendedModelId.value === modelId) return
     // 引擎字典按模型判定支持性(不支持的引擎置灰):模型变了必须重拉
     store.loadEngines(modelId).catch(() => {})
     const result = await store.inspectRecommendation(modelId)
     // 竞态守卫:请求期间又切换了模型则丢弃本次回填
     if (!result || params().modelId !== modelId) return
     const model = params()
-    // 推荐集群须在 active 选项内才回填
+    // 推荐集群须在 active 选项内才回填;首次挂载预填场景(如 quick-setup 已带入目标集群)不覆盖既有集群
     if (
+      (!isInitialMount || model.clusterId === null) &&
       result.recommended_cluster_id !== null &&
       store.clusterOptions.value.some((item) => item.value === result.recommended_cluster_id)
     ) {
@@ -273,7 +260,9 @@ watch(
     }
     const engine = result.recommendation.engine
     const option = engineOptions.value.find((item) => item.value === engine)
-    if (option && !option.disabled) model.engine = engine
+    if ((!isInitialMount || model.engine === 'auto') && option && !option.disabled) {
+      model.engine = engine
+    }
   },
   { immediate: true },
 )

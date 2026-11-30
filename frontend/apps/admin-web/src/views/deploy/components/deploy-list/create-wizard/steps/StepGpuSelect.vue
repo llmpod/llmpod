@@ -377,8 +377,9 @@ const engineMismatchTip = computed(() => {
   const recommendation = result.recommendation
   if (recommendation) {
     // tp_feasible=false = 后端按显存估算凑不出任何可行并行度,tp=1 只是基线占位不构成建议(放不下归因在顶部报错);
-    // 已手选卡时后端不做 tp 推导(should_derive_tp 守卫),回显值对选卡无意义,同样不展示
-    const manualSelected = store.allSelectedUuids.value.size > 0
+    // 已由用户手选卡时后端不做 tp 推导(should_derive_tp 守卫),回显值对选卡无意义,同样不展示;
+    // 系统自动推荐预选(gpuSelectionManual=false)仍须展示推荐 tp,避免正常进 Step2 永远看不到推荐并行度
+    const manualSelected = store.gpuSelectionManual.value && store.allSelectedUuids.value.size > 0
     if (!cpuOnly && recommendation.tp_feasible !== false && !manualSelected)
       parts.push(`推荐 tp=${recommendation.topology.tp}(每卡约 ${recommendation.vram_per_gpu_gb}GB)`)
   }
@@ -466,13 +467,14 @@ function scheduleSpecReload() {
 }
 
 watch(
-  // CPU 逐份钉定集也进监听:任一份落点变化都要按新拓扑重检(可用内存/是否装得下/逐份规划)
-  () => [
-    store.form.replicas,
-    store.form.maxModelLen,
-    store.form.kvCacheDtype,
-    store.cpuNodeSelections.value.join(','),
-  ] as const,
+  // CPU 逐份钉定集也进监听:任一份落点变化都要按新拓扑重检(可用内存/是否装得下/逐份规划);
+  // 须用多源 getter 数组逐项比对值变化,避免单 getter 返回新元组在 GPU 模式点「清空」时误触重检把卡重新选回
+  [
+    () => store.form.replicas,
+    () => store.form.maxModelLen,
+    () => store.form.kvCacheDtype,
+    () => store.cpuNodeSelections.value.join(','),
+  ],
   () => scheduleSpecReload(),
 )
 
@@ -719,7 +721,7 @@ defineExpose({
         <n-button
           size="small"
           quaternary
-          :disabled="!selectedTotal"
+          :disabled="!selectedTotal && !store.cpuMode.value"
           @click="clearSelection()"
         >
           清空

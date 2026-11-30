@@ -1473,3 +1473,79 @@ describe('StepGpuSelect 高级参数(KV Cache 精度)', () => {
     wrapper.unmount()
   })
 })
+
+describe('StepGpuSelect 清空按钮与推荐摘要回归', () => {
+  it('进入 Step2 经推荐自动预选 GPU 时仍展示「推荐 tp=」;点击「清空」后不再被 300ms 重检把卡重新选回', async () => {
+    vi.useFakeTimers()
+    try {
+      seedTopology()
+      store.form.modelId = 7
+      store.form.clusterId = 1
+      store.form.engine = 'vllm'
+      store.engines.value = [
+        { engine: 'vllm', display_name: 'vLLM', deployable: true },
+      ] as unknown as typeof store.engines.value
+      const inspectRes = makeInspect({
+        cluster_gpus: [makeAssessed('gpu-1', 'n1', { required_vram_gb: 40, fit: true })],
+        recommended_placement: {
+          gpu_uuids: ['gpu-1'],
+          node_ids: ['n1'],
+          total_gpus: 1,
+          replica_plans: [
+            { seq: 1, arch: 'nvidia', node_ids: ['n1'], fit: true, units: [{ role: 'full', gpu_uuids: ['gpu-1'], headroom_gb: 40 }] },
+          ],
+        } as unknown as InspectDeploymentResult['recommended_placement'],
+      })
+      store.inspect.value = inspectRes
+      vi.mocked(inspectDeployment).mockResolvedValue(inspectRes)
+      // 模拟 Step1→2 控制器自动回填推荐选卡
+      store.applyRecommendedSelection()
+      expect(store.allSelectedUuids.value.size).toBe(1)
+
+      const wrapper = mountStep()
+      await nextTick()
+      // 自动预选(非手选)仍应展示推荐 tp
+      expect(document.body.textContent).toContain('推荐 tp=1')
+
+      // 点击「清空」按钮
+      const clearBtn = [...document.querySelectorAll('button')].find(
+        (btn) => btn.textContent?.trim() === '清空',
+      )
+      expect(clearBtn).toBeTruthy()
+      expect(clearBtn?.hasAttribute('disabled')).toBe(false)
+      clearBtn!.click()
+      await nextTick()
+      expect(store.allSelectedUuids.value.size).toBe(0)
+
+      // 推进 400ms(超过 300ms 规格防抖):不得触发重检,也不得把卡重新选回来
+      await vi.advanceTimersByTimeAsync(400)
+      expect(inspectDeployment).not.toHaveBeenCalled()
+      expect(store.allSelectedUuids.value.size).toBe(0)
+      wrapper.unmount()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('纯 CPU 模式下「清空」按钮可用并可清空 CPU 节点钉定', async () => {
+    seedTopology()
+    store.engines.value = [
+      { engine: 'llamacpp', display_name: 'llama.cpp', deployable: true, supported_gpu_archs: ['cpu', 'nvidia'] },
+    ] as unknown as typeof store.engines.value
+    store.form.engine = 'llamacpp'
+    store.toggleCpuNode(store.topology.value!.nodes[0])
+    expect(store.cpuMode.value).toBe(true)
+
+    const wrapper = mountStep()
+    await nextTick()
+    const clearBtn = [...document.querySelectorAll('button')].find(
+      (btn) => btn.textContent?.trim() === '清空',
+    )
+    expect(clearBtn).toBeTruthy()
+    expect(clearBtn?.hasAttribute('disabled')).toBe(false)
+    clearBtn!.click()
+    await nextTick()
+    expect(store.cpuMode.value).toBe(false)
+    wrapper.unmount()
+  })
+})

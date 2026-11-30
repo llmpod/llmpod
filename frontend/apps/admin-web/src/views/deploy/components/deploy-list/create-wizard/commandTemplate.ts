@@ -84,7 +84,7 @@ export function tokenize(command: string): string[] | null {
 }
 
 /** flag token 判定:`--flag` / `-f` 算 flag,单 `-`、`--` 与负数值(`-0.5`)不算 */
-function isFlagToken(token: string): boolean {
+export function isFlagToken(token: string): boolean {
   if (token.length < 2 || !token.startsWith('-')) return false
   if (token === '--') return false
   if (token[1] === '-') return true
@@ -164,9 +164,9 @@ function hasPlaceholder(tokens: string[]): boolean {
   return tokens.some(tokenHasPlaceholder)
 }
 
-/** token 不加引号就保不住完整性:值内含空白/引号/反斜杠,或以注释符 # 开头(拼回后会被当注释吃掉) */
+/** token 不加引号就保不住完整性:空串、值内含空白/引号/反斜杠,或以注释符 # 开头(拼回后会被当注释吃掉) */
 function tokenNeedsQuote(token: string): boolean {
-  return /[\s"'\\]/.test(token) || token.startsWith('#')
+  return token === '' || /[\s"'\\]/.test(token) || token.startsWith('#')
 }
 
 /**
@@ -198,9 +198,15 @@ export function writeFlagGroup(command: string, group: string[], relatedFlags: s
   for (let index = 0; index < tokens.length; index++) {
     const token = tokens[index]
     if (isFlagToken(token) && related.has(flagName(token))) {
-      // `--k=v` 的值内联在 token 里;`--k v` 需连值一起吃掉
+      // `--k=v` 的值内联在 token 里;`--k v` 需连值一起吃掉,但不能吞掉独立平台占位符({headless})
       if (token.indexOf('=') < 0) {
-        while (index + 1 < tokens.length && !isFlagToken(tokens[index + 1])) index++
+        while (
+          index + 1 < tokens.length &&
+          !isFlagToken(tokens[index + 1]) &&
+          tokens[index + 1] !== HEADLESS_PLACEHOLDER
+        ) {
+          index++
+        }
       }
       if (!inserted) {
         out.push(...group)

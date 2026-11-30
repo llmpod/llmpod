@@ -35,7 +35,9 @@ import {
   commandPlaceholderIssues,
   flagName,
   hasShellSyntax,
+  HEADLESS_PLACEHOLDER,
   isCustomEntry,
+  isFlagToken,
   tokenize,
   writeFlagGroup,
 } from './commandTemplate'
@@ -43,15 +45,20 @@ import { useStore as useDeployStore } from '../useStore'
 
 /**
  * 扁平 argv → 参数行(与后端三层合并器解析规则同口径):
- * token 以 `-` 开头即 flag,下一 token 存在且不以 `-` 开头则为其值,合并一行(`--model <path>`);
- * 否则为无值布尔 flag 或 `--k=v` 形式,独占一行。
+ * token 以 `-` 开头即 flag,下一 token 存在、不以 `-` 开头且非独立平台占位符({headless})则为其值,
+ * 合并一行(`--model <path>`);否则为无值布尔 flag 或 `--k=v` 形式,独占一行。
  */
 export function toArgLines(argv: string[]): string[] {
   const lines: string[] = []
   for (let i = 0; i < argv.length; i++) {
     const token = argv[i]
     const next = argv[i + 1]
-    if (token.startsWith('-') && next !== undefined && !next.startsWith('-')) {
+    if (
+      token.startsWith('-') &&
+      next !== undefined &&
+      !next.startsWith('-') &&
+      next !== HEADLESS_PLACEHOLDER
+    ) {
       lines.push(`${token} ${next}`)
       i++
     } else {
@@ -61,24 +68,39 @@ export function toArgLines(argv: string[]): string[] {
   return lines
 }
 
-/** 参数行 → 扁平 token:首个空白前为 flag(或 `--k=v` 整体),其后整体为值(保留值内空格);空行剔除 */
+/** 参数行 → 扁平 token:首个空白前为 flag(或 `--k=v` 整体),其后整体为值(保留值内空格,外层成对引号自动解包);空行剔除 */
 export function argLineToTokens(line: string): string[] {
   const trimmed = line.trim()
   if (!trimmed) return []
   const sepIndex = trimmed.search(/\s/)
   if (sepIndex === -1) return [trimmed]
-  const value = trimmed.slice(sepIndex + 1).trim()
-  return value ? [trimmed.slice(0, sepIndex), value] : [trimmed.slice(0, sepIndex)]
+  const head = trimmed.slice(0, sepIndex)
+  const rawValue = trimmed.slice(sepIndex + 1).trim()
+  if (!rawValue) return [head]
+  // 用户粘贴带外层引号的值(如 --compilation-config '{"a": 1}' 或 --flag "")时解包外层引号,
+  // 避免重拼命令经 quoteToken 二次转义破坏 JSON;非引号开头的值(如含空格路径)原样保留
+  if (
+    rawValue.length >= 2 &&
+    ((rawValue.startsWith("'") && rawValue.endsWith("'")) ||
+      (rawValue.startsWith('"') && rawValue.endsWith('"')))
+  ) {
+    const parsed = tokenize(rawValue)
+    if (parsed && parsed.length === 1) return [head, parsed[0]]
+  }
+  return [head, rawValue]
 }
 
 /**
- * 参数行是否命中系统必控 flag(前缀匹配):行首以 protected_flags 任一项开头即视为只读不可删,
- * 与后端「用户 extra_args 同名会被忽略」的拦截口径对齐(如 `--model /path` 命中 `--model`)。
+ * 参数行是否命中系统必控 flag(按完整 flag 名精确匹配,不以裸前缀误伤如 `--model-impl`):
+ * 与后端「用户 extra_args 同名会被忽略」的拦截口径对齐(如 `--model /path`、`--model=/path` 命中 `--model`)。
  */
 export function isProtectedArgLine(line: string, protectedFlags: string[]): boolean {
   const trimmed = line.trim()
   if (!trimmed) return false
-  return protectedFlags.some((flag) => trimmed.startsWith(flag))
+  const first = trimmed.split(/\s+/)[0] ?? ''
+  if (!isFlagToken(first)) return false
+  const name = flagName(first)
+  return protectedFlags.some((flag) => flagName(flag) === name)
 }
 
 /** 启动参数推荐选项(AutoComplete 下拉项);type alias 以兼容 naive-ui option 的索引签名 */
@@ -277,6 +299,22 @@ const inspectLoading = ref(false)
 const inspectError = ref(false)
 /** 基础预检缓存键:modelId:clusterId:engine,一致则跳过重拉 */
 const inspectKey = ref('')
+/** 已完成过 Step1 推荐回填或提交的模型 id:Step2→1 回退重挂载时避免重复推荐覆盖用户手选 */
+const recommendedModelId = ref<number | null>(null)
+
+// 自动预填镜像地址:字段为空或仍是上次自动值时跟随预检解析结果刷新(保留用户手填);
+// 放在 store 层而非 StepBasic 内,确保 Step2 重试与 Step2→3 全量预检(异构架构变体裁决)
+// 在 StepBasic 卸载后也能同步更新 Step3「高级参数 → 镜像地址」的展示值与基线。
+watch(
+  () => inspect.value?.resolved?.image ?? inspect.value?.recommendation?.image ?? '',
+  (image) => {
+    if (!image) return
+    if (form.image.trim() && form.image !== autoImage.value) return
+    form.image = image
+    autoImage.value = image
+  },
+  { flush: 'sync' },
+)
 /** 推荐预检请求序号:并发切换模型/上下文时只认最后一次响应,防止慢响应覆盖新结果 */
 let inspectRecommendationSeq = 0
 /** 基础预检请求序号:Step2 快速改副本数/上下文并发触发时只认最后一次响应 */
@@ -374,8 +412,12 @@ watch(
 const cpuNodeSelections = shallowRef<(string | null)[]>([null])
 /** 各份是否被用户显式动过(点选/取消):自动回填只补未动过的空份,不顶回用户意图 */
 const cpuTouched = shallowRef<boolean[]>([false])
+/** GPU 选卡是否经过用户手动修改(区分系统推荐自动预选,用于 Step2 摘要是否展示「推荐 tp=」) */
+const gpuSelectionManual = ref(false)
 /** 可编辑启动参数行(全量预检 resolved.args 按配对口径成行回显初始化,提交时拆回扁平 argv 作为 engine_params.extra_args) */
 const editArgs = ref<string[]>([])
+/** 与 editArgs 平行的系统必控行标记:仅预检回显的必控行只读不可删,用户新增行逐字输入路过必控 flag 不会自锁 */
+const editArgProtected = ref<boolean[]>([])
 /** 全量预检回显的参数行基线(系统生成项):提交时剔除,只把用户新增/改过的行当 extra_args */
 const resolvedArgBaseline = ref<string[]>([])
 /** 可编辑环境变量(全量预检 resolved.env 回显初始化,提交时作为 engine_params.env) */
@@ -667,9 +709,14 @@ export function useWizardStore() {
   )
 
 
-  /** 参数行是否只读(命中系统必控 flag 前缀) */
+  /** 参数行是否只读(命中系统必控 flag) */
   function isArgProtected(line: string): boolean {
     return isProtectedArgLine(line, protectedFlags.value)
+  }
+
+  /** 指定参数行是否属于系统必控只读行(仅预检回显的必控行锁定,用户新增行不因中间输入自锁) */
+  function isArgRowProtected(index: number): boolean {
+    return editArgProtected.value[index] ?? false
   }
 
   /**
@@ -686,10 +733,10 @@ export function useWizardStore() {
   }
 
   /** 显存占比:写/删本引擎的显存占比 flag(空值 = 删除) */
-  /** 参数行 → flag 名(空行/非 flag 行返回空串) */
+  /** 参数行 → 有效 flag 名(空行/非有效 flag 如 `-`、`--` 返回空串) */
   function argLineFlag(line: string): string {
     const first = line.trim().split(/\s+/)[0] ?? ''
-    return first.startsWith('-') ? flagName(first) : ''
+    return isFlagToken(first) ? flagName(first) : ''
   }
 
   /** 命令框手改:标记 dirty(后续预检不覆盖文本)并清掉上一轮校验结果 */
@@ -726,7 +773,9 @@ export function useWizardStore() {
       const seq = ++commandValidateSeq
       try {
         const result = await inspectDeployment({ ...payload, command })
-        if (seq === commandValidateSeq) remote = result.issues ?? []
+        // 竞态守卫:滞后响应不得用空 remote 覆盖更新一次的校验告警
+        if (seq !== commandValidateSeq) return { blocking, issues: commandIssues.value }
+        remote = result.issues ?? []
       } catch {
         // 接口异常已由 HTTP 层统一提示:保留本地校验结果,不覆盖已有 issues
         if (seq !== commandValidateSeq) return { blocking, issues: commandIssues.value }
@@ -868,6 +917,7 @@ export function useWizardStore() {
       inspect.value = result
       inspectKey.value = ''
       inspectError.value = false
+      recommendedModelId.value = modelId
       return result
     } catch {
       return null
@@ -928,6 +978,13 @@ export function useWizardStore() {
       if (seq !== inspectLoadSeq) return
       inspect.value = result
       inspectKey.value = key
+      // 引擎/镜像版本切换后若既有选卡在新评估下变灰(不兼容/无镜像),剔除灰卡避免卡死在不可点击取消态
+      const pruned = replicaSelections.value.map((uuids) =>
+        uuids.filter((uuid) => !inspectGpuMap.value.get(uuid)?.grey_reason),
+      )
+      if (pruned.some((uuids, index) => uuids.length !== replicaSelections.value[index].length)) {
+        replicaSelections.value = pruned
+      }
     } catch {
       if (seq !== inspectLoadSeq) return
       inspect.value = null
@@ -999,6 +1056,8 @@ export function useWizardStore() {
       inspect.value = result
       // 最终解析回显进可编辑列表(按约定口径配对成行:flag 与值合并一行),Step3 逐行增删改
       editArgs.value = result.resolved ? toArgLines(result.resolved.args) : []
+      // 仅预检回显命中的必控行标为只读不可删;用户新增行逐字输入路过必控 flag 不会自锁
+      editArgProtected.value = editArgs.value.map((line) => isArgProtected(line))
       // 记录基线 = 系统生成项(如 --model 占位路径/--port):提交时只回传用户新增/改过的行。
       // 剔除本轮由前端注入的 KV 精度 flag 行——后端三层合并会把它回显进 resolved.args,
       // 但它是用户选项(须随提交回传),混入基线会被差集过滤掉(该功能端到端失效)。
@@ -1566,6 +1625,7 @@ export function useWizardStore() {
     if (next.has(gpu.uuid)) next.delete(gpu.uuid)
     else next.add(gpu.uuid)
     selectedGpuUuids.value = next
+    gpuSelectionManual.value = allSelectedUuids.value.size > 0
   }
 
   /** 节点整选:其下可选 GPU 已全部选中则全部移除,否则全部加入;非在线节点忽略 */
@@ -1580,6 +1640,7 @@ export function useWizardStore() {
       else next.add(gpu.uuid)
     }
     selectedGpuUuids.value = next
+    gpuSelectionManual.value = allSelectedUuids.value.size > 0
   }
 
   /**
@@ -1589,7 +1650,10 @@ export function useWizardStore() {
    */
   function clearSelection(markTouched = true) {
     replicaSelections.value = replicaSelections.value.map(() => [])
-    cpuNodeSelections.value = cpuNodeSelections.value.map(() => null)
+    gpuSelectionManual.value = false
+    if (cpuNodeSelections.value.some((nodeId) => nodeId !== null)) {
+      cpuNodeSelections.value = cpuNodeSelections.value.map(() => null)
+    }
     if (markTouched) cpuTouched.value = cpuTouched.value.map(() => true)
     else cpuTouched.value = cpuTouched.value.map(() => false)
   }
@@ -1605,12 +1669,14 @@ export function useWizardStore() {
     const copies = replicaSelections.value.length
     if (copies <= 1) {
       selectedGpuUuids.value = narrowToSingleNode(candidateUuids)
+      gpuSelectionManual.value = allSelectedUuids.value.size > 0
       return
     }
     const perCopy = Math.floor(candidates.length / copies)
     if (perCopy < 1) {
       // 可选卡不足份数:全部并入激活份,由 topologyRuleError 引导减份
       selectedGpuUuids.value = candidateUuids
+      gpuSelectionManual.value = allSelectedUuids.value.size > 0
       return
     }
     const buckets = new Map<string, string[]>()
@@ -1636,6 +1702,7 @@ export function useWizardStore() {
     // 会违反"份内同节点同架构"且难以点掉(与可选性互锁成死状态),留在未选中态由用户手选
     while (next.length < copies) next.push([])
     replicaSelections.value = next
+    gpuSelectionManual.value = allSelectedUuids.value.size > 0
   }
 
   /** 反选:激活副本在可选集合内取反(被占/离线/其它份的卡不参与;llama.cpp 收敛到单节点) */
@@ -1646,6 +1713,7 @@ export function useWizardStore() {
         next.add(gpu.uuid)
     }
     selectedGpuUuids.value = narrowToSingleNode(next)
+    gpuSelectionManual.value = allSelectedUuids.value.size > 0
   }
 
   /**
@@ -1665,6 +1733,7 @@ export function useWizardStore() {
       cpuTouched.value = cpuTouched.value.map(() => true)
     }
     selectedGpuUuids.value = narrowed
+    gpuSelectionManual.value = true
   }
 
   /** 移除某节点的全部 CPU 钉定(摘要 tag 关闭时调用);被清掉的份标记动过,不再自动回填 */
@@ -1687,6 +1756,7 @@ export function useWizardStore() {
     replicaSelections.value = replicaSelections.value.map((uuids) =>
       uuids.filter((uuid) => gpuByUuid.value.get(uuid)?.node_id !== nodeId),
     )
+    gpuSelectionManual.value = allSelectedUuids.value.size > 0
   }
 
   /**
@@ -1811,6 +1881,7 @@ export function useWizardStore() {
     inspectKey.value = ''
     inspectError.value = false
     editArgs.value = []
+    editArgProtected.value = []
     editEnv.value = []
     resolvedArgBaseline.value = []
     // 命令模板与基线同批失效:dirty 标记一并复位,重检后按新配置重新回填
@@ -1822,29 +1893,44 @@ export function useWizardStore() {
 
   function addArg() {
     editArgs.value = [...editArgs.value, '']
+    editArgProtected.value = [...editArgProtected.value, false]
   }
 
   /**
    * 逐行参数改动:写回行 + 把该行按 flag 名写进命令(命令是唯一权威,行只往命令里写)。
-   * 改掉 flag 名时旧 flag 一并移除,避免命令里残留两个互斥参数。
+   * - 未成型输入(`-`/`--`/清空)不写进命令,并摘除此前已写入的旧非必控 flag;
+   * - 逐字输入途经必控 flag(如输 `--model-impl` 路过 `--model`)不覆写命令里的必控项,只撤回上一个临时 flag。
    */
   function setArg(index: number, line: string) {
+    if (isArgRowProtected(index)) return
     const previous = editArgs.value[index] ?? ''
     const next = [...editArgs.value]
     next[index] = line
     editArgs.value = next
-    const tokens = argLineToTokens(line)
-    const flag = tokens[0]
-    if (!flag || !flag.startsWith('-')) return
     const previousFlag = argLineFlag(previous)
-    const related = previousFlag && previousFlag !== flag ? [previousFlag, flag] : [flag]
+    const previousRemovable = Boolean(previousFlag) && !isArgProtected(previous)
+    const tokens = argLineToTokens(line)
+    const first = tokens[0]
+    if (!first || !isFlagToken(first)) {
+      if (previousRemovable) writeCommandGroup([], [previousFlag])
+      return
+    }
+    const flag = flagName(first)
+    if (isArgProtected(line)) {
+      if (previousRemovable && previousFlag !== flag) writeCommandGroup([], [previousFlag])
+      return
+    }
+    const related =
+      previousRemovable && previousFlag !== flag ? [previousFlag, flag] : [flag]
     writeCommandGroup(tokens, related)
   }
 
-  /** 删除参数行:同时把该 flag 从命令里摘掉(系统必控行不可删,由模板层拦住) */
+  /** 删除参数行:同时把该 flag 从命令里摘掉(系统必控行不可删) */
   function removeArg(index: number) {
+    if (isArgRowProtected(index)) return
     const removed = editArgs.value[index] ?? ''
     editArgs.value = editArgs.value.filter((_, itemIndex) => itemIndex !== index)
+    editArgProtected.value = editArgProtected.value.filter((_, itemIndex) => itemIndex !== index)
     const flag = argLineFlag(removed)
     if (flag && !isArgProtected(removed)) writeCommandGroup([], [flag])
   }
@@ -1876,10 +1962,20 @@ export function useWizardStore() {
     ) {
       clearInspect()
       clearSelection(false)
-    } else if (values.engine !== form.engine || values.image !== form.image) {
+    } else if (
+      values.engine !== form.engine ||
+      values.imageTag !== form.imageTag ||
+      values.image !== form.image
+    ) {
       clearInspect()
     }
     Object.assign(form, values)
+    if (values.modelId !== null) recommendedModelId.value = values.modelId
+    // 切换引擎后新引擎不支持 CPU(如 llama.cpp → vllm):清空残留 CPU 钉定,防止继续按 cpu_only 预检
+    if (cpuMode.value && !engineSupportsCpu.value) {
+      cpuNodeSelections.value = cpuNodeSelections.value.map(() => null)
+      cpuTouched.value = cpuTouched.value.map(() => false)
+    }
   }
 
   /** 拓扑双写:units/copies 为权威写法,旧四数照带兼容旧读点(后端 dump 同口径) */
@@ -1983,8 +2079,10 @@ export function useWizardStore() {
       replicas: 1,
       kvCacheDtype: '',
     })
-    // 镜像自动预填基线一并复位:下次打开由 StepBasic 按新预检结果重新预填
+    // 镜像自动预填基线与推荐模型标记一并复位:下次打开由 StepBasic 按新预检结果重新预填
     autoImage.value = ''
+    recommendedModelId.value = null
+    gpuSelectionManual.value = false
     Object.assign(publish, {
       autoPublish: true,
       name: '',
@@ -2031,6 +2129,7 @@ export function useWizardStore() {
     inspect,
     inspectLoading,
     inspectError,
+    recommendedModelId,
     inspectGpuMap,
     nodeSupportMap,
     effectiveEngine,
@@ -2054,6 +2153,7 @@ export function useWizardStore() {
     validateCommand,
     selectedGpuUuids,
     allSelectedUuids,
+    gpuSelectionManual,
     replicaSelections,
     activeReplicaIndex,
     replicaIndexOfUuid,
@@ -2071,6 +2171,7 @@ export function useWizardStore() {
     setArg,
     removeArg,
     isArgProtected,
+    isArgRowProtected,
     addEnvVar,
     removeEnvVar,
     derivedTopology,

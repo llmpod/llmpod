@@ -130,6 +130,30 @@ describe('writeFlagGroup 按 flag 名写入', () => {
     const next = writeFlagGroup(VLLM_COMMAND, ['--dtype', 'bfloat16'], ['--dtype'])
     expect(next).toContain('--dtype bfloat16')
   })
+
+  it('删除或替换紧挨 {headless} 的布尔 flag 时不得吞掉 {headless} 占位符', () => {
+    const command = `${VLLM_COMMAND} --trust-remote-code {headless}`
+    expect(writeFlagGroup(command, [], ['--trust-remote-code'])).toBe(`${VLLM_COMMAND} {headless}`)
+    expect(
+      writeFlagGroup(command, ['--trust-remote-code'], ['--trust-remote-code']),
+    ).toBe(command)
+  })
+
+  it('空字符串参数值在往返重拼时保留引号不丢失', () => {
+    const command = `vllm serve --port {port} --chat-template ""`
+    const next = writeFlagGroup(command, ['--max-num-seqs', '32'], ['--max-num-seqs'])
+    expect(next).toBe(`vllm serve --port {port} --chat-template '' --max-num-seqs 32`)
+    expect(tokenize(next)).toEqual([
+      'vllm',
+      'serve',
+      '--port',
+      '{port}',
+      '--chat-template',
+      '',
+      '--max-num-seqs',
+      '32',
+    ])
+  })
 })
 
 describe('isCustomEntry 默认入口前缀判定', () => {

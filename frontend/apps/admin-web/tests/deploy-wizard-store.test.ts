@@ -2638,3 +2638,65 @@ describe('预检缓存键含镜像版本(imageTag)', () => {
     expect(inspectDeployment).toHaveBeenCalledTimes(2)
   })
 })
+
+describe('近期新建部署问题回归(applyForm/loadInspect 灰卡/参数解析)', () => {
+  it('applyForm:仅修改 imageTag 也清理旧预检;从 llama.cpp(CPU 钉定)切到不支持 CPU 的引擎时清空 CPU 钉定', () => {
+    store.engines.value = [
+      makeEngine({ engine: 'llamacpp', supported_gpu_archs: ['cpu', 'nvidia'], supports_model: true }),
+      makeEngine({ engine: 'vllm', supported_gpu_archs: ['nvidia'], supports_model: true }),
+    ]
+    store.topology.value = makeTopology()
+    store.inspect.value = makeInspect()
+    store.form.modelId = 7
+    store.form.clusterId = 1
+    store.form.engine = 'llamacpp'
+    store.form.imageTag = 'b5000'
+    store.toggleCpuNode(store.topology.value.nodes[0])
+    expect(store.cpuMode.value).toBe(true)
+
+    // 仅换 imageTag:清理旧预检与旧命令状态
+    store.editCommand.value = 'llama-server --port {port}'
+    store.applyForm({ ...store.form, imageTag: 'b5100' })
+    expect(store.inspect.value).toBeNull()
+    expect(store.editCommand.value).toBe('')
+    expect(store.cpuMode.value).toBe(true)
+
+    // 切到不支持 CPU 的 vllm:残留 CPU 钉定必须清空
+    store.applyForm({ ...store.form, engine: 'vllm' })
+    expect(store.cpuMode.value).toBe(false)
+  })
+
+  it('loadInspect:切引擎/版本后原已选卡若变灰(grey_reason),自动剔除避免卡死不可点掉', async () => {
+    store.topology.value = makeTopology()
+    store.form.modelId = 7
+    store.form.clusterId = 1
+    store.form.engine = 'sglang'
+    store.selectedGpuUuids.value = new Set(['gpu-1', 'gpu-2'])
+    vi.mocked(inspectDeployment).mockResolvedValue(
+      makeInspect({
+        cluster_gpus: [
+          makeAssessed('gpu-1', 'n1', { grey_reason: 'no_image' }),
+          makeAssessed('gpu-2', 'n1', { grey_reason: null }),
+        ],
+      }),
+    )
+
+    await store.loadInspect(true)
+    expect([...store.allSelectedUuids.value]).toEqual(['gpu-2'])
+  })
+
+  it('toArgLines 不合并独立 {headless};argLineToTokens 解包外层成对引号;isProtectedArgLine 精确匹配 flag 名', () => {
+    expect(toArgLines(['--trust-remote-code', '{headless}', '--port', '{port}'])).toEqual([
+      '--trust-remote-code',
+      '{headless}',
+      '--port {port}',
+    ])
+    expect(argLineToTokens(`--compilation-config '{"level": 1}'`)).toEqual([
+      '--compilation-config',
+      '{"level": 1}',
+    ])
+    expect(argLineToTokens('--chat-template ""')).toEqual(['--chat-template', ''])
+    expect(isProtectedArgLine('--model-impl vllm', ['--model'])).toBe(false)
+    expect(isProtectedArgLine('--model=/data/qwen', ['--model'])).toBe(true)
+  })
+})

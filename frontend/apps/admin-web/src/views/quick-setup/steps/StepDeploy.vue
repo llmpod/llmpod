@@ -70,6 +70,14 @@ async function validate(): Promise<boolean> {
   // 内嵌第 3 步:直调 store 提交创建并同步完成页。不走 stepRef.validate——
   // StepConfirm 的 validate 内部同样会 submitCreate,先调它再直调会连发两次创建接口
   if (from === 3) {
+    // 与 StepConfirm.validate 对齐:命令非空时提交前校验占位符,缺 {port}/{headless} 等本地阻断项直接拦住
+    if (wizard.editCommand.value.trim()) {
+      const { blocking } = await wizard.validateCommand()
+      if (blocking.length) {
+        message.error(blocking[0], { closable: true })
+        return false
+      }
+    }
     try {
       const result = await wizard.submitCreate()
       if (!result) return false

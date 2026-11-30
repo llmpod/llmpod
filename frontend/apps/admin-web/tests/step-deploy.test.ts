@@ -46,6 +46,7 @@ vi.mock('@/views/deploy/components/deploy-list/create-wizard/steps/StepConfirm.v
 vi.mock('@/views/deploy/components/deploy-list/create-wizard/useStore', async () => {
   const { reactive, ref } = await import('vue')
   const currentStep = ref(3)
+  const editCommand = ref('')
   const form = reactive({
     name: 'qwen2-5-7b',
     modelId: 7,
@@ -58,6 +59,7 @@ vi.mock('@/views/deploy/components/deploy-list/create-wizard/useStore', async ()
   })
   const impl = {
     currentStep,
+    editCommand,
     form,
     reset: vi.fn(),
     loadClusters: vi.fn(() => Promise.resolve()),
@@ -67,6 +69,7 @@ vi.mock('@/views/deploy/components/deploy-list/create-wizard/useStore', async ()
     loadInspect: vi.fn(() => Promise.resolve()),
     applyRecommendedSelection: vi.fn(),
     runFinalInspect: vi.fn(),
+    validateCommand: vi.fn(() => Promise.resolve({ blocking: [], issues: [] })),
     markForced: vi.fn(),
     submitCreate: vi.fn(),
     goToStep: vi.fn((step: number) => {
@@ -94,9 +97,11 @@ import StepDeploy from '@/views/quick-setup/steps/StepDeploy.vue'
 
 const wizard = useWizardStore() as unknown as {
   currentStep: { value: number }
+  editCommand: { value: string }
   form: { name: string }
   goToStep: ReturnType<typeof vi.fn>
   runFinalInspect: ReturnType<typeof vi.fn>
+  validateCommand: ReturnType<typeof vi.fn>
   submitCreate: ReturnType<typeof vi.fn>
   loadTopology: ReturnType<typeof vi.fn>
   loadInspect: ReturnType<typeof vi.fn>
@@ -117,6 +122,8 @@ function exposeValidate(wrapper: ReturnType<typeof mountStep>) {
 beforeEach(() => {
   vi.clearAllMocks()
   wizard.currentStep.value = 3
+  wizard.editCommand.value = ''
+  wizard.validateCommand.mockResolvedValue({ blocking: [], issues: [] })
 })
 
 describe('内嵌第 3 步提交(一键部署)', () => {
@@ -160,6 +167,22 @@ describe('内嵌第 3 步提交(一键部署)', () => {
     await expect(exposeValidate(wrapper)()).resolves.toBe(false)
 
     expect(quickStore.applyDeploy).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('启动命令缺必需占位符(validateCommand 返回 blocking):本地阻断不提交创建', async () => {
+    wizard.editCommand.value = 'vllm serve --model {model_path}'
+    wizard.validateCommand.mockResolvedValue({
+      blocking: ['启动命令缺少 {port} 占位符'],
+      issues: ['启动命令缺少 {port} 占位符'],
+    })
+
+    const wrapper = mountStep()
+    await expect(exposeValidate(wrapper)()).resolves.toBe(false)
+
+    expect(wizard.validateCommand).toHaveBeenCalledTimes(1)
+    expect(wizard.submitCreate).not.toHaveBeenCalled()
+    expect(message.error).toHaveBeenCalledWith('启动命令缺少 {port} 占位符', { closable: true })
     wrapper.unmount()
   })
 })

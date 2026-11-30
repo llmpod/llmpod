@@ -308,4 +308,98 @@ describe('提交 payload:命令模式 vs 平台自动生成', () => {
     expect(payload.image).toBe('xxx.io/xxa/vllm-ascend:0.313')
     expect(payload.image_tag).toBeUndefined()
   })
+
+  it('Step2→3 全量预检解析出不同架构镜像时,在 store 层自动同步 form.image 与 autoImage(不依赖 StepBasic 挂载)', async () => {
+    seed()
+    // 模拟 Step1 推荐为 nvidia 镜像(未手改),Step2 选了昇腾卡后 runFinalInspect 解析出 cann 镜像
+    store.form.image = 'reg/vllm:0.9.5'
+    store.autoImage.value = 'reg/vllm:0.9.5'
+    vi.mocked(inspectDeployment).mockResolvedValue(
+      makeInspect({
+        resolved: {
+          image: 'reg/vllm-ascend:0.9.5',
+          args: [],
+          env: {},
+          protected_overlap: [],
+          command: PLATFORM_COMMAND,
+        },
+      }),
+    )
+    await store.runFinalInspect()
+    expect(store.form.image).toBe('reg/vllm-ascend:0.9.5')
+    expect(store.autoImage.value).toBe('reg/vllm-ascend:0.9.5')
+    expect(store.imageOverride.value).toBe('')
+  })
+})
+
+describe('逐行参数边界回归(逐字输入/必控自锁/清空/引号/校验竞态)', () => {
+  it('逐字输入 --max-num-seqs 64 不得在命令末尾残留孤立 - --;清空该行应从命令移除该 flag', async () => {
+    await enterConfirmStep()
+    store.addArg()
+    const idx = store.editArgs.value.length - 1
+    const full = '--max-num-seqs 64'
+    for (let len = 1; len <= full.length; len++) {
+      store.setArg(idx, full.slice(0, len))
+    }
+    expect(store.editCommand.value).toBe(`${PLATFORM_COMMAND} --max-num-seqs 64`)
+    expect(store.editCommand.value).not.toMatch(/\s-\s|\s--\s|\s-$|\s--$/)
+
+    // 清空该行:此前写入的 --max-num-seqs 应从命令中移除
+    store.setArg(idx, '')
+    expect(store.editCommand.value).toBe(PLATFORM_COMMAND)
+  })
+
+  it('新增参数逐字输入 --model-impl vllm 路过必控 --model 时:该行不自锁且不破坏命令中的 --model {model_path}', async () => {
+    vi.mocked(inspectDeployment).mockResolvedValue({
+      ...resolvedWith(),
+      preview_topology: { engines: [{ engine: 'vllm', protected_flags: ['--model'] }] },
+    } as unknown as InspectDeploymentResult)
+    await store.runFinalInspect()
+    // 预检回显的第 0 行是必控只读行;新增行不是必控行
+    expect(store.isArgRowProtected(0)).toBe(true)
+    expect(store.isArgProtected('--model-impl vllm')).toBe(false)
+
+    store.addArg()
+    const idx = store.editArgs.value.length - 1
+    const full = '--model-impl vllm'
+    for (let len = 1; len <= full.length; len++) {
+      store.setArg(idx, full.slice(0, len))
+      expect(store.isArgRowProtected(idx)).toBe(false)
+      expect(store.editCommand.value).toContain('--model {model_path}')
+    }
+    expect(store.editCommand.value).toBe(`${PLATFORM_COMMAND} --model-impl vllm`)
+  })
+
+  it('参数行粘贴带单引号 JSON 值时不双重转义,--flag=value 形式正确替换旧同名参数', async () => {
+    await enterConfirmStep()
+    store.addArg()
+    const idx = store.editArgs.value.length - 1
+    store.setArg(idx, `--compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}'`)
+    expect(store.editCommand.value).toContain(
+      `--compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}'`,
+    )
+    expect(store.editCommand.value).not.toContain(`'\\''`)
+
+    store.setArg(idx, '--port=9000')
+    expect(store.editCommand.value).toContain('--port=9000')
+    expect(store.editCommand.value.match(/--port/g)).toHaveLength(1)
+  })
+
+  it('validateCommand 并发竞态:迟到的旧响应不得清空最新一次校验的后端 issues', async () => {
+    await enterConfirmStep()
+    let resolveSlow!: (res: InspectDeploymentResult) => void
+    vi.mocked(inspectDeployment)
+      .mockImplementationOnce(() => new Promise((resolve) => (resolveSlow = resolve)))
+      .mockResolvedValueOnce(makeInspect({ issues: ['最新校验告警'] }))
+
+    const first = store.validateCommand()
+    const second = store.validateCommand()
+    await second
+    expect(store.commandIssues.value).toEqual(['最新校验告警'])
+
+    // 迟到的第一次响应返回空 issues,不得覆盖最新告警
+    resolveSlow(makeInspect({ issues: [] }))
+    await first
+    expect(store.commandIssues.value).toEqual(['最新校验告警'])
+  })
 })
