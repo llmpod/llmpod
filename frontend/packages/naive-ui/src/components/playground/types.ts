@@ -23,7 +23,7 @@ export interface PlaygroundChatMessage {
   content: string
   /** assistant:思考过程(reasoning_content 字段与 <think> 标签解析合并)。 */
   reasoning: string
-  /** user:待发送图片的 data URL 列表。 */
+  /** user:图片预览地址列表(优先 blob: objectURL,亦兼容直接传入的 data:/http: URL)。 */
   images: string[]
   /** 消息状态:streaming 生成中 / done 完成 / stopped 手动停止 / error 失败。 */
   status: 'streaming' | 'done' | 'stopped' | 'error'

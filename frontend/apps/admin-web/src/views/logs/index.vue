@@ -20,11 +20,21 @@ const {
   reset,
   activeLog,
   detailDrawerShow,
+  tooltipRef,
+  tooltip,
+  onTableMouseOver,
+  onTableMouseOut,
+  onTooltipMouseEnter,
+  onTooltipMouseLeave,
 } = useController()
 </script>
 
 <template>
-  <div class="flex flex-col gap-[.75rem]">
+  <div
+    class="flex flex-col gap-[.75rem]"
+    @mouseover="onTableMouseOver"
+    @mouseout="onTableMouseOut"
+  >
     <LmCard>
       <LmTableGroup>
         <template #header-right>
@@ -76,6 +86,24 @@ const {
         </template>
       </LmTableGroup>
     </LmCard>
+
+    <!-- 页面级单实例共享 Tooltip:由事件委托驱动,避免大分页逐行挂载 NTooltip -->
+    <n-tooltip
+      ref="tooltipRef"
+      :show="tooltip.show"
+      :x="tooltip.x"
+      :y="tooltip.y"
+      trigger="manual"
+      placement="top"
+    >
+      <div
+        class="max-w-[32rem] whitespace-normal break-all"
+        @mouseenter="onTooltipMouseEnter"
+        @mouseleave="onTooltipMouseLeave"
+      >
+        {{ tooltip.text }}
+      </div>
+    </n-tooltip>
 
     <!-- 审计事件详情抽屉 -->
     <AuditDetailDrawer v-model:show="detailDrawerShow" :log="activeLog" />

@@ -18,11 +18,17 @@ const props = withDefaults(
 // 默认折叠,展开状态由用户控制,流式更新不重置
 const expanded = ref(false)
 
-/** 头部预览:思考内容的最后 N 个字符(空白折叠为单空格)。 */
+/** 头部预览:仅折叠流式态展示,先截取尾部窗口再折叠空白,避免长思考每帧全文正则复制。 */
 const preview = computed(() => {
-  const text = props.reasoning.replace(/\s+/g, ' ').trim()
+  if (expanded.value || !props.streaming || !props.reasoning) return ''
+  const windowSize = Math.max(props.previewLength * 4, 160)
+  const trimmedEnd = props.reasoning.trimEnd()
+  if (!trimmedEnd) return ''
+  const sliceStart = Math.max(0, trimmedEnd.length - windowSize)
+  const text = trimmedEnd.slice(sliceStart).replace(/\s+/g, ' ').trim()
   if (!text) return ''
-  return text.length > props.previewLength ? `...${text.slice(-props.previewLength)}` : text
+  const truncated = sliceStart > 0 || text.length > props.previewLength
+  return truncated ? `...${text.slice(-props.previewLength)}` : text
 })
 </script>
 

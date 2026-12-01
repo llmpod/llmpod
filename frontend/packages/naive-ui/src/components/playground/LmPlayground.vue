@@ -134,20 +134,35 @@ function resetParams() {
 // ===== 消息滚动:贴近底部时自动跟随,用户上滑回看不强制拉底 =====
 const scrollbarRef = ref<InstanceType<typeof NScrollbar>>()
 const stickToBottom = ref(true)
+let scrollRafId: number | null = null
 
 function handleMessagesScroll(event: Event) {
   const el = event.target as HTMLElement
   stickToBottom.value = el.scrollHeight - el.scrollTop - el.clientHeight < 60
 }
 
-watch(
-  messages,
-  async () => {
+function scheduleScrollToBottom() {
+  if (!stickToBottom.value || scrollRafId !== null) return
+  const run = () => {
+    scrollRafId = null
     if (!stickToBottom.value) return
-    await nextTick()
-    scrollbarRef.value?.scrollTo({ top: Number.MAX_SAFE_INTEGER })
+    void nextTick(() => scrollbarRef.value?.scrollTo({ top: Number.MAX_SAFE_INTEGER }))
+  }
+  if (typeof requestAnimationFrame === 'function') {
+    scrollRafId = requestAnimationFrame(run)
+  } else {
+    run()
+  }
+}
+
+// 仅追踪消息数与末条消息摘要,避免 deep watch 每帧递归遍历全部历史消息与图片列表
+watch(
+  () => {
+    const list = messages.value
+    const last = list[list.length - 1]
+    return `${list.length}:${last?.id ?? 0}:${last?.content.length ?? 0}:${last?.reasoning.length ?? 0}:${last?.status ?? ''}`
   },
-  { deep: true },
+  scheduleScrollToBottom,
 )
 
 // ===== 输入区:图片粘贴/拖拽 =====
@@ -216,7 +231,13 @@ function flashSendTip() {
   }, 1600)
 }
 
-onBeforeUnmount(() => clearTimeout(sendTipTimer))
+onBeforeUnmount(() => {
+  clearTimeout(sendTipTimer)
+  if (scrollRafId !== null && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(scrollRafId)
+    scrollRafId = null
+  }
+})
 
 // 窄屏(≤767px):参数面板转抽屉覆盖层,聊天区占满全宽;回到桌面自动关闭并复位
 const { isMobile } = useBreakpoint()
@@ -431,7 +452,7 @@ function handleSendClick() {
             :key="index"
             class="lm-playground__pending-item"
           >
-            <img :src="image" alt="待发送图片" />
+            <img :src="image" alt="待发送图片" decoding="async" />
             <button
               type="button"
               class="lm-playground__pending-remove"

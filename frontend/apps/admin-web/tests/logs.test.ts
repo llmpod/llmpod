@@ -341,4 +341,86 @@ describe('logs useController', () => {
     })
     wrapper.unmount()
   })
+
+  it('单实例共享 Tooltip:未溢出标签不触发,溢出标签悬停显示/切换跟随/移出及滚动关闭', async () => {
+    vi.useFakeTimers()
+    try {
+      vi.mocked(listTenants).mockRejectedValue(new Error('nope'))
+      const { controller, wrapper } = mountController()
+
+      // 构造两个带 data-ellipsis-tooltip 的标签 DOM:短标签未溢出、长标签溢出
+      const container = document.createElement('div')
+      const shortTag = document.createElement('div')
+      shortTag.dataset.ellipsisTooltip = '短标签'
+      Object.defineProperty(shortTag, 'scrollWidth', { value: 60, configurable: true })
+      Object.defineProperty(shortTag, 'clientWidth', { value: 60, configurable: true })
+
+      const longTagA = document.createElement('div')
+      longTagA.dataset.ellipsisTooltip = 'very_long_custom_resource_type_alpha'
+      const innerSpanA = document.createElement('span')
+      longTagA.appendChild(innerSpanA)
+      Object.defineProperty(longTagA, 'scrollWidth', { value: 200, configurable: true })
+      Object.defineProperty(longTagA, 'clientWidth', { value: 100, configurable: true })
+      longTagA.getBoundingClientRect = () =>
+        ({ left: 100, top: 200, width: 100, height: 22, right: 200, bottom: 222 }) as DOMRect
+
+      const longTagB = document.createElement('div')
+      longTagB.dataset.ellipsisTooltip = 'very_long_custom_resource_type_beta'
+      Object.defineProperty(longTagB, 'scrollWidth', { value: 240, configurable: true })
+      Object.defineProperty(longTagB, 'clientWidth', { value: 100, configurable: true })
+      longTagB.getBoundingClientRect = () =>
+        ({ left: 120, top: 260, width: 100, height: 22, right: 220, bottom: 282 }) as DOMRect
+
+      container.append(shortTag, longTagA, longTagB)
+      document.body.appendChild(container)
+
+      // 1. 未溢出标签 hover 不弹
+      controller.onTableMouseOver({ target: shortTag } as unknown as MouseEvent)
+      vi.advanceTimersByTime(150)
+      expect(controller.tooltip.show).toBe(false)
+
+      // 2. 从子 span 冒泡触发溢出标签 A,100ms 后显示并锚定顶部居中
+      controller.onTableMouseOver({ target: innerSpanA } as unknown as MouseEvent)
+      expect(controller.tooltip.show).toBe(false)
+      vi.advanceTimersByTime(100)
+      expect(controller.tooltip).toEqual({
+        show: true,
+        text: 'very_long_custom_resource_type_alpha',
+        x: 150,
+        y: 200,
+      })
+
+      // 3. 移出标签 A 并在延迟内移入气泡内容区 → 保活不关;离开内容区 → 延迟关闭
+      controller.onTableMouseOut({ relatedTarget: container } as unknown as MouseEvent)
+      controller.onTooltipMouseEnter()
+      vi.advanceTimersByTime(150)
+      expect(controller.tooltip.show).toBe(true)
+
+      // 4. 从已显示状态直接滑到溢出标签 B → 立即更新文案与坐标
+      controller.onTableMouseOver({ target: longTagB } as unknown as MouseEvent)
+      expect(controller.tooltip).toEqual({
+        show: true,
+        text: 'very_long_custom_resource_type_beta',
+        x: 170,
+        y: 260,
+      })
+
+      // 5. 页面滚动时立即关闭
+      window.dispatchEvent(new Event('scroll'))
+      expect(controller.tooltip.show).toBe(false)
+
+      // 6. 再次显示后离开内容区触发延迟隐藏
+      controller.onTableMouseOver({ target: longTagA } as unknown as MouseEvent)
+      vi.advanceTimersByTime(100)
+      expect(controller.tooltip.show).toBe(true)
+      controller.onTooltipMouseLeave()
+      vi.advanceTimersByTime(100)
+      expect(controller.tooltip.show).toBe(false)
+
+      container.remove()
+      wrapper.unmount()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })

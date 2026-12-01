@@ -12,7 +12,7 @@ import {
 // 别名避开 prop message(模板大量使用 message.content 等,同名 import 会遮蔽 prop 绑定)
 import { message as lmMessage } from '@repo/hooks'
 import { NButton, NIcon, NImage, NInput } from 'naive-ui'
-import { computed, ref } from 'vue'
+import { computed, onBeforeUnmount, ref } from 'vue'
 import { copyToClipboard } from '../../utils/clipboard'
 import LmLogo from '../layout/LmLogo.vue'
 import type { PlaygroundChatMessage } from './types'
@@ -89,17 +89,22 @@ function submitEdit() {
   emit('resend', draft.value.trim())
 }
 
+let copyTimer: ReturnType<typeof setTimeout> | undefined
+
 async function handleCopy() {
   try {
     await copyToClipboard(props.message.content)
     copied.value = true
-    setTimeout(() => {
+    clearTimeout(copyTimer)
+    copyTimer = setTimeout(() => {
       copied.value = false
     }, 1500)
   } catch {
     lmMessage.error('复制失败,请手动选择复制')
   }
 }
+
+onBeforeUnmount(() => clearTimeout(copyTimer))
 </script>
 
 <template>
@@ -123,7 +128,7 @@ async function handleCopy() {
             class="msg-item__image"
             :src="image"
             object-fit="cover"
-            :img-props="{ loading: 'lazy' }"
+            :img-props="{ loading: 'lazy', decoding: 'async' }"
           />
         </div>
         <n-input
@@ -154,7 +159,7 @@ async function handleCopy() {
               class="msg-item__image"
               :src="image"
               object-fit="cover"
-              :img-props="{ loading: 'lazy' }"
+              :img-props="{ loading: 'lazy', decoding: 'async' }"
             />
           </div>
           <div v-if="message.content" class="msg-item__text">{{ message.content }}</div>

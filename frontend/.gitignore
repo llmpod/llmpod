@@ -19,6 +19,7 @@ pnpm-debug.log*
 
 # env secrets
 .env.*.local
+.winc
 
 # playwright mcp artifacts
 .playwright-mcp/

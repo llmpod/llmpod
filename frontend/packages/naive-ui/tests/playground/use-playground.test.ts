@@ -660,15 +660,118 @@ describe('usePlayground', () => {
       expect(pendingImages.value).toHaveLength(0)
     })
 
-    it('合法图片读取为 data URL 加入待发送列表,可移除', async () => {
-      const { addImageFiles, pendingImages, removePendingImage } = createPlayground(vi.fn())
+    it('合法图片生成轻量 objectURL 加入待发送列表,发送时按需编码为 data URL,移除时立即 revoke', async () => {
+      const revokeSpy = vi.spyOn(URL, 'revokeObjectURL')
+      try {
+        const harness = createSenderHarness()
+        const { addImageFiles, pendingImages, removePendingImage, messages, send } =
+          createPlayground(harness.sender)
 
-      addImageFiles([new File(['img'], 'a.png', { type: 'image/png' })])
-      await vi.waitFor(() => expect(pendingImages.value).toHaveLength(1))
-      expect(pendingImages.value[0]).toBe('data:image/png;base64,aW1n')
+        addImageFiles([new File(['img'], 'a.png', { type: 'image/png' })])
+        expect(pendingImages.value).toHaveLength(1)
+        const firstUrl = pendingImages.value[0]
+        expect(firstUrl.startsWith('blob:')).toBe(true)
 
-      removePendingImage(0)
-      expect(pendingImages.value).toHaveLength(0)
+        // 移除待发图立即释放 objectURL
+        removePendingImage(0)
+        expect(pendingImages.value).toHaveLength(0)
+        expect(revokeSpy).toHaveBeenCalledWith(firstUrl)
+
+        // 再次添加并发送:UI 消息保留轻量 blob: URL,发给 sender 的历史按需编码为 data URL
+        addImageFiles([new File(['img'], 'b.png', { type: 'image/png' })])
+        const sentUrl = pendingImages.value[0]
+        expect(sentUrl.startsWith('blob:')).toBe(true)
+
+        const promise = send()
+        await vi.waitFor(() => expect(harness.calls).toHaveLength(1))
+        expect(messages.value[2].images).toEqual([sentUrl])
+        expect(harness.calls[0].messages[2]).toEqual({
+          role: 'user',
+          content: [{ type: 'image_url', image_url: { url: 'data:image/png;base64,aW1n' } }],
+        })
+        harness.resolve()
+        await promise
+      } finally {
+        revokeSpy.mockRestore()
+      }
+    })
+
+    it('objectURL 全生命周期回收:删除消息/编辑重发截断/重新生成/清空/卸载均自动 revoke', async () => {
+      const revokeSpy = vi.spyOn(URL, 'revokeObjectURL')
+      try {
+        // 1. 删除消息 & 编辑重发截断后续消息(保留当前编辑消息图片,释放被截断轮次图片)
+        const harness = createSenderHarness()
+        const scope = effectScope()
+        const pg = scope.run(() => createPlayground(harness.sender))!
+
+        pg.addImageFiles([new File(['1'], '1.png', { type: 'image/png' })])
+        const url1 = pg.pendingImages.value[0]
+        pg.input.value = '第一轮'
+        let p = pg.send()
+        await vi.waitFor(() => expect(harness.calls).toHaveLength(1))
+        harness.calls[0].callbacks.onChunk('第一轮回复')
+        harness.resolve()
+        await p
+
+        pg.addImageFiles([new File(['2'], '2.png', { type: 'image/png' })])
+        const url2 = pg.pendingImages.value[0]
+        pg.input.value = '第二轮'
+        p = pg.send()
+        await vi.waitFor(() => expect(harness.calls).toHaveLength(2))
+        harness.calls[1].callbacks.onChunk('第二轮回复')
+        harness.resolve()
+        await p
+
+        // 编辑第一轮重发:保留 url1,释放被截断的第二轮 url2
+        p = pg.resendMessage(pg.messages.value[2], '第一轮改')
+        expect(revokeSpy).toHaveBeenCalledWith(url2)
+        expect(revokeSpy).not.toHaveBeenCalledWith(url1)
+        await vi.waitFor(() => expect(harness.calls).toHaveLength(3))
+        expect(harness.calls[2].messages[2]).toEqual({
+          role: 'user',
+          content: [
+            { type: 'text', text: '第一轮改' },
+            { type: 'image_url', image_url: { url: 'data:image/png;base64,MQ==' } },
+          ],
+        })
+        harness.calls[2].callbacks.onChunk('新回复')
+        harness.resolve()
+        await p
+
+        // 删除单条带图消息 → 释放 url1
+        pg.removeMessage(pg.messages.value[2])
+        expect(revokeSpy).toHaveBeenCalledWith(url1)
+
+        // 清空会话 → 释放待发图与历史图
+        pg.addImageFiles([new File(['3'], '3.png', { type: 'image/png' })])
+        const url3 = pg.pendingImages.value[0]
+        pg.clear()
+        expect(revokeSpy).toHaveBeenCalledWith(url3)
+
+        // 作用域销毁(页面卸载) → 释放残留图片句柄
+        pg.addImageFiles([new File(['4'], '4.png', { type: 'image/png' })])
+        const url4 = pg.pendingImages.value[0]
+        scope.stop()
+        expect(revokeSpy).toHaveBeenCalledWith(url4)
+      } finally {
+        revokeSpy.mockRestore()
+      }
+    })
+
+    it('未受管的 blob: URL 禁止静默透传给后端,直接报错并标记消息失败', async () => {
+      const sender = vi.fn(async () => {})
+      const { pendingImages, messages, sending, send } = createPlayground(sender)
+
+      pendingImages.value.push('blob:http://localhost:5175/external-unmanaged')
+      await send()
+
+      expect(sender).not.toHaveBeenCalled()
+      expect(sending.value).toBe(false)
+      expect(messages.value[3]).toMatchObject({
+        role: 'assistant',
+        status: 'error',
+        error: '图片资源已失效或不受支持，请重新添加',
+      })
     })
 
     it('达到数量上限后拒绝继续添加', async () => {
@@ -678,7 +781,7 @@ describe('usePlayground', () => {
       const file = () => new File(['img'], 'a.png', { type: 'image/png' })
       addImageFiles([file(), file(), file(), file(), file()])
       await vi.waitFor(() => expect(pendingImages.value).toHaveLength(5))
-      // 第二批:已提交 5 张 + 读取中,第 5 张触发上限
+      // 第二批:已提交 5 张,第 5 张触发上限
       addImageFiles([file(), file(), file(), file(), file()])
       await vi.waitFor(() => expect(pendingImages.value).toHaveLength(9))
       // 已满 9 张:整批拒绝

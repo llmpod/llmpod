@@ -186,4 +186,57 @@ describe('MessageItem', () => {
     const titles = wrapper.findAll('button').map((btn) => btn.attributes('title'))
     expect(titles).not.toContain('复制')
   })
+
+  it('MarkdownView 流式未闭合代码块自动补全且支持多条消息共享渲染', () => {
+    const first = mountItem(
+      createMessage({
+        role: 'assistant',
+        status: 'streaming',
+        content: '示例：\n```ts\nconst x = 1',
+      }),
+      { streaming: true },
+    )
+    expect(first.wrapper.find('pre code').exists()).toBe(true)
+    expect(first.wrapper.find('pre code').text()).toContain('const x = 1')
+
+    const tilde = mountItem(
+      createMessage({
+        role: 'assistant',
+        status: 'streaming',
+        content: '波浪围栏：\n~~~js\nconst y = 2',
+      }),
+      { streaming: true },
+    )
+    expect(tilde.wrapper.find('pre code').text()).toContain('const y = 2')
+
+    const second = mountItem(
+      createMessage({
+        role: 'assistant',
+        content: '第二条 **粗体** 与 [链接](https://example.com)',
+      }),
+    )
+    expect(second.wrapper.find('strong').text()).toBe('粗体')
+    expect(second.wrapper.find('a').attributes('href')).toBe('https://example.com')
+
+    first.wrapper.unmount()
+    tilde.wrapper.unmount()
+    second.wrapper.unmount()
+  })
+
+  it('ThinkBlock 超长思考过程折叠流式态仅截取尾部预览', () => {
+    const longReasoning = `${'前置思考'.repeat(200)} 尾部关键结论`
+    const { wrapper } = mountItem(
+      createMessage({
+        role: 'assistant',
+        status: 'streaming',
+        reasoning: longReasoning,
+      }),
+      { streaming: true },
+    )
+    const preview = wrapper.find('.think-block__preview').text()
+    expect(preview.startsWith('...')).toBe(true)
+    expect(preview).toContain('尾部关键结论')
+    expect(preview.length).toBeLessThanOrEqual(43)
+    wrapper.unmount()
+  })
 })

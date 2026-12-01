@@ -1,5 +1,9 @@
 <script lang="ts">
 import DOMPurify from 'dompurify'
+import { Marked } from 'marked'
+
+// 组件库内共享单一只读实例,避免每条消息重复构造词法/语法规则表,也不污染全局 marked 配置
+const sharedMarked = new Marked({ gfm: true, breaks: true })
 
 // 模块级注册一次:消毒后链接统一新窗口打开(hook 在属性过滤之后执行,不会被清除)
 if (typeof window !== 'undefined') {
@@ -13,7 +17,6 @@ if (typeof window !== 'undefined') {
 </script>
 
 <script setup lang="ts">
-import { Marked } from 'marked'
 import { computed } from 'vue'
 
 const props = withDefaults(
@@ -26,22 +29,18 @@ const props = withDefaults(
   { streaming: false },
 )
 
-// 组件库内使用独立实例,避免污染全局 marked 配置
-const marked = new Marked({ gfm: true, breaks: true })
-
-/** 统计行首 ``` / ~~~ 围栏数量,奇数表示代码块未闭合。 */
+/** 统计行首 ``` / ~~~ 围栏数量(零数组分配扫描),奇数表示代码块未闭合。 */
 function completeUnclosedFence(text: string): string {
+  const fenceRe = /^[ \t]*(?:```|~~~)/gm
   let fenceCount = 0
-  for (const line of text.split('\n')) {
-    if (/^\s*(```|~~~)/.test(line)) fenceCount += 1
-  }
+  while (fenceRe.exec(text) !== null) fenceCount += 1
   return fenceCount % 2 === 1 ? `${text}\n\`\`\`` : text
 }
 
 const html = computed(() => {
   if (!props.source) return ''
   const text = props.streaming ? completeUnclosedFence(props.source) : props.source
-  const rawHtml = marked.parse(text, { async: false })
+  const rawHtml = sharedMarked.parse(text, { async: false })
   return DOMPurify.sanitize(rawHtml)
 })
 </script>
