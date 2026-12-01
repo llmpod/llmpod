@@ -122,3 +122,56 @@ class TestContainerLogsDispatch:
         session.preload(dep)
         mod = patch_hub(_StubHub({}))
         assert await mod.container_logs(session, "dep-3") == []
+
+
+class _TailProxy:
+    """ContainerService.logs 桩：记录 tail 与传输层超时（``_rpc_timeout`` 不进 params）。"""
+
+    def __init__(self, result):
+        self._result = result
+        self.calls: list[tuple[str, int, float | None]] = []
+
+    async def logs(self, name, tail=200, _rpc_timeout=None):
+        self.calls.append((name, tail, _rpc_timeout))
+        if isinstance(self._result, Exception):
+            raise self._result
+        return self._result
+
+
+class TestContainerLogTail:
+    """重建前取证用的 ``container_log_tail``——best-effort，且必须带超时。
+
+    没超时就是对端 daemon 卡住即把重建下发挂死，比丢一条摘要严重得多。
+    """
+
+    async def test_forwards_tail_and_timeout(self, patch_hub):
+        proxy = _TailProxy("boom")
+        mod = patch_hub(_StubHub({"node-a": proxy}))
+
+        out = await mod.container_log_tail("node-a", "llmpod-dep-1-inst-1", tail=700, timeout_sec=3.0)
+
+        assert out == "boom"
+        assert proxy.calls == [("llmpod-dep-1-inst-1", 700, 3.0)]
+
+    async def test_default_tail_comes_from_crashlog(self, patch_hub):
+        """默认读取行数取自 crashlog 单一定义处，不在此重复字面量。"""
+        from llmpod.utils import crashlog
+
+        proxy = _TailProxy("x")
+        mod = patch_hub(_StubHub({"node-a": proxy}))
+
+        await mod.container_log_tail("node-a", "c1")
+
+        assert proxy.calls[0][1] == crashlog.RAW_TAIL_LINES
+        assert proxy.calls[0][2] is not None  # 超时必带
+
+    async def test_rpc_error_degrades_to_none(self, patch_hub):
+        proxy = _TailProxy(RuntimeError("daemon 卡住"))
+        mod = patch_hub(_StubHub({"node-a": proxy}))
+
+        assert await mod.container_log_tail("node-a", "c1") is None
+
+    async def test_offline_node_degrades_to_none(self, patch_hub):
+        mod = patch_hub(_StubHub({}))  # 节点不在线
+
+        assert await mod.container_log_tail("node-x", "c1") is None

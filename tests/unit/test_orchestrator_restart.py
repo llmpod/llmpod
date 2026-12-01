@@ -531,6 +531,42 @@ class TestRestart:
         with pytest.raises(Conflict):
             await orch.restart("dep-1", force=True)  # force 也救不回离线卡
 
+    async def test_restart_from_failed_rescues_crash_log(self, orch, patched_db, monkeypatch):
+        """failed 重启前先抢救崩溃现场日志。
+
+        重试耗尽那一刻没有再下发重建，最后一个死容器一直留到用户点启动；本次重启的同名
+        替换是它被销毁前唯一的取证时机。
+        """
+        from llmpod.apps.manager.deployment import reconciler as rec_mod
+
+        session = patched_db
+        _seed(session, status="failed")
+        calls: list[list[tuple]] = []
+
+        async def _capture(deployment_id, targets):
+            calls.append(list(targets))
+
+        monkeypatch.setattr(rec_mod, "capture_crash_logs", _capture)
+        await orch.restart("dep-1")
+
+        assert calls == [[("n1", "i-0")]]
+
+    async def test_restart_from_stopped_skips_rescue(self, orch, patched_db, monkeypatch):
+        """stopped 重启不抢救：那是计划内停止、没有崩溃现场可取，不该白跑节点 RPC。"""
+        from llmpod.apps.manager.deployment import reconciler as rec_mod
+
+        session = patched_db
+        _seed(session, status="stopped")
+        calls: list = []
+
+        async def _capture(deployment_id, targets):
+            calls.append(list(targets))
+
+        monkeypatch.setattr(rec_mod, "capture_crash_logs", _capture)
+        await orch.restart("dep-1")
+
+        assert calls == []
+
     async def test_restart_deletes_stale_start_task(self, orch, patched_db):
         """restart 清掉上一轮的 SUCCESS START_INSTANCE task。
 

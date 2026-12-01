@@ -28,6 +28,7 @@ from llmpod.services.node_service import version_status_of
 from llmpod.services.version_service import official_image_ref
 from llmpod.tunnel.contract import ContainerService, NodeService, TaskService
 from llmpod.tunnel.entity.errors import NodeOffline, RemoteError
+from llmpod.utils import crashlog
 from llmpod.tunnel.schemas import (
     Ack,
     ContainerSummary,
@@ -284,6 +285,27 @@ async def instance_start_command(db, deployment_id: str, instance_id: str) -> di
         "container_name": spec.name,
         **meta,
     }
+
+
+async def container_log_tail(
+    node_id: str, container_name: str, tail: int = crashlog.RAW_TAIL_LINES, timeout_sec: float = 5.0
+) -> str | None:
+    """取单容器日志尾部（崩溃现场取证用），best-effort：节点离线/容器已删/超时一律回 None。
+
+    与 ``container_logs`` 的区别：本函数按「节点 + 容器名」直取单个容器，不读 Instance 表——
+    取证发生在实例行正被改写的当口，按名直取才不会读到改写后的态。
+
+    这里回 None 而不抛领域异常，是模块头「异常归一」职责的一处**有意例外**：取证是旁路，
+    失败不该打断调用方的重建主流程；调用方因此必须把 None 当「无现场可采」继续走。
+    ``timeout_sec`` 必带——对端是节点的 docker daemon，卡死不返回会拖住重建下发。
+    """
+    try:
+        hub, _ = _require_node(node_id)
+        proxy = hub.proxy(node_id, ContainerService)
+        return await proxy.logs(container_name, tail=tail, _rpc_timeout=timeout_sec)
+    except Exception as e:  # NodeOffline / RemoteError / NotFound / 超时：旁路取证，降级不抛
+        log.warning("container_log_tail %s 取日志失败（按无现场继续）: %s", container_name, e)
+        return None
 
 
 async def container_logs(

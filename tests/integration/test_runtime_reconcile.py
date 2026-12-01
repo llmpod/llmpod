@@ -8,6 +8,7 @@ attempt 耗尽 fail、PENDING 重发（node 离线自愈）、lost-report backfi
 from __future__ import annotations
 
 import asyncio
+import inspect
 from contextlib import asynccontextmanager
 
 import pytest
@@ -20,6 +21,7 @@ from llmpod.models.instance import Instance
 from llmpod.models.model import Model
 from llmpod.models.model_deployment import ModelDeployment
 from llmpod.models.task import Task
+from llmpod.utils import crashlog
 
 
 def _patch_db(monkeypatch, session):
@@ -622,6 +624,179 @@ class TestEnsureStartTasksResolvedImage:
 
         row = await session.get(Instance, "i1")
         assert row.spec["resolved_image"] == "old"
+
+
+class TestCrashLogCaptureOrdering:
+    """重建销毁死容器前抢救引擎日志——**采集必须早于下发**，否则现场随 rm 消失。
+
+    桩 ``dispatch.container_log_tail`` / ``task_ops.dispatch_task`` 记录调用顺序，直接钉
+    时序；并覆盖「取证炸了也不能挡住重建」。
+    """
+
+    _LOG = "INFO boot\nTraceback (most recent call last):\n  File v.py\nValueError: bad path\n"
+
+    def _wire(self, monkeypatch, session, *, log_text=_LOG, boom=False):
+        from llmpod.apps.manager import dispatch as dispatch_mod
+        from llmpod.models.deploy_log import DeployLog
+        from llmpod.services import deploy_log_service as dls_mod
+
+        order: list[str] = []
+        seen: dict = {}
+
+        # record() 自带独立短事务，须按它自己模块命名空间打桩（reconciler 的桩覆盖不到）
+        @asynccontextmanager
+        async def _dl_db():
+            yield session
+
+        monkeypatch.setattr(dls_mod, "get_db_context", _dl_db)
+
+        # 打桩前抓真实默认值：确认读取行数没有第二处字面量（单一定义处在 crashlog）
+        seen["default_tail"] = inspect.signature(dispatch_mod.container_log_tail).parameters["tail"].default
+
+        async def _tail(node_id, container_name, tail=0, timeout_sec=0.0):
+            order.append(f"tail:{node_id}/{container_name}")
+            if boom:
+                raise RuntimeError("RPC 层炸")
+            return log_text
+
+        async def _dispatch(t):
+            order.append(f"dispatch:{t.id}")
+
+        def _fake_payload(dep, model, adapter, config, inst):
+            from llmpod.tunnel.schemas import DeploySpec, StartInstancePayload
+
+            return StartInstancePayload(
+                deployment_id="dep1",
+                instance_id="i1",
+                rank=0,
+                role="full",
+                container_name="c1",
+                spec=DeploySpec(image="img", name="c1"),
+            )
+
+        monkeypatch.setattr(dispatch_mod, "container_log_tail", _tail)
+        monkeypatch.setattr(task_ops, "dispatch_task", _dispatch)
+        monkeypatch.setattr(reconciler, "_start_payload", _fake_payload)
+        return order, DeployLog, seen
+
+    def _retry_row(self, session, attempt=2):
+        async def _fake_ensure_row(db, **kw):
+            new = Task(
+                id="t-new",
+                resource_type="INSTANCE",
+                resource_key=kw["resource_key"],
+                node_id=kw["node_id"],
+                type=TaskType.START_INSTANCE,
+                status=TaskStatus.PENDING,
+                attempt=attempt,
+                payload={},
+            )
+            session.preload(new)
+            return new, True, None
+
+        return _fake_ensure_row
+
+    async def test_capture_runs_before_dispatch(self, monkeypatch):
+        """崩溃实例重建 → 先取日志落行，再下发 START。"""
+        session = FakeSession()
+        dep = _dep(session, status="creating", phase="START_HEAD")
+        _model(session)
+        _inst(session, status="CRASHED")
+        _patch_db(monkeypatch, session)
+        order, DeployLog, seen = self._wire(monkeypatch, session)
+        monkeypatch.setattr(task_ops, "ensure_task_row", self._retry_row(session))
+
+        await reconciler._ensure_start_tasks(dep, None, None, _FakeAdapter(), session.all(Instance))
+
+        assert order == ["tail:n1/llmpod-dep1-i1", "dispatch:t-new"]
+        # 读取行数单一定义处在 crashlog：dispatch 门面默认值直接取它，调用点不重复数字
+        assert seen["default_tail"] == crashlog.RAW_TAIL_LINES
+        rows = session.all(DeployLog)
+        assert len(rows) == 1
+        assert rows[0].step == "crash_log"
+        assert rows[0].extra["engine_log"]["traceback"].startswith("Traceback")
+        # 取证行不占「节点当前步骤」徽标（latest_log_by_node 只看 node_id 非空行）
+        assert rows[0].node_id is None
+
+    async def test_retry_after_pending_reset_still_captures(self, monkeypatch):
+        """启动失败重试：``_wait_rows`` 已把实例态重置成 PENDING，仍要抢救上一轮死容器。
+
+        这条正是「只看实例是否死态」判据会漏的场景——node 上一轮只 stop 不 rm，容器还在盘上。
+        """
+        session = FakeSession()
+        dep = _dep(session, status="creating", phase="START_HEAD")
+        _model(session)
+        _inst(session, status="PENDING")
+        _patch_db(monkeypatch, session)
+        order, DeployLog, _ = self._wire(monkeypatch, session)
+        monkeypatch.setattr(task_ops, "ensure_task_row", self._retry_row(session, attempt=2))
+
+        await reconciler._ensure_start_tasks(dep, None, None, _FakeAdapter(), session.all(Instance))
+
+        assert order[0].startswith("tail:")
+        assert len(session.all(DeployLog)) == 1
+
+    async def test_dead_instance_first_attempt_still_captures(self, monkeypatch):
+        """死态 + attempt=1（task 行被清过，例如重启后）也须抢救——这一支只由「进来时是死的」判出。
+
+        与 attempt>1 各自独立成立，去掉任一判据本类就有对应用例变红。
+        """
+        session = FakeSession()
+        dep = _dep(session, status="creating", phase="START_HEAD")
+        _model(session)
+        _inst(session, status="FAILED")
+        _patch_db(monkeypatch, session)
+        order, DeployLog, _ = self._wire(monkeypatch, session)
+        monkeypatch.setattr(task_ops, "ensure_task_row", self._retry_row(session, attempt=1))
+
+        await reconciler._ensure_start_tasks(dep, None, None, _FakeAdapter(), session.all(Instance))
+
+        assert order == ["tail:n1/llmpod-dep1-i1", "dispatch:t-new"]
+        assert len(session.all(DeployLog)) == 1
+
+    async def test_first_attempt_skips_capture(self, monkeypatch):
+        """首轮启动（attempt=1、实例非死态）没有旧容器可取 → 不发无谓 RPC。"""
+        session = FakeSession()
+        dep = _dep(session, status="creating", phase="START_HEAD")
+        _model(session)
+        _inst(session, status="PENDING")
+        _patch_db(monkeypatch, session)
+        order, _, _ = self._wire(monkeypatch, session)
+        monkeypatch.setattr(task_ops, "ensure_task_row", self._retry_row(session, attempt=1))
+
+        await reconciler._ensure_start_tasks(dep, None, None, _FakeAdapter(), session.all(Instance))
+
+        assert order == ["dispatch:t-new"]
+
+    async def test_capture_failure_does_not_block_dispatch(self, monkeypatch):
+        """取证 RPC 抛错只丢摘要，重建照常下发（旁路不得影响主流程）。"""
+        session = FakeSession()
+        dep = _dep(session, status="creating", phase="START_HEAD")
+        _model(session)
+        _inst(session, status="CRASHED")
+        _patch_db(monkeypatch, session)
+        order, DeployLog, _ = self._wire(monkeypatch, session, boom=True)
+        monkeypatch.setattr(task_ops, "ensure_task_row", self._retry_row(session))
+
+        await reconciler._ensure_start_tasks(dep, None, None, _FakeAdapter(), session.all(Instance))
+
+        assert order == ["tail:n1/llmpod-dep1-i1", "dispatch:t-new"]
+        assert session.all(DeployLog) == []
+
+    async def test_empty_logs_write_no_row(self, monkeypatch):
+        """容器刚建就死、日志为空 → 不落空摘要行。"""
+        session = FakeSession()
+        dep = _dep(session, status="creating", phase="START_HEAD")
+        _model(session)
+        _inst(session, status="CRASHED")
+        _patch_db(monkeypatch, session)
+        order, DeployLog, _ = self._wire(monkeypatch, session, log_text="")
+        monkeypatch.setattr(task_ops, "ensure_task_row", self._retry_row(session))
+
+        await reconciler._ensure_start_tasks(dep, None, None, _FakeAdapter(), session.all(Instance))
+
+        assert order == ["tail:n1/llmpod-dep1-i1", "dispatch:t-new"]
+        assert session.all(DeployLog) == []
 
 
 class _FakeAdapter:

@@ -77,6 +77,7 @@ from llmpod.models.model_deployment import ModelDeployment
 from llmpod.models.task import Task
 from llmpod.services import deploy_log_service, deployment_projection, deployment_service
 from llmpod.tunnel.schemas import PullImagePayload, ReadinessConfig, StartInstancePayload
+from llmpod.utils import crashlog
 from llmpod.utils.crypto import generate_uuid
 from llmpod.utils.docker_naming import deployment_container_name
 
@@ -528,6 +529,66 @@ def _start_payload(
     )
 
 
+_CRASH_LOG_TIMEOUT_S = 5.0  # 取证 RPC 上限：daemon 卡住也不能拖住重建下发
+
+
+async def _fetch_crash_digest(
+    deployment_id: str, node_id: str, instance_id: str
+) -> tuple[str, crashlog.CrashLog | None]:
+    """取回并清洗某实例的崩溃现场；失败/无内容回 (容器名, None)。"""
+    container = deployment_container_name(deployment_id, instance_id)
+    try:
+        raw = await dispatch.container_log_tail(node_id, container, timeout_sec=_CRASH_LOG_TIMEOUT_S)
+    except Exception as e:  # 取证是旁路：任何意外都不许冒到重建主流程
+        log.warning("capture_crash_logs %s/%s 取日志失败（跳过取证）: %s", deployment_id[:8], instance_id[:8], e)
+        return container, None
+    return container, crashlog.summarize_crash_log(raw)
+
+
+async def capture_crash_logs(deployment_id: str, targets: list[tuple[str | None, str]]) -> None:
+    """销毁死容器**之前**抢救引擎崩溃现场日志，逐实例落一条 deploy_log 行。
+
+    调用点只有两处，都是「旧容器即将被删」的现场：
+    - ``_ensure_start_tasks`` 下发重建之前（同名替换 stop+rm 掉上一轮崩溃容器）；
+    - ``orchestrator._restart_redeploy`` 里 failed→重启（重试耗尽那一刻没走重建，最后的
+      崩溃容器一直留到用户点启动才被替换，这是它唯一的取证时机）。
+
+    为什么不放在失败上报入库时采集：那条时序不可靠——node 报 task 事件与报实例状态是两次独立
+    上报，controller 会被前一次唤醒并抢先下发替换，采集能不能赶上纯属赛跑。放在销毁点前
+    则是构造性保证。
+
+    事务外调用（出站 RPC 不占池连接，与 ``ensure_pull_tasks`` 的探测同口径）。
+    纯 best-effort：节点离线 / 容器已删 / 取日志异常 / 无有效内容都只跳过该实例，绝不阻断重建。
+    """
+    live = [(n, i) for n, i in targets if n]
+    if not live:
+        return
+    # 取日志并发（每实例最坏 5s，串行会把多分片引擎的重建拖成 N×5s）；落库串行（一次只占
+    # 一个池连接，写本身是毫秒级，并发它只是给连接池添压）
+    fetched = await asyncio.gather(*[_fetch_crash_digest(deployment_id, n, i) for n, i in live])
+    for (node_id, instance_id), (container, digest) in zip(live, fetched, strict=True):
+        if digest is None:
+            continue
+        # node_id 列留空（按编排事件口径）：本行是 manager 侧补充取证，不是节点在进行的步骤，
+        # 写 node_id 会把它顶成「该节点当前步骤」徽标（latest_log_by_node 取节点末行）。
+        # level=info 而非 error：崩溃已有一行 error 的生命周期行，再来一行会把同一次故障在大屏
+        # 事件流里数两遍（_deploy_events 按 level∈(warn,error) ∪ step 名单过滤）。
+        await deploy_log_service.record(
+            deployment_id=deployment_id,
+            step=DeployStep.CRASH_LOG,
+            level=LogLevel.INFO,
+            status=None,
+            message=f"引擎崩溃现场日志（容器 {container}）",
+            extra={
+                "instance_id": instance_id,
+                "node_id": node_id,
+                "trigger": "reconciler",
+                "action": "crash_log",
+                "engine_log": digest.as_extra(),
+            },
+        )
+
+
 async def _ensure_start_tasks(
     dep: ModelDeployment,
     model,
@@ -553,6 +614,7 @@ async def _ensure_start_tasks(
     existing = _latest_by_key(await _task_rows_by_keys(keys))
     latest = dict(existing)  # 随 ensure 推进补入新建 task，最终返回给 _wait_rows
     to_dispatch: list[Task] = []
+    rescue: list[tuple[str | None, str]] = []
     over_cap_error: str | None = None
     async with get_db_context() as db:
         # irow 来自 _load_context 的已关闭 session（detached），写须在本 session 重取；
@@ -600,6 +662,10 @@ async def _ensure_start_tasks(
                 ) or f"实例启动失败（超自动重试上限 {MAX_AUTO_ATTEMPTS}）"
                 break
             latest[rk] = task
+            # 死态判定必须在改写实例行之前取值：下面重试会把状态改成 PENDING，之后再也读不到
+            # 「本轮进来时是死的」。真库里 irow 是已关闭 session 的 detached 快照、与 row 是两个
+            # 对象，先读后写不依赖这种对象分离（依赖它就容易在测试桩/后续重构里静默失效）。
+            was_dead = irow.status in INSTANCE_DEAD_STATUSES
             # 编排期解析出的实际镜像写回 spec（详情页透出口径）：payload 重算即刷新，
             # 不 gated 在 need_dispatch 上（active RUNNING 时不打扰容器，但口径仍要新）；
             # 值未变不重写，避免每个 reconcile tick 白付一次 JSONB 序列化 + UPDATE
@@ -616,6 +682,11 @@ async def _ensure_start_tasks(
                         row.last_error = None
                     else:
                         row.status = InstanceStatus.STARTING
+                # 本次下发会被 node 同名替换（409 分支 stop+rm）→ 先抢救崩溃现场。两种形态都要
+                # 覆盖：进来时就是死态（运行期崩溃后重建），以及 attempt>1（启动失败重试——上一轮
+                # node 只 stop 不 rm，容器仍在盘上，但实例态常被 _wait_rows 提前重置成 PENDING）
+                if was_dead or task.attempt > 1:
+                    rescue.append((irow.assigned_node, irow.instance_id))
                 to_dispatch.append(task)
         await db.flush()
 
@@ -626,6 +697,9 @@ async def _ensure_start_tasks(
             raise LLMPodError(over_cap_error)
         await fail_deployment(deployment_id, error=over_cap_error, message=RETRY_EXHAUSTED_MESSAGE)
         return None
+    # 取证必须先于下发：dispatch 之后 node 就把同名死容器 stop+rm 掉了
+    if rescue:
+        await capture_crash_logs(deployment_id, rescue)
     for t in to_dispatch:
         await task_ops.dispatch_task(t)
     return latest

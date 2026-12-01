@@ -48,7 +48,7 @@ class DeployLog(Base):
     step: Mapped[str] = mapped_column(
         String(32),
         nullable=False,
-        comment="步骤：queued/staging_model/pull_image/start_head/head_health_check/start_workers/worker_health_check/finalize/running/submit/start/stop/stopping/start_instance/orchestration",
+        comment="步骤：queued/staging_model/pull_image/start_head/head_health_check/start_workers/worker_health_check/finalize/running/submit/start/stop/stopping/start_instance/crash_log/orchestration",
     )
     level: Mapped[str] = mapped_column(
         String(8), nullable=False, default="info", server_default="info", comment="级别：debug | info | warn | error"

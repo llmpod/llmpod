@@ -110,7 +110,7 @@ class DeployStep(StrEnum):
       worker_health_check/finalize/running；
     - 事件类步骤（用户/系统操作 + 实例生命周期 + 兜底）：submit（提交）/ start（启动/
       重启）/ stop（手动停止）/ stopping（停止过程）/ start_instance（实例生命周期）/
-      orchestration（异常终止/兜底）。
+      crash_log（崩溃现场引擎日志摘要）/ orchestration（异常终止/兜底）。
     """
 
     # 编排阶段
@@ -130,6 +130,7 @@ class DeployStep(StrEnum):
     STOPPING = "stopping"  # 停止过程（阶段/实例停止）
     SCALE = "scale"  # 在线扩缩（份数调整 + 逐份扩容/缩容事件）
     START_INSTANCE = "start_instance"  # 实例生命周期投影（启动/失败）
+    CRASH_LOG = "crash_log"  # 崩溃现场引擎日志摘要（重建销毁死容器前抢救，附实例失败行）
     ORCHESTRATION = "orchestration"  # 异常终止/兜底（无法归类时）
 
 

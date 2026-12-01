@@ -134,6 +134,7 @@ def test_deploy_step_whitelist_stable():
         "stopping",
         "scale",
         "start_instance",
+        "crash_log",
         "orchestration",
     }
 

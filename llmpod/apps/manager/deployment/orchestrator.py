@@ -508,6 +508,13 @@ class DeploymentOrchestrator:
 
             # 重置实例：回 PENDING，清上一轮容器态/错误（直接写，不经 set_instance_status 终态守卫）；
             # spec 写回含新端口的快照（irows 按 rank 排序后与 instances 同序）
+            # 重启 failed 部署前抢救崩溃现场日志：上一轮重试耗尽时没有再下发重建，那个死容器
+            # 一直留到现在，本次重启的同名替换是它被 rm 前的最后取证机会。节点/实例须在改写
+            # 状态前取（下面循环会把它们重置成 PENDING）；计划内停止（stopped）无崩溃现场可取。
+            rescue_crash: list[tuple[str | None, str]] = []
+            if restart_from == DeploymentStatus.FAILED:
+                for r in irows:
+                    rescue_crash.append((r.assigned_node, r.instance_id))
             for r, inst in zip(irows, instances):
                 r.status = InstanceStatus.PENDING
                 r.container_id = None
@@ -602,6 +609,13 @@ class DeploymentOrchestrator:
                 extra={"trigger": trigger, "force": force, "action": "start" if is_start else "restart"},
             )
             await db.flush()
+
+        if rescue_crash:
+            # 事务外取证（出站 RPC 不占池连接），且必须在 wake 之前——wake 后 reconciler 下发
+            # START 就会把上一轮崩溃容器同名替换掉
+            from llmpod.apps.manager.deployment.reconciler import capture_crash_logs
+
+            await capture_crash_logs(deployment_id, rescue_crash)
 
         # 清前次 stop/delete 置过的 cancel 事件，避免 deploy 协程被旧 cancel 误判中止
         self._cancel.pop(deployment_id, None)

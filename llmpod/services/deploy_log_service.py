@@ -1,7 +1,16 @@
 """部署全流程日志 DB 服务（纯 async 函数，首参 ``AsyncSession``）。
 
-管理端编排埋点 + 每节点实例生命周期投影统一经此落 ``deploy_log`` 表。append-only；本方案
-deploy_log 不接触引擎原始 stdout，编排/实例 message 为系统生成、不含密。
+管理端编排埋点 + 每节点实例生命周期投影统一经此落 ``deploy_log`` 表。append-only。
+
+``message`` 约定是**单行**人读文案（系统生成的阶段文案，或节点上报的一句失败归因），多行正文
+一律不进这里——大屏事件流直接取 ``message`` 拼成一行事件（``dashboard_screen_service
+._deploy_events``），塞进几十行会把事件流撑坏。引擎崩溃 stdout 走
+``extra.engine_log``（由 ``reconciler.capture_crash_logs`` 在销毁死容器前采集）。
+
+敏感边界：``extra.engine_log`` 存的是引擎**原文、未脱敏**（对齐 ``request_log.error_detail``
+的先例：原文入库、按角色裁剪出口）。当前成立的前提是 deploy_log 只有管理员侧读出口——
+``routes/tenant/`` 与 ``proxyserver/`` 全仓零引用；若将来对租户开放部署日志，必须在租户视图里
+排除该键，同 ``out_models.RequestLogOut`` 排除 ``error_detail`` 的写法。
 
 两类入口：
 - ``append_log(...)``：在调用方既有 session 内追加（flush 由调用方控制），与调用方事务原子。
