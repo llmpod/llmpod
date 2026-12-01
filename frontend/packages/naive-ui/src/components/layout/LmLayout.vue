@@ -534,6 +534,9 @@ function handleAfterLeave() {
             <transition
               :name="pageTransition"
               mode="out-in"
+              appear
+              appear-from-class="lm-page-appear-from"
+              appear-active-class="lm-page-appear-active"
               @before-leave="handleBeforeLeave"
               @after-leave="handleAfterLeave"
             >
@@ -748,6 +751,18 @@ function handleAfterLeave() {
   transform: translateX(-8px);
 }
 
+/* 首屏入场过渡(初次登录/刷新):与 splash 淡出错峰衔接,水平轻移与路由切换同向且不扰动垂直测高 */
+.lm-page-appear-active {
+  transition:
+    opacity 0.32s cubic-bezier(0.22, 1, 0.36, 1) 0.06s,
+    transform 0.32s cubic-bezier(0.22, 1, 0.36, 1) 0.06s;
+  will-change: transform, opacity;
+}
+.lm-page-appear-from {
+  opacity: 0;
+  transform: translateX(1.2rem);
+}
+
 /* 指定路由离场:页面以目标菜单项为原点被吸入,原点由 JS 以 CSS 变量注入;无目标时原地吸入 */
 .lm-page-fly-enter-active {
   transition:
@@ -798,5 +813,17 @@ function handleAfterLeave() {
 ::view-transition-new(root) {
   animation: none;
   mix-blend-mode: normal;
+}
+
+/* 尊重系统减弱动效偏好:跳过页面入场与路由切换过渡 */
+@media (prefers-reduced-motion: reduce) {
+  .lm-page-enter-active,
+  .lm-page-leave-active,
+  .lm-page-appear-active,
+  .lm-page-fly-enter-active,
+  .lm-page-fly-leave-active {
+    transition: none !important;
+    animation: none !important;
+  }
 }
 </style>

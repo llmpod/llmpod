@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { mount } from '@vue/test-utils'
-import { nextTick } from 'vue'
+import { h, nextTick } from 'vue'
 import { createMemoryHistory, createRouter, type Router } from 'vue-router'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import LmLayout from '../../src/components/layout/LmLayout.vue'
@@ -346,5 +346,64 @@ describe('LmLayout 空闲预取路由懒 chunk', () => {
     } finally {
       restore()
     }
+  })
+})
+
+describe('LmLayout 首屏入场过渡(appear)', () => {
+  async function createReadyRouter() {
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        {
+          path: '/',
+          name: 'home',
+          component: { render: () => h('div', { class: 'home-page' }, 'home') },
+        },
+        {
+          path: '/next',
+          name: 'next',
+          component: { render: () => h('div', { class: 'next-page' }, 'next') },
+        },
+      ],
+    })
+    await router.push('/')
+    await router.isReady()
+    return router
+  }
+
+  it('默认路由出口启用 appear 并绑定首屏入场类名,不覆盖路由切换 name', async () => {
+    // 保留默认 transition-stub 校验声明属性(与路由切换 name 分离)
+    const stubRouter = await createReadyRouter()
+    const stubWrapper = mount(LmLayout, {
+      props: { title: 't', menus: testMenus },
+      global: { plugins: [stubRouter] },
+    })
+    const transitionStub = stubWrapper.find('transition-stub[name="lm-page"]')
+    expect(transitionStub.exists()).toBe(true)
+    expect(transitionStub.attributes('appear')).toBe('true')
+    expect(transitionStub.attributes('appearfromclass')).toBe('lm-page-appear-from')
+    expect(transitionStub.attributes('appearactiveclass')).toBe('lm-page-appear-active')
+    stubWrapper.unmount()
+
+    // 关闭 transition stub 验证真实首屏挂载时首页根节点确实挂上 appear 过渡类
+    const realRouter = await createReadyRouter()
+    const realWrapper = mount(LmLayout, {
+      props: { title: 't', menus: testMenus },
+      global: {
+        plugins: [realRouter],
+        stubs: { transition: false },
+      },
+    })
+    const homeEl = realWrapper.find('.home-page')
+    expect(homeEl.exists()).toBe(true)
+    expect(homeEl.classes()).toContain('lm-page-appear-from')
+    expect(homeEl.classes()).toContain('lm-page-appear-active')
+
+    // 后续路由切换(mode="out-in")经离场帧后仍可正常渲染目标页
+    await realRouter.push('/next')
+    await vi.waitFor(() => {
+      expect(realWrapper.find('.next-page').exists()).toBe(true)
+    })
+    realWrapper.unmount()
   })
 })

@@ -13,15 +13,30 @@
       :root {
         color-scheme: light dark;
       }
-      /* 首屏 splash:覆盖 JS 加载 + 路由守卫等待 profile/hasAnyCluster 期间的白屏,app 挂载后由 Vue 整体替换 #app 内容自动移除 */
+      /* 首屏 splash:覆盖 JS 加载 + 路由守卫等待 profile/hasAnyCluster 期间的白屏;
+         位于 #app 外层,app 挂载后由 dismissSplash 触发淡出过渡并移除,避免硬切 */
       .app-splash {
         position: fixed;
         inset: 0;
+        z-index: 9999;
+        overflow: hidden;
         display: flex;
         align-items: center;
         justify-content: center;
         background: #f5f5f6;
-        animation: app-splash-in 0.3s ease;
+        opacity: 1;
+        transition: opacity 0.24s ease-out;
+      }
+      .app-splash--leaving {
+        opacity: 0;
+        pointer-events: none;
+      }
+      /* 退场缩放承载层:与内层 logo 的 pop 进场 animation 分离,加载极快时也不会中断或跳帧 */
+      .app-splash__stage {
+        transition: transform 0.24s ease-out;
+      }
+      .app-splash--leaving .app-splash__stage {
+        transform: scale(1.06);
       }
       .app-splash__logo {
         width: 96px;
@@ -35,11 +50,6 @@
       .app-splash__shine {
         transform: translateX(0) skewX(-20deg);
         animation: app-splash-shine 1.6s ease-in-out infinite;
-      }
-      @keyframes app-splash-in {
-        from {
-          opacity: 0;
-        }
       }
       @keyframes app-splash-pop {
         from {
@@ -56,6 +66,15 @@
           transform: translateX(560px) skewX(-20deg);
         }
       }
+      @media (prefers-reduced-motion: reduce) {
+        .app-splash,
+        .app-splash__stage,
+        .app-splash__logo,
+        .app-splash__shine {
+          animation: none;
+          transition: none;
+        }
+      }
       /* 深色底色跟随应用解析出的明暗(主题脚本写入的 html.dark / 内联 color-scheme),不用系统偏好:
          用户手选「深色」而系统是浅色时,媒体查询会让深色应用先闪一屏浅色 splash。
          :root.dark 兜住不支持 light-dark() 的浏览器;支持时两者取值一致,由 light-dark() 统一表达。 */
@@ -70,8 +89,9 @@
     </style>
   </head>
   <body>
-    <div id="app">
-      <div class="app-splash">
+    <div id="app"></div>
+    <div class="app-splash">
+      <div class="app-splash__stage">
         <div class="app-splash__logo">
           <!-- 与 LmLogo 同源的新版品牌标;shine 条经 clipPath 裁剪,不会扫出图标外 -->
           <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 350.8" width="96" height="96" role="img" aria-label="LLMPod" fill="rgb(4,115,246)">
