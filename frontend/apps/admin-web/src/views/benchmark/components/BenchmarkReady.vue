@@ -1,3 +1,56 @@
+<script lang="ts">
+import { formatNumber } from '../useStore'
+
+/** 生成严格能被 4 整除的纵轴上限，保证 0 / 25% / 50% / 75% / 100% 刻度全部为等距整数 */
+export function niceAxisCeil4(value: number): number {
+  const safe = Math.max(4, value * 1.12)
+  const quarter = safe / 4
+  const magnitude = Math.pow(10, Math.floor(Math.log10(quarter)))
+  const step =
+    [1, 1.25, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10].find((unit) => unit * magnitude >= quarter) ?? 10
+  const quarterInt = Math.max(1, Math.ceil(step * magnitude))
+  return quarterInt * 4
+}
+
+/** 纵轴刻度格式化：大数值自动紧凑显示为 K / M，防止窄纵轴溢出或换行 */
+export function formatAxisTick(value: number, compact = false): string {
+  if (value >= 1_000_000) {
+    const m = value / 1_000_000
+    return `${Number.isInteger(m) ? m : m.toFixed(1)}M`
+  }
+  if (value >= 10_000 || (compact && value >= 1000)) {
+    const k = value / 1000
+    return `${Number.isInteger(k) ? k : k.toFixed(1)}K`
+  }
+  return formatNumber(value)
+}
+
+export function buildYAxisTicks(maxVal: number, compact = false): string[] {
+  const useCompact = compact || maxVal >= 10_000
+  return [1, 0.75, 0.5, 0.25, 0].map((ratio) => formatAxisTick(Math.round(maxVal * ratio), useCompact))
+}
+
+/** 密集横轴刻度抽样策略：始终显示首尾，避让倒数第二项以防与末级峰值标签相撞 */
+export function shouldShowAxisDetail(idx: number, total: number): boolean {
+  if (total <= 6) return true
+  if (idx === 0 || idx === total - 1) return true
+  if (idx === total - 2) return false
+  return idx % 2 === 0
+}
+
+/** 按真实上一级计算阶梯增量（即使超过 10 级触发抽样预览，也不会误按相邻抽样柱作差） */
+export function computeRampStageDelta(
+  stageIndex: number,
+  stageValue: number,
+  start: number,
+  step: number,
+): number {
+  if (stageIndex <= 0) return 0
+  const prevActual = start + (stageIndex - 1) * step
+  return Math.max(0, stageValue - prevActual)
+}
+</script>
+
 <script setup lang="ts">
 import { computed, ref, watch, type Component } from 'vue'
 import {
@@ -19,7 +72,6 @@ import {
   CONTEXT_TEMPLATE_MARGIN,
   formatCompactToken,
   formatDuration,
-  formatNumber,
   HEALTH_STATUS_LABELS,
   MODE_NAMES,
   MODE_TAG_MAP,
@@ -267,40 +319,12 @@ const kpiCards = computed<ReadyKpiItem[]>(() => {
   })
 })
 
-/** 生成能被 4 整除的清爽纵轴上限，确保 0 / 25% / 50% / 75% / 100% 网格刻度全部为干净整数 */
-function niceAxisCeil4(value: number): number {
-  const safe = Math.max(4, value * 1.12)
-  const quarter = safe / 4
-  const magnitude = Math.pow(10, Math.floor(Math.log10(quarter)))
-  const unit = [1, 1.25, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10].find((step) => step * magnitude >= quarter) ?? 10
-  return Math.ceil(unit * magnitude * 4)
-}
-
-function formatAxisTick(value: number, compact = false): string {
-  if (compact && value >= 1000) {
-    const k = value / 1000
-    return `${Number.isInteger(k) ? k : k.toFixed(1)}K`
-  }
-  return formatNumber(value)
-}
-
-function buildYAxisTicks(maxVal: number, compact = false): string[] {
-  return [1, 0.75, 0.5, 0.25, 0].map((ratio) => formatAxisTick(Math.round(maxVal * ratio), compact))
-}
-
 function formatPreviewToken(tokens: number): string {
   if (tokens >= 1000) {
     const k = tokens / 1000
     return `${Number.isInteger(k) ? k : k.toFixed(1)}K`
   }
   return String(tokens)
-}
-
-function shouldShowAxisDetail(idx: number, total: number): boolean {
-  if (total <= 6) return true
-  if (idx === 0 || idx === total - 1) return true
-  const stride = total > 8 ? 2 : 2
-  return idx % stride === 0
 }
 
 // === 1) 阶梯压力预览数据 ===
@@ -325,13 +349,12 @@ const rampSteps = computed(() => {
   const maxAxis = rampAxisMax.value
   const stageSec = props.config.stageTime
   const heights = pickedList.map((stage) =>
-    Math.min(100, Math.max(6, (stage.value / maxAxis) * 100)),
+    Math.min(100, Math.max(4, (stage.value / maxAxis) * 100)),
   )
 
   return pickedList.map((stage, idx) => {
     const heightPct = heights[idx]!
     const prevHeightPct = idx > 0 ? heights[idx - 1]! : 0
-    const prevValue = idx > 0 ? pickedList[idx - 1]!.value : 0
     const riserPct =
       idx > 0 && heightPct > prevHeightPct
         ? ((heightPct - prevHeightPct) / heightPct) * 100
@@ -343,7 +366,12 @@ const rampSteps = computed(() => {
       idx,
       stageIndex: stage.index,
       value: stage.value,
-      deltaFromPrev: idx > 0 ? stage.value - prevValue : 0,
+      deltaFromPrev: computeRampStageDelta(
+        stage.index,
+        stage.value,
+        props.config.start,
+        props.config.step,
+      ),
       isFirst: idx === 0,
       isPeak: idx === pickedList.length - 1,
       heightPct: Number(heightPct.toFixed(2)),
@@ -476,49 +504,71 @@ function formatHealthTagType(tone: 'ok' | 'warn' | 'down'): 'success' | 'warning
 
 <template>
   <div class="bench-ready flex flex-1 flex-col gap-[.85rem]">
-    <!-- 模型目录加载态 / 失败态 / 空态 -->
+    <!-- 模型目录加载态 / 失败态 / 空态（支持在配置栏收起时直接恢复展开） -->
     <div
-      v-if="modelsLoading && !profile"
-      class="flex flex-1 flex-col items-center justify-center gap-[1.2rem] rounded-[1rem] border border-line-strong bg-fill-1 px-[2.4rem] py-[6rem]"
+      v-if="!profile"
+      class="flex flex-1 flex-col rounded-[1rem] border border-line-strong bg-fill-1"
     >
-      <n-spin size="medium" />
-      <span class="text-xs text-default">正在加载可压测模型目录…</span>
-    </div>
+      <header
+        v-if="configCollapsed"
+        class="hidden items-center border-b border-line px-[1.8rem] py-[1rem] lg:flex"
+      >
+        <n-button
+          quaternary
+          size="small"
+          aria-label="展开配置面板"
+          @click="emit('toggle-config')"
+        >
+          <template #icon>
+            <n-icon :size="15"><ChevronForwardOutline /></n-icon>
+          </template>
+          展开配置
+        </n-button>
+      </header>
 
-    <div
-      v-else-if="modelsError && !profile"
-      class="flex flex-1 flex-col items-center justify-center gap-[1.2rem] rounded-[1rem] border border-line-strong bg-fill-1 px-[2.4rem] py-[6rem] text-center"
-    >
-      <n-icon :size="28" class="text-error-text">
-        <AlertCircleOutline />
-      </n-icon>
-      <div class="text-sm font-semibold text-strong">模型目录加载失败</div>
-      <div class="max-w-[40rem] text-xs leading-relaxed text-default">{{ modelsError }}</div>
-      <n-button size="small" @click="emit('retry-models')">
-        <template #icon>
-          <n-icon :size="14"><RefreshOutline /></n-icon>
-        </template>
-        重新加载
-      </n-button>
-    </div>
-
-    <div
-      v-else-if="!profile"
-      class="flex flex-1 flex-col items-center justify-center gap-[1rem] rounded-[1rem] border border-line-strong bg-fill-1 px-[2.4rem] py-[6rem] text-center"
-    >
-      <n-icon :size="28" class="text-icon">
-        <LayersOutline />
-      </n-icon>
-      <div class="text-sm font-semibold text-strong">暂无已发布的文本模型</div>
-      <div class="max-w-[40rem] text-xs leading-relaxed text-default">
-        请先在「发布中心」发布文本模型并绑定可用的 OpenAI 协议端点。
+      <div
+        v-if="modelsLoading"
+        class="flex flex-1 flex-col items-center justify-center gap-[1.2rem] px-[2.4rem] py-[6rem]"
+      >
+        <n-spin size="medium" />
+        <span class="text-xs text-default">正在加载可压测模型目录…</span>
       </div>
-      <n-button size="small" @click="emit('retry-models')">
-        <template #icon>
-          <n-icon :size="14"><RefreshOutline /></n-icon>
-        </template>
-        刷新目录
-      </n-button>
+
+      <div
+        v-else-if="modelsError"
+        class="flex flex-1 flex-col items-center justify-center gap-[1.2rem] px-[2.4rem] py-[6rem] text-center"
+      >
+        <n-icon :size="28" class="text-error-text">
+          <AlertCircleOutline />
+        </n-icon>
+        <div class="text-sm font-semibold text-strong">模型目录加载失败</div>
+        <div class="max-w-[40rem] text-xs leading-relaxed text-default">{{ modelsError }}</div>
+        <n-button size="small" @click="emit('retry-models')">
+          <template #icon>
+            <n-icon :size="14"><RefreshOutline /></n-icon>
+          </template>
+          重新加载
+        </n-button>
+      </div>
+
+      <div
+        v-else
+        class="flex flex-1 flex-col items-center justify-center gap-[1rem] px-[2.4rem] py-[6rem] text-center"
+      >
+        <n-icon :size="28" class="text-icon">
+          <LayersOutline />
+        </n-icon>
+        <div class="text-sm font-semibold text-strong">暂无已发布的文本模型</div>
+        <div class="max-w-[40rem] text-xs leading-relaxed text-default">
+          请先在「发布中心」发布文本模型并绑定可用的 OpenAI 协议端点。
+        </div>
+        <n-button size="small" @click="emit('retry-models')">
+          <template #icon>
+            <n-icon :size="14"><RefreshOutline /></n-icon>
+          </template>
+          刷新目录
+        </n-button>
+      </div>
     </div>
 
     <template v-else>
@@ -732,7 +782,7 @@ function formatHealthTagType(tone: 'ok' | 'warn' | 'down'): 'success' | 'warning
               >
                 <div class="flex min-h-[10.5rem] max-h-[20rem] flex-1 gap-[1rem]">
                   <!-- Y 轴刻度：仅对齐绘图区，0 刻度与底边线精确齐平 -->
-                  <div class="flex w-[3.4rem] shrink-0 flex-col justify-between pt-[1.8rem] text-right text-xs leading-none text-secondary tabular-nums">
+                  <div class="flex w-[3.8rem] shrink-0 flex-col justify-between pt-[1.8rem] text-right text-xs leading-none whitespace-nowrap text-secondary tabular-nums">
                     <span v-for="(tick, idx) in rampYTicks" :key="`y-ramp-${idx}`">{{ tick }}</span>
                   </div>
 
@@ -827,8 +877,8 @@ function formatHealthTagType(tone: 'ok' | 'warn' | 'down'): 'success' | 'warning
                   </div>
                 </div>
 
-                <!-- X 轴刻度：左缩进 4.4rem(Y 轴 3.4 + 间距 1.0) 与绘图区严格对齐 -->
-                <div class="flex w-full shrink-0 pl-[4.4rem]">
+                <!-- X 轴刻度：左缩进 4.8rem(Y 轴 3.8 + 间距 1.0) 与绘图区严格对齐 -->
+                <div class="flex w-full shrink-0 pl-[4.8rem]">
                   <div
                     v-for="step in rampSteps"
                     :key="`axis-${step.stageIndex}`"
@@ -867,7 +917,7 @@ function formatHealthTagType(tone: 'ok' | 'warn' | 'down'): 'success' | 'warning
                 aria-label="固定并发采样窗口分布，非实测数据"
               >
                 <div class="flex min-h-[10.5rem] max-h-[20rem] flex-1 gap-[1rem]">
-                  <div class="flex w-[3.4rem] shrink-0 flex-col justify-between pt-[1.8rem] text-right text-xs leading-none text-secondary tabular-nums">
+                  <div class="flex w-[3.8rem] shrink-0 flex-col justify-between pt-[1.8rem] text-right text-xs leading-none whitespace-nowrap text-secondary tabular-nums">
                     <span v-for="(tick, idx) in fixedYTicks" :key="`y-fixed-${idx}`">{{ tick }}</span>
                   </div>
                   <div class="relative flex min-w-0 flex-1 pt-[1.8rem]">
@@ -929,7 +979,7 @@ function formatHealthTagType(tone: 'ok' | 'warn' | 'down'): 'success' | 'warning
                     </div>
                   </div>
                 </div>
-                <div class="grid w-full shrink-0 auto-cols-fr grid-flow-col gap-[1rem] pl-[5.2rem] pr-[.8rem]">
+                <div class="grid w-full shrink-0 auto-cols-fr grid-flow-col gap-[1rem] pl-[5.6rem] pr-[.8rem]">
                   <div
                     v-for="slot in fixedSlots"
                     :key="`axis-fixed-${slot.idx}`"
@@ -954,7 +1004,7 @@ function formatHealthTagType(tone: 'ok' | 'warn' | 'down'): 'success' | 'warning
                 aria-label="Coding Agent 各轮预估上下文长度，非实测数据"
               >
                 <div class="flex min-h-[10.5rem] max-h-[20rem] flex-1 gap-[1rem]">
-                  <div class="flex w-[4rem] shrink-0 flex-col justify-between pt-[1.8rem] text-right text-xs leading-none text-secondary tabular-nums">
+                  <div class="flex w-[4.4rem] shrink-0 flex-col justify-between pt-[1.8rem] text-right text-xs leading-none whitespace-nowrap text-secondary tabular-nums">
                     <span v-for="(tick, idx) in agentYTicks" :key="`y-agent-${idx}`">{{ tick }}</span>
                   </div>
                   <div class="relative flex min-w-0 flex-1 pt-[1.8rem]">
@@ -1023,7 +1073,7 @@ function formatHealthTagType(tone: 'ok' | 'warn' | 'down'): 'success' | 'warning
                     </div>
                   </div>
                 </div>
-                <div class="grid w-full shrink-0 auto-cols-fr grid-flow-col gap-[.8rem] pl-[5.6rem] pr-[.6rem]">
+                <div class="grid w-full shrink-0 auto-cols-fr grid-flow-col gap-[.8rem] pl-[6rem] pr-[.6rem]">
                   <div
                     v-for="bar in agentTurnBars"
                     :key="`axis-agent-${bar.round}`"

@@ -95,7 +95,13 @@ import {
 import BenchmarkChart, {
   buildBenchmarkChartOption,
 } from '@/views/benchmark/components/BenchmarkChart.vue'
-import BenchmarkReady from '@/views/benchmark/components/BenchmarkReady.vue'
+import BenchmarkReady, {
+  buildYAxisTicks,
+  computeRampStageDelta,
+  formatAxisTick,
+  niceAxisCeil4,
+  shouldShowAxisDetail,
+} from '@/views/benchmark/components/BenchmarkReady.vue'
 import BenchmarkReport from '@/views/benchmark/components/BenchmarkReport.vue'
 import { useController } from '@/views/benchmark/useController'
 import {
@@ -1832,5 +1838,45 @@ describe('Benchmark UI 改造：配置分组、准备态模块与图表状态覆
     expect(errorChart.find('[role="alert"]').text()).toContain('图表数据拉取失败')
     expect(initMock).not.toHaveBeenCalled()
     errorChart.unmount()
+  })
+
+  it('预览图纵轴刻度严格四等分且大数自动紧凑，抽样阶梯按真实上一级算增量，空/加载态收起配置可恢复', async () => {
+    // 小数值上限严格可被 4 整除，消除 6/5/3/2/0 不等距刻度
+    expect(niceAxisCeil4(5)).toBe(8)
+    expect(buildYAxisTicks(niceAxisCeil4(5))).toEqual(['8', '6', '4', '2', '0'])
+    expect(niceAxisCeil4(8)).toBe(12)
+    expect(buildYAxisTicks(niceAxisCeil4(8))).toEqual(['12', '9', '6', '3', '0'])
+
+    // 大数值自动紧凑化（K / M），防止窄纵轴溢出
+    expect(formatAxisTick(12000)).toBe('12K')
+    expect(buildYAxisTicks(niceAxisCeil4(10000))).toEqual(['12K', '9K', '6K', '3K', '0'])
+    expect(buildYAxisTicks(niceAxisCeil4(1_000_000))).toEqual(['1.2M', '900K', '600K', '300K', '0'])
+
+    // 抽样超 10 级时（10 / +10 / 128 共 13 级），第 4 级（index=3, val=40）真实增量应为 +10，末级尾差为 +8
+    expect(computeRampStageDelta(0, 10, 10, 10)).toBe(0)
+    expect(computeRampStageDelta(3, 40, 10, 10)).toBe(10)
+    expect(computeRampStageDelta(12, 128, 10, 10)).toBe(8)
+
+    // 偶数阶段抽样避让倒数第二项，防止与末级峰值标签紧邻碰撞
+    expect(shouldShowAxisDetail(6, 8)).toBe(false)
+    expect(shouldShowAxisDetail(7, 8)).toBe(true)
+    expect(shouldShowAxisDetail(8, 10)).toBe(false)
+    expect(shouldShowAxisDetail(9, 10)).toBe(true)
+
+    // 模型加载中/空态且配置面板已收起时，仍提供「展开配置」入口
+    const emptyCollapsed = mount(BenchmarkReady, {
+      props: {
+        config: { ...DEFAULT_BENCHMARK_CONFIG, modelId: null },
+        model: null,
+        modelsLoading: false,
+        modelsError: '',
+        configCollapsed: true,
+      },
+    })
+    const expandBtn = emptyCollapsed.find('[aria-label="展开配置面板"]')
+    expect(expandBtn.exists()).toBe(true)
+    await expandBtn.trigger('click')
+    expect(emptyCollapsed.emitted('toggle-config')).toHaveLength(1)
+    emptyCollapsed.unmount()
   })
 })

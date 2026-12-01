@@ -508,7 +508,7 @@ onBeforeUnmount(() => {
 
   &__body {
     flex: 1;
-    padding: 1rem 1.6rem 0.4rem;
+    padding: 1rem 1.6rem 1.2rem;
   }
 
   &__foot {
@@ -574,12 +574,14 @@ onBeforeUnmount(() => {
       top: 0;
       flex: 1;
       width: 30rem;
+      min-height: 44rem;
       max-height: calc(100vh - 18.8rem);
       flex-shrink: 0;
       transition: transform 0.22s cubic-bezier(0.4, 0, 0.2, 1);
 
       .bench-panel__body {
         min-height: 0;
+        padding-bottom: 0.4rem;
         overflow-y: auto;
         scrollbar-width: thin;
       }
