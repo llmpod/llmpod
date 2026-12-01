@@ -95,6 +95,7 @@ import {
 import BenchmarkChart, {
   buildBenchmarkChartOption,
 } from '@/views/benchmark/components/BenchmarkChart.vue'
+import BenchmarkReady from '@/views/benchmark/components/BenchmarkReady.vue'
 import BenchmarkReport from '@/views/benchmark/components/BenchmarkReport.vue'
 import { useController } from '@/views/benchmark/useController'
 import {
@@ -1627,5 +1628,209 @@ describe('BenchmarkReport 顶部参数摘要与性能趋势标题渲染', () => 
     expect(agentMeta).toContain('2026-11-27 09:59:58')
     expect(agentWrapper.text()).not.toContain('实际模型请求')
     agentWrapper.unmount()
+  })
+
+  it('按运行状态区分数据采集状态徽章，并渲染各图表口径说明入口', () => {
+    const observedRows = [makeInterval(0), makeInterval(1)].map(intervalToStageRow)
+
+    const runningWrapper = mount(BenchmarkReport, {
+      props: {
+        run: makeRun({ status: 'running' }),
+        running: true,
+        stopping: false,
+        configCollapsed: true,
+        progress: 45,
+        reportTime: '2026-11-27 10:00:00',
+        observedRows,
+        selectedIndex: 1,
+        tableView: 'performance',
+        downloading: false,
+        definitions: [],
+        incomplete: false,
+        incompleteReason: null,
+      },
+      global: { stubs: reportStubs },
+    })
+    expect(runningWrapper.text()).toContain('采集中 · 每 2 秒更新')
+    expect(runningWrapper.find('[aria-label="首 Token 延迟统计口径"]').exists()).toBe(true)
+    expect(runningWrapper.find('[aria-label="输出吞吐量统计口径"]').exists()).toBe(true)
+    runningWrapper.unmount()
+
+    const doneWrapper = mount(BenchmarkReport, {
+      props: {
+        run: makeRun({ status: 'completed' }),
+        running: false,
+        stopping: false,
+        configCollapsed: true,
+        progress: 100,
+        reportTime: '2026-11-27 10:04:00',
+        observedRows,
+        selectedIndex: 1,
+        tableView: 'performance',
+        downloading: false,
+        definitions: [],
+        incomplete: false,
+        incompleteReason: null,
+      },
+      global: { stubs: reportStubs },
+    })
+    expect(doneWrapper.text()).toContain('采集完成')
+    doneWrapper.unmount()
+  })
+})
+
+describe('Benchmark UI 改造：配置分组、准备态模块与图表状态覆盖', () => {
+  it('配置表单按三组结构渲染，且桌面折叠与移动端视图切换状态联动正确', async () => {
+    let controller!: ReturnType<typeof useController>
+    const Host = defineComponent({
+      setup() {
+        controller = useController()
+        return () => h(controller.ConfigForm)
+      },
+    })
+    const wrapper = mount(Host)
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('模型配置')
+    expect(wrapper.text()).toContain('测试模式')
+    expect(wrapper.text()).toContain('压力测试参数')
+
+    // 准备态亦支持收起/展开配置面板，适配中等宽度屏幕
+    expect(controller.configCollapsed.value).toBe(false)
+    controller.toggleConfigCollapsed()
+    expect(controller.configCollapsed.value).toBe(true)
+    controller.toggleConfigCollapsed()
+    expect(controller.configCollapsed.value).toBe(false)
+
+    // 移动端视图切换：手动切换与打开报告/新建测试联动
+    expect(controller.mobilePane.value).toBe('config')
+    controller.setMobilePane('workspace')
+    expect(controller.mobilePane.value).toBe('workspace')
+    controller.createNewTest()
+    expect(controller.mobilePane.value).toBe('config')
+
+    await controller.openRun(101)
+    expect(controller.mobilePane.value).toBe('workspace')
+
+    // Agent 模式分组标题切换为「会话测试参数」
+    controller.formModel.mode = 'agent'
+    await nextTick()
+    expect(wrapper.text()).toContain('会话测试参数')
+
+    wrapper.unmount()
+  })
+
+  it('BenchmarkReady 呈现独立 KPI、请求预算、带文字健康态的路由端点与采集指标，并覆盖加载/错误/空态', async () => {
+    // 加载态 / 失败态 / 空态
+    const loadingWrapper = mount(BenchmarkReady, {
+      props: {
+        config: { ...DEFAULT_BENCHMARK_CONFIG, modelId: 6 },
+        model: null,
+        modelsLoading: true,
+        modelsError: '',
+      },
+    })
+    expect(loadingWrapper.text()).toContain('正在加载可压测模型目录')
+    loadingWrapper.unmount()
+
+    const errorWrapper = mount(BenchmarkReady, {
+      props: {
+        config: { ...DEFAULT_BENCHMARK_CONFIG, modelId: 6 },
+        model: null,
+        modelsLoading: false,
+        modelsError: '网络异常',
+      },
+    })
+    expect(errorWrapper.text()).toContain('模型目录加载失败')
+    expect(errorWrapper.text()).toContain('网络异常')
+    errorWrapper.unmount()
+
+    // 完整准备态：验证独立模块、状态文字与网关折叠交互
+    const localModel = makeLocalModel()
+    const readyWrapper = mount(BenchmarkReady, {
+      props: {
+        config: { ...DEFAULT_BENCHMARK_CONFIG, modelId: 6, stream: false },
+        model: localModel,
+        modelsLoading: false,
+        modelsError: '',
+        configCollapsed: true,
+      },
+    })
+    const text = readyWrapper.text()
+    expect(text).toContain('quickstart-chat')
+    expect(text).toContain('计划时长')
+    expect(text).toContain('压力阶段')
+    expect(text).toContain('最高并发')
+    expect(text).toContain('请求预算')
+    expect(text).toContain('剩余')
+    expect(text).toContain('路由与端点策略')
+    expect(text).toContain('健康')
+    expect(text).toContain('可压测')
+    expect(text).toContain('采集指标')
+    expect(text).toContain('非流式不采集')
+
+    // 展开网关策略
+    const gatewayBtn = readyWrapper.find('.bench-gateway-toggle')
+    expect(gatewayBtn.exists()).toBe(true)
+    await gatewayBtn.trigger('click')
+    expect(readyWrapper.text()).toContain('首字节 / 非流式超时')
+    expect(readyWrapper.text()).toContain('60s / 120s')
+
+    // 展开配置按钮触发 toggle-config
+    await readyWrapper.find('[aria-label="展开配置面板"]').trigger('click')
+    expect(readyWrapper.emitted('toggle-config')).toHaveLength(1)
+
+    readyWrapper.unmount()
+  })
+
+  it('BenchmarkChart 支持加载态与错误态，Tooltip 包含并发目标与窗口请求数', async () => {
+    const rows = [intervalToStageRow(makeInterval(0), 0), intervalToStageRow(makeInterval(1), 1)]
+    const opt = buildBenchmarkChartOption({
+      rows,
+      series: [{ key: 'tps', label: '输出吞吐量', colorToken: 'primary' }],
+      unit: 'tok/s',
+      selectedIndex: 0,
+      bars: false,
+    }) as { tooltip: { formatter: (params: unknown) => string } }
+
+    const html = opt.tooltip.formatter([{ dataIndex: 0 }])
+    expect(html).toContain('并发 4')
+    expect(html).toContain('0–30 秒')
+    expect(html).toContain('30 次')
+
+    const initMock = vi.fn()
+    vi.mocked(ensureEcharts).mockResolvedValue({ init: initMock } as unknown as Awaited<
+      ReturnType<typeof ensureEcharts>
+    >)
+
+    const loadingChart = mount(BenchmarkChart, {
+      props: {
+        rows,
+        series: [{ key: 'tps', label: '输出吞吐量', colorToken: 'primary' }],
+        unit: 'tok/s',
+        selectedIndex: 0,
+        emptyText: '暂无数据',
+        loading: true,
+      },
+    })
+    await flushPromises()
+    expect(loadingChart.text()).toContain('正在加载图表数据')
+    expect(initMock).not.toHaveBeenCalled()
+    loadingChart.unmount()
+
+    const errorChart = mount(BenchmarkChart, {
+      props: {
+        rows,
+        series: [{ key: 'tps', label: '输出吞吐量', colorToken: 'primary' }],
+        unit: 'tok/s',
+        selectedIndex: 0,
+        emptyText: '暂无数据',
+        errorText: '图表数据拉取失败',
+      },
+    })
+    await flushPromises()
+    expect(errorChart.find('[role="alert"]').text()).toContain('图表数据拉取失败')
+    expect(initMock).not.toHaveBeenCalled()
+    errorChart.unmount()
   })
 })

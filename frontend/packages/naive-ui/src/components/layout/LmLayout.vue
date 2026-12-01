@@ -3,7 +3,16 @@ import type { MenuOption } from 'naive-ui'
 import type { RouteLocationRaw } from 'vue-router'
 import { computed, h, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { RouterView, useRoute, useRouter, type RouteComponent } from 'vue-router'
-import { NButton, NIcon, NLayout, NLayoutContent, NLayoutHeader, NLayoutSider, NMenu } from 'naive-ui'
+import {
+  NButton,
+  NIcon,
+  NLayout,
+  NLayoutContent,
+  NLayoutHeader,
+  NLayoutSider,
+  NMenu,
+  NTooltip,
+} from 'naive-ui'
 import { MenuOutline, MoonOutline, ReorderThreeOutline, SettingsOutline, SunnyOutline } from '@vicons/ionicons5'
 import { useBreakpoint, useTheme } from '@repo/hooks'
 import LmLogo from './LmLogo.vue'
@@ -458,72 +467,92 @@ function handleAfterLeave() {
             'justify-end': !siderCollapsed && !menuSettingTo,
           }"
         >
-          <n-button
-            v-if="menuSettingTo"
-            quaternary
-            circle
-            aria-label="菜单显示设置"
-            @click="openMenuSetting"
-          >
-            <template #icon>
-              <n-icon :size="18">
-                <SettingsOutline />
-              </n-icon>
+          <n-tooltip v-if="menuSettingTo" placement="top">
+            <template #trigger>
+              <n-button
+                quaternary
+                circle
+                class="lm-icon-btn"
+                aria-label="菜单显示设置"
+                @click="openMenuSetting"
+              >
+                <template #icon>
+                  <n-icon :size="18">
+                    <SettingsOutline />
+                  </n-icon>
+                </template>
+              </n-button>
             </template>
-          </n-button>
-          <n-button
-            quaternary
-            circle
-            :aria-label="siderCollapsed ? '展开菜单' : '收起菜单'"
-            @click="toggleCollapsed"
-          >
-            <template #icon>
-              <n-icon :size="18">
-                <ReorderThreeOutline />
-              </n-icon>
+            菜单显示设置
+          </n-tooltip>
+          <n-tooltip placement="top">
+            <template #trigger>
+              <n-button
+                quaternary
+                circle
+                class="lm-icon-btn"
+                :aria-label="siderCollapsed ? '展开菜单' : '收起菜单'"
+                @click="toggleCollapsed"
+              >
+                <template #icon>
+                  <n-icon :size="18">
+                    <ReorderThreeOutline />
+                  </n-icon>
+                </template>
+              </n-button>
             </template>
-          </n-button>
+            {{ siderCollapsed ? '展开菜单' : '收起菜单' }}
+          </n-tooltip>
         </div>
       </div>
     </n-layout-sider>
 
     <n-layout content-class="flex flex-col">
       <n-layout-header
-        class="h-[6.4rem] shrink-0 bg-fill-1 border-b border-line-strong flex items-center gap-[1.2rem] px-[1.2rem] md:gap-[3rem] md:px-[1.6rem]"
+        class="h-[6.4rem] shrink-0 bg-fill-1 border-b border-line-strong flex items-center gap-[1.2rem] px-[1.2rem] md:gap-[2rem] md:px-[2rem]"
       >
         <!-- 窄屏汉堡按钮:打开侧栏抽屉 -->
-        <n-button
-          v-if="isMobile"
-          quaternary
-          circle
-          class="mr-auto"
-          aria-label="打开菜单"
-          @click="drawerOpen = true"
-        >
-          <template #icon>
-            <n-icon :size="20">
-              <MenuOutline />
-            </n-icon>
+        <n-tooltip v-if="isMobile" placement="bottom">
+          <template #trigger>
+            <n-button
+              quaternary
+              circle
+              class="lm-icon-btn mr-auto"
+              aria-label="打开菜单"
+              @click="drawerOpen = true"
+            >
+              <template #icon>
+                <n-icon :size="20">
+                  <MenuOutline />
+                </n-icon>
+              </template>
+            </n-button>
           </template>
-        </n-button>
-        <div class="ml-auto flex items-center gap-[1.2rem] md:gap-[3rem]">
-          <n-button
-            quaternary
-            circle
-            class="lm-theme-toggle"
-            aria-label="切换主题"
-            @click="handleToggleTheme"
-          >
-            <template #icon>
-              <transition name="lm-theme-icon" mode="out-in">
-                <span :key="darkMode ? 'dark' : 'light'" class="lm-theme-toggle-icon">
-                  <n-icon :size="18">
-                    <component :is="darkMode ? MoonOutline : SunnyOutline" />
-                  </n-icon>
-                </span>
-              </transition>
+          打开菜单
+        </n-tooltip>
+        <div class="ml-auto flex items-center gap-[.8rem] md:gap-[1.2rem]">
+          <n-tooltip placement="bottom">
+            <template #trigger>
+              <n-button
+                quaternary
+                circle
+                class="lm-icon-btn lm-theme-toggle"
+                :aria-label="darkMode ? '切换为浅色主题' : '切换为深色主题'"
+                @click="handleToggleTheme"
+              >
+                <template #icon>
+                  <transition name="lm-theme-icon" mode="out-in">
+                    <span :key="darkMode ? 'dark' : 'light'" class="lm-theme-toggle-icon">
+                      <n-icon :size="18">
+                        <component :is="darkMode ? MoonOutline : SunnyOutline" />
+                      </n-icon>
+                    </span>
+                  </transition>
+                </template>
+              </n-button>
             </template>
-          </n-button>
+            {{ darkMode ? '切换为浅色主题' : '切换为深色主题' }}
+          </n-tooltip>
           <slot name="header-extra" />
         </div>
       </n-layout-header>
@@ -604,16 +633,46 @@ function handleAfterLeave() {
   --n-item-color-active-collapsed: var(--c-primary-tint) !important;
 }
 
-/* 项间距收紧;分组之间比组内多留 1px 以区分层级(项高 36px 见主题 Menu.itemHeight) */
+/* 项间距与分组层级:分组之间留出适度间距,一/二级菜单通过字号与字重清晰分层 */
 .lm-sider-menu :deep(.n-menu-item) {
-  margin-top: .1rem;
-}
-.lm-sider-menu :deep(.n-submenu + .n-submenu) {
   margin-top: .2rem;
 }
+.lm-sider-menu :deep(.n-submenu + .n-submenu),
+.lm-sider-menu > :deep(.n-menu-item + .n-submenu),
+.lm-sider-menu > :deep(.n-submenu + .n-menu-item) {
+  margin-top: .4rem;
+}
 /* 首个分组不带上边距(naive 默认 6px):与上方搜索框/标识区的间距交给容器 padding 控制 */
-.lm-sider-menu > :deep(.n-submenu:first-child) {
+.lm-sider-menu > :deep(.n-submenu:first-child),
+.lm-sider-menu > :deep(.n-menu-item:first-child) {
   margin-top: 0;
+}
+
+/* 一级菜单(顶层叶子与分组标题):14px / 500 字重 */
+.lm-sider-menu > :deep(.n-menu-item > .n-menu-item-content),
+.lm-sider-menu > :deep(.n-submenu > .n-menu-item > .n-menu-item-content) {
+  font-size: 1.4rem;
+  font-weight: 500;
+}
+
+/* 二级及更深子菜单:13px / 常规字重,选中态提重至 500 */
+.lm-sider-menu :deep(.n-submenu-children .n-menu-item-content) {
+  font-size: 1.3rem;
+  font-weight: 400;
+}
+.lm-sider-menu :deep(.n-submenu-children .n-menu-item-content--selected) {
+  font-weight: 500;
+}
+
+/* 键盘焦点可见态:确保纯键盘导航在菜单项与图标按钮上均有清晰焦点环 */
+.lm-sider-menu :deep([role='menuitem']:focus-visible .n-menu-item-content::before) {
+  outline: .2rem solid rgba(var(--n-primary-color), 0.45);
+  outline-offset: -.2rem;
+}
+
+.lm-icon-btn:focus-visible {
+  outline: .2rem solid rgba(var(--n-primary-color), 0.45);
+  outline-offset: .1rem;
 }
 
 /* 背景块左右内缩 1rem(naive 默认 8px),与设计稿的分组圆角块对齐 */
@@ -654,7 +713,7 @@ function handleAfterLeave() {
   left: 4.9rem;
 }
 
-/* 展开的分组(含当前页所在分组)铺圆角背景块,标识"当前所处模块";折叠态窄栏里灰底不显眼,改用主色软底块 */
+/* 展开的分组(含当前页所在分组)铺浅灰圆角背景块,标识"当前所处模块";折叠态改用主色软底块 */
 .lm-sider-menu:not(.n-menu--collapsed) :deep(.n-menu-item-content--child-active)::before {
   background-color: var(--c-fill-4);
 }
@@ -662,9 +721,10 @@ function handleAfterLeave() {
   background-color: var(--c-primary-tint);
 }
 
-/* 选中项:主色竖条标识当前页(不整块铺底,避免与展开分组的背景块混淆);悬浮时仍保留背景反馈 */
-.lm-sider-menu :deep(.n-submenu-children .n-menu-item-content--selected:not(:hover))::before {
-  background-color: transparent;
+/* 当前选中项(含顶层叶子与子级项):浅主色背景 + 左侧主色指示条 + 主色文字与图标,不只依赖竖条表达选中态 */
+.lm-sider-menu :deep(.n-menu-item-content--selected)::before,
+.lm-sider-menu :deep(.n-submenu-children .n-menu-item-content--selected)::before {
+  background-color: var(--c-primary-tint);
 }
 .lm-sider-menu :deep(.n-submenu-children .n-menu-item-content--selected)::after {
   content: '';
@@ -672,7 +732,7 @@ function handleAfterLeave() {
   left: 2.5rem;
   top: 50%;
   width: .3rem;
-  height: 1.7rem;
+  height: 1.8rem;
   transform: translateY(-50%);
   border-radius: .2rem;
   background-color: var(--c-primary);

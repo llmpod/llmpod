@@ -2,10 +2,14 @@ import { computed, h, onBeforeUnmount, onMounted, ref, watch, type ComputedRef }
 import { useRoute, useRouter } from 'vue-router'
 import { NIcon, NTag } from 'naive-ui'
 import {
+  AlertCircleOutline,
   ArrowUndoOutline,
+  ChevronBackOutline,
   ChevronForwardOutline,
   InformationCircleOutline,
+  OptionsOutline,
   PlayOutline,
+  PulseOutline,
   StopOutline,
 } from '@vicons/ionicons5'
 import { LmTableGroup, type LmSelectAction } from '@repo/naive-ui'
@@ -180,6 +184,7 @@ export function useController() {
   const reportIncompleteReason = ref<string | null>(null)
 
   const configCollapsed = ref(false)
+  const mobilePane = ref<'config' | 'workspace'>('config')
   const selectedStage = ref<number | null>(null)
   const tableView = ref<BenchmarkTableView>('performance')
   const advancedOpen = ref(false)
@@ -224,6 +229,26 @@ export function useController() {
   const isLocked = computed(() => running.value || starting.value)
   const modelOptions = computed(() => buildModelOptions(models.value))
 
+  function renderSectionHeader(title: string, first = false) {
+    return h(
+      'div',
+      {
+        class: [
+          'flex items-center gap-[.6rem] text-xs font-semibold tracking-wide text-default',
+          first ? 'mb-[.65rem]' : 'mt-[.1rem] mb-[.65rem] border-t border-line pt-[.8rem]',
+        ],
+      },
+      [
+        h('span', { class: 'h-[1rem] w-[.25rem] shrink-0 rounded-full bg-primary' }),
+        h('span', title),
+      ],
+    )
+  }
+
+  function renderUnitSuffix(unit: string) {
+    return () => h('span', { class: 'select-none text-xs text-secondary' }, unit)
+  }
+
   function renderInlineLabelWithPresets(
     title: string,
     presets: readonly number[],
@@ -231,10 +256,10 @@ export function useController() {
     onSelect: (value: number) => void,
   ) {
     return h('div', { class: 'flex w-full flex-wrap items-center justify-between gap-[.4rem]' }, [
-      h('span', { class: 'shrink-0 text-default' }, title),
+      h('span', { class: 'shrink-0 font-medium text-default' }, title),
       h(
         'div',
-        { class: 'flex flex-wrap items-center gap-[.2rem]' },
+        { class: 'flex flex-wrap items-center gap-[.25rem]' },
         presets.map((preset) => {
           const active = currentValue === preset
           return h(
@@ -244,10 +269,10 @@ export function useController() {
               disabled: isLocked.value,
               'aria-pressed': String(active),
               class: [
-                'cursor-pointer rounded-[.4rem] border-0 px-[.55rem] py-[.15rem] text-xs leading-snug tabular-nums transition-colors disabled:cursor-not-allowed disabled:opacity-50',
+                'bench-preset-btn cursor-pointer rounded-[.45rem] border px-[.55rem] py-[.15rem] text-xs leading-snug tabular-nums transition-colors disabled:cursor-not-allowed disabled:opacity-50',
                 active
                   ? 'bench-preset-active font-medium'
-                  : 'bg-transparent text-secondary hover:bg-fill-4 hover:text-strong',
+                  : 'border-transparent bg-transparent text-secondary hover:bg-fill-4 hover:text-strong',
               ],
               onClick: (event: MouseEvent) => {
                 event.preventDefault()
@@ -282,8 +307,11 @@ export function useController() {
           : modelsLoading.value
             ? '加载中…'
             : '未选择'
+        const modelUnbenchmarkable = Boolean(currentModel && !isModelBenchmarkable(currentModel))
 
         return [
+          // 分组 1：模型配置
+          FormCustom(() => renderSectionHeader('模型配置', true)),
           FormSelect('模型', 'modelId', modelOptions.value, {
             disabled: computed(() => isLocked.value || modelsLoading.value),
             attrs: {
@@ -295,19 +323,50 @@ export function useController() {
             slots: {
               label: () =>
                 h('div', { class: 'flex w-full items-center justify-between gap-[.6rem]' }, [
-                  h('span', { class: 'text-default' }, '模型'),
-                  h('span', { class: 'text-xs text-secondary' }, sourceText),
+                  h('span', { class: 'font-medium text-default' }, '目标模型'),
+                  h(
+                    'span',
+                    {
+                      class:
+                        'rounded-[.4rem] bg-fill-4 px-[.6rem] py-[.1rem] text-xs font-normal text-default',
+                    },
+                    sourceText,
+                  ),
                 ]),
             },
           }),
-          // 三段式分段控件
-          FormCustom(({ model: current, setValues: update }: FormRenderContext<BenchmarkConfig>) =>
-            h('div', { class: 'mb-[1.3rem]' }, [
-              h('div', { class: 'mb-[.55rem] text-xs text-default' }, '测试类型'),
+          FormCustom(
+            () =>
               h(
                 'div',
                 {
-                  class: 'bench-seg-track grid grid-cols-3 gap-[.3rem] rounded-[.6rem] p-[.3rem]',
+                  class:
+                    '-mt-[.6rem] mb-[1.2rem] flex items-start gap-[.55rem] rounded-[.6rem] border border-line bg-fill-2 px-[1rem] py-[.75rem] text-xs leading-relaxed text-warning-text',
+                  role: 'status',
+                },
+                [
+                  h(
+                    NIcon,
+                    { size: 14, class: 'mt-[.15rem] shrink-0' },
+                    { default: () => h(AlertCircleOutline) },
+                  ),
+                  h('span', '该模型当前无可用的 OpenAI 协议端点，暂不可发起压测。'),
+                ],
+              ),
+            { visible: modelUnbenchmarkable },
+          ),
+
+          // 分组 2：测试模式
+          FormCustom(() => renderSectionHeader('测试模式')),
+          // 三段式分段控件
+          FormCustom(({ model: current, setValues: update }: FormRenderContext<BenchmarkConfig>) =>
+            h('div', { class: 'mb-[.75rem]' }, [
+              h('div', { class: 'mb-[.35rem] text-[1.3rem] font-medium text-default' }, '测试类型'),
+              h(
+                'div',
+                {
+                  class:
+                    'bench-seg-track grid grid-cols-3 gap-[.3rem] rounded-[.6rem] border border-line p-[.25rem]',
                   role: 'radiogroup',
                   'aria-label': '测试类型',
                 },
@@ -321,10 +380,10 @@ export function useController() {
                       'aria-checked': String(active),
                       disabled: isLocked.value,
                       class: [
-                        'cursor-pointer rounded-[.45rem] border-0 py-[.55rem] text-xs transition-all disabled:cursor-not-allowed disabled:opacity-50',
+                        'bench-seg-btn cursor-pointer rounded-[.45rem] border border-transparent py-[.5rem] text-xs transition-colors disabled:cursor-not-allowed disabled:opacity-50',
                         active
-                          ? 'bench-seg-item--active font-medium'
-                          : 'bg-transparent text-secondary hover:text-default',
+                          ? 'bench-seg-item--active font-semibold'
+                          : 'bg-transparent text-default hover:text-strong',
                       ],
                       onClick: () => update({ mode: item.value }),
                     },
@@ -339,6 +398,7 @@ export function useController() {
             attrs: {
               precision: 0,
               showButton: false,
+              placeholder: '输入正整数',
               class: 'w-full',
             },
             slots: {
@@ -348,7 +408,7 @@ export function useController() {
                 }),
             },
             controlSlots: {
-              suffix: () => h('span', { class: 'text-xs text-secondary' }, 'Token'),
+              suffix: renderUnitSuffix('Token'),
             },
           }),
           FormInputNumber('最大输出长度', 'output', {
@@ -356,6 +416,7 @@ export function useController() {
             attrs: {
               precision: 0,
               showButton: false,
+              placeholder: '输入正整数',
               class: 'w-full',
             },
             slots: {
@@ -365,7 +426,7 @@ export function useController() {
                 }),
             },
             controlSlots: {
-              suffix: () => h('span', { class: 'text-xs text-secondary' }, 'Token'),
+              suffix: renderUnitSuffix('Token'),
             },
           }),
           FormSwitch('流式输出', 'stream', {
@@ -373,29 +434,24 @@ export function useController() {
             attrs: { size: 'small' },
             itemProps: { labelPlacement: 'left', class: 'bench-switch-item' },
           }),
-          FormCustom(() =>
-            h(
-              'div',
-              {
-                class:
-                  'mt-[.6rem] mb-[1.1rem] border-t border-line pt-[1.2rem] text-xs font-medium text-secondary',
-              },
-              isAgent ? '会话参数' : '压力参数',
-            ),
-          ),
+
+          // 分组 3：压力测试参数 / 会话测试参数
+          FormCustom(() => renderSectionHeader(isAgent ? '会话测试参数' : '压力测试参数')),
 
           // 阶梯压力测试参数
           FormGroup(
             [
               FormInputNumber('起始并发', 'start', {
                 disabled: isLocked,
-                attrs: { precision: 0, showButton: false, class: 'w-full' },
+                attrs: { precision: 0, showButton: false, placeholder: '正整数', class: 'w-full' },
                 itemProps: { class: 'flex-1 min-w-0' },
+                controlSlots: { suffix: renderUnitSuffix('个') },
               }),
               FormInputNumber('每级增加', 'step', {
                 disabled: isLocked,
-                attrs: { precision: 0, showButton: false, class: 'w-full' },
+                attrs: { precision: 0, showButton: false, placeholder: '正整数', class: 'w-full' },
                 itemProps: { class: 'flex-1 min-w-0' },
+                controlSlots: { suffix: renderUnitSuffix('个') },
               }),
             ],
             { visible: isRamp, gap: 10 },
@@ -404,13 +460,15 @@ export function useController() {
             [
               FormInputNumber('最高并发', 'max', {
                 disabled: isLocked,
-                attrs: { precision: 0, showButton: false, class: 'w-full' },
+                attrs: { precision: 0, showButton: false, placeholder: '正整数', class: 'w-full' },
                 itemProps: { class: 'flex-1 min-w-0' },
+                controlSlots: { suffix: renderUnitSuffix('个') },
               }),
-              FormInputNumber('每级时长 / 秒', 'stageTime', {
+              FormInputNumber('每级时长', 'stageTime', {
                 disabled: isLocked,
-                attrs: { precision: 0, showButton: false, class: 'w-full' },
+                attrs: { precision: 0, showButton: false, placeholder: '正整数', class: 'w-full' },
                 itemProps: { class: 'flex-1 min-w-0' },
+                controlSlots: { suffix: renderUnitSuffix('秒') },
               }),
             ],
             { visible: isRamp, gap: 10 },
@@ -421,13 +479,15 @@ export function useController() {
             [
               FormInputNumber('并发数', 'concurrency', {
                 disabled: isLocked,
-                attrs: { precision: 0, showButton: false, class: 'w-full' },
+                attrs: { precision: 0, showButton: false, placeholder: '正整数', class: 'w-full' },
                 itemProps: { class: 'flex-1 min-w-0' },
+                controlSlots: { suffix: renderUnitSuffix('个') },
               }),
-              FormInputNumber('持续时间 / 秒', 'duration', {
+              FormInputNumber('持续时间', 'duration', {
                 disabled: isLocked,
-                attrs: { precision: 0, showButton: false, class: 'w-full' },
+                attrs: { precision: 0, showButton: false, placeholder: '正整数', class: 'w-full' },
                 itemProps: { class: 'flex-1 min-w-0' },
+                controlSlots: { suffix: renderUnitSuffix('秒') },
               }),
             ],
             { visible: isFixed, gap: 10 },
@@ -438,13 +498,15 @@ export function useController() {
             [
               FormInputNumber('总会话数', 'sessions', {
                 disabled: isLocked,
-                attrs: { precision: 0, showButton: false, class: 'w-full' },
+                attrs: { precision: 0, showButton: false, placeholder: '正整数', class: 'w-full' },
                 itemProps: { class: 'flex-1 min-w-0' },
+                controlSlots: { suffix: renderUnitSuffix('个') },
               }),
               FormInputNumber('并发会话数', 'sessionConcurrency', {
                 disabled: isLocked,
-                attrs: { precision: 0, showButton: false, class: 'w-full' },
+                attrs: { precision: 0, showButton: false, placeholder: '正整数', class: 'w-full' },
                 itemProps: { class: 'flex-1 min-w-0' },
+                controlSlots: { suffix: renderUnitSuffix('个') },
               }),
             ],
             { visible: isAgent, gap: 10 },
@@ -452,7 +514,8 @@ export function useController() {
           FormInputNumber('每会话对话轮数', 'turns', {
             visible: isAgent,
             disabled: isLocked,
-            attrs: { precision: 0, showButton: false, class: 'w-full' },
+            attrs: { precision: 0, showButton: false, placeholder: '正整数', class: 'w-full' },
+            controlSlots: { suffix: renderUnitSuffix('轮') },
           }),
 
           // Coding Agent 高级设置折叠区
@@ -463,24 +526,31 @@ export function useController() {
                 {
                   type: 'button',
                   class:
-                    'mt-[.4rem] mb-[1.1rem] inline-flex w-full cursor-pointer items-center gap-[.5rem] border-0 border-t border-line bg-transparent pt-[1.2rem] text-xs font-medium text-secondary transition-colors hover:text-strong',
+                    'bench-advanced-toggle mt-[.4rem] mb-[1.1rem] inline-flex w-full cursor-pointer items-center justify-between gap-[.5rem] rounded-[.5rem] border-0 border-t border-line bg-transparent pt-[1.2rem] text-xs font-medium text-default transition-colors hover:text-strong',
                   'aria-expanded': String(advancedOpen.value),
                   onClick: () => {
                     advancedOpen.value = !advancedOpen.value
                   },
                 },
                 [
+                  h('span', { class: 'inline-flex items-center gap-[.5rem]' }, [
+                    h(
+                      NIcon,
+                      {
+                        size: 14,
+                        class: ['transition-transform duration-200', { 'rotate-90': advancedOpen.value }],
+                      },
+                      {
+                        default: () => h(ChevronForwardOutline),
+                      },
+                    ),
+                    h('span', '高级设置'),
+                  ]),
                   h(
-                    NIcon,
-                    {
-                      size: 14,
-                      class: ['transition-transform duration-200', { 'rotate-90': advancedOpen.value }],
-                    },
-                    {
-                      default: () => h(ChevronForwardOutline),
-                    },
+                    'span',
+                    { class: 'text-xs font-normal text-secondary' },
+                    advancedOpen.value ? '收起' : '缓存 / 工具 / 思考',
                   ),
-                  h('span', '高级设置'),
                 ],
               ),
             { visible: isAgent },
@@ -508,16 +578,17 @@ export function useController() {
           FormInputNumber('每轮工具往返次数', 'toolCalls', {
             visible: isAgent && advancedOpen.value && model.tools,
             disabled: isLocked,
-            attrs: { precision: 0, showButton: false, class: 'w-full' },
+            attrs: { precision: 0, showButton: false, placeholder: '正整数', class: 'w-full' },
             itemProps: { class: 'bench-nested-field' },
+            controlSlots: { suffix: renderUnitSuffix('次') },
           }),
           FormInputNumber('每次工具返回长度', 'toolOutput', {
             visible: isAgent && advancedOpen.value && model.tools,
             disabled: isLocked,
-            attrs: { precision: 0, showButton: false, class: 'w-full' },
+            attrs: { precision: 0, showButton: false, placeholder: '正整数', class: 'w-full' },
             itemProps: { class: 'bench-nested-field' },
             controlSlots: {
-              suffix: () => h('span', { class: 'text-xs text-secondary' }, 'Token'),
+              suffix: renderUnitSuffix('Token'),
             },
           }),
           FormSwitch('Think 思考模式', 'thinking', {
@@ -856,6 +927,7 @@ export function useController() {
       restoredFeedback.value = false
       formError.value = ''
       configCollapsed.value = true
+      mobilePane.value = 'workspace'
 
       // 同步左侧配置展示（若历史模型仍在目录中则选中，否则保留当前表单所选模型）
       const restored = runToFormConfig(report.run)
@@ -951,6 +1023,7 @@ export function useController() {
       restoredFeedback.value = false
       formError.value = ''
       configCollapsed.value = true
+      mobilePane.value = 'workspace'
       scrollContentToTop()
 
       if (isActiveStatus(created.status)) {
@@ -989,6 +1062,7 @@ export function useController() {
     restoredFeedback.value = true
     setValues({ ...restored, modelId: nextModelId })
     configCollapsed.value = false
+    mobilePane.value = 'config'
     activeTab.value = 'test'
     scrollContentToTop()
 
@@ -1054,6 +1128,7 @@ export function useController() {
     setValues({ ...DEFAULT_BENCHMARK_CONFIG, modelId: defaultModelId })
     advancedOpen.value = false
     configCollapsed.value = false
+    mobilePane.value = 'config'
     activeTab.value = 'test'
     scrollContentToTop()
   }
@@ -1069,8 +1144,11 @@ export function useController() {
   }
 
   function toggleConfigCollapsed(): void {
-    if (!hasRun.value) return
     configCollapsed.value = !configCollapsed.value
+  }
+
+  function setMobilePane(pane: 'config' | 'workspace'): void {
+    mobilePane.value = pane
   }
 
   function setTableView(view: BenchmarkTableView): void {
@@ -1135,9 +1213,13 @@ export function useController() {
     HistoryColumn,
     // 图标导出
     icons: {
+      AlertCircleOutline,
       ArrowUndoOutline,
+      ChevronBackOutline,
       InformationCircleOutline,
+      OptionsOutline,
       PlayOutline,
+      PulseOutline,
       StopOutline,
     },
     // 状态与选项
@@ -1153,6 +1235,7 @@ export function useController() {
     stopping: stoppingState,
     loadingRun,
     configCollapsed,
+    mobilePane,
     progress,
     status,
     reportTime,
@@ -1182,6 +1265,7 @@ export function useController() {
     restoreRunConfig,
     handleRerunOrStop,
     toggleConfigCollapsed,
+    setMobilePane,
     selectStage,
     setTableView,
     downloadReportByRunId,

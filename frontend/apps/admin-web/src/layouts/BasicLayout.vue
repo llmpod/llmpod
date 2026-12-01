@@ -204,12 +204,16 @@ async function logout() {
     </template>
     <template #header-extra>
       <n-dropdown :options="userOptions" trigger="click" @select="handleUserSelect">
-        <div class="flex items-center gap-[.8rem] cursor-pointer">
+        <button
+          type="button"
+          class="flex h-[3.6rem] cursor-pointer items-center gap-[.8rem] rounded-[.8rem] border-0 bg-transparent px-[.8rem] text-sm font-medium text-strong transition-colors hover:bg-fill-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--c-primary-edge)]"
+          aria-label="用户菜单"
+        >
           <n-badge dot :show="hasUpdate">
             <n-avatar round size="small">{{ avatarText }}</n-avatar>
           </n-badge>
-          <span>{{ auth.userInfo?.username }}</span>
-        </div>
+          <span class="max-w-[12rem] truncate">{{ auth.userInfo?.username }}</span>
+        </button>
       </n-dropdown>
     </template>
   </LmLayout>

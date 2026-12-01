@@ -2,11 +2,18 @@
 import { computed, ref, watch } from 'vue'
 import type { SelectOption } from 'naive-ui'
 import {
+  AlertCircleOutline,
+  CheckmarkCircleOutline,
   ChevronBackOutline,
   ChevronForwardOutline,
   DownloadOutline,
+  InformationCircleOutline,
+  PulseOutline,
   RefreshOutline,
+  SpeedometerOutline,
   StopCircleOutline,
+  TimeOutline,
+  TimerOutline,
 } from '@vicons/ionicons5'
 import {
   BENCHMARK_PERCENTILES,
@@ -287,6 +294,40 @@ const speedEmptyText = computed(() =>
     : '输出不足两个 Token 或暂无有效样本',
 )
 
+const collectionStatusLabel = computed(() => {
+  if (props.run.status === 'queued') return '排队中 · 等待首窗数据'
+  if (props.run.status === 'running') return '采集中 · 每 2 秒更新'
+  if (props.run.status === 'stopping') return '停止中 · 等待在途收尾'
+  if (props.run.status === 'completed') return '采集完成'
+  if (props.run.status === 'stopped') return '已停止采集'
+  if (props.run.status === 'failed') return '采集异常中断'
+  return ''
+})
+
+function resolveMetricDefinition(keyword: string, fallback: string): string {
+  const matched = props.definitions.find((item) => item.name.includes(keyword))
+  return matched?.definition || fallback
+}
+
+const chartDefinitions = computed(() => ({
+  ttft: resolveMetricDefinition(
+    '首 Token',
+    '从发出请求到收到首个流式片段的耗时（TTFT），按分位统计 P50/P90/P95/P99，单位 ms。',
+  ),
+  tps: resolveMetricDefinition(
+    '输出吞吐',
+    '时间窗口内所有成功请求的输出 Token 合计除以统计时长，反映系统总输出速率（tok/s）。',
+  ),
+  speed: resolveMetricDefinition(
+    '生成速度',
+    '单条流式请求在首 Token 之后每秒生成的平均 Token 数（输出至少 2 Token 时统计，单位 tok/s）。',
+  ),
+  concurrency: resolveMetricDefinition(
+    '并发',
+    '该时间窗口内同时处于进行中的对话/请求数量峰值（单位：个会话）。',
+  ),
+}))
+
 function stepStage(delta: -1 | 1): void {
   const target = props.selectedIndex + delta
   if (target < 0 || target >= props.observedRows.length) return
@@ -295,14 +336,15 @@ function stepStage(delta: -1 | 1): void {
 </script>
 
 <template>
-  <div class="flex flex-1 flex-col gap-[1.2rem]">
+  <div class="flex flex-1 flex-col gap-[1.4rem]">
     <!-- 顶部栏 -->
-    <header class="overflow-hidden rounded-[.8rem] bg-fill-1">
-      <div class="flex flex-wrap items-center justify-between gap-[1.2rem] px-[2rem] py-[1.4rem]">
-        <div class="flex min-w-0 flex-wrap items-center gap-[.8rem]">
+    <header class="overflow-hidden rounded-[1rem] border border-line-strong bg-fill-1">
+      <div class="flex flex-wrap items-center justify-between gap-[1.2rem] px-[2rem] py-[1.6rem]">
+        <div class="flex min-w-0 flex-wrap items-center gap-[1rem]">
           <n-button
             quaternary
             size="small"
+            class="!hidden lg:!inline-flex"
             :aria-expanded="!configCollapsed"
             :aria-label="configCollapsed ? '展开配置' : '收起配置'"
             @click="emit('toggle-config')"
@@ -316,19 +358,30 @@ function stepStage(delta: -1 | 1): void {
             {{ configCollapsed ? '展开配置' : '收起配置' }}
           </n-button>
 
-          <span class="h-[1.4rem] w-[.1rem] bg-line-strong" />
+          <span class="hidden h-[1.6rem] w-[.1rem] bg-line-strong lg:inline-block" />
 
-          <h2 class="m-0 truncate text-lg font-semibold leading-snug text-strong">
+          <h2 class="m-0 min-w-0 break-words text-[2rem] font-semibold leading-tight tracking-tight text-strong">
             {{ run.model_snapshot.name }}
           </h2>
 
-          <n-tag size="small" :bordered="false" :type="modeTag.type" :color="modeTag.color">
-            {{ modeLabel }}
-          </n-tag>
+          <div class="flex flex-wrap items-center gap-[.6rem]">
+            <n-tag size="small" :bordered="false" :type="modeTag.type" :color="modeTag.color">
+              {{ modeLabel }}
+            </n-tag>
 
-          <n-tag :type="statusMeta.type" size="small" :bordered="false">
-            {{ statusText }}
-          </n-tag>
+            <n-tag :type="statusMeta.type" size="small" :bordered="false">
+              <template #icon>
+                <n-icon v-if="run.status === 'completed'" :size="13">
+                  <CheckmarkCircleOutline />
+                </n-icon>
+                <n-icon v-else-if="run.status === 'failed' || run.status === 'stopped' || run.status === 'stopping'" :size="13">
+                  <AlertCircleOutline />
+                </n-icon>
+                <span v-else class="inline-block h-[.6rem] w-[.6rem] rounded-full bg-info" />
+              </template>
+              {{ statusText }}
+            </n-tag>
+          </div>
         </div>
 
         <div class="flex flex-wrap items-center gap-[.8rem]">
@@ -363,7 +416,7 @@ function stepStage(delta: -1 | 1): void {
 
       <!-- 本次运行参数与时间摘要（独立行展示，不挤压顶部标题与操作栏） -->
       <div
-        class="flex flex-wrap items-center justify-between gap-x-[2rem] gap-y-[.6rem] border-t border-line px-[2rem] py-[1rem] text-xs tabular-nums"
+        class="flex flex-wrap items-center justify-between gap-x-[2rem] gap-y-[.6rem] border-t border-line bg-fill-2 px-[2rem] py-[1rem] text-xs tabular-nums"
       >
         <dl class="m-0 flex flex-wrap items-center gap-x-[2rem] gap-y-[.5rem]">
           <div
@@ -414,12 +467,12 @@ function stepStage(delta: -1 | 1): void {
 
     <!-- 全程汇总 4 卡: 直接读取后端 summary（不可测值 null 统一显示 '—'） -->
     <section
-      class="grid grid-cols-2 gap-[1.2rem]"
+      class="grid grid-cols-1 gap-[1.2rem] sm:grid-cols-2"
       :class="gridCollapsed ? 'xl:grid-cols-4' : '2xl:grid-cols-4'"
     >
-      <div class="rounded-[.8rem] bg-fill-1 px-[2rem] py-[1.6rem]">
+      <div class="flex flex-col justify-between rounded-[1rem] border border-line-strong bg-fill-1 px-[1.8rem] py-[1.6rem]">
         <div class="flex items-center justify-between gap-[.6rem]">
-          <span class="text-xs text-secondary">全程输出吞吐</span>
+          <span class="text-xs font-medium text-default">全程输出吞吐</span>
           <n-tooltip v-if="outputUsageIncomplete" trigger="hover">
             <template #trigger>
               <n-tag size="tiny" type="warning" :bordered="false">不完整</n-tag>
@@ -429,46 +482,53 @@ function stepStage(delta: -1 | 1): void {
               （含 {{ formatNumber(summary.usage_estimated) }} 条估算）
             </template>
           </n-tooltip>
+          <n-icon v-else :size="15" class="text-icon"><SpeedometerOutline /></n-icon>
         </div>
-        <div class="mt-[.4rem] flex items-baseline gap-[.4rem] tabular-nums">
-          <span class="text-2xl font-semibold leading-tight text-strong">
+        <div class="mt-[.9rem] flex items-baseline gap-[.5rem] tabular-nums">
+          <span class="text-[2.6rem] font-semibold leading-none tracking-tight text-strong">
             {{ formatNumber(summary?.output_throughput, 1) }}
           </span>
-          <span v-if="summary?.output_throughput != null" class="text-xs text-secondary">
+          <span v-if="summary?.output_throughput != null" class="text-xs font-medium text-secondary">
             tok/s
           </span>
         </div>
-        <div class="mt-[.6rem] text-xs text-secondary tabular-nums">
+        <div class="mt-[.8rem] text-xs text-secondary tabular-nums">
           输出 {{ formatNumber(summary?.output_tokens) }} Token · 均 {{ formatNumber(summary?.avg_output_tokens) }}
         </div>
       </div>
 
-      <div class="rounded-[.8rem] bg-fill-1 px-[2rem] py-[1.6rem]">
-        <div class="text-xs text-secondary">首 Token 延迟 P95</div>
-        <div class="mt-[.4rem] flex items-baseline gap-[.4rem] tabular-nums">
-          <span class="text-2xl font-semibold leading-tight text-strong">
+      <div class="flex flex-col justify-between rounded-[1rem] border border-line-strong bg-fill-1 px-[1.8rem] py-[1.6rem]">
+        <div class="flex items-center justify-between gap-[.6rem]">
+          <span class="text-xs font-medium text-default">首 Token 延迟 P95</span>
+          <n-icon :size="15" class="text-icon"><TimerOutline /></n-icon>
+        </div>
+        <div class="mt-[.9rem] flex items-baseline gap-[.5rem] tabular-nums">
+          <span class="text-[2.6rem] font-semibold leading-none tracking-tight text-strong">
             {{ formatNumber(summary?.ttft_ms?.p95) }}
           </span>
-          <span v-if="summary?.ttft_ms?.p95 != null" class="text-xs text-secondary">
+          <span v-if="summary?.ttft_ms?.p95 != null" class="text-xs font-medium text-secondary">
             ms
           </span>
         </div>
-        <div class="mt-[.6rem] text-xs text-secondary tabular-nums">
+        <div class="mt-[.8rem] text-xs text-secondary tabular-nums">
           平均响应 {{ summary?.mean_total_ms == null ? '—' : `${formatNumber(summary.mean_total_ms)} ms` }}
         </div>
       </div>
 
-      <div class="rounded-[.8rem] bg-fill-1 px-[2rem] py-[1.6rem]">
-        <div class="text-xs text-secondary">总请求次数</div>
-        <div class="mt-[.4rem] flex items-baseline gap-[.4rem] tabular-nums">
-          <span class="text-2xl font-semibold leading-tight text-strong">
+      <div class="flex flex-col justify-between rounded-[1rem] border border-line-strong bg-fill-1 px-[1.8rem] py-[1.6rem]">
+        <div class="flex items-center justify-between gap-[.6rem]">
+          <span class="text-xs font-medium text-default">总请求次数</span>
+          <n-icon :size="15" class="text-icon"><PulseOutline /></n-icon>
+        </div>
+        <div class="mt-[.9rem] flex items-baseline gap-[.5rem] tabular-nums">
+          <span class="text-[2.6rem] font-semibold leading-none tracking-tight text-strong">
             {{ summary ? formatNumber(summary.requests) : '—' }}
           </span>
-          <span v-if="summary != null" class="text-xs text-secondary">次</span>
+          <span v-if="summary != null" class="text-xs font-medium text-secondary">次</span>
         </div>
-        <div class="mt-[.6rem] text-xs text-secondary tabular-nums">
+        <div class="mt-[.8rem] text-xs text-secondary tabular-nums">
           成功率
-          <span class="ml-[.4rem] font-medium" :class="successRateClass">
+          <span class="ml-[.4rem] font-semibold" :class="successRateClass">
             {{ formatPercent(summary?.success_rate) }}
           </span>
           <span v-if="summary && summary.cancelled > 0" class="ml-[.6rem]">
@@ -480,20 +540,21 @@ function stepStage(delta: -1 | 1): void {
         </div>
       </div>
 
-      <div class="rounded-[.8rem] bg-fill-1 px-[2rem] py-[1.6rem]">
+      <div class="flex flex-col justify-between rounded-[1rem] border border-line-strong bg-fill-1 px-[1.8rem] py-[1.6rem]">
         <div class="flex items-center justify-between gap-[.6rem]">
-          <span class="text-xs text-secondary">测试时长</span>
+          <span class="text-xs font-medium text-default">测试时长</span>
           <n-tooltip v-if="inputUsageIncomplete" trigger="hover">
             <template #trigger>
               <n-tag size="tiny" type="warning" :bordered="false">不完整</n-tag>
             </template>
             仅 {{ formatNumber(summary?.input_tokens_known) }} / {{ formatNumber(summary?.succeeded) }} 条成功请求上报了输入用量
           </n-tooltip>
+          <n-icon v-else :size="15" class="text-icon"><TimeOutline /></n-icon>
         </div>
-        <div class="mt-[.4rem] text-2xl font-semibold leading-tight text-strong tabular-nums">
+        <div class="mt-[.9rem] text-[2.6rem] font-semibold leading-none tracking-tight text-strong tabular-nums">
           {{ formatDuration(summary?.elapsed_seconds) }}
         </div>
-        <div class="mt-[.6rem] text-xs text-secondary tabular-nums">
+        <div class="mt-[.8rem] text-xs text-secondary tabular-nums">
           输入 {{ formatNumber(summary?.input_tokens) }} Token · 均 {{ formatNumber(summary?.avg_input_tokens) }}
           <template v-if="summary?.cached_token_rate != null">
             · 缓存 {{ formatPercent(summary.cached_token_rate) }}
@@ -505,12 +566,12 @@ function stepStage(delta: -1 | 1): void {
     <!-- 尚未完成首个时段时的等待/提示态 -->
     <section
       v-if="!observedRows.length"
-      class="flex flex-1 flex-col items-center justify-center gap-[1.2rem] rounded-[.8rem] bg-fill-1 px-[2.4rem] py-[6rem] text-center"
+      class="flex flex-1 flex-col items-center justify-center gap-[1.2rem] rounded-[1rem] border border-line-strong bg-fill-1 px-[2.4rem] py-[6rem] text-center"
     >
       <div class="text-lg font-semibold text-strong">
         {{ waitingHeading }}
       </div>
-      <div class="max-w-[44rem] text-sm text-secondary">{{ waitingNote }}</div>
+      <div class="max-w-[44rem] text-sm text-default">{{ waitingNote }}</div>
       <div v-if="running" class="w-full max-w-[28rem] pt-[.8rem]">
         <n-progress
           type="line"
@@ -525,11 +586,23 @@ function stepStage(delta: -1 | 1): void {
 
     <!-- 性能趋势 + 时段明细 -->
     <template v-else>
-      <section class="flex flex-col gap-[1.2rem]">
+      <section class="flex flex-col gap-[1.4rem]">
         <!-- 趋势控制条 -->
-        <div class="rounded-[.8rem] bg-fill-1 px-[2rem] py-[1.2rem]">
+        <div class="rounded-[1rem] border border-line-strong bg-fill-1 px-[2rem] py-[1.4rem]">
           <div class="flex flex-wrap items-center justify-between gap-[1rem]">
-            <span class="text-sm font-semibold text-strong">性能趋势</span>
+            <div class="flex flex-wrap items-center gap-[.8rem]">
+              <span class="text-lg font-semibold text-strong">性能趋势</span>
+              <span
+                v-if="collectionStatusLabel"
+                class="inline-flex items-center gap-[.5rem] rounded-[.45rem] border border-line bg-fill-2 px-[.7rem] py-[.2rem] text-xs text-secondary"
+              >
+                <i
+                  class="inline-block h-[.55rem] w-[.55rem] rounded-full"
+                  :class="running ? 'bg-info' : run.status === 'completed' ? 'bg-success' : 'bg-warning'"
+                />
+                <span>{{ collectionStatusLabel }}</span>
+              </span>
+            </div>
 
             <div class="flex items-center gap-[.4rem]">
               <n-button
@@ -548,7 +621,7 @@ function stepStage(delta: -1 | 1): void {
                 :options="stageOptions"
                 :clearable="false"
                 size="small"
-                class="!w-[18rem]"
+                class="!w-[19rem]"
                 @update:value="(val: number) => emit('select-stage', val)"
               />
               <n-button
@@ -567,17 +640,17 @@ function stepStage(delta: -1 | 1): void {
 
           <div
             v-if="showStagePills"
-            class="mt-[1rem] flex flex-wrap items-center gap-[.5rem] border-t border-line pt-[1rem]"
+            class="mt-[1.2rem] flex flex-wrap items-center gap-[.55rem] border-t border-line pt-[1.2rem]"
           >
             <button
               v-for="row in observedRows"
               :key="row.sequence"
               type="button"
-              class="bench-stage-tab cursor-pointer rounded-[.5rem] border-0 px-[.9rem] py-[.35rem] text-xs tabular-nums transition-colors"
+              class="bench-stage-tab cursor-pointer rounded-[.5rem] border border-transparent px-[.95rem] py-[.4rem] text-xs tabular-nums transition-colors"
               :class="
                 row.index === selectedIndex
-                  ? 'bench-stage-tab--active font-medium'
-                  : 'bg-fill-4 text-secondary hover:text-strong'
+                  ? 'bench-stage-tab--active font-semibold'
+                  : 'bg-fill-4 text-default hover:text-strong'
               "
               @click="emit('select-stage', row.index)"
             >
@@ -588,13 +661,28 @@ function stepStage(delta: -1 | 1): void {
 
         <!-- 2×2 图表网格 -->
         <div
-          class="grid grid-cols-1 gap-[1.2rem]"
+          class="grid grid-cols-1 gap-[1.4rem]"
           :class="gridCollapsed ? 'lg:grid-cols-2' : 'xl:grid-cols-2'"
         >
           <!-- 图 1: 首 Token 延迟 -->
-          <div class="flex flex-col gap-[1rem] rounded-[.8rem] bg-fill-1 p-[2rem]">
+          <div class="flex flex-col gap-[1.2rem] rounded-[1rem] border border-line-strong bg-fill-1 p-[2rem]">
             <div class="flex flex-wrap items-center justify-between gap-[1rem]">
-              <span class="text-sm font-semibold text-strong">首 Token 延迟</span>
+              <div class="inline-flex items-center gap-[.6rem]">
+                <span class="text-sm font-semibold text-strong">首 Token 延迟</span>
+                <span class="text-xs text-secondary">ms</span>
+                <n-tooltip trigger="hover" placement="top">
+                  <template #trigger>
+                    <button
+                      type="button"
+                      class="bench-info-btn inline-flex h-[2rem] w-[2rem] cursor-help items-center justify-center rounded-[.4rem] border-0 bg-transparent text-icon transition-colors hover:bg-fill-4 hover:text-strong"
+                      aria-label="首 Token 延迟统计口径"
+                    >
+                      <n-icon :size="14"><InformationCircleOutline /></n-icon>
+                    </button>
+                  </template>
+                  <div class="max-w-[26rem] text-xs leading-relaxed">{{ chartDefinitions.ttft }}</div>
+                </n-tooltip>
+              </div>
               <div class="flex flex-wrap items-center gap-x-[1.4rem] gap-y-[.4rem] tabular-nums">
                 <span
                   v-for="pct in BENCHMARK_PERCENTILES"
@@ -626,9 +714,24 @@ function stepStage(delta: -1 | 1): void {
           </div>
 
           <!-- 图 2: 输出吞吐量 -->
-          <div class="flex flex-col gap-[1rem] rounded-[.8rem] bg-fill-1 p-[2rem]">
+          <div class="flex flex-col gap-[1.2rem] rounded-[1rem] border border-line-strong bg-fill-1 p-[2rem]">
             <div class="flex flex-wrap items-baseline justify-between gap-[1rem]">
-              <span class="text-sm font-semibold text-strong">输出吞吐量</span>
+              <div class="inline-flex items-center gap-[.6rem]">
+                <i class="bench-series-dot--primary inline-block h-[.7rem] w-[.7rem] rounded-full" />
+                <span class="text-sm font-semibold text-strong">输出吞吐量</span>
+                <n-tooltip trigger="hover" placement="top">
+                  <template #trigger>
+                    <button
+                      type="button"
+                      class="bench-info-btn inline-flex h-[2rem] w-[2rem] cursor-help items-center justify-center rounded-[.4rem] border-0 bg-transparent text-icon transition-colors hover:bg-fill-4 hover:text-strong"
+                      aria-label="输出吞吐量统计口径"
+                    >
+                      <n-icon :size="14"><InformationCircleOutline /></n-icon>
+                    </button>
+                  </template>
+                  <div class="max-w-[26rem] text-xs leading-relaxed">{{ chartDefinitions.tps }}</div>
+                </n-tooltip>
+              </div>
               <div class="flex items-baseline gap-[.4rem] tabular-nums">
                 <span class="text-xl font-semibold leading-tight text-strong">
                   {{ formatNumber(selectedRow?.tps, 1) }}
@@ -648,9 +751,24 @@ function stepStage(delta: -1 | 1): void {
           </div>
 
           <!-- 图 3: 平均生成速度 -->
-          <div class="flex flex-col gap-[1rem] rounded-[.8rem] bg-fill-1 p-[2rem]">
+          <div class="flex flex-col gap-[1.2rem] rounded-[1rem] border border-line-strong bg-fill-1 p-[2rem]">
             <div class="flex flex-wrap items-baseline justify-between gap-[1rem]">
-              <span class="text-sm font-semibold text-strong">平均生成速度</span>
+              <div class="inline-flex items-center gap-[.6rem]">
+                <i class="bench-series-dot--blue inline-block h-[.7rem] w-[.7rem] rounded-full" />
+                <span class="text-sm font-semibold text-strong">平均生成速度</span>
+                <n-tooltip trigger="hover" placement="top">
+                  <template #trigger>
+                    <button
+                      type="button"
+                      class="bench-info-btn inline-flex h-[2rem] w-[2rem] cursor-help items-center justify-center rounded-[.4rem] border-0 bg-transparent text-icon transition-colors hover:bg-fill-4 hover:text-strong"
+                      aria-label="平均生成速度统计口径"
+                    >
+                      <n-icon :size="14"><InformationCircleOutline /></n-icon>
+                    </button>
+                  </template>
+                  <div class="max-w-[26rem] text-xs leading-relaxed">{{ chartDefinitions.speed }}</div>
+                </n-tooltip>
+              </div>
               <div class="flex items-baseline gap-[.4rem] tabular-nums">
                 <span class="text-xl font-semibold leading-tight text-strong">
                   {{ formatNumber(selectedRow?.speed, 1) }}
@@ -670,9 +788,24 @@ function stepStage(delta: -1 | 1): void {
           </div>
 
           <!-- 图 4: 对话并发数 -->
-          <div class="flex flex-col gap-[1rem] rounded-[.8rem] bg-fill-1 p-[2rem]">
+          <div class="flex flex-col gap-[1.2rem] rounded-[1rem] border border-line-strong bg-fill-1 p-[2rem]">
             <div class="flex flex-wrap items-baseline justify-between gap-[1rem]">
-              <span class="text-sm font-semibold text-strong">对话并发数</span>
+              <div class="inline-flex items-center gap-[.6rem]">
+                <i class="bench-series-dot--teal inline-block h-[.7rem] w-[.7rem] rounded-full" />
+                <span class="text-sm font-semibold text-strong">对话并发数</span>
+                <n-tooltip trigger="hover" placement="top">
+                  <template #trigger>
+                    <button
+                      type="button"
+                      class="bench-info-btn inline-flex h-[2rem] w-[2rem] cursor-help items-center justify-center rounded-[.4rem] border-0 bg-transparent text-icon transition-colors hover:bg-fill-4 hover:text-strong"
+                      aria-label="对话并发数统计口径"
+                    >
+                      <n-icon :size="14"><InformationCircleOutline /></n-icon>
+                    </button>
+                  </template>
+                  <div class="max-w-[26rem] text-xs leading-relaxed">{{ chartDefinitions.concurrency }}</div>
+                </n-tooltip>
+              </div>
               <div class="flex items-baseline gap-[.4rem] tabular-nums">
                 <span class="text-xl font-semibold leading-tight text-strong">
                   {{ formatNumber(selectedRow?.concurrency) }}
@@ -695,10 +828,10 @@ function stepStage(delta: -1 | 1): void {
       </section>
 
       <!-- 时段明细表 -->
-      <section class="flex flex-col gap-[1.2rem] rounded-[.8rem] bg-fill-1 p-[2rem]">
+      <section class="flex flex-col gap-[1.4rem] rounded-[1rem] border border-line-strong bg-fill-1 p-[2rem]">
         <div class="flex flex-wrap items-center justify-between gap-[1rem]">
           <div class="flex flex-wrap items-center gap-[1.2rem]">
-            <span class="text-sm font-semibold text-strong">时段明细</span>
+            <span class="text-lg font-semibold text-strong">时段明细</span>
             <n-radio-group
               :value="tableView"
               size="small"
@@ -742,22 +875,22 @@ function stepStage(delta: -1 | 1): void {
     <!-- 失败归因与端点落点分布（仅存在数据时渲染） -->
     <section
       v-if="failures.length || hasLandingData"
-      class="grid grid-cols-1 gap-[1.2rem]"
+      class="grid grid-cols-1 gap-[1.4rem]"
       :class="failures.length && hasLandingData ? 'xl:grid-cols-2' : ''"
     >
-      <div v-if="failures.length" class="flex flex-col gap-[1rem] rounded-[.8rem] bg-fill-1 p-[2rem]">
+      <div v-if="failures.length" class="flex flex-col gap-[1.2rem] rounded-[1rem] border border-line-strong bg-fill-1 p-[2rem]">
         <div class="flex items-center justify-between gap-[1rem]">
           <span class="text-sm font-semibold text-strong">失败归因</span>
-          <span class="text-xs text-error-text tabular-nums">
+          <span class="text-xs font-medium text-error-text tabular-nums">
             共 {{ formatNumber(summary?.failed) }} 次失败
           </span>
         </div>
 
-        <div class="flex flex-col divide-y divide-line">
+        <div class="flex flex-col divide-y divide-line border-y border-line">
           <div
             v-for="(bucket, idx) in failures"
             :key="`${bucket.error_kind}-${bucket.http_status ?? 'none'}-${idx}`"
-            class="flex flex-col gap-[.35rem] py-[.9rem] first:pt-0 last:pb-0"
+            class="flex flex-col gap-[.35rem] py-[1rem]"
           >
             <div class="flex items-center justify-between gap-[1rem]">
               <div class="flex items-center gap-[.6rem]">
@@ -778,13 +911,13 @@ function stepStage(delta: -1 | 1): void {
           </div>
         </div>
 
-        <div v-if="hasGatewayFailureHint" class="rounded-[.6rem] bg-fill-2 px-[1.2rem] py-[.8rem] text-xs text-secondary">
+        <div v-if="hasGatewayFailureHint" class="rounded-[.6rem] border border-line bg-fill-2 px-[1.2rem] py-[.85rem] text-xs text-default">
           检测到上游超时或无可用端点，建议对照下方「测试详情」中的网关超时与端点熔断配置排查。
         </div>
       </div>
 
-      <div v-if="hasLandingData && landing" class="flex flex-col gap-[1rem] rounded-[.8rem] bg-fill-1 p-[2rem]">
-        <div class="flex items-center justify-between gap-[1rem]">
+      <div v-if="hasLandingData && landing" class="flex flex-col gap-[1.2rem] rounded-[1rem] border border-line-strong bg-fill-1 p-[2rem]">
+        <div class="flex flex-wrap items-center justify-between gap-[1rem]">
           <span class="text-sm font-semibold text-strong">端点落点分布</span>
           <div class="flex items-center gap-[1rem] text-xs text-secondary tabular-nums">
             <span>故障切换 {{ formatNumber(landing.failover_requests) }} 次</span>
@@ -794,13 +927,13 @@ function stepStage(delta: -1 | 1): void {
           </div>
         </div>
 
-        <dl class="m-0 grid grid-cols-1 gap-[.8rem] sm:grid-cols-2">
+        <dl class="m-0 flex flex-col divide-y divide-line border-y border-line">
           <div
             v-for="ep in landing.by_endpoint"
             :key="ep.endpoint_id"
-            class="flex items-center justify-between gap-[1rem] rounded-[.6rem] bg-fill-2 px-[1.2rem] py-[.9rem]"
+            class="flex items-center justify-between gap-[1rem] py-[.95rem]"
           >
-            <dt class="truncate text-xs text-default" :title="ep.endpoint_name">
+            <dt class="truncate text-xs font-medium text-default" :title="ep.endpoint_name">
               {{ ep.endpoint_name }}
             </dt>
             <dd class="m-0 shrink-0 text-xs font-semibold text-strong tabular-nums">
@@ -812,10 +945,10 @@ function stepStage(delta: -1 | 1): void {
     </section>
 
     <!-- 底部可折叠「测试详情」与后端下发的统计口径 -->
-    <section class="rounded-[.8rem] bg-fill-1 px-[2rem] py-[1.6rem]">
+    <section class="rounded-[1rem] border border-line-strong bg-fill-1 px-[2rem] py-[1.6rem]">
       <button
         type="button"
-        class="flex w-full cursor-pointer items-center justify-between border-0 bg-transparent p-0 text-left text-sm font-semibold text-strong"
+        class="bench-details-toggle flex w-full cursor-pointer items-center justify-between rounded-[.5rem] border-0 bg-transparent p-0 text-left text-sm font-semibold text-strong"
         :aria-expanded="detailsOpen"
         @click="toggleDetails"
       >
@@ -859,9 +992,29 @@ function stepStage(delta: -1 | 1): void {
 </template>
 
 <style scoped lang="scss">
+.bench-stage-tab:focus-visible,
+.bench-info-btn:focus-visible,
+.bench-details-toggle:focus-visible {
+  outline: .2rem solid var(--c-primary-edge);
+  outline-offset: .1rem;
+}
+
 .bench-stage-tab--active {
   color: var(--c-primary-text);
   background: var(--c-primary-tint);
+  border-color: var(--c-primary-edge);
+}
+
+.bench-series-dot--primary {
+  background: var(--c-primary-text);
+}
+
+.bench-series-dot--blue {
+  background: var(--c-accent-blue);
+}
+
+.bench-series-dot--teal {
+  background: var(--c-accent-teal);
 }
 
 .bench-fade-enter-active,
@@ -885,6 +1038,13 @@ function stepStage(delta: -1 | 1): void {
 
   :deep(.bench-stage-link) {
     color: var(--c-primary-text);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .bench-fade-enter-active,
+  .bench-fade-leave-active {
+    transition: none !important;
   }
 }
 </style>

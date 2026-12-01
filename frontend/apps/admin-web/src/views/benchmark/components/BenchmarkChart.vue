@@ -245,7 +245,8 @@ export function buildBenchmarkChartOption(params: BuildBenchmarkChartOptionParam
       backgroundColor: palette.fill1,
       borderColor: palette.borderColor,
       borderWidth: 1,
-      padding: [8, 10],
+      padding: [10, 12],
+      extraCssText: 'box-shadow: 0 4px 16px rgba(0, 0, 0, 0.08); border-radius: 6px;',
       textStyle: {
         color: palette.strong,
         fontSize: 12,
@@ -265,14 +266,19 @@ export function buildBenchmarkChartOption(params: BuildBenchmarkChartOptionParam
         const idx = typeof first?.dataIndex === 'number' ? first.dataIndex : -1
         const row = rows[idx]
         if (!row) return ''
-        const title = escapeHtml(formatTimeRange(row))
+        const timeRange = formatTimeRange(row)
+        const stageHeading =
+          row.targetConcurrency != null
+            ? `并发 ${formatNumber(row.targetConcurrency)} · ${timeRange}`
+            : timeRange
+        const title = escapeHtml(stageHeading)
         const lines = series
           .map((item) => {
             const val = row[item.key]
             const valText = val == null ? '—' : `${formatNumber(val, digits)} ${unit}`
             const dotColor = escapeHtml(resolveSeriesColor(item.colorToken, palette))
             return (
-              '<div style="display:flex;align-items:center;justify-content:space-between;gap:14px;margin-top:3px;font-variant-numeric:tabular-nums">' +
+              '<div style="display:flex;align-items:center;justify-content:space-between;gap:14px;margin-top:4px;font-variant-numeric:tabular-nums">' +
               `<span style="display:inline-flex;align-items:center;gap:6px;color:${escapeHtml(palette.secondary)}">` +
               `<i style="display:inline-block;width:6px;height:6px;border-radius:50%;background:${dotColor}"></i>` +
               `${escapeHtml(item.label)}</span>` +
@@ -281,7 +287,12 @@ export function buildBenchmarkChartOption(params: BuildBenchmarkChartOptionParam
             )
           })
           .join('')
-        return `<div style="font-weight:500;margin-bottom:4px;font-variant-numeric:tabular-nums">${title}</div>${lines}`
+        const metaLine =
+          row.requests > 0
+            ? `<div style="margin-top:6px;padding-top:5px;border-top:1px solid ${escapeHtml(palette.splitColor)};display:flex;align-items:center;justify-content:space-between;gap:14px;color:${escapeHtml(palette.secondary)};font-size:11px;font-variant-numeric:tabular-nums">` +
+              `<span>窗口请求</span><span>${escapeHtml(formatNumber(row.requests))} 次</span></div>`
+            : ''
+        return `<div style="font-weight:600;margin-bottom:4px;font-variant-numeric:tabular-nums">${title}</div>${lines}${metaLine}`
       },
     },
     xAxis: {
@@ -329,6 +340,7 @@ export function buildBenchmarkChartOption(params: BuildBenchmarkChartOptionParam
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type * as echarts from 'echarts/core'
+import { AlertCircleOutline, StatsChartOutline } from '@vicons/ionicons5'
 import { useTheme } from '@repo/hooks'
 import { ensureEcharts } from '@/analytics/charts'
 
@@ -340,11 +352,17 @@ const props = withDefaults(
     selectedIndex: number
     emptyText: string
     bars?: boolean
+    /** 加载态（例如等待数据落库或重新拉取时） */
+    loading?: boolean
+    /** 错误态提示文本 */
+    errorText?: string
     /** 父级面板正在做平滑过渡时暂停 ECharts resize/重绘，由 CSS 纹理平滑缩放承接，结束后统一高清重排 */
     transitioning?: boolean
   }>(),
   {
     bars: false,
+    loading: false,
+    errorText: '',
     transitioning: false,
   },
 )
@@ -433,7 +451,7 @@ function bindChartInteractions(instance: echarts.ECharts): void {
 
 async function renderChart(): Promise<void> {
   if (disposed) return
-  if (!hasData.value) {
+  if (props.loading || props.errorText || !hasData.value) {
     disposeChart()
     return
   }
@@ -481,7 +499,15 @@ function stepSelection(delta: -1 | 1): void {
 }
 
 watch(
-  [() => props.rows, () => props.series, () => props.selectedIndex, () => props.unit, () => props.bars],
+  [
+    () => props.rows,
+    () => props.series,
+    () => props.selectedIndex,
+    () => props.unit,
+    () => props.bars,
+    () => props.loading,
+    () => props.errorText,
+  ],
   () => {
     void nextTick(() => void renderChart())
   },
@@ -519,16 +545,35 @@ onBeforeUnmount(() => {
 <template>
   <div class="relative w-full select-none">
     <div
-      v-if="!hasData"
-      class="flex h-[20rem] items-center justify-center rounded-[.6rem] bg-fill-2 text-xs text-secondary"
+      v-if="loading"
+      class="flex h-[22rem] flex-col items-center justify-center gap-[.8rem] rounded-[.8rem] border border-line bg-fill-2 text-xs text-secondary"
+      role="status"
     >
-      {{ emptyText }}
+      <n-spin size="small" />
+      <span>正在加载图表数据…</span>
+    </div>
+
+    <div
+      v-else-if="errorText"
+      class="flex h-[22rem] flex-col items-center justify-center gap-[.6rem] rounded-[.8rem] border border-line bg-fill-2 px-[1.6rem] text-center text-xs text-error-text"
+      role="alert"
+    >
+      <n-icon :size="18"><AlertCircleOutline /></n-icon>
+      <span>{{ errorText }}</span>
+    </div>
+
+    <div
+      v-else-if="!hasData"
+      class="flex h-[22rem] flex-col items-center justify-center gap-[.6rem] rounded-[.8rem] border border-dashed border-line-strong bg-fill-2 px-[1.6rem] text-center text-xs text-secondary"
+    >
+      <n-icon :size="18" class="text-icon"><StatsChartOutline /></n-icon>
+      <span>{{ emptyText }}</span>
     </div>
 
     <div
       v-else
       ref="canvasRef"
-      class="bench-chart-canvas h-[20rem] w-full outline-none"
+      class="bench-chart-canvas h-[22rem] w-full rounded-[.6rem] outline-none"
       :class="{ 'bench-chart-canvas--transitioning': transitioning }"
       tabindex="0"
       role="img"
@@ -540,6 +585,11 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped lang="scss">
+.bench-chart-canvas:focus-visible {
+  outline: .2rem solid var(--c-primary-edge);
+  outline-offset: .2rem;
+}
+
 .bench-chart-canvas--transitioning {
   :deep(canvas) {
     width: 100% !important;
