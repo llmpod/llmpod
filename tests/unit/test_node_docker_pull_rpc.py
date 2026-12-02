@@ -11,6 +11,7 @@ docker_pull 是管理端「拉取镜像」的后端（`POST /orchestration/nodes
 from __future__ import annotations
 
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from docker.errors import APIError, ImageNotFound
@@ -127,3 +128,29 @@ class TestImageExistsRpc:
         monkeypatch.setattr(node_mod, "image_present_sync", _daemon_down)
         with pytest.raises(APIError):
             await _svc().image_exists("x:1")
+
+
+async def test_udocker_rpcs_use_selected_backend(monkeypatch):
+    def no_docker(*args, **kwargs):
+        pytest.fail("udocker RPC touched Docker")
+
+    async def tail(name, lines):
+        assert (name, lines) == ("workload", 5)
+        yield "engine log"
+
+    monkeypatch.setattr(node_mod, "image_present_sync", no_docker)
+    monkeypatch.setattr(node_mod, "iter_pull_chunks", no_docker)
+    monkeypatch.setattr(node_mod, "get_docker_client", no_docker)
+    backend = SimpleNamespace(
+        image_exists=AsyncMock(side_effect=[False, OSError("store unreadable")]),
+        pull_image=AsyncMock(),
+        tail_log=tail,
+    )
+    svc = node_mod.NodeServiceImpl(SimpleNamespace(node_id="n1"), udocker=backend)
+
+    assert await svc.image_exists("x:1") is False
+    with pytest.raises(OSError, match="store unreadable"):
+        await svc.image_exists("x:1")
+    assert await _drain(svc.docker_pull("x:1")) == ["Pulling x:1", "Image ready: x:1"]
+    backend.pull_image.assert_awaited_once_with("x:1")
+    assert await _drain(svc.tail_log("workload", 5)) == ["engine log"]

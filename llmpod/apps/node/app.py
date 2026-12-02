@@ -18,6 +18,7 @@ from llmpod.tunnel import TunnelClient
 from llmpod.tunnel.core.registry import ServiceRegistry
 from llmpod.apps.node.services import ContainerServiceImpl, NodeServiceImpl
 from llmpod.apps.node.deployers import make_deployer
+from llmpod.apps.node.deployers.udocker import UDockerDeployer
 
 log = logging.getLogger("llmpod.apps.node")
 
@@ -50,7 +51,8 @@ async def main():
     deployer = make_deployer(settings)
     container_svc = ContainerServiceImpl(deployer)
     # node_id 经回调取 client.node_id（client 在下方构造；首启注册前为空，与 $hello 同口径）
-    node_svc = NodeServiceImpl(settings, node_id_provider=lambda: client.node_id)
+    udocker = deployer if isinstance(deployer, UDockerDeployer) else None
+    node_svc = NodeServiceImpl(settings, node_id_provider=lambda: client.node_id, udocker=udocker)
 
     # 注册本地服务，供 Manager 调用（按类名注册，wire 格式 ContainerService.deploy 等）
     registry = ServiceRegistry()
@@ -64,7 +66,7 @@ async def main():
     from llmpod.apps.node.agent_store import TaskStore
     from llmpod.apps.node.executors import default_registry
     from llmpod.apps.node.services.task import TaskServiceImpl
-    from llmpod.apps.node.upgrader import NodeUpgrader
+    from llmpod.apps.node.upgrader import NodeUpgrader, UpgradeOutcome
     from llmpod.tunnel.schemas.system import REGISTER_NACK_DECOMMISSIONED
 
     task_store = TaskStore(settings.node_task_db)
@@ -90,33 +92,66 @@ async def main():
         finally:
             await data_link.resume()
 
-    upgrader = NodeUpgrader(
-        settings,
-        suspend=node_agent.suspend_for_upgrade,
-        resume=resume_after_upgrade,
-        drain_tunnel=data_link.suspend,
-        report_result=_report_upgrade_result,
-    )
+    upgrader = None
+    if udocker is None:
+        upgrader = NodeUpgrader(
+            settings,
+            suspend=node_agent.suspend_for_upgrade,
+            resume=resume_after_upgrade,
+            drain_tunnel=data_link.suspend,
+            report_result=_report_upgrade_result,
+        )
+
+    async def _on_upgrade(params: dict) -> None:
+        if upgrader is not None:
+            await upgrader.handle_upgrade(params)
+        else:
+            await _report_upgrade_result(
+                UpgradeOutcome(
+                    "not_supported",
+                    target_version=str(params.get("target_version") or ""),
+                    detail="Python 安装的节点由外部进程管理器更新",
+                )
+            )
+
+    main_task = asyncio.current_task()
+    decommissioned = False
 
     async def _on_decommission(params: dict) -> None:
         await data_link.suspend()
-        await upgrader.self_destruct("decommission")
+        if upgrader is not None:
+            await upgrader.self_destruct("decommission")
+            return
+
+        from llmpod.utils.docker_naming import LABEL_MANAGED
+
+        nonlocal decommissioned
+        await node_agent.suspend_for_upgrade()
+        for instance in await deployer.list(label_filter=[f"{LABEL_MANAGED}=true"], all=False):
+            await deployer.stop(instance.name)
+        decommissioned = True
+        main_task.cancel()
 
     async def _on_register_nack(params: dict) -> None:
         reason = str(params.get("reason") or "")
         if reason == REGISTER_NACK_DECOMMISSIONED:
-            await upgrader.self_destruct(f"register_nack: {reason}")
+            if upgrader is not None:
+                await upgrader.self_destruct(f"register_nack: {reason}")
+            else:
+                await _on_decommission(params)
             return
         log.error("注册被拒：%s，稍后重连重试", reason)
 
     async def _on_registered(node_id: str) -> None:
         # $register_ack 后写 ready marker（每次注册都写；老容器的升级轮询据此判定）
+        if upgrader is None:
+            return
         upgrader.write_ready_marker(node_id)
         # 名字被升级接管者持有 → 残活前任自清理（残活 -old 防残活互踢，见 upgrader）
         await upgrader.retire_if_superseded()
 
     registry.register(
-        TaskServiceImpl(node_agent, upgrade_busy=lambda: upgrader.busy),
+        TaskServiceImpl(node_agent, upgrade_busy=lambda: bool(upgrader and upgrader.busy)),
         "TaskService",
     )
 
@@ -144,7 +179,7 @@ async def main():
         # 注销标记命中 → 自清理；token 失效 → 重连循环重试）
         notification_handlers={
             "$data_tunnel": data_link.configure,
-            "$node_upgrade": upgrader.handle_upgrade,
+            "$node_upgrade": _on_upgrade,
             "$node_decommission": _on_decommission,
             "$register_nack": _on_register_nack,
         },
@@ -155,8 +190,7 @@ async def main():
     # 启动残留恢复：升级中断（断电/进程被杀）后重启，按落盘相位收敛。
     # 必须先于 task_store.init()——恢复可能用快照覆盖任务库文件，库已打开、
     # 连接入池后再原地覆盖，池内连接会对着被换掉的文件继续读写
-    recovered = await upgrader.recover_on_boot()
-    if recovered:
+    if upgrader is not None and await upgrader.recover_on_boot():
         log.info("升级残留已收敛，继续正常启动")
     await task_store.init()
 
@@ -178,6 +212,9 @@ async def main():
 
         # 连接到 Manager（内置分级重连策略；$heartbeat 携带状态信息）
         await client.run()
+    except asyncio.CancelledError:
+        if not decommissioned:
+            raise
     except KeyboardInterrupt:
         log.info("Node shutting down...")
     finally:

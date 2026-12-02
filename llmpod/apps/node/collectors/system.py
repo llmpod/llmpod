@@ -95,7 +95,7 @@ def collect_node_info() -> NodeReport:
     return NodeReport(
         **sys_info.model_dump(),
         gpus=gpu_info,
-        capabilities=["docker", "shell", "inference"],
+        capabilities=[settings.deployer_type.strip().lower() or "docker", "shell", "inference"],
         version=llmpod.__version__,
     )
 

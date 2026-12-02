@@ -1030,7 +1030,7 @@ class DeploymentOrchestrator:
         """
         nodes = await deployment_service.load_online_nodes(db, cluster_id)
         if restrict_nodes is not None:
-            nodes = [n for n in nodes if n.id in restrict_nodes]
+            nodes = [n for n in nodes if n.node_id in restrict_nodes]
         # 用户指定了节点（CPU 部署按节点选取 / 手选节点）：只在指定节点上求解
         pinned = config.gpu_selector.node_id if config.gpu_selector else None
         arch_meta = resource.KVArchMeta.from_model(model)

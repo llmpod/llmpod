@@ -633,6 +633,19 @@ def _patch_dispatch(monkeypatch, ensures, cancels):
 class TestDeployCpuLane:
     """纯 CPU 部署：无卡时选节点 + RAM 预留 + 启动参数（不下发任何 GPU 语义参数）。"""
 
+    async def test_cpu_node_source_places_only_where_copy_is_present(self, deployed_stack_cpu):
+        session, dep, _hub = deployed_stack_cpu
+        model = await session.get(Model, dep.model_id)
+        model.source = "node"
+        copies = session._store.get(NodeModel, {}).values()
+        next(copy for copy in copies if copy.node_id == "n1").status = "failed"
+
+        await get_orchestrator().deploy(dep.deployment_id)
+
+        assert dep.phase == "PULL_IMAGE"
+        instances = list(session._store.get(Instance, {}).values())
+        assert [instance.assigned_node for instance in instances] == ["n2"]
+
     async def test_cpu_only_deploy_places_by_ram(self, deployed_stack_cpu):
         from llmpod.apps.manager.deployment.orchestrator import build_run_spec
         from llmpod.apps.manager.deployment.schemas import InstanceSpec

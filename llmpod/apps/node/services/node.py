@@ -1,8 +1,6 @@
 """节点级操作服务实现：信息查询 + shell + 流式。
 
-info 复用 collector（保证 RPC 查询与 $heartbeat 口径一致）；execute_shell 用
-asyncio.subprocess；docker 操作（docker_pull/tail_log）一律走 SDK 经挂载的
-docker.sock——生产拓扑 node 跑在容器内、没有 docker CLI，不允许起 docker 命令子进程。
+info 与 $heartbeat 共用采集器，镜像和日志 RPC 按节点所选的运行时执行。
 """
 
 from __future__ import annotations
@@ -11,7 +9,7 @@ import asyncio
 import logging
 import socket
 import time
-from typing import AsyncIterator
+from typing import TYPE_CHECKING, AsyncIterator
 
 from docker.errors import NotFound
 
@@ -32,6 +30,9 @@ from llmpod.tunnel.schemas import (
     RemoveModelDirResult,
     ShellResult,
 )
+
+if TYPE_CHECKING:
+    from llmpod.apps.node.deployers.udocker import UDockerDeployer
 
 log = logging.getLogger("llmpod.apps.node.service.node")
 
@@ -85,8 +86,9 @@ def _format_pull_chunk(chunk) -> str:
 class NodeServiceImpl(NodeService):
     """节点级操作 RPC 实现。"""
 
-    def __init__(self, settings: Settings, node_id_provider=None):
+    def __init__(self, settings: Settings, node_id_provider=None, *, udocker: UDockerDeployer | None = None):
         self.settings = settings
+        self._udocker = udocker
         # node_id 首启为空、$register_ack 后才由 Manager 分配（落在 TunnelClient 上）；
         # 构造期快照会把空值固化到进程重启——经回调读 live 值，无回调时回落 settings
         self._node_id_provider = node_id_provider
@@ -165,6 +167,12 @@ class NodeServiceImpl(NodeService):
         路由文档化的失败通道）——产出 ``pull failed:`` 文本行会被当普通 data 帧、
         前端显示成功，是「拉取假成功」事故在 RPC 路径的翻版。
         """
+        if self._udocker is not None:
+            yield f"Pulling {image}"
+            await self._udocker.pull_image(image)
+            yield f"Image ready: {image}"
+            return
+
         log.info("Pulling image (SDK): %s", image)
         try:
             async for chunk in iter_pull_chunks(image):
@@ -182,6 +190,8 @@ class NodeServiceImpl(NodeService):
         PULL_IMAGE 前置检查用：Manager 先探测再决定是否下发 pull task，镜像已在位则
         直接记 SUCCESS（离线/无 registry 也能复用本地缓存镜像）。
         """
+        if self._udocker is not None:
+            return await self._udocker.image_exists(image)
         return await asyncio.to_thread(image_present_sync, image)
 
     async def tail_log(self, container_name: str, lines: int = 20) -> AsyncIterator[str]:
@@ -201,6 +211,11 @@ class NodeServiceImpl(NodeService):
         历史/容器移除）。取消在 finally 里 ``gen.close()`` 干净关闭阻塞线程的 ``next()``
         （实测解阻塞无死锁），follow 连接不泄漏。
         """
+        if self._udocker is not None:
+            async for line in self._udocker.tail_log(container_name, lines):
+                yield line
+            return
+
         log.info("Tailing logs: container=%s, lines=%d", container_name, lines)
         last_running = time.monotonic()
         last_container_id: str | None = None

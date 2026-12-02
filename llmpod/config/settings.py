@@ -310,8 +310,11 @@ class Settings(BaseSettings):
 
     # ===== 部署执行器（Node 侧）=====
     # 按 env LLMPOD_DEPLOYER_TYPE 选 Node 内的 Deployer 后端：
-    #   docker（默认）→ DockerDeployer；k8s（将来）→ K8sDeployer（本次未实现）
+    # docker（默认）和 udocker 使用各自的镜像及实例存储。
     deployer_type: str = "docker"
+    udocker_repo_dir: str = "data/udocker"
+    udocker_executable: str = "udocker"
+    udocker_exec_mode: str = "F3"
 
     # ===== GPU 缓冲区（仅 manager 端）=====
     gpu_flush_interval: int = 10
