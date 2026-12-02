@@ -10,7 +10,7 @@ import {
 const nameOf = (component: unknown) => (component as { name?: string } | null)?.name
 
 describe('brandIcons 拓扑节点品牌图标匹配', () => {
-  it('推理引擎:vLLM/SGLang/llama.cpp/TGI/Triton 按名称或 key 命中', () => {
+  it('推理引擎:vLLM/SGLang/llama.cpp/MindIE/TGI/Triton 按名称或 key 命中', () => {
     expect(nameOf(engineBrandIcon('vLLM'))).toBe('BrandVllm')
     expect(nameOf(engineBrandIcon('vllm'))).toBe('BrandVllm')
     // display name 未带品牌时由 key 兜底命中
@@ -21,10 +21,28 @@ describe('brandIcons 拓扑节点品牌图标匹配', () => {
     expect(nameOf(engineBrandIcon('llama-server'))).toBe('BrandLlamaCpp')
     expect(nameOf(engineBrandIcon('Llama Cpp'))).toBe('BrandLlamaCpp')
 
+    expect(nameOf(engineBrandIcon('MindIE'))).toBe('BrandMindie')
+    expect(nameOf(engineBrandIcon('mindie'))).toBe('BrandMindie')
+    expect(nameOf(engineBrandIcon('MindIE-Service'))).toBe('BrandMindie')
+    expect(nameOf(engineBrandIcon('Ascend Serving', 'mind-ie'))).toBe('BrandMindie')
+
     // TGI 为 Hugging Face 产品、Triton 为 NVIDIA 产品,复用对应品牌图标
     expect(nameOf(engineBrandIcon('Text Generation Inference'))).toBe('BrandHuggingFace')
     expect(nameOf(engineBrandIcon('tgi'))).toBe('BrandHuggingFace')
     expect(nameOf(engineBrandIcon('Triton Inference Server'))).toBe('BrandNvidia')
+  })
+
+  it('推理引擎:MindIE 图标渲染官方 56×56 紫底白色三层 SVG 图形', () => {
+    const icon = engineBrandIcon('MindIE') as { render?: () => { type: string; props: Record<string, unknown>; children: Array<{ type: string; props: Record<string, unknown> }> } } | null
+    expect(icon?.render).toBeTypeOf('function')
+    const svg = icon!.render!()
+    expect(svg.type).toBe('svg')
+    expect(svg.props.viewBox).toBe('0 0 56 56')
+    expect(svg.children).toHaveLength(4)
+    expect(svg.children[0].props.fill).toBe('#623EFC')
+    expect(svg.children[1].props).toMatchObject({ fill: '#FFFFFF', 'fill-rule': 'evenodd' })
+    expect(svg.children[2].props).toMatchObject({ fill: 'none', stroke: '#FFFFFF' })
+    expect(svg.children[3].props).toMatchObject({ fill: 'none', stroke: '#FFFFFF' })
   })
 
   it('推理引擎:未知引擎与空值返回 null(调用方回退 ionicons)', () => {

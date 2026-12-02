@@ -20,7 +20,7 @@ const routerMock = { push: vi.fn() }
 import { listTenantModels, type RouteData } from '@/api/model'
 import { getProxyEndpoint } from '@/api/proxy-endpoint'
 import { useStore, brandIconOf, modelTypeMap, formatContextLength, type RouteData as StoreRouteData } from '@/views/model-mark/useStore'
-import { gpuBrandIcon } from '@/views/model-mark/brandIcons'
+import { engineBrandIcon, gpuBrandIcon } from '@/views/model-mark/brandIcons'
 import { useController } from '@/views/model-mark/useController'
 
 /** 取组件名用于断言命中了哪个品牌 */
@@ -134,6 +134,12 @@ describe('model-mark useStore', () => {
     expect(nameOf(gpuBrandIcon('Instinct MI300X'))).toBe('BrandAmd')
     expect(nameOf(gpuBrandIcon('Radeon RX 9070 XT'))).toBe('BrandAmd')
     expect(nameOf(gpuBrandIcon('gfx1201', 'rocm'))).toBe('BrandAmd')
+  })
+
+  it('engineBrandIcon 同步支持 MindIE 关键词识别', () => {
+    expect(nameOf(engineBrandIcon('MindIE'))).toBe('BrandMindie')
+    expect(nameOf(engineBrandIcon('mindie'))).toBe('BrandMindie')
+    expect(nameOf(engineBrandIcon('Ascend Serving', 'mind-ie'))).toBe('BrandMindie')
   })
 })
 
