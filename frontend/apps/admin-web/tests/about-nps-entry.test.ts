@@ -8,12 +8,9 @@ vi.mock('@/api/version', () => ({
   getServerVersion: vi.fn(),
 }))
 vi.mock('@/api/nps', () => ({ submitNps: vi.fn() }))
-vi.mock('@repo/hooks', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('@repo/hooks')>()
-  return { ...actual, openNpsFeedback: vi.fn() }
-})
+vi.mock('@repo/hooks/nps-feedback', () => ({ openNpsFeedback: vi.fn() }))
 
-import { openNpsFeedback } from '@repo/hooks'
+import { openNpsFeedback } from '@repo/hooks/nps-feedback'
 import { checkUpdate, getServerVersion, type VersionLatestData } from '@/api/version'
 import { submitNps } from '@/api/nps'
 import AboutPage from '@/views/about/index.vue'

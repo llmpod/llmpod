@@ -8,7 +8,8 @@
   "exports": {
     ".": "./src/index.ts",
     "./styles": "./src/styles/index.scss",
-    "./provider": "./src/provider/index.ts"
+    "./provider": "./src/provider/index.ts",
+    "./nps-feedback": "./src/nps-feedback.ts"
   },
   "scripts": {
     "lint": "eslint --config ../../eslint.config.js src",

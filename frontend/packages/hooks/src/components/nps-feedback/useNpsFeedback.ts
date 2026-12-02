@@ -1,5 +1,5 @@
 import { h } from 'vue'
-import { NpsFeedbackDialog, NpsFeedbackHeader } from '@repo/naive-ui'
+import { NpsFeedbackDialog, NpsFeedbackHeader } from '@repo/naive-ui/nps-feedback'
 import { useBrand } from '../../brand/useBrand'
 import { useDialog } from '../dialog/useDialog'
 import type { DialogHandle } from '../dialog/types'

@@ -7,7 +7,8 @@ export * from './global-search'
 export * from './layout'
 export * from './lottie'
 export * from './message'
-export * from './nps-feedback'
+// nps-feedback 含 4 张 .webp CSS url() 资产(183KB),走独立子路径 @repo/naive-ui/nps-feedback,
+// 避免经顶层 barrel 被未消费 NPS 的应用(portal-web/tenant-web)在 transform 阶段 emit 死图
 export * from './table'
 export * from './playground'
 export * from './tag'

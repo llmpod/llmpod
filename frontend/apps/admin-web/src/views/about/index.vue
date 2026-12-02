@@ -17,9 +17,9 @@ import {
   useBrand,
   useVersionCheck,
   message,
-  openNpsFeedback,
   DEFAULT_SITE_DESCRIPTION,
 } from '@repo/hooks'
+import { openNpsFeedback } from '@repo/hooks/nps-feedback'
 import { checkUpdate, getServerVersion } from '@/api/version'
 import { submitNps } from '@/api/nps'
 import { sanitizeNotesHtml } from './notes-html'

@@ -32,6 +32,9 @@ export default defineConfig(({ command, mode }) => {
         '@repo/hooks/theme': fileURLToPath(
           new URL('../../packages/hooks/src/theme/index.ts', import.meta.url),
         ),
+        '@repo/hooks/nps-feedback': fileURLToPath(
+          new URL('../../packages/hooks/src/nps-feedback.ts', import.meta.url),
+        ),
         '@repo/hooks': fileURLToPath(new URL('../../packages/hooks/src/index.ts', import.meta.url)),
         '@repo/http-client/vue': fileURLToPath(
           new URL('../../packages/http-client/src/vue.ts', import.meta.url),

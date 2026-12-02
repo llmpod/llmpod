@@ -2,7 +2,10 @@
 import { h, nextTick } from 'vue'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { VueWrapper } from '@vue/test-utils'
-import { closeAllDialog, openNpsFeedback } from '../src'
+import { closeAllDialog } from '../src'
+import * as hooksBarrel from '../src'
+import * as naiveUiBarrel from '@repo/naive-ui'
+import { openNpsFeedback } from '@repo/hooks/nps-feedback'
 import { mountWithHost } from './helpers/mount'
 
 let wrapper: VueWrapper | null = null
@@ -135,5 +138,11 @@ describe('openNpsFeedback', () => {
     expect(document.querySelector('.lm-dialog__title')?.textContent).toBe('自定义标题')
     const dialog = document.querySelector('.lm-dialog') as HTMLElement | null
     expect(dialog?.style.width).toBe('52rem')
+  })
+
+  it('不从顶层 barrel 导出，避免未消费应用构建泄漏 .webp 死资产', () => {
+    expect('openNpsFeedback' in hooksBarrel).toBe(false)
+    expect('NpsFeedbackDialog' in naiveUiBarrel).toBe(false)
+    expect('NpsFeedbackHeader' in naiveUiBarrel).toBe(false)
   })
 })

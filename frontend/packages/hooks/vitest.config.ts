@@ -13,7 +13,11 @@ export default defineConfig({
   },
   resolve: {
     alias: {
+      '@repo/hooks/nps-feedback': fileURLToPath(new URL('./src/nps-feedback.ts', import.meta.url)),
       '@repo/hooks': fileURLToPath(new URL('./src/index.ts', import.meta.url)),
+      '@repo/naive-ui/nps-feedback': fileURLToPath(
+        new URL('../naive-ui/src/nps-feedback.ts', import.meta.url),
+      ),
       '@repo/naive-ui': fileURLToPath(new URL('../naive-ui/src/index.ts', import.meta.url)),
       '@repo/http-client': fileURLToPath(new URL('../http-client/src/index.ts', import.meta.url)),
     },

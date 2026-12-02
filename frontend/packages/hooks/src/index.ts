@@ -1,6 +1,6 @@
 export * from './tools/promise'
 export * from './components/dialog'
-export * from './components/nps-feedback'
+// openNpsFeedback 走独立子路径 @repo/hooks/nps-feedback,避免经顶层 barrel 牵出 NPS 弹窗及其 .webp 资产
 export * from './components/form'
 export * from './components/message'
 export * from './components/table'
