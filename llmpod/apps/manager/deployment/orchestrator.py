@@ -51,8 +51,10 @@ from llmpod.apps.manager.deployment.scheduler.gpu import (
     resolve_node_scoped_arch,
     physical_fits,
     plan_cpu_placement,
+    vram_utilization_for_card,
 )
-from llmpod.apps.manager.deployment.resource_ledger import DEFAULT_GPU_MEMORY_UTILIZATION, ResourceLedger
+from llmpod.apps.manager.deployment.resource_ledger import ResourceLedger
+from llmpod.core.unified_memory import clamp_vram_utilization
 from llmpod.apps.manager.deployment.constants import (
     DEPLOYMENT_RESTARTABLE_STATUSES,
     DeployStep,
@@ -202,12 +204,15 @@ async def _stamp_assigned_instances(
         # 下一个实例的主口不会落进本实例的派生口
         inst.port_band = adapter.service_port_band
         inst.task = task
-        inst.vram_percent = util
         # 上卡层数两种部署形态都盖章（0=纯 CPU / NGL_ALL=全量上卡）：适配器只读实例值，不再
         # 靠「有卡就发 999」的兜底——那样换「全量」的表示法要同时改 resource 与适配器
         inst.offload_layers = 0 if arch == "cpu" else resource.NGL_ALL
         uuids = inst.assigned_gpu_uuids or []
         tgt = pool_by_uuid.get(uuids[0]) if uuids else None
+        # 生效显存占比按落到的首卡封顶（统一内存卡如 GB10 上限 0.8）：引擎 flag 注入
+        # 读 spec 的这个值（--gpu-memory-utilization），账本与 assignment 已按同值预留。
+        # assign 已在统一内存卡上盖过封顶值，这里兜底手选/旧路径没盖到的行。
+        inst.vram_percent = clamp_vram_utilization(util, tgt.name if tgt is not None else None)
         inst.gpu_arch = inst.gpu_arch or arch
         if tgt is not None:
             inst.target_gpu_model = tgt.name
@@ -639,6 +644,8 @@ class DeploymentOrchestrator:
         可能没走到释放（纯 CPU 部署无 assignment 行），残留会让下面的累加记账自撞。
         """
         await self.ledger.release(deployment_id)
+        # 统一内存卡登记表先刷：restart 的原卡再预留同样走跨形态互扣（同 _plan 口径）
+        await self.ledger.refresh_unified_cards(db)
         vram_per_gpu = adapter.vram_per_gpu(
             model, config.topology, engine_params=config.engine_params, kv_cache=config.kv_cache
         )
@@ -717,7 +724,8 @@ class DeploymentOrchestrator:
             card = pool_by_uuid[uuid]
             others_declared = sum(o.declared_gb for o in entries)
             reserve_gb = card_reserve(card, util)
-            if reserve_gb + others_declared > card.total_vram_gb * DEFAULT_GPU_MEMORY_UTILIZATION + 1e-6:
+            # 平台信封按卡取占比上限（统一内存卡 0.8，独显 0.9），与账本容量同一口径
+            if reserve_gb + others_declared > card.total_vram_gb * vram_utilization_for_card(card) + 1e-6:
                 colocation_fits = False
                 break
         if others_by_uuid and not force and not colocation_fits:
@@ -741,9 +749,14 @@ class DeploymentOrchestrator:
                 else vram_per_gpu
             )
             allocated: dict[str, float] = {}
+            eff_util = util
             for uuid in inst.assigned_gpu_uuids or []:
                 g = pool_by_uuid[uuid]
-                reserve_gb = card_reserve(g, util)
+                # 原卡再预留按卡封顶（统一内存卡 0.8）——与首建 assign 同口径；
+                # spec 同步盖封顶值，旧部署重启后引擎 flag 不再按未封顶的旧值注入
+                eff_util = clamp_vram_utilization(util, getattr(g, "name", None))
+                inst.vram_percent = eff_util
+                reserve_gb = card_reserve(g, eff_util)
                 if not force:
                     # 与首建 assign 同一条物理闸：停止期间原卡被平台外进程占走时，
                     # 原卡再预留按账本判会放行，容器起来即 OOM 白失败一轮
@@ -756,11 +769,13 @@ class DeploymentOrchestrator:
                 if force:
                     await self.ledger.force_reserve(deployment_id, uuid, reserve_gb)
                 else:
-                    ok = await self.ledger.reserve(deployment_id, uuid, reserve_gb, g.total_vram_gb)
+                    ok = await self.ledger.reserve(
+                        deployment_id, uuid, reserve_gb, g.total_vram_gb, util=vram_utilization_for_card(g)
+                    )
                     if not ok:
                         raise Conflict(
                             f"原卡 {uuid} 显存不足（需 {reserve_gb:.1f}GB，"
-                            f"可用 {self.ledger.get_available(uuid, g.total_vram_gb):.1f}GB）"
+                            f"可用 {self.ledger.get_available(uuid, g.total_vram_gb, vram_utilization_for_card(g)):.1f}GB）"
                         )
                 allocated[uuid] = reserve_gb
             assignments.append(
@@ -769,7 +784,7 @@ class DeploymentOrchestrator:
                     node_id=inst.assigned_node,
                     gpu_uuids=list(inst.assigned_gpu_uuids or []),
                     vram_gb=inst_vram,
-                    gpu_memory_utilization=util,
+                    gpu_memory_utilization=eff_util,
                     allocated=allocated,
                 )
             )
@@ -818,6 +833,10 @@ class DeploymentOrchestrator:
         replicas, engines = _build_topology_rows(dep.deployment_id, instances)
 
         # GPU 调度 + VRAM 预留（先填 InstanceSpec，再持久化 Instance 带 assigned_node）
+        # 统一内存卡登记表先刷一次：本请求里 reserve 的跨形态互扣与 CPU 形态求解
+        # （_resolve_lane，只被 _plan 调用）的内存池都依赖它——新注册的 GB10 节点
+        # 不刷就会按「两池独立」放行超卖；一次 select，随部署动作走
+        await self.ledger.refresh_unified_cards(db)
         gpu_pool = await deployment_service.load_online_gpus(db)
         if copy_nodes is not None:
             # 节点目录模型权重只在副本节点上（不会自动下载）：调度池收缩到副本节点，

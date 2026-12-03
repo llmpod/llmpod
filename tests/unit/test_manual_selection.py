@@ -42,10 +42,10 @@ class _FakeLedger:
         self.avail = avail_by_uuid or {}
         self.reserved = []
 
-    def get_available(self, uuid, total):
+    def get_available(self, uuid, total, util=0.9):
         return self.avail.get(uuid, total)
 
-    async def reserve(self, deployment_id, uuid, vram_gb, total_vram_gb):
+    async def reserve(self, deployment_id, uuid, vram_gb, total_vram_gb, util=0.9):
         self.reserved.append(uuid)
         return True
 

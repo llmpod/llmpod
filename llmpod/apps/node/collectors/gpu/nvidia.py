@@ -10,9 +10,11 @@
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 
 from llmpod.apps.node.collectors.gpu.base import GpuCollectorBase
 from llmpod.apps.node.collectors.gpu.probe import pci_vendor_present
+from llmpod.core.unified_memory import is_unified_memory_gpu
 from llmpod.tunnel.schemas.system import GpuInfo
 
 log = logging.getLogger("llmpod.apps.node.collectors.gpu.nvidia")
@@ -83,6 +85,16 @@ class NvidiaCollector(GpuCollectorBase):
 
                 # 显存信息
                 used_vram_gb, total_vram_gb, mem_util = _collect_memory(handle, pynvml)
+
+                # 统一内存回退：GB10 这类显存内存一体的 iGPU，显存池就是主机内存
+                # （NVML 对它们报不出显存，memory.total 为 0 或查询失败），按
+                # /proc/meminfo 补齐 total/used，调度与账本按普通 nvidia 卡继续走。
+                # 独显查询失败不做这种回退——保留诚实的 0；把主机内存当显存容量
+                # 放行是反方向更坏的错误。
+                if total_vram_gb <= 0 and is_unified_memory_gpu(name):
+                    used_vram_gb, total_vram_gb = _host_memory_gb()
+                    if total_vram_gb > 0:
+                        mem_util = used_vram_gb / total_vram_gb * 100
 
                 # 利用率（核心/显存/编码器/解码器）
                 gpu_util, enc_util, dec_util, mem_util2 = _collect_utilization(handle, pynvml)
@@ -203,6 +215,31 @@ def _collect_memory(handle, pynvml) -> tuple[float, float, float]:
         return used, total, util
     except Exception:
         return 0.0, 0.0, 0.0
+
+
+def _host_memory_gb() -> tuple[float, float]:
+    """从 /proc/meminfo 取 (used_gb, total_gb)；读不到返回 (0.0, 0.0)。
+
+    统一内存回退的取数来源：MemTotal 是这块卡的分配上限（同一物理池），used 取
+    MemTotal − MemAvailable（Available 已扣可回收页缓存，比 MemFree 更接近
+    「被真实占用」）。used 与 total 一起给，物理闸（total − used ≥ 预留）才有数据。
+    """
+    try:
+        content = Path("/proc/meminfo").read_text()
+    except OSError:
+        return 0.0, 0.0
+    total_kb = 0.0
+    avail_kb = 0.0
+    for line in content.splitlines():
+        if line.startswith("MemTotal:"):
+            total_kb = float(line.split()[1])
+        elif line.startswith("MemAvailable:"):
+            avail_kb = float(line.split()[1])
+    if total_kb <= 0:
+        return 0.0, 0.0
+    total = total_kb / (1024 * 1024)
+    used = max(0.0, (total_kb - avail_kb) / (1024 * 1024))
+    return used, total
 
 
 def _collect_utilization(handle, pynvml) -> tuple[float, float, float, float]:

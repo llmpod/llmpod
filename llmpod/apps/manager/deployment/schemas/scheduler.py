@@ -64,6 +64,9 @@ class NodeCandidate(BaseModel):
     hostname: str = ""
     ip: str = ""
     memory_gb: float = 0.0  # 节点总内存（system_buffer 实时值优先，缺省回退 DB Node.memory_gb）
+    # 心跳实时已用内存（None=未上报/总量走了 DB 回退——内存物理闸跳过，与显存侧同语义）。
+    # 统一内存节点（GB10）的 CPU 形态求解靠它挡「主机已被外部进程吃掉仍被放行」
+    ram_used_gb: float | None = None
 
 
 class GpuAssignment(BaseModel):

@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from pydantic import BaseModel, Field
 
 from llmpod.apps.manager.deployment.parallel import positive_int
+from llmpod.core.unified_memory import is_unified_memory_gpu, vram_utilization_for
 
 # —— 启发式兜底（架构元数据缺失时用；数值与历史口径一致，勿随意改）——
 KV_BASE_RATIO = 0.1
@@ -208,6 +209,8 @@ def estimate_memory_requirements(
     headroom: float = DEFAULT_HEADROOM,
     kv_source: str = "formula",
     parallel: int = 1,
+    unified: bool = False,
+    vram_headroom: float | None = None,
 ) -> MemoryEstimate | None:
     """逐层表 + 三约束 + 场景求解；权重/层数未知 → None（调用方退回旧单池口径）。
 
@@ -220,17 +223,37 @@ def estimate_memory_requirements(
     优先哪端：``auto`` / ``gpu_main`` 优先全量上卡，``cpu_main`` / ``cpu_only`` 优先纯 CPU。
     显式 ``cpu_only`` 且纯 CPU 不可行、显式 ``gpu_only`` 且全量上卡不可行时都返回 None
     （不静默改用另一种部署）——两端偏好都是硬约束，避免部署形态静默漂移。
+
+    ``unified=True``（统一内存节点，GB10 一类：显存池与主机内存是同一块物理 DRAM）改两处
+    判定口径：约束①不再把两池当独立容量求和（那是 2 倍物理内存的虚高）；任何「有层数
+    上卡」的档位按 ``显存需求 + 内存需求 ≤ 显存信封`` 判——两份占用从同一块 DRAM 出，
+    中间档不能再按「两池各自装得下」标可行。纯 CPU 档（0 层）不涉及卡，维持内存信封
+    判定不变。
+
+    ``vram_headroom``：显存侧的独立信封（缺省沿用 ``headroom``）。统一内存卡的显存
+    信封取卡口径（0.8），内存信封维持通用值（0.9）——两个池的预留比例不同，单一
+    ``headroom`` 表达不了；传 None 时两池同用 ``headroom``（池值已在调用方折过的
+    场景，如 :func:`lane_estimates` 传 1.0）。
     """
     if weight_gb is None or weight_gb <= 0 or not total_layers or total_layers < 1:
         return None
 
     tiers = [_tier_at(weight_gb, kv_gb, total_layers, n, parallel) for n in range(total_layers + 1)]
-    vram_cap = max(0.0, vram_avail_gb) * headroom
+    vram_cap = max(0.0, vram_avail_gb) * (vram_headroom if vram_headroom is not None else headroom)
     ram_cap = max(0.0, ram_avail_gb) * headroom
-    # 约束①：权重总量必须放得下（可拆，看两池之和）
-    total_ok = weight_gb <= max(0.0, vram_avail_gb) + max(0.0, ram_avail_gb) + 1e-9
+    if unified:
+        # 约束①单池化：两池是同一块 DRAM，权重可拆不带来容量翻倍
+        total_ok = weight_gb <= max(max(0.0, vram_avail_gb), max(0.0, ram_avail_gb)) + 1e-9
+    else:
+        # 约束①：权重总量必须放得下（可拆，看两池之和）
+        total_ok = weight_gb <= max(0.0, vram_avail_gb) + max(0.0, ram_avail_gb) + 1e-9
     for tier in tiers:
-        tier.feasible = total_ok and tier.vram_gb <= vram_cap + 1e-9 and tier.ram_gb <= ram_cap + 1e-9
+        if unified and tier.offload_layers > 0:
+            # 统一内存：上卡档的显存占用与留内存占用都从同一块 DRAM 出，按两份之和
+            # 对照显存信封（引擎经 CUDA 分配，预留按卡口径 0.8 算）
+            tier.feasible = total_ok and (tier.vram_gb + tier.ram_gb) <= vram_cap + 1e-9
+        else:
+            tier.feasible = total_ok and tier.vram_gb <= vram_cap + 1e-9 and tier.ram_gb <= ram_cap + 1e-9
 
     feasible = [t.offload_layers for t in tiers if t.feasible]
     if not feasible:
@@ -290,11 +313,16 @@ def wants_cpu_lane(allow_cpu: bool, preference: str) -> bool:
 
 @dataclass(frozen=True)
 class LaneCandidate:
-    """一个候选节点对单个引擎实例的可承载能力（全量上卡档，取该节点单卡最大可用显存）。"""
+    """一个候选节点对单个引擎实例的可承载能力（全量上卡档，取该节点单卡最大可用显存）。
+
+    ``unified``：该节点的显存池是否与主机内存同块（GB10 一类统一内存卡）——逐层表
+    求解按单池口径判（见 :func:`estimate_memory_requirements` 的 ``unified`` 形参）。
+    """
 
     node_id: str
     vram_avail_gb: float
     ram_avail_gb: float
+    unified: bool = False
 
 
 @dataclass(frozen=True)
@@ -357,23 +385,43 @@ def lane_candidates(nodes, gpus, ledger, *, gpu_archs=None, pinned: str | None =
         nodes = [n for n in nodes if n.node_id == pinned]
     archs = set(gpu_archs) if gpu_archs else None
     vram_by_node: dict[str, float] = {}
+    unified_by_node: dict[str, bool] = {}
     for g in gpus:
         if archs is not None and getattr(g, "arch", None) not in archs:
             continue
-        avail = ledger.get_available(g.uuid, g.total_vram_gb)
+        # 账本可用量按该卡默认占比折（统一内存卡如 GB10 上限 0.8，独显 0.9）
+        avail = ledger.get_available(g.uuid, g.total_vram_gb, vram_utilization_for(getattr(g, "name", None), DEFAULT_HEADROOM))
         # 物理闸同式（total − 心跳已用，不乘利用率上限——used 是实况，叠乘会双重折让）
         used = getattr(g, "used_vram_gb", None)
         if used is not None:
             avail = min(avail, max(0.0, g.total_vram_gb - used))
         vram_by_node[g.node_id] = max(vram_by_node.get(g.node_id, 0.0), avail)
+        if is_unified_memory_gpu(getattr(g, "name", None)):
+            unified_by_node[g.node_id] = True
     return [
         LaneCandidate(
             node_id=n.node_id,
             vram_avail_gb=vram_by_node.get(n.node_id, 0.0),
-            ram_avail_gb=ledger.get_available_ram(n.node_id, n.memory_gb),
+            ram_avail_gb=_ram_pool_of(n, ledger),
+            unified=unified_by_node.get(n.node_id, False),
         )
         for n in nodes
     ]
+
+
+def _ram_pool_of(n, ledger) -> float:
+    """节点内存池可用量：账本口径（已折 0.9 信封、统一内存节点已互扣显存预留）之上
+    叠**心跳实况**闸（总量 − 已用）——与显存侧的双闸对称，否则被外部进程吃掉内存的
+    主机会被账本放行，CPU 形态部署预检绿灯、引擎 malloc 失败。
+
+    节点对象缺心跳已用（``ram_used_gb``，旧调用方/未上报）时维持纯账本口径（乐观，
+    与显存侧「心跳缺失跳过物理闸」同一语义）。
+    """
+    avail = ledger.get_available_ram(n.node_id, n.memory_gb)
+    ram_used = getattr(n, "ram_used_gb", None)
+    if ram_used is None:
+        return avail
+    return min(avail, max(0.0, n.memory_gb - ram_used))
 
 
 def lane_estimates(
@@ -406,6 +454,7 @@ def lane_estimates(
             headroom=1.0,
             kv_source=kv_source,
             parallel=parallel,
+            unified=cand.unified,
         )
         if est is not None:
             out.append((cand, est))
@@ -445,11 +494,16 @@ def plan_lane(
 
 
 def best_from_estimates(estimates: list[tuple[LaneCandidate, "MemoryEstimate"]]) -> LanePlan | None:
-    """从 :func:`lane_estimates` 的逐节点结果里取最优部署形态（场景优先，同场景池大者优先）。"""
+    """从 :func:`lane_estimates` 的逐节点结果里取最优部署形态（场景优先，同场景池大者优先）。
+
+    统一内存节点的「池大」按 ``max(显存池, 内存池)`` 计——两池是同一块物理 DRAM，
+    求和会把一台机器的资源算成近两倍（排序偏好失真）。
+    """
     best: LanePlan | None = None
     best_key: tuple[int, float] | None = None
     for cand, est in estimates:
-        key = (SCENARIOS.index(est.scenario), -(cand.ram_avail_gb + cand.vram_avail_gb))
+        pool = max(cand.ram_avail_gb, cand.vram_avail_gb) if cand.unified else cand.ram_avail_gb + cand.vram_avail_gb
+        key = (SCENARIOS.index(est.scenario), -pool)
         if best_key is None or key < best_key:
             best_key = key
             best = LanePlan(node_id=cand.node_id, memory=est)

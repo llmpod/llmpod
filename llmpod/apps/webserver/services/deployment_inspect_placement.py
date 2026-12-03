@@ -32,6 +32,7 @@ from llmpod.apps.manager.deployment.scheduler.gpu import (
     recommend_cpu_placement,
     recommend_plan,
     reserve_fits,
+    vram_utilization_for_card,
 )
 from llmpod.apps.manager.deployment.scheduler.topology import cpu_lane_pins, unit_parallel, validate_cpu_lane
 from llmpod.apps.webserver.schemas.deployment_inspect import (
@@ -489,10 +490,11 @@ def _attribute_empty_placement(c, free_pool, rec_uuids, req_vram, structural_fai
         )
     elif req_vram is not None and best_reserve + 1e-6 < req_vram / unit_parallel(topo):
         # 每卡需求按首份份内并行度均摊（unit_parallel = tp×pp，与显存估算同口径）——
-        # 只除 tp 会把 pp>1 的每卡需求报成 pp 倍，且让本分支抢在「卡数不足」分支之前误报
+        # 只除 tp 会把 pp>1 的每卡需求报成 pp 倍，且让本分支抢在「卡数不足」分支之前误报；
+        # 文案里的占比按最佳候选卡的默认口径（统一内存卡 0.8，独显 0.9），与 reserve 同源
         c.fail(
             f"模型需约 {req_vram / unit_parallel(topo):.1f}GB/卡（当前 tp={tp}×pp={pp}），但按平台默认显存占比 "
-            f"{adapter.default_gpu_memory_utilization:.0%} 单卡只能预留 "
+            f"{vram_utilization_for_card(best_cg):.0%} 单卡只能预留 "
             f"{best_reserve:.1f}GB（{arch_names} 最大可用 "
             f"{best_cg.available_vram_gb:.1f}GB）；请提高 tp 或选择更大显存卡"
         )

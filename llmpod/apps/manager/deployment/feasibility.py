@@ -47,6 +47,7 @@ from llmpod.config.enums import ModelType
 from llmpod.apps.manager.deployment import resource
 from llmpod.apps.manager.deployment.resource import MemoryEstimate
 from llmpod.apps.manager.deployment.resource_ledger import DEFAULT_GPU_MEMORY_UTILIZATION as VRAM_UTILIZATION
+from llmpod.core.unified_memory import is_unified_memory_gpu, vram_utilization_for
 from llmpod.models.cluster import Cluster
 from llmpod.models.gpu import Gpu
 from llmpod.models.node import Node
@@ -74,8 +75,10 @@ class GpuGroupAssessment(BaseModel):
     total_vram_gb: float = Field(..., description="组内显存总量 Σ（GB）")
     available_vram_gb: float = Field(..., description="组内可用显存 Σ（GB）= Σ(total − 实时 used)")
     realtime: bool = Field(..., description="是否用到了实时 used_vram（False=按 total 乐观估）")
-    can_fit: bool | None = Field(None, description="None=size 未知；否则 required ≤ available×0.9")
-    deficit_gb: float | None = Field(None, description="缺口（required − available×0.9，<0 取 0）；size 未知为 None")
+    can_fit: bool | None = Field(
+        None, description="None=size 未知；否则 required ≤ available×卡占比（独显 0.9 / 统一内存 0.8）"
+    )
+    deficit_gb: float | None = Field(None, description="缺口（required − available×卡占比，<0 取 0）；size 未知为 None")
 
 
 class EngineAssessment(BaseModel):
@@ -105,14 +108,18 @@ class NodeOffloadAssessment(BaseModel):
     avail_ram_gb: float = Field(..., description="该 node 可用内存（GB）")
     realtime_vram: bool = Field(..., description="VRAM 是否用了实时 used（False=按 total 乐观）")
     realtime_ram: bool = Field(..., description="RAM 是否用了实时 used（False=按 total 乐观）")
-    combined_gb: float = Field(..., description="可用 VRAM + 可用 RAM（GB）")
+    # 合并容量（GB）：统一内存节点（显存池=主机内存）取两池较大值，独显节点取两池之和
+    combined_gb: float = Field(..., description="合并可用容量（GB）；统一内存节点=两池较大值，独显=VRAM+RAM")
+    # 该节点显存池是否与主机内存同块（统一内存卡）：判定口径与文案随它切换
+    unified: bool = Field(False, description="显存池与主机内存是否同一块物理内存（GB10 一类统一内存卡）")
     fit_full_gpu: bool | None = Field(
-        None, description="None=size 未知；否则 required ≤ VRAM×0.9（全 GPU offload，快）"
+        None, description="None=size 未知；否则 required ≤ 显存池×卡占比（独显 0.9 / 统一内存 0.8，全 GPU offload，快）"
     )
     fit_offload: bool | None = Field(
-        None, description="None=size 未知；否则全量上卡或纯 CPU 任一可行（形状未知时退 required ≤ (VRAM+RAM)×0.9）"
+        None,
+        description="None=size 未知；否则全量上卡或纯 CPU 任一可行（形状未知时退 required ≤ 两端各自信封）",
     )
-    deficit_gb: float | None = Field(None, description="缺口（required − combined×0.9，<0 取 0）；size 未知为 None")
+    deficit_gb: float | None = Field(None, description="缺口（与最可行一端的差值，<0 取 0）；size 未知为 None")
     memory: "MemoryEstimate | None" = Field(
         None,
         description="逐层 offload 测算（架构形状已知时）：每档 (内存, 每卡显存) 需求与可行性；形状未知为 None",
@@ -174,6 +181,13 @@ class NodeResource:
     memory_gb: float  # 该 node 总内存（账本口径的基数：get_available_ram = 总内存×利用率上限 − 预留）
     realtime_vram: bool
     realtime_ram: bool
+    # 该节点单卡显存占比上限（组内卡名取最严：统一内存卡如 GB10 为 0.8，独显 0.9）。
+    # 逐层 offload 的「全量上卡」档按它折算单卡容量，与 card_reserve 同口径
+    vram_util: float = 0.9
+    # 该节点的显存池是否与主机内存同块（节点上有统一内存卡）——逐层表求解切单池口径
+    unified: bool = False
+    # 心跳实时已用内存（None=未上报）——lane_candidates 的内存物理闸输入（与显存侧双闸对称）
+    ram_used_gb: float | None = None
 
 
 def _fit(required: float | None, cap: float) -> bool | None:
@@ -183,6 +197,18 @@ def _fit(required: float | None, cap: float) -> bool | None:
     避免 ``required <= cap + 1e-9`` + None 守卫在多处复制漂移。
     """
     return None if required is None else required <= cap + 1e-9
+
+
+def _group_util_ceiling(gpu_names) -> float:
+    """一组卡名的放行占比上限（取最严；空集按独显默认 0.9）。
+
+    ``_summarize`` 只有分组聚合（``GpuGroupAssessment.gpu_names``），没有组员行——
+    统一口径与 ``_assess_groups`` 的组内取 min 相同。
+    """
+    util = VRAM_UTILIZATION
+    for name in gpu_names:
+        util = min(util, vram_utilization_for(name, VRAM_UTILIZATION))
+    return util
 
 
 def _deficit(required: float | None, cap: float) -> float | None:
@@ -205,7 +231,10 @@ def _assess_groups(resources: list[GPUResource], required_gb: float | None) -> l
         total = sum(m.total_vram_gb for m in members)
         realtime = all(m.used_vram_gb is not None for m in members)
         avail = sum(max(0.0, m.total_vram_gb - (m.used_vram_gb or 0.0)) for m in members)
-        cap = avail * VRAM_UTILIZATION  # 放行容量（留 headroom）
+        # 放行占比按组内卡型取最严（统一内存卡如 GB10 上限 0.8，独显 0.9）——组按
+        # (cluster, arch, total_vram) 分组，GB10 的 total = 主机内存，与独显天然不同组；
+        # 取 min 是防同容量独显巧合同组时按宽松口径放行
+        cap = avail * _group_util_ceiling(m.name for m in members)  # 放行容量（留 headroom）
         groups.append(
             GpuGroupAssessment(
                 cluster_id=cid,
@@ -339,9 +368,12 @@ def _summarize(
         can_fit_clusters = sorted({g.cluster_id for g in groups if g.can_fit})
         if can_fit_clusters:
             return f"集群 {can_fit_clusters} 显存够但 GPU 架构无引擎支持；其余集群显存不足，需 {required_gb} GB"
-        # 合计上限用各组总量×默认占比（不扣实时占用）：说「最多可用」留的是理论上限——
+        # 合计上限用各组总量×各自放行占比（不扣实时占用）：说「最多可用」留的是理论上限——
         # 需求是估算值（size 元数据错了结论就错），结论只说平台做不出推荐，不断言绝对放不下
-        max_cap_gb = round(sum(g.total_vram_gb for g in groups) * VRAM_UTILIZATION, 1)
+        max_cap_gb = round(
+            sum(g.total_vram_gb * _group_util_ceiling(g.gpu_names) for g in groups),
+            1,
+        )
         return f"模型需约 {required_gb} GB，集群全部 GPU 合计最多可用显存约 {max_cap_gb} GB，无法为其推荐部署"
     return f"可在集群 {deployable_clusters} 部署（所需 {required_gb} GB）"
 
@@ -377,8 +409,11 @@ def _assess_offload_nodes(
     """
     out: list[NodeOffloadAssessment] = []
     for r in resources:
-        combined = r.avail_vram_gb + r.avail_ram_gb
-        vram_cap = r.max_card_vram_gb * VRAM_UTILIZATION
+        # 统一内存节点两池同块 DRAM：合并容量取 max 而非求和（求和=把一台机器算成近两倍，
+        # 排序与展示都失真）；容量判定本身见 estimate_memory_requirements 的 unified 分支
+        combined = max(r.avail_vram_gb, r.avail_ram_gb) if r.unified else r.avail_vram_gb + r.avail_ram_gb
+        # vram_util 由 collect 侧从 0.9 起逐卡取 min 得到，恒非 None/非 0，直接用
+        vram_cap = r.max_card_vram_gb * r.vram_util
         memory = None
         if total_layers and weight_gb:
             memory = resource.estimate_memory_requirements(
@@ -390,6 +425,10 @@ def _assess_offload_nodes(
                 parallel=parallel,
                 # 逐层表是「能不能放」的事实（每档都列），部署授权由 allow_cpu_lane 决定
                 allow_cpu=True,
+                unified=r.unified,
+                # 显存信封取卡口径（统一内存卡 0.8，独显 0.9）——与调度的 card_reserve
+                # 同源，否则预检按 0.9 放行、调度按 0.8 必拒（内存信封仍用通用 0.9）
+                vram_headroom=r.vram_util,
             )
         if memory is not None:
             full_tier = memory.tiers[-1]
@@ -397,7 +436,6 @@ def _assess_offload_nodes(
             # 系统只在两端取解（全量上卡 / 纯 CPU）——中间档只进表不取解，故「能不能部署」
             # 也只认两端；纯 CPU 端还要请求放行该部署（见 docstring）
             fit_offload = (allow_cpu_lane and memory.tiers[0].feasible) or full_tier.feasible
-            # 缺口与 resource 的 tier 判定同口径（显存=单卡池、内存=RAM 池，勿用两池合并值）：
             # 两端解各算「最紧子项差值」，部署缺口取更近一端；任一端可行 ⇒ 0。RAM 预算用
             # resource 的通用 headroom（与 estimate_memory_requirements 的内存判定同源）
             ram_cap = r.avail_ram_gb * resource.DEFAULT_HEADROOM
@@ -427,6 +465,7 @@ def _assess_offload_nodes(
                 realtime_vram=r.realtime_vram,
                 realtime_ram=r.realtime_ram,
                 combined_gb=round(combined, 2),
+                unified=r.unified,
                 fit_full_gpu=fit_full_gpu,
                 fit_offload=fit_offload,
                 deficit_gb=deficit_gb,
@@ -467,15 +506,26 @@ def _summarize_offload(
         best = fit[0]
         full_gpu = [n for n in fit if n.fit_full_gpu]
         full_hint = f"；其中 {len(full_gpu)} 台可全 GPU offload（无需走 CPU）" if full_gpu else "（均需走 CPU）"
+        # 统一内存节点两池同块 DRAM：可用容量是两池较大值（不是相加），文案分开写
+        if best.unified:
+            pool_desc = f"可用 {best.combined_gb} GB（显存与内存同一块池，取较大值 {best.avail_vram_gb} / {best.avail_ram_gb} GB）"
+        else:
+            pool_desc = f"可用 {best.combined_gb} GB = {best.avail_vram_gb} 显存 + {best.avail_ram_gb} 内存"
         return (
             f"可在 {len(fit)} 台 node 部署（逐层 offload，所需 {required_gb} GB）；"
-            f"推荐 {best.hostname or best.node_id}（可用 {best.combined_gb} GB = {best.avail_vram_gb} 显存 + {best.avail_ram_gb} 内存）"
+            f"推荐 {best.hostname or best.node_id}（{pool_desc}）"
             f"{full_hint}"
         )
     top = offload_nodes[0]
+    if top.unified:
+        pool_desc = (
+            f"可用 {top.combined_gb} GB（显存与内存同一块池，取较大值 {top.avail_vram_gb} / {top.avail_ram_gb} GB）"
+        )
+    else:
+        pool_desc = f"可用 {top.avail_vram_gb} GB 显存 + {top.avail_ram_gb} GB 内存"
     return (
         f"两端部署形态均装不下（全量上卡=单卡显存 / 纯 CPU=节点内存）：最大 node "
-        f"{top.hostname or top.node_id} 可用 {top.avail_vram_gb} GB 显存 + {top.avail_ram_gb} GB 内存，"
+        f"{top.hostname or top.node_id} {pool_desc}，"
         f"需 {required_gb} GB，缺口 {top.deficit_gb} GB"
     )
 
@@ -570,6 +620,8 @@ async def collect_node_resources(
         realtime_vram = True
         avail_vram = 0.0
         max_card_vram = 0.0
+        card_util = VRAM_UTILIZATION
+        unified = False
         for g in gpus:
             used = used_by_uuid.get(g.uuid)
             if used is None:
@@ -578,6 +630,11 @@ async def collect_node_resources(
             card_avail = max(0.0, (g.total_vram_gb or 0.0) - used)
             avail_vram += card_avail
             max_card_vram = max(max_card_vram, card_avail)
+            # 单卡占比上限按卡名取最严（统一内存卡 0.8，独显 0.9）
+            card_util = min(card_util, vram_utilization_for(g.name, VRAM_UTILIZATION))
+            # 节点上有统一内存卡（显存池=主机内存）即置位：逐层表求解切单池口径
+            if is_unified_memory_gpu(g.name):
+                unified = True
 
         total, realtime_ram = node_ram_total(ram_total_by_node, nid, mem_total_db)
         buf_used = ram_used_by_node.get(nid)
@@ -597,6 +654,9 @@ async def collect_node_resources(
                 memory_gb=total,
                 realtime_vram=realtime_vram,
                 realtime_ram=realtime_ram,
+                vram_util=card_util,
+                unified=unified,
+                ram_used_gb=buf_used if realtime_ram else None,
             )
         )
     return resources

@@ -542,6 +542,10 @@ async def _scale_up(deployment_id: str, target: int, trigger: str) -> None:
 
         if insts:
             # 3. 调度 + 预留（全自动调度；存量卡排除）
+            # 统一内存卡登记表先刷：扩容 assign 的容量判定/预留都依赖跨形态扣减，
+            # 登记表滞后（扩容前有新节点注册）会把统一内存节点按两池独立放行——
+            # 与 _plan / restart / _resolve_lane 三个部署动作入口同模式
+            await orch.ledger.refresh_unified_cards(db)
             gpu_pool = await deployment_service.load_online_gpus(db)
             if copy_nodes is not None:
                 # 卡池收缩到副本节点集合：调度、arch 推断与容量判定都只看这些节点，

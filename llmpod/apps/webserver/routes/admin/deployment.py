@@ -46,6 +46,7 @@ from llmpod.apps.manager.deployment.constants import (
     LogStatus,
 )
 from llmpod.core.exceptions import Conflict, LLMPodValidationError, NotFound
+from llmpod.core.unified_memory import clamp_vram_utilization, vram_utilization_for
 from llmpod.utils import format_datetime
 from llmpod.db import get_db
 from llmpod.models.instance import Instance
@@ -306,22 +307,24 @@ async def create_deployment(
             log.warning("deployment model=%s extra_args 含系统必控 flag 将被忽略: %s", request.model_id, overlap)
 
     # 手选卡占用预检（声明+status-aware）：被别的 active 部署占用、剩余装不下 → 409 带明细。
-    # 本部署需占 = 生效显存占比 × total（整卡独占默认 0.9，与调度器 card_reserve 同口径）。
-    # auto 调度（未手选）不加同步预检——权威判定由 scheduler.reserve（ledger）兜底。
-    # 手选时池已在上方 arch 预检加载（manual_pool），此处复用不再查第二遍
+    # 本部署需占 = 生效显存占比 × total（整卡独占；独显 0.9，统一内存卡如 GB10 封顶 0.8，
+    # 与调度器 card_reserve 同口径）。auto 调度（未手选）不加同步预检——权威判定由
+    # scheduler.reserve（ledger）兜底。手选时池已在上方 arch 预检加载（manual_pool），
+    # 此处复用不再查第二遍
     if sel_uuids:
         try:
             util = adapter.memory_utilization_from(request.spec.engine_params, request.spec.command)
             occupancy = await deployment_service.resolve_gpu_occupancy(db, sel_uuids)
             totals = {g.uuid: (g.total_vram_gb or 0.0) for g in manual_pool if g.uuid in sel_uuids}
+            names = {g.uuid: (g.name or "") for g in manual_pool if g.uuid in sel_uuids}
             conflicts = []
             for uuid in sel_uuids:
                 e = occupancy.get(uuid)
                 if not e or not e.occupied_by:
                     continue
                 total = totals.get(uuid, 0.0)
-                need = util * total
-                remaining = e.remaining_gb(total, adapter.default_gpu_memory_utilization)
+                need = clamp_vram_utilization(util, names.get(uuid)) * total
+                remaining = e.remaining_gb(total, vram_utilization_for(names.get(uuid), adapter.default_gpu_memory_utilization))
                 if remaining + 1e-6 < need:
                     conflicts.append(
                         {

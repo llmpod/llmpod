@@ -19,7 +19,7 @@ def _cand(uuid, node, total=24.0, arch="nvidia", status="online", index=0):
 
 
 class _FakeLedger:
-    """镜像 ResourceLedger：一卡多部署，Σ预留 ≤ total×0.9。"""
+    """镜像 ResourceLedger：一卡多部署，Σ预留 ≤ total×util（独显 0.9）。"""
 
     def __init__(self):
         self.reserved: dict[str, dict[str, float]] = {}
@@ -27,11 +27,11 @@ class _FakeLedger:
     def _used(self, uuid):
         return sum(r.get(uuid, 0.0) for r in self.reserved.values())
 
-    def get_available(self, uuid, total):
-        return max(0.0, total * 0.9 - self._used(uuid))
+    def get_available(self, uuid, total, util=0.9):
+        return max(0.0, total * util - self._used(uuid))
 
-    async def reserve(self, deployment_id, uuid, vram_gb, total_gb):
-        if self._used(uuid) + vram_gb > total_gb * 0.9 + 1e-9:
+    async def reserve(self, deployment_id, uuid, vram_gb, total_gb, util=0.9):
+        if self._used(uuid) + vram_gb > total_gb * util + 1e-9:
             return False
         self.reserved.setdefault(deployment_id, {})[uuid] = vram_gb
         return True

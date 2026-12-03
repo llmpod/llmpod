@@ -259,7 +259,7 @@ class TestLaneCandidates:
         def __init__(self, vram: dict, ram: dict):
             self._vram, self._ram = vram, ram
 
-        def get_available(self, gpu_uuid: str, total_gb: float) -> float:
+        def get_available(self, gpu_uuid: str, total_gb: float, util: float = 0.9) -> float:
             return self._vram.get(gpu_uuid, 0.0)
 
         def get_available_ram(self, node_id: str, total_gb: float) -> float:

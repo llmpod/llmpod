@@ -64,8 +64,10 @@ from llmpod.apps.manager.deployment.scheduler.gpu import (
     physical_fits,
     reserve_fits,
     validate_manual_gpu_selection,
+    vram_utilization_for_card,
 )
 from llmpod.apps.manager.deployment.scheduler.rank import subnet_warning
+from llmpod.core.unified_memory import clamp_vram_utilization, is_unified_memory_gpu
 from llmpod.apps.manager.deployment.scheduler.topology import (
     cpu_lane_pins,
     selection_node_ids,
@@ -778,7 +780,9 @@ async def _solve_lane(db: AsyncSession, c: InspectState) -> None:
                 for cg in lane_gpus
                 if physical_fits(cg, (reserve := card_reserve(cg, util)), lane.vram_gb)
                 and reserve_fits(
-                    reserve, lane.vram_gb, get_orchestrator().ledger.get_available(cg.uuid, cg.total_vram_gb)
+                    reserve,
+                    lane.vram_gb,
+                    get_orchestrator().ledger.get_available(cg.uuid, cg.total_vram_gb, vram_utilization_for_card(cg)),
                 )
             ]
             if not fits:
@@ -872,10 +876,10 @@ def _validate_selection(c: InspectState) -> None:
 
         # 手选卡的容量预检（权威硬拒在 create，此处给前端预览）。判据与 create 端
         # scheduler.card_fits 同一条 reserve_fits、同一平台默认口径（本次预留 = 整卡
-        # 0.9×total），双闸取严：心跳实况（含平台外进程）+ 平台内声明占用后的余量
-        # （含已规划未起的部署）。每卡需求按份内并行度（tp×pp）摊，异构副本取最保守份
-        # （配对前不知卡归哪份，宁可预警不漏报）。消息按最具体的原因分流，一张卡至多一条：
-        # 装不下模型 > 平台内占用（带占用方名字）> 平台外进程。
+        # 占比×total，独显 0.9 / 统一内存卡 0.8），双闸取严：心跳实况（含平台外进程）
+        # + 平台内声明占用后的余量（含已规划未起的部署）。每卡需求按份内并行度（tp×pp）
+        # 摊，异构副本取最保守份（配对前不知卡归哪份，宁可预警不漏报）。消息按最具体的
+        # 原因分流，一张卡至多一条：装不下模型 > 平台内占用（带占用方名字）> 平台外进程。
         # per_copy_units() 对已归一化的 Topology 恒非空（归一化拒绝空 units/copies）
         per_card_need = max(
             c.vram_per_gpu / (max(1, int(u.tp or 1)) * max(1, int(u.pp or 1))) for u in topo.per_copy_units()
@@ -883,8 +887,9 @@ def _validate_selection(c: InspectState) -> None:
         for cg in c.cluster_gpus:
             if cg.uuid not in c.sel_uuids:
                 continue
+            card_util = vram_utilization_for_card(cg)  # 该卡平台默认占比（统一内存卡 0.8）
             reserve = card_reserve(cg, None)  # 平台默认口径（整卡），不看用户显存占比
-            ledger_avail = cg.total_vram_gb * adapter.default_gpu_memory_utilization - cg.declared_vram_gb
+            ledger_avail = cg.total_vram_gb * card_util - cg.declared_vram_gb
             physical_ok = reserve_fits(reserve, per_card_need, cg.available_vram_gb)
             ledger_ok = reserve_fits(reserve, per_card_need, ledger_avail)
             if physical_ok and ledger_ok:
@@ -892,7 +897,7 @@ def _validate_selection(c: InspectState) -> None:
             if reserve + 1e-6 < per_card_need:
                 c.fail(
                     f"GPU {cg.uuid[:8]} 按平台默认显存占比 "
-                    f"{adapter.default_gpu_memory_utilization:.0%} 只能预留 {reserve:.1f}GB，"
+                    f"{card_util:.0%} 只能预留 {reserve:.1f}GB，"
                     f"装不下本部署每卡需求 {per_card_need:.1f}GB；请提高 tp 或换更大显存的卡"
                 )
             elif not ledger_ok and cg.occupied_by:
@@ -1053,6 +1058,21 @@ def _resolve_target_arch(c: InspectState) -> None:
         c.recommendation.image = recommended_image
 
 
+def _preview_util_target(c: InspectState) -> str | None:
+    """预览命令的显存占比封顶用什么卡名判（目标卡未定时兜底）。
+
+    目标卡已定（手选/调度已收敛）→ 用它；未定（auto 预览/镜像解析失败）→ 集群内有
+    统一内存卡就取**命中的真实卡名**（宁可预览 0.8，不显示实际部署必然被压回的
+    0.9——assign 期对真实落到的卡做同一封顶，预览命令与实际命令才会一致）。
+    """
+    if c.target_gpu_model:
+        return c.target_gpu_model
+    for cg in c.cluster_gpus:
+        if is_unified_memory_gpu(cg.name):
+            return cg.name
+    return None
+
+
 def _dry_run_resolve(c: InspectState) -> None:
     """dry-run 三层解析回显 resolved（传了 engine+topology 即产）。
 
@@ -1065,6 +1085,8 @@ def _dry_run_resolve(c: InspectState) -> None:
     # 占位 InstanceSpec：不落库、不调度，仅供 assemble_args/assemble_env 三层合并
     unit_nnodes = topo.nnodes_values()
     multi_node = any(nnodes > 1 for nnodes in unit_nnodes)
+
+    preview_target = _preview_util_target(c)
     # 层数回显：只在两端（0=纯 CPU / 999=全量上卡），与编排器取解同口径
     lane_fields: dict = {
         "offload_layers": 0 if c.cpu_only else resource.NGL_ALL,
@@ -1084,7 +1106,7 @@ def _dry_run_resolve(c: InspectState) -> None:
         node_rank=0,
         master_addr="<master-addr>" if multi_node else None,
         master_port=adapter.default_master_port if multi_node else None,
-        vram_percent=c.util,
+        vram_percent=clamp_vram_utilization(c.util, preview_target),
         target_gpu_model=c.target_gpu_model,
         target_driver_version=c.target_driver,
         **lane_fields,
@@ -1150,13 +1172,14 @@ def _dry_run_resolve(c: InspectState) -> None:
     # 定稿的 SOCKET_IFNAME、随健康检查联动的 VLLM_ENGINE_READY_TIMEOUT_S 等）会被
     # 固化成快照，跨环境部署时网卡名对不上直接把引擎打崩（gloo 找不到 eth0）。
     user_env = dict((request.engine_params or {}).get("env") or {})
+    # 回显的生效占比与预览命令同一封顶口径（见 _preview_util_target）
     c.resolved = ResolvedSpec(
         image=image_ref,
         args=final_args,
         command=command_template,
         env=user_env,
         protected_overlap=overlap,
-        gpu_memory_utilization=c.util,
+        gpu_memory_utilization=clamp_vram_utilization(c.util, preview_target),
     )
     if multi_node:
         c.warn("多机 rendezvous 参数（--master-addr/--node-rank/--master-port）为占位值，部署期按实际调度节点定稿")

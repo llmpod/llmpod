@@ -41,6 +41,12 @@ class ResourceLedger:
         # 记账时同步加减——别处不要直接改上面两个 dict。
         self._gpu_totals: dict[str, float] = {}
         self._ram_totals: dict[str, float] = {}
+        # 统一内存卡登记表（gpu_uuid -> node_id）：显存池=主机内存的卡。显存预留与内存
+        # 预留互相从对方容量里扣减（下称「跨形态扣减」——统一内存机器上两本账花的是
+        # 同一块物理 DRAM，不互扣就会各自放行、叠加超卖）的判据。登记表由
+        # :meth:`refresh_unified_cards` 从 Gpu 表加载（管理端动作入口刷新，
+        # rebuild_from_db 尾部兜底），空表 = 无统一内存卡，退回两维独立口径
+        self._unified_cards: dict[str, str] = {}
         self._guard = asyncio.Lock()
 
     def _add_total(self, totals: dict[str, float], key: str, delta: float) -> None:
@@ -68,19 +74,26 @@ class ResourceLedger:
         """预留显存（乐观）。校验 used+req ≤ total*util，成功**累加**记账返回 True。
 
         同一 (部署, 卡) 重复预留会累加（与内存维度同一语义）——调用方重规划前先 ``release``。
+
+        统一内存卡（GB10 一类，显存池=主机内存）加验另一维：该节点上的内存预留
+        也从这块卡的容量里扣（同一块物理 DRAM，两本账共享预算）——否则跨形态
+        叠加（GPU 部署 + CPU 部署）各自放行，实际预留之和超出物理内存。
         """
         if vram_gb <= 0:
             return True
         async with self._guard:
             capacity = total_gb * util
             already = self._gpu_reserved(gpu_uuid)
-            if already + vram_gb > capacity + 1e-9:
+            node_id = self._unified_cards.get(gpu_uuid)
+            ram_share = self._ram_reserved_on(node_id) if node_id else 0.0
+            if already + vram_gb + ram_share > capacity + 1e-9:
                 log.warning(
-                    "VRAM reserve failed: deployment=%s gpu=%s need=%.2f used=%.2f cap=%.2f",
+                    "VRAM reserve failed: deployment=%s gpu=%s need=%.2f used=%.2f ram_share=%.2f cap=%.2f",
                     deployment_id[:8],
                     gpu_uuid,
                     vram_gb,
                     already,
+                    ram_share,
                     capacity,
                 )
                 return False
@@ -141,8 +154,12 @@ class ResourceLedger:
         只管平台自己的**预留**（含已规划未起的 staging 部署），不含心跳 used_vram——心跳
         是「此刻实况」（含平台外进程），由 ``GpuScheduler.card_fits`` 的物理可用闸另行判
         一次。两条闸门互补：账本看得见「已规划未起」，心跳看得见「别人已经占着」。
+
+        统一内存卡再扣同节点内存预留之和（同一物理池，跨形态互相可见）。
         """
-        return max(0.0, total_gb * util - self._gpu_reserved(gpu_uuid))
+        node_id = self._unified_cards.get(gpu_uuid)
+        ram_share = self._ram_reserved_on(node_id) if node_id else 0.0
+        return max(0.0, total_gb * util - self._gpu_reserved(gpu_uuid) - ram_share)
 
     def get_reserved_for_deployment(self, deployment_id: str) -> dict[str, float]:
         """查某部署的显存预留明细（写 DeploymentGpuAssignment 用）。"""
@@ -153,6 +170,60 @@ class ResourceLedger:
     def _ram_reserved_on(self, node_id: str) -> float:
         """某节点上所有部署的内存预留总和（O(1)，读增量总和）。"""
         return self._ram_totals.get(node_id, 0.0)
+
+    def _unified_vram_on(self, node_id: str) -> float:
+        """某节点上统一内存卡的显存预留总和（互扣判据；无登记卡返回 0）。
+
+        读时对登记表逐卡求 ``_gpu_totals``——统一内存节点一张机器一张卡，求和
+        规模是 O(登记卡数)，不落第二份增量总和（两处记账会漂移）。
+        """
+        return sum(
+            self._gpu_totals.get(uuid, 0.0)
+            for uuid, owner in self._unified_cards.items()
+            if owner == node_id
+        )
+
+    async def refresh_unified_cards(self, db=None) -> int:
+        """从 Gpu 表重载统一内存卡登记表（uuid → node_id），返回登记张数。
+
+        调用点：``rebuild_from_db`` 尾部（manager 重启恢复）与部署动作入口
+        （_plan / restart / CPU lane 分配 / 扩容 assign 前）——节点注册落库先于任何
+        部署动作，部署前刷一次即可消除登记表滞后。只登记**在线**卡：离线/已删的行
+        不再参与扣减（否则其残留预留会让节点内存可用量被虚扣）。查询失败保留旧表
+        （宁可按已知信息扣，不因一次查询失败把互扣整片放开）。
+        """
+        from sqlalchemy import select as _select
+
+        from llmpod.config.constants import GpuStatus
+        from llmpod.core.unified_memory import is_unified_memory_gpu
+        from llmpod.models.gpu import Gpu as GpuModel
+
+        async def _load(session):
+            rows = (await session.execute(_select(GpuModel))).scalars()
+            # 只登记在线卡：离线/已删的行不参与扣减（其残留预留会虚扣节点内存可用量）。
+            # 过滤放 Python 侧（Gpu 表行数小）而非 SQL where——与登记判据同处一目了然
+            return {
+                g.uuid: g.node_id
+                for g in rows
+                if g.status == GpuStatus.ONLINE and is_unified_memory_gpu(g.name)
+            }
+
+        try:
+            if db is not None:
+                mapping = await _load(db)
+            else:
+                from llmpod.db import get_db_context
+
+                async with get_db_context() as session:
+                    mapping = await _load(session)
+        except Exception as e:  # 查询失败保留旧表：互扣失效比误放行安全方向相反，见 docstring
+            log.warning("unified_cards 刷新失败，保留旧登记表 %d 张: %s", len(self._unified_cards), e)
+            return len(self._unified_cards)
+        async with self._guard:
+            self._unified_cards = mapping
+        if mapping:
+            log.info("unified_cards refreshed: %d card(s)", len(mapping))
+        return len(mapping)
 
     async def reserve_ram(
         self,
@@ -166,19 +237,25 @@ class ResourceLedger:
 
         同节点承载同部署的多份（CPU 部署 binpack 常态）必须累加——覆盖写会让账本少记，
         可用内存虚高、后续部署被放进来导致 OOM。调用方需保证「重新规划前先 release」。
+
+        统一内存节点（该节点上的卡显存池=主机内存）加验显存维：该节点上统一卡的
+        显存预留之和也从节点内存容量里扣（同一物理池）——与 :meth:`reserve` 的
+        互扣对称，跨形态叠加不再各自放行。
         """
         if ram_gb <= 0:
             return True
         async with self._guard:
             capacity = total_gb * util
             already = self._ram_reserved_on(node_id)
-            if already + ram_gb > capacity + 1e-9:
+            vram_share = self._unified_vram_on(node_id)
+            if already + vram_share + ram_gb > capacity + 1e-9:
                 log.warning(
-                    "RAM reserve failed: deployment=%s node=%s need=%.2f used=%.2f cap=%.2f",
+                    "RAM reserve failed: deployment=%s node=%s need=%.2f used=%.2f vram_share=%.2f cap=%.2f",
                     deployment_id[:8],
                     node_id,
                     ram_gb,
                     already,
+                    vram_share,
                     capacity,
                 )
                 return False
@@ -220,8 +297,11 @@ class ResourceLedger:
                 self._ram_reserved.pop(deployment_id, None)
 
     def get_available_ram(self, node_id: str, total_gb: float, util: float = DEFAULT_RAM_UTILIZATION) -> float:
-        """某节点可用内存 = total*util - 已预留（不含心跳 used，那是节点实况）。"""
-        return max(0.0, total_gb * util - self._ram_reserved_on(node_id))
+        """某节点可用内存 = total*util - 已预留（不含心跳 used，那是节点实况）。
+
+        统一内存节点再扣该节点统一卡显存预留之和（同一物理池，跨形态互相可见）。
+        """
+        return max(0.0, total_gb * util - self._ram_reserved_on(node_id) - self._unified_vram_on(node_id))
 
     def get_ram_reserved_for_deployment(self, deployment_id: str) -> dict[str, float]:
         """查某部署的内存预留明细（node_id → GB）。"""
@@ -247,6 +327,7 @@ class ResourceLedger:
         """
         await self._rebuild_vram_from_db()
         await self._rebuild_ram_from_db()
+        await self.refresh_unified_cards()
 
     async def _rebuild_vram_from_db(self) -> None:
         from sqlalchemy import select as _select

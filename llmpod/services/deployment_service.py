@@ -259,11 +259,17 @@ async def load_online_nodes(db: AsyncSession, cluster_id: int | None = None) -> 
     if cluster_id is not None:
         stmt = stmt.where(Node.cluster_id == cluster_id)
     result = await db.execute(stmt)
-    ram_total_by_node, _ram_used = load_ram_by_node()
+    ram_total_by_node, ram_used_by_node = load_ram_by_node()
     out: list[NodeCandidate] = []
     for n in result.scalars():
-        memory, _realtime = node_ram_total(ram_total_by_node, n.id, n.memory_gb)
-        out.append(NodeCandidate(node_id=n.id, hostname=n.hostname or "", ip=n.ip or "", memory_gb=memory))
+        memory, realtime = node_ram_total(ram_total_by_node, n.id, n.memory_gb)
+        # 心跳已用只在总量取到实时值时才有意义（DB 回退口径下已用值不可对齐）
+        ram_used = ram_used_by_node.get(n.id) if realtime else None
+        out.append(
+            NodeCandidate(
+                node_id=n.id, hostname=n.hostname or "", ip=n.ip or "", memory_gb=memory, ram_used_gb=ram_used
+            )
+        )
     return out
 
 
@@ -426,11 +432,13 @@ async def persist_assignments(
     """持久化 DeploymentGpuAssignment 行（VRAM 预留的权威来源）。
 
     allocated_vram_gb 取自 ``GpuAssignment.allocated``（逐卡预留 = 生效占比×total，与引擎 cap
-    对齐，共享才安全）；gpu_memory_utilization：生效显存占比（引擎 flag 解析，缺省 0.9）。
-    须与 scheduler 的 card_reserve 同口径（ledger.rebuild_from_db 读本列）。
+    对齐，共享才安全）；gpu_memory_utilization：生效显存占比（引擎 flag 解析，缺省 0.9，
+    统一内存卡如 GB10 上限 0.8——三个调用方的 assignment 都经 assign/restart 按卡封顶后
+    写行，此处不再查卡重算；None 只会来自直调 assign 缺省参数，落默认 0.9）。须与
+    scheduler 的 card_reserve 同口径（ledger.rebuild_from_db 读本列）。
     """
     for a in assignments:
-        util = a.gpu_memory_utilization  # 生效显存占比或 None（None 持久化写引擎默认 0.9）
+        util = a.gpu_memory_utilization  # 生效显存占比（assign/restart 已按卡封顶）
         for uuid in a.gpu_uuids:
             allocated = a.allocated.get(uuid, vram_per_gpu)
             db.add(

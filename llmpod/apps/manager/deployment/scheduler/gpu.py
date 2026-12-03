@@ -33,6 +33,11 @@ from llmpod.apps.manager.deployment.resource_ledger import (
     ResourceLedger,
 )
 from llmpod.core.exceptions import LLMPodValidationError
+from llmpod.core.unified_memory import (
+    clamp_vram_utilization,
+    is_unified_memory_gpu,
+    vram_utilization_for,
+)
 
 log = logging.getLogger("llmpod.apps.manager.deployment.scheduler.gpu")
 
@@ -483,12 +488,19 @@ def _available_ram(node, ledger) -> float:
     """节点可用内存（GB）：账本口径扣已预留；无账本按总内存 × 内存利用率上限。
 
     CPU 部署两个入口（容量判定 / 调度 binpack）共用——口径不一致会让预检说能放、
-    调度却放不下（或反之）。
+    调度却放不下（或反之）。心跳已用可见时再叠物理闸（总量 − 已用，与
+    :func:`resource.lane_candidates` 的内存池同式）：被外部进程吃掉内存的主机，
+    纯 CPU 部署不该再落上去。
     """
     total = float(getattr(node, "memory_gb", 0.0) or 0.0)
     if ledger is None:
-        return total * DEFAULT_RAM_UTILIZATION
-    return ledger.get_available_ram(getattr(node, "node_id", ""), total)
+        avail = total * DEFAULT_RAM_UTILIZATION
+    else:
+        avail = ledger.get_available_ram(getattr(node, "node_id", ""), total)
+    ram_used = getattr(node, "ram_used_gb", None)
+    if ram_used is not None:
+        avail = min(avail, max(0.0, total - ram_used))
+    return avail
 
 
 def assess_cpu_capacity(nodes, *, replicas: int, ram_per_replica_gb: float, ledger=None) -> tuple[bool, str | None]:
@@ -606,10 +618,19 @@ def card_reserve(g, vram_percent: float | None) -> float:
 
     无显存占比时引擎按默认 ``--gpu-memory-utilization`` 抢占整卡（KV cache 填满
     total×util），预留须按整卡容量对齐，否则账本误判余量、并发部署堆同一卡 → 实际 OOM。
+    统一内存卡（GB10 一类，显存池就是主机内存）占比上限 0.8：占比之外要养整个
+    主机 OS 与 CPU 侧进程，比独显多让 10 个点；用户显式低占比不受影响，高值压回
+    上限。调度过滤 / assign 预留 / restart 原卡再预留 / inspect 预检 / tp 推荐
+    全走本函数，封顶改一处即全口径同步。
     """
     if vram_percent:
-        return vram_percent * g.total_vram_gb
-    return g.total_vram_gb * DEFAULT_GPU_MEMORY_UTILIZATION
+        return clamp_vram_utilization(vram_percent, getattr(g, "name", None)) * g.total_vram_gb
+    return g.total_vram_gb * vram_utilization_for_card(g)
+
+
+def vram_utilization_for_card(g) -> float:
+    """这张卡「未设占比时」的平台默认占比（统一内存卡 0.8，独显 0.9）。"""
+    return vram_utilization_for(getattr(g, "name", None), DEFAULT_GPU_MEMORY_UTILIZATION)
 
 
 def physical_fits(g, reserve_gb: float, need_gb: float | None) -> bool:
@@ -824,7 +845,7 @@ class GpuScheduler:
         reserve = card_reserve(g, vram_percent)
         if not physical_fits(g, reserve, vram_per_gpu_gb):
             return False  # 卡上已有占用（含平台外进程），再放一份进去会 OOM
-        return reserve_fits(reserve, vram_per_gpu_gb, self.ledger.get_available(g.uuid, g.total_vram_gb))
+        return reserve_fits(reserve, vram_per_gpu_gb, self.ledger.get_available(g.uuid, g.total_vram_gb, vram_utilization_for_card(g)))
 
     async def assign(
         self,
@@ -930,17 +951,30 @@ class GpuScheduler:
             for inst, node_id, cards in plan:
                 inst_vram = _vram_of(inst)
                 picked_allocated: dict[str, float] = {}
+                # 生效显存占比按本实例实际落到的卡封顶（统一内存卡如 GB10 上限 0.8）：
+                # 未设占比时直接取上限——None 落进引擎会让 vLLM 按它自己的默认 0.9
+                # 从统一内存池拿走九成。预留、assignment 行、实例 spec（引擎 flag
+                # 注入读它）三处共用这一个封顶值，两处不同值会「账本按 0.8 记、
+                # 引擎按 0.9 拿」。
+                eff_util = vram_percent
+                unified = any(is_unified_memory_gpu(getattr(g, "name", None)) for g in cards)
+                if unified:
+                    eff_util = clamp_vram_utilization(vram_percent, cards[0].name if cards else None)
+                    inst.vram_percent = eff_util
                 for g in cards:
-                    reserve_gb = card_reserve(g, vram_percent)
+                    reserve_gb = card_reserve(g, eff_util)
                     if force:
                         # 强制预留：跳过容量校验直接记账（超额由用户承担，与 restart force 同口径）
                         await self.ledger.force_reserve(deployment_id, g.uuid, reserve_gb)
                     else:
-                        ok = await self.ledger.reserve(deployment_id, g.uuid, reserve_gb, g.total_vram_gb)
+                        ok = await self.ledger.reserve(
+                            deployment_id, g.uuid, reserve_gb, g.total_vram_gb, util=vram_utilization_for_card(g)
+                        )
                         if not ok:
                             raise LLMPodValidationError(
                                 f"显存预留失败 gpu={g.uuid} "
-                                f"（需 {reserve_gb:.1f}GB，可用 {self.ledger.get_available(g.uuid, g.total_vram_gb):.1f}GB）"
+                                f"（需 {reserve_gb:.1f}GB，可用 "
+                                f"{self.ledger.get_available(g.uuid, g.total_vram_gb, vram_utilization_for_card(g)):.1f}GB）"
                             )
                     picked_allocated[g.uuid] = reserve_gb
                     picked_cards.add(g.uuid)
@@ -957,7 +991,7 @@ class GpuScheduler:
                         node_id=node_id,
                         gpu_uuids=[g.uuid for g in cards],
                         vram_gb=inst_vram,
-                        gpu_memory_utilization=vram_percent,
+                        gpu_memory_utilization=eff_util,
                         allocated=picked_allocated,
                     )
                 )
