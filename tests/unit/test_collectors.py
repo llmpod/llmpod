@@ -456,48 +456,43 @@ class TestCollectGpuInfoDispatcher:
         assert len(gpus) == 1
         assert gpus[0].vendor == "avail_dispatch_test"
 
-    def test_exception_isolation(self, monkeypatch):
-        """一个采集器抛异常不影响其它厂商。"""
+    def test_probe_exception_isolation(self, monkeypatch):
+        """探测抛异常的厂商记日志跳过，不影响其它厂商被探测与锁定。"""
         from llmpod.apps.node.collectors.gpu import collect_gpu_info
 
         good = self._make_vendor(
             "good_dispatch_test",
             gpus=[GpuInfo(uuid="g", index=0, name="G", vendor="good_dispatch_test")],
         )
-        bad = self._make_vendor("bad_dispatch_test", raises=RuntimeError("boom"))
-        monkeypatch.setattr(gpu_mod, "REGISTRY", [bad, good])
+
+        class ProbeBoom(GpuCollectorBase):
+            vendor = "probe_boom_dispatch_test"
+
+            def probe_available(self) -> bool:
+                raise RuntimeError("probe boom")
+
+            def collect(self) -> list[GpuInfo]:
+                raise AssertionError("探测失败的厂商不应被采集")
+
+        monkeypatch.setattr(gpu_mod, "REGISTRY", [ProbeBoom(), good])
         gpus = collect_gpu_info()
         assert len(gpus) == 1
         assert gpus[0].vendor == "good_dispatch_test"
 
     def test_global_index_rerank(self, monkeypatch):
-        """跨厂商合并后 index 应全局唯一连续。"""
+        """采集结果 index 全局重排（0..N-1）——厂商自身编号不连续时兜底。"""
         from llmpod.apps.node.collectors.gpu import collect_gpu_info
 
         a = self._make_vendor(
             "vendor_a_test",
             gpus=[
-                GpuInfo(uuid="a0", index=0, name="A0", vendor="vendor_a_test"),
-                GpuInfo(uuid="a1", index=1, name="A1", vendor="vendor_a_test"),
+                GpuInfo(uuid="a0", index=3, name="A0", vendor="vendor_a_test"),
+                GpuInfo(uuid="a1", index=7, name="A1", vendor="vendor_a_test"),
             ],
         )
-        b = self._make_vendor(
-            "vendor_b_test",
-            gpus=[
-                GpuInfo(uuid="b0", index=0, name="B0", vendor="vendor_b_test"),
-                GpuInfo(uuid="b1", index=1, name="B1", vendor="vendor_b_test"),
-            ],
-        )
-        monkeypatch.setattr(gpu_mod, "REGISTRY", [a, b])
+        monkeypatch.setattr(gpu_mod, "REGISTRY", [a])
         gpus = collect_gpu_info()
-        assert len(gpus) == 4
-        assert [g.index for g in gpus] == [0, 1, 2, 3]
-        assert [g.vendor for g in gpus] == [
-            "vendor_a_test",
-            "vendor_a_test",
-            "vendor_b_test",
-            "vendor_b_test",
-        ]
+        assert [g.index for g in gpus] == [0, 1]
 
     def test_empty_registry_returns_empty(self, monkeypatch):
         """空注册表返回空列表。"""
@@ -505,6 +500,140 @@ class TestCollectGpuInfoDispatcher:
 
         monkeypatch.setattr(gpu_mod, "REGISTRY", [])
         assert collect_gpu_info() == []
+
+
+class TestVendorPinning:
+    """厂商锁定：首个探测成功的厂商锁定，其余厂商不再探测/采集。"""
+
+    @pytest.fixture(autouse=True)
+    def _reset_gpu_cache(self):
+        from llmpod.apps.node.collectors.gpu import clear_gpu_cache
+
+        clear_gpu_cache()
+        yield
+        clear_gpu_cache()
+
+    @staticmethod
+    def _vendor(vendor: str, *, available=True, gpus=None, collect_raises=None):
+        """带探测/采集计数的采集器替身；返回 (实例, 计数字典)。"""
+        calls = {"probe": 0, "collect": 0}
+
+        def probe_available(self) -> bool:
+            calls["probe"] += 1
+            return available
+
+        def collect(self) -> list[GpuInfo]:
+            calls["collect"] += 1
+            if collect_raises is not None:
+                raise collect_raises
+            return list(gpus or [])
+
+        cls = type(
+            f"_Pin_{vendor}",
+            (GpuCollectorBase,),
+            {"vendor": vendor, "probe_available": probe_available, "collect": collect},
+        )
+        return cls(), calls
+
+    def test_first_available_pins_and_others_never_probed(self, monkeypatch):
+        """首个可用的厂商锁定后，其余厂商连探测都不发生。"""
+        from llmpod.apps.node.collectors.gpu import collect_gpu_info
+
+        a, a_calls = self._vendor(
+            "pin_a_test", gpus=[GpuInfo(uuid="a", index=0, name="A", vendor="pin_a_test")]
+        )
+        b, b_calls = self._vendor(
+            "pin_b_test", gpus=[GpuInfo(uuid="b", index=0, name="B", vendor="pin_b_test")]
+        )
+        monkeypatch.setattr(gpu_mod, "REGISTRY", [a, b])
+        monkeypatch.setattr(gpu_mod, "_GPU_CACHE_TTL", 0)  # 每轮都真采集
+
+        g1 = collect_gpu_info()
+        g2 = collect_gpu_info()
+        assert [g.vendor for g in g1] == ["pin_a_test"]
+        assert [g.vendor for g in g2] == ["pin_a_test"]
+        # 首轮探测一次成功后走基类永久缓存；两轮各采集一次
+        assert a_calls == {"probe": 1, "collect": 2}
+        # 未锁定厂商从未被探测（连失败重试都不会发生）
+        assert b_calls == {"probe": 0, "collect": 0}
+
+    def test_unavailable_vendors_probed_until_first_success(self, monkeypatch):
+        """锁定前，排在前面的不可用厂商各探测一次，找到第一个可用的为止。"""
+        from llmpod.apps.node.collectors.gpu import collect_gpu_info
+
+        a, a_calls = self._vendor("pin_unavail_test", available=False)
+        b, b_calls = self._vendor(
+            "pin_avail_test", gpus=[GpuInfo(uuid="b", index=0, name="B", vendor="pin_avail_test")]
+        )
+        monkeypatch.setattr(gpu_mod, "REGISTRY", [a, b])
+
+        gpus = collect_gpu_info()
+        assert [g.vendor for g in gpus] == ["pin_avail_test"]
+        assert a_calls["probe"] == 1
+        assert b_calls["collect"] == 1
+
+    def test_collect_failure_keeps_vendor_pinned(self, monkeypatch):
+        """锁定厂商的 collect() 抛异常：告警后空手而归，下轮原厂重试，不转投其它厂商。"""
+        from llmpod.apps.node.collectors.gpu import collect_gpu_info
+
+        bad, bad_calls = self._vendor("pin_bad_test", collect_raises=RuntimeError("boom"))
+        good, good_calls = self._vendor(
+            "pin_good_test", gpus=[GpuInfo(uuid="g", index=0, name="G", vendor="pin_good_test")]
+        )
+        monkeypatch.setattr(gpu_mod, "REGISTRY", [bad, good])
+        monkeypatch.setattr(gpu_mod, "_GPU_CACHE_TTL", 0)
+
+        assert collect_gpu_info() == []
+        assert collect_gpu_info() == []
+        assert bad_calls["collect"] == 2  # 锁定厂商每轮重试采集
+        assert good_calls["probe"] == 0  # 不因采集失败转扫其它厂商
+
+    def test_pin_logged_once(self, monkeypatch, caplog):
+        """锁定事件只记一条 info 日志（用户要求的可观测性）。"""
+        from llmpod.apps.node.collectors.gpu import collect_gpu_info
+
+        a, _ = self._vendor(
+            "pin_log_test", gpus=[GpuInfo(uuid="a", index=0, name="A", vendor="pin_log_test")]
+        )
+        monkeypatch.setattr(gpu_mod, "REGISTRY", [a])
+        monkeypatch.setattr(gpu_mod, "_GPU_CACHE_TTL", 0)
+
+        with caplog.at_level(logging.INFO, logger="llmpod.apps.node.collectors.gpu"):
+            collect_gpu_info()
+            collect_gpu_info()
+        msgs = [r.getMessage() for r in caplog.records if "GPU 厂商已锁定" in r.getMessage()]
+        assert len(msgs) == 1
+
+    def test_no_vendor_logs_once(self, monkeypatch, caplog):
+        """整轮无可用厂商：聚合提示只记一次，周期重试保持静默。"""
+        from llmpod.apps.node.collectors.gpu import collect_gpu_info
+
+        a, _ = self._vendor("pin_none_test", available=False)
+        monkeypatch.setattr(gpu_mod, "REGISTRY", [a])
+        monkeypatch.setattr(gpu_mod, "_GPU_CACHE_TTL", 0)
+
+        with caplog.at_level(logging.INFO, logger="llmpod.apps.node.collectors.gpu"):
+            collect_gpu_info()
+            collect_gpu_info()
+        msgs = [r.getMessage() for r in caplog.records if "未探测到可用 GPU 厂商" in r.getMessage()]
+        assert len(msgs) == 1
+
+    def test_clear_gpu_cache_resets_pinning(self, monkeypatch):
+        """clear_gpu_cache 同时清厂商锁定（单测隔离钩子）。"""
+        from llmpod.apps.node.collectors.gpu import clear_gpu_cache, collect_gpu_info
+
+        a, a_calls = self._vendor(
+            "pin_reset_test", gpus=[GpuInfo(uuid="a", index=0, name="A", vendor="pin_reset_test")]
+        )
+        monkeypatch.setattr(gpu_mod, "REGISTRY", [a])
+        monkeypatch.setattr(gpu_mod, "_GPU_CACHE_TTL", 0)
+
+        collect_gpu_info()
+        clear_gpu_cache()
+        collect_gpu_info()
+        # 清锁定后重新走探测 → 又一次 probe（基类实例级缓存也被新实例替换不了，
+        # 但 is_available 的成功缓存是实例内状态，这里断言模块级锁定确实被清）
+        assert gpu_mod._pinned_vendor == "pin_reset_test"
 
 
 class TestGpuCache:

@@ -1,9 +1,15 @@
 """GPU 信息采集子包：多厂商采集器分发器。
 
 ``REGISTRY`` 是本子包唯一的厂商登记处（厂商采集器实例，按顺序执行）。
-``collect_gpu_info()`` 作为统一入口，遍历 ``REGISTRY``，对 ``is_available()``
-返回 ``True`` 的采集器调用 ``collect()`` 并合并结果，最后对合并后的列表做
-全局 ``index`` 重排（跨厂商唯一连续）。
+``collect_gpu_info()`` 作为统一入口，按 ``REGISTRY`` 顺序探测，第一个
+``is_available()`` 通过的厂商被采集，并对结果做全局 ``index`` 重排（0..N-1）。
+
+厂商锁定：首个探测成功的厂商锁定后，本进程后续轮次只探测、采集该厂商，
+其余厂商不再探测。节点的 GPU 硬件装机时即确定（后期临时加卡、多厂商共存
+都不是实际场景），而厂商采集器会越加越多——不锁定的话，无该厂商硬件的
+节点每 60 秒重试一次探测，探测开销和日志量随厂商数线性增长。锁定与「整轮
+无可用厂商」都会记录一条日志。锁定只在进程内存中持有、不落盘：重启后首轮
+采集几秒内重新锁定；落盘反而会在机器换卡后对着旧厂商空转、报不出新硬件。
 
 为避免高频 ``$heartbeat``（默认 10 秒）反复走一遍驱动查询（Ascend 的 DCMI
 调用每卡若干次 ioctl，NVIDIA 的 NVML 亦然），``collect_gpu_info()`` 带 TTL
@@ -39,6 +45,11 @@ REGISTRY: tuple[GpuCollectorBase, ...] = (
     AmdCollector(),
 )
 
+# 已锁定的厂商（None = 尚未锁定，等首个探测成功的厂商）。
+_pinned_vendor: str | None = None
+# 「整轮无可用厂商」的提示只记一次日志，之后的周期重试保持静默
+_no_vendor_logged: bool = False
+
 __all__ = [
     "collect_gpu_info",
     "clear_gpu_cache",
@@ -53,20 +64,22 @@ _gpu_cache_ts: float = 0.0
 
 
 def clear_gpu_cache() -> None:
-    """清空 GPU 采集缓存。主要用于单测隔离。"""
-    global _gpu_cache, _gpu_cache_ts
+    """清空 GPU 采集缓存与厂商锁定。主要用于单测隔离。"""
+    global _gpu_cache, _gpu_cache_ts, _pinned_vendor, _no_vendor_logged
     _gpu_cache = []
     _gpu_cache_ts = 0.0
+    _pinned_vendor = None
+    _no_vendor_logged = False
 
 
 def collect_gpu_info() -> list[GpuInfo]:
-    """采集所有可用厂商的 GPU 信息并合并返回。
+    """采集 GPU 信息并返回（带 TTL 缓存 + 厂商锁定）。
 
     - 带 TTL 缓存（默认 30 秒）：缓存命中返回副本，不触发实际采集；
       缓存失效才重新采集。高频 heartbeat 场景下大幅减少驱动查询次数。
-    - 对每个已注册采集器先调用 ``is_available()`` 闸门：不可用直接跳过
-    - 单个采集器抛异常不影响其它厂商，仅记日志并跳过该厂商
-    - 合并后对 ``index`` 做全局重排，保证跨厂商唯一连续（0..N-1）
+    - 厂商锁定：只走已锁定的厂商；未锁定时按 ``REGISTRY`` 顺序找第一个
+      可用的厂商并锁定，其余厂商不再探测（见模块头「厂商锁定」）。
+    - 对 ``index`` 做全局重排（0..N-1）。
     """
     global _gpu_cache, _gpu_cache_ts
 
@@ -85,18 +98,42 @@ def collect_gpu_info() -> list[GpuInfo]:
 
 
 def _collect_gpu_info_uncached() -> list[GpuInfo]:
-    """实际采集逻辑（无缓存）。遍历注册表执行各厂商采集器。"""
+    """实际采集逻辑（无缓存）。
+
+    未锁定时按 ``REGISTRY`` 顺序探测，第一个可用的厂商锁定并采集，其余
+    厂商本轮即不再探测；已锁定时只走锁定厂商。单个采集器探测抛异常只
+    记日志跳过，不影响其它厂商；锁定厂商的 ``collect()`` 抛异常也只记
+    日志、下轮重试，不回头扫其它厂商。
+    """
+    global _pinned_vendor, _no_vendor_logged
+
     gpus: list[GpuInfo] = []
     for collector in REGISTRY:
+        # 已锁定：跳过锁定厂商之外的所有厂商（不探测、不采集）
+        if _pinned_vendor is not None and collector.vendor != _pinned_vendor:
+            continue
         try:
             if not collector.is_available():
                 continue
+        except Exception as e:
+            log.warning("%s GPU 探测异常: %s", collector.vendor or "?", e)
+            continue
+        if _pinned_vendor is None:
+            _pinned_vendor = collector.vendor
+            log.info("GPU 厂商已锁定: %s，后续仅采集该厂商，其余厂商不再探测", collector.vendor)
+        try:
             gpus.extend(collector.collect())
         except Exception as e:
             log.warning("%s GPU collection failed: %s", collector.vendor or "?", e)
-            continue
+        break
 
-    # 全局重排 index，保证跨厂商唯一连续
+    # 未锁定状态下整轮无可用厂商（无卡节点或驱动未就绪）：提示一次，
+    # 之后按探测重试节奏静默重试，等任一厂商成功即锁定
+    if not gpus and _pinned_vendor is None and not _no_vendor_logged:
+        _no_vendor_logged = True
+        log.info("未探测到可用 GPU 厂商，将继续周期性重试探测（无卡或驱动未就绪时为常态）")
+
+    # 全局重排 index（0..N-1），兜底厂商自身编号不连续的情况
     for i, g in enumerate(gpus):
         g.index = i
 

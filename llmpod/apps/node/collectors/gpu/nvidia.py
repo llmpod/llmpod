@@ -46,7 +46,8 @@ class NvidiaCollector(GpuCollectorBase):
             return False
 
         if pci_vendor_present(_PCI_VENDOR_NVIDIA) is False:
-            log.info("no NVIDIA PCI device (vendor %s), skipping NVML probe", _PCI_VENDOR_NVIDIA)
+            # 机器上没有 NVIDIA 卡是常态（多数节点只有一家 GPU 厂商），降为 debug
+            log.debug("no NVIDIA PCI device (vendor %s), skipping NVML probe", _PCI_VENDOR_NVIDIA)
             return False
 
         try:

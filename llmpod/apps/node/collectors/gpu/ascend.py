@@ -125,7 +125,9 @@ class AscendCollector(GpuCollectorBase):
 
     def probe_available(self) -> bool:
         if not device_nodes(_DAVINCI_NODE_PATTERNS):
-            log.warning("no davinci device nodes under /dev, Ascend NPU collection disabled")
+            # 机器上没有昇腾卡是常态（多数节点只有一家 GPU 厂商），降为 debug
+            # 不刷日志；真配错（有卡但没直通）由锁定前的探测链路可见
+            log.debug("no davinci device nodes under /dev, Ascend NPU collection disabled")
             return False
 
         reason = check_admin_container()
