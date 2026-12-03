@@ -19,11 +19,10 @@ LLMPod 帮助个人、团队和企业将自有算力上的模型交付为可用�
 **让模型跑起来，让业务接得上，让资源和用量看得清。**
 
 <p align="center">
-  <a href="docs/images/readme/cluster-topology.webp">
-    <img src="docs/images/readme/cluster-topology.webp" alt="LLMPod 集群资源拓扑：两个在线节点、GPU 与运行中的模型部署及推理引擎" width="1440" />
+  <a href="https://llmpod.ai/film/">
+    <img src="docs/images/readme/promo-cover.png" alt="观看 LLMPod 宣传片（50 秒）" width="1440" />
   </a>
 </p>
-<p align="center"><sub>从集群、节点和 GPU，到模型部署与推理引擎，统一查看资源与服务的关联。</sub></p>
 
 ## 适用场景
 
