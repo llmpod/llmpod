@@ -49,6 +49,7 @@ vi.mock('@repo/hooks', async (importOriginal) => {
   return {
     ...actual,
     useConfirm: vi.fn(),
+    useDialog: vi.fn(),
     message: {
       success: vi.fn(),
       error: vi.fn(),
@@ -67,7 +68,7 @@ vi.mock('@/analytics/charts', async (importOriginal) => {
 })
 
 import { NInputNumber } from 'naive-ui'
-import { ConfirmCancelError, DEFAULT_BRAND_CONFIG, message, useBrand, useConfirm } from '@repo/hooks'
+import { ConfirmCancelError, DEFAULT_BRAND_CONFIG, message, useBrand, useConfirm, useDialog } from '@repo/hooks'
 import { ensureEcharts } from '@/analytics/charts'
 import {
   createBenchmarkRun,
@@ -102,12 +103,15 @@ import BenchmarkReady, {
   niceAxisCeil4,
   shouldShowAxisDetail,
 } from '@/views/benchmark/components/BenchmarkReady.vue'
+import BenchmarkEndpointDetailModal from '@/views/benchmark/components/BenchmarkEndpointDetailModal.vue'
 import BenchmarkReport from '@/views/benchmark/components/BenchmarkReport.vue'
 import { useController } from '@/views/benchmark/useController'
 import {
   agentLoad,
   BENCHMARK_POLL_INTERVAL_MS,
   BENCHMARK_STORAGE_KEY,
+  BOUND_ENDPOINTS_DETAIL_LABEL,
+  buildBoundEndpointGroups,
   buildConfigPlanPreview,
   buildCreateRunPayload,
   buildDetailSnapshot,
@@ -117,6 +121,7 @@ import {
   buildResultNote,
   computeAfterSequence,
   DEFAULT_BENCHMARK_CONFIG,
+  filterBoundEndpointGroups,
   formatDateTime,
   formatDuration,
   formatHistoryRow,
@@ -790,6 +795,8 @@ describe('benchmark useStore 纯函数与契约映射', () => {
     expect(snapshot.some((item) => item.label === '流式首字节超时' && item.value === '60 秒')).toBe(
       true,
     )
+    // 绑定端点已由独立聚合区块展示，不再塞入 4 列键值网格
+    expect(snapshot.some((item) => item.label === BOUND_ENDPOINTS_DETAIL_LABEL)).toBe(false)
 
     // 列表 9 列映射（含 queued summary=null 边界）
     const completedRow = formatHistoryRow(run)
@@ -852,6 +859,109 @@ describe('benchmark useStore 纯函数与契约映射', () => {
     await store.deleteRun(102)
     expect(listener).toHaveBeenCalledTimes(3)
   })
+
+  it('buildBoundEndpointGroups 按目标聚合多副本多协议并稳定排序，filterBoundEndpointGroups 准确按状态与关键词筛选', () => {
+    const baseBinding = makeLocalModel().bindings[0]!
+    const summary = buildBoundEndpointGroups(
+      [
+        {
+          ...baseBinding,
+          endpoint_id: 21,
+          name: 'qwen3-5-4b-fp8-asy0·副本1',
+          protocol: 'anthropic',
+          benchmarkable: false,
+          health_status: 'healthy',
+          weight: 100,
+          priority: 0,
+        },
+        {
+          ...baseBinding,
+          endpoint_id: 22,
+          name: 'qwen3-5-4b-fp8-asy0·副本1',
+          protocol: 'openai',
+          benchmarkable: true,
+          health_status: 'healthy',
+          weight: 100,
+          priority: 0,
+        },
+        {
+          ...baseBinding,
+          endpoint_id: 23,
+          name: 'qwen3-5-4b-fp8-asy0·副本2',
+          protocol: 'openai',
+          benchmarkable: true,
+          health_status: 'degraded',
+          weight: 80,
+          priority: 1,
+        },
+        {
+          ...baseBinding,
+          endpoint_id: 24,
+          name: 'qwen3-5-4b-fp8-asy0·副本2',
+          protocol: 'anthropic',
+          benchmarkable: false,
+          binding_enabled: false,
+          health_status: 'healthy',
+          weight: 80,
+          priority: 1,
+        },
+        {
+          ...baseBinding,
+          endpoint_id: 25,
+          name: 'qwen3-5-4b-fp8-asy0·副本1',
+          upstream_type: 'external',
+          provider_name: 'CloudVendor',
+          deployment_id: null,
+          protocol: 'openai',
+          benchmarkable: true,
+          health_status: 'stopped',
+          weight: 50,
+          priority: 2,
+        },
+      ],
+      makeLocalModel().deployments,
+    )
+
+    // 同部署同名副本聚合，不同来源/供应商的同名端点不误合并
+    expect(summary.totalBindings).toBe(5)
+    expect(summary.groupCount).toBe(3)
+    expect(summary.benchmarkableCount).toBe(3)
+    expect(summary.healthyCount).toBe(2)
+    expect(summary.abnormalCount).toBe(3)
+    expect(summary.healthyCount + summary.abnormalCount).toBe(summary.totalBindings)
+    expect(summary.hasMixedSources).toBe(true)
+    expect(summary.hasVariedRouting).toBe(true)
+
+    // 组内协议按「可压测优先 → OpenAI 优先」稳定排序
+    expect(summary.groups[0]?.protocols.map((proto) => proto.protocol)).toEqual([
+      'openai',
+      'anthropic',
+    ])
+    expect(summary.groups[0]?.protocols[0]?.pillStatusLabel).toBe('健康 · 可压测')
+    expect(summary.groups[0]?.protocols[1]?.pillStatusLabel).toBe('健康')
+    expect(summary.groups[1]?.protocols[0]?.pillStatusLabel).toBe('降级 · 可压测')
+    expect(summary.groups[1]?.protocols[1]?.pillStatusLabel).toBe('已停用')
+    expect(summary.groups[2]?.protocols[0]?.pillStatusLabel).toBe('已停止 · 可压测')
+
+    // 状态筛选
+    const benchmarkableOnly = filterBoundEndpointGroups(summary.groups, 'benchmarkable')
+    expect(benchmarkableOnly).toHaveLength(3)
+    expect(benchmarkableOnly.every((group) => group.protocols.every((proto) => proto.benchmarkable))).toBe(true)
+
+    const abnormalOnly = filterBoundEndpointGroups(summary.groups, 'abnormal')
+    expect(abnormalOnly).toHaveLength(2)
+    expect(abnormalOnly[0]?.name).toBe('qwen3-5-4b-fp8-asy0·副本2')
+    expect(abnormalOnly[0]?.protocols).toHaveLength(2)
+
+    // 关键词筛选：按目标名命中保留整组协议；按协议命中仅保留对应协议
+    const byName = filterBoundEndpointGroups(summary.groups, 'all', '副本2')
+    expect(byName).toHaveLength(1)
+    expect(byName[0]?.protocols).toHaveLength(2)
+
+    const byProtocol = filterBoundEndpointGroups(summary.groups, 'all', 'anthropic')
+    expect(byProtocol).toHaveLength(2)
+    expect(byProtocol.every((group) => group.protocols.every((proto) => proto.protocol === 'anthropic'))).toBe(true)
+  })
 })
 
 describe('benchmark reportExport 报告构建', () => {
@@ -886,6 +996,57 @@ describe('benchmark reportExport 报告构建', () => {
     expect(html).toContain('<svg ')
     expect(html).not.toContain('<script>alert(1)</script>')
     expect(html).toContain('&lt;script&gt;alert(1)&lt;/script&gt;')
+  })
+
+  it('HTML 报告将绑定端点从详情网格拆为独立端点卡片网格，支持多副本合并、空态与 XSS 转义', () => {
+    const baseBinding = makeLocalModel().bindings[0]!
+    const multiReplicaReport = makeReport({
+      run: makeRun({
+        model_snapshot: makeLocalModel({
+          bindings: [
+            {
+              ...baseBinding,
+              endpoint_id: 31,
+              name: 'qwen3-5-4b-fp8-asy0·副本1',
+              protocol: 'anthropic',
+              benchmarkable: false,
+            },
+            {
+              ...baseBinding,
+              endpoint_id: 32,
+              name: 'qwen3-5-4b-fp8-asy0·副本1',
+              protocol: 'openai',
+              benchmarkable: true,
+            },
+            {
+              ...baseBinding,
+              endpoint_id: 33,
+              name: '<img src=x onerror=alert(1)>·副本2',
+              protocol: 'openai',
+              benchmarkable: true,
+              health_status: 'degraded',
+            },
+          ],
+        }),
+      }),
+    })
+    const html = buildReportHtml(multiReplicaReport, '#1261a8')
+    expect(html).toContain('<h2>绑定端点</h2>')
+    expect(html).toContain('class="ep-grid"')
+    expect(html.match(/class="ep-card"/g)).toHaveLength(2)
+    expect(html).toContain('2 个端点 · 可压测 2 / 3 · 异常 1')
+    expect(html).not.toContain('<div class="field-label">绑定端点</div>')
+    expect(html).not.toContain('<img src=x onerror=alert(1)>')
+    expect(html).toContain('&lt;img src=x onerror=alert(1)&gt;·副本2')
+
+    const emptyBindingsHtml = buildReportHtml(
+      makeReport({
+        run: makeRun({
+          model_snapshot: makeLocalModel({ bindings: [] }),
+        }),
+      }),
+    )
+    expect(emptyBindingsHtml).toContain('暂无绑定端点快照')
   })
 
   it('未配置品牌 logo 时渲染产品默认 SVG 标与默认品牌名，配置图片/Emoji/品牌名时按类型渲染并做 XSS 转义', () => {
@@ -1682,6 +1843,170 @@ describe('BenchmarkReport 顶部参数摘要与性能趋势标题渲染', () => 
     })
     expect(doneWrapper.text()).toContain('采集完成')
     doneWrapper.unmount()
+  })
+
+  it('测试详情以独立子区块聚合展示多副本绑定端点，并支持多端点折叠展开、筛选与切任务重置', async () => {
+    const baseBinding = makeLocalModel().bindings[0]!
+    const bindings = Array.from({ length: 8 }, (_, idx) => {
+      const replica = idx + 1
+      const name = `qwen3-5-4b-fp8-asy0·副本${replica}`
+      return [
+        {
+          ...baseBinding,
+          endpoint_id: replica * 10 + 1,
+          name,
+          protocol: 'anthropic',
+          benchmarkable: false,
+          health_status: replica === 8 ? 'degraded' : 'healthy',
+        },
+        {
+          ...baseBinding,
+          endpoint_id: replica * 10 + 2,
+          name,
+          protocol: 'openai',
+          benchmarkable: true,
+          health_status: 'healthy',
+        },
+      ]
+    }).flat()
+
+    const run = makeRun({
+      id: 501,
+      model_snapshot: makeLocalModel({ bindings }),
+    })
+    const observedRows = [makeInterval(0), makeInterval(1)].map(intervalToStageRow)
+    const wrapper = mount(BenchmarkReport, {
+      props: {
+        run,
+        running: false,
+        stopping: false,
+        configCollapsed: true,
+        progress: 100,
+        reportTime: '2026-11-27 10:04:00',
+        observedRows,
+        selectedIndex: 1,
+        tableView: 'performance',
+        downloading: false,
+        definitions: [],
+        incomplete: false,
+        incompleteReason: null,
+      },
+      global: { stubs: reportStubs },
+    })
+
+    // 展开测试详情
+    await wrapper.find('.bench-details-toggle').trigger('click')
+    await nextTick()
+
+    // 键值网格中不再出现纯文本「绑定端点」，改为单端点卡片网格（16 个绑定聚合为 8 张卡片，默认展示前 6 张）
+    const dlLabels = wrapper.findAll('dl dt').map((node) => node.text())
+    expect(dlLabels).not.toContain('绑定端点')
+    expect(wrapper.findAll('.bench-ep-card')).toHaveLength(6)
+    expect(wrapper.text()).toContain('8 个端点')
+    expect(wrapper.text()).toContain('可压测 8 / 16')
+    expect(wrapper.text()).toContain('qwen3-5-4b-fp8-asy0·副本1')
+    expect(wrapper.text()).toContain('qwen3-5-4b-fp8-asy0·副本6')
+    expect(wrapper.text()).not.toContain('qwen3-5-4b-fp8-asy0·副本7')
+
+    // 展开全部后显示全部 8 张卡片
+    const expandBtn = wrapper.find('.bench-ep-link-btn')
+    expect(expandBtn.text()).toContain('展开全部 8 个端点（隐藏 2 个）')
+    await expandBtn.trigger('click')
+    await nextTick()
+    expect(wrapper.findAll('.bench-ep-card')).toHaveLength(8)
+    expect(wrapper.text()).toContain('qwen3-5-4b-fp8-asy0·副本7')
+    expect(wrapper.text()).toContain('qwen3-5-4b-fp8-asy0·副本8')
+    expect(wrapper.find('.bench-ep-link-btn').text()).toBe('收起部分端点')
+
+    // 通过原生分段控件切换「异常」筛选，仅展示降级的副本 8 卡片
+    const abnormalRadio = wrapper.find('input[type="radio"][value="abnormal"]')
+    expect(abnormalRadio.exists()).toBe(true)
+    await abnormalRadio.setValue(true)
+    await nextTick()
+    expect(wrapper.findAll('.bench-ep-card')).toHaveLength(1)
+    expect(wrapper.text()).toContain('qwen3-5-4b-fp8-asy0·副本8')
+    expect(wrapper.text()).not.toContain('qwen3-5-4b-fp8-asy0·副本1')
+
+    // 点击筛选后的副本 8 卡片：通过 useDialog 打开详情弹窗，并透传该端点的完整协议组与关联部署
+    await wrapper.find('.bench-ep-card').trigger('click')
+    expect(useDialog).toHaveBeenCalledTimes(1)
+    const dialogOpts = vi.mocked(useDialog).mock.calls[0]![0]
+    expect(dialogOpts.title).toBe('绑定端点详情')
+    expect(dialogOpts.component).toBe(BenchmarkEndpointDetailModal)
+    expect(dialogOpts.btn).toBe(false)
+    const modalProps = dialogOpts.props as {
+      group: { name: string; protocols: Array<{ protocol: string }> }
+      deployment: { deployment_id: string } | null
+    }
+    expect(modalProps.group.name).toBe('qwen3-5-4b-fp8-asy0·副本8')
+    expect(modalProps.group.protocols).toHaveLength(2)
+    expect(modalProps.deployment?.deployment_id).toBe(run.model_snapshot.deployments[0]?.deployment_id)
+
+    // 切换 run.id 后详情收起且端点展开/筛选状态自动重置
+    await wrapper.setProps({ run: { ...run, id: 502 } })
+    await nextTick()
+    await wrapper.find('.bench-details-toggle').trigger('click')
+    await nextTick()
+    expect(wrapper.findAll('.bench-ep-card')).toHaveLength(6)
+    expect(wrapper.text()).toContain('qwen3-5-4b-fp8-asy0·副本1')
+    expect(wrapper.text()).not.toContain('qwen3-5-4b-fp8-asy0·副本7')
+
+    wrapper.unmount()
+  })
+
+  it('BenchmarkEndpointDetailModal 完整展示基础信息、关联部署、命中请求与各协议绑定明细', () => {
+    const model = makeLocalModel()
+    const baseBinding = model.bindings[0]!
+    const grouped = buildBoundEndpointGroups(
+      [
+        {
+          ...baseBinding,
+          endpoint_id: 91,
+          name: 'qwen3-5-4b-fp8-asy0·副本1',
+          protocol: 'openai',
+          benchmarkable: true,
+          health_status: 'healthy',
+          weight: 100,
+          priority: 1,
+          capabilities: ['chat', 'tools'],
+        },
+        {
+          ...baseBinding,
+          endpoint_id: 92,
+          name: 'qwen3-5-4b-fp8-asy0·副本1',
+          protocol: 'anthropic',
+          benchmarkable: false,
+          binding_enabled: false,
+          endpoint_enabled: true,
+          health_status: 'degraded',
+          weight: 50,
+          priority: 2,
+          capabilities: [],
+        },
+      ],
+      model.deployments,
+    )
+    const wrapper = mount(BenchmarkEndpointDetailModal, {
+      props: {
+        group: grouped.groups[0]!,
+        deployment: model.deployments[0] ?? null,
+        landingMap: new Map([[91, 88]]),
+      },
+    })
+    const text = wrapper.text()
+    expect(text).toContain('qwen3-5-4b-fp8-asy0·副本1')
+    expect(text).toContain('本地部署')
+    expect(text).toContain('88 次')
+    expect(text).toContain('协议绑定（2）')
+    expect(text).toContain('#91')
+    expect(text).toContain('#92')
+    expect(text).toContain('OpenAI 兼容')
+    expect(text).toContain('Anthropic')
+    expect(text).toContain('路由绑定已停用')
+    expect(text).toContain('100 / 1')
+    expect(text).toContain('50 / 2')
+    expect(text).toContain('chat · tools')
+    wrapper.unmount()
   })
 })
 

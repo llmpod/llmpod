@@ -64,7 +64,11 @@ export function useMenuVisibility() {
   const loading = ref(false)
   /** 正在保存的行路径(null=空闲);同一时刻只跑一次保存,避免全量覆盖接口并发互踩 */
   const savingPath = ref<string | null>(null)
-  const rows = ref<MenuRow[]>([])
+  // 首帧直接用 auth.menus 预填:进页前守卫已拉取过字典,挂载瞬间即呈现真实高度,
+  // 避免 <n-tabs animated> onAnimationEnter 同步量到空态高度导致先向上收缩再向下撑开
+  const rows = ref<MenuRow[]>(buildRows(auth.menus))
+  /** 变更序号:每次 toggle 递增,避免挂载发起的旧 getMenus 晚到后覆盖乐观更新或保存结果 */
+  let mutationSeq = 0
 
   /** 用保存后的最终下线集回显行,并写回本地字典:侧栏即时生效 */
   function apply(disabled: string[]) {
@@ -74,11 +78,17 @@ export function useMenuVisibility() {
   }
 
   async function load() {
-    loading.value = true
+    const seq = mutationSeq
+    // 已有预填行时静默刷新最新服务端态(不闪 spinner 遮罩),仅冷启动无数据时展示加载态
+    const showSpin = rows.value.length === 0
+    if (showSpin) loading.value = true
     try {
-      rows.value = buildRows((await getMenus()) ?? {})
+      const fresh = (await getMenus()) ?? {}
+      if (seq !== mutationSeq) return
+      rows.value = buildRows(fresh)
+      auth.menus = fresh
     } finally {
-      loading.value = false
+      if (showSpin) loading.value = false
     }
   }
 
@@ -87,6 +97,7 @@ export function useMenuVisibility() {
     if (savingPath.value) return
     const row = rows.value.find((item) => item.path === path)
     if (!row || row.locked || row.enabled === visible) return
+    mutationSeq += 1
     const prev = row.enabled
     row.enabled = visible
     savingPath.value = path

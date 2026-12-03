@@ -1,6 +1,8 @@
 import { DEFAULT_BRAND_CONFIG, escapeHtml, IMAGE_LOGO_RE } from '@repo/hooks'
 import {
   BENCHMARK_PERCENTILES,
+  BOUND_ENDPOINTS_DETAIL_LABEL,
+  buildBoundEndpointGroups,
   buildModelProfile,
   EFFORT_LABELS,
   failureKindLabel,
@@ -13,8 +15,12 @@ import {
   MODE_NAMES,
   RUN_STATUS_MAP,
   runErrorKindLabel,
+  type BenchmarkBindingSnapshot,
+  type BenchmarkDeploymentSnapshot,
   type BenchmarkReportData,
   type BenchmarkStageRow,
+  type BoundEndpointGroup,
+  type BoundEndpointProtocolItem,
 } from './useStore'
 
 /** 导出报告消费的品牌信息（均可选，留空回落产品默认名称与默认 SVG 标） */
@@ -263,6 +269,83 @@ function renderFieldGrid(items: ReadonlyArray<readonly [string, string | null]>,
     .join('')}</div>`
 }
 
+function formatExportPrimaryStatus(proto: BoundEndpointProtocolItem): string {
+  if (!proto.enabled) {
+    return proto.healthStatus === 'healthy' ? '已停用' : `${proto.healthLabel} · 已停用`
+  }
+  return proto.healthLabel
+}
+
+function resolveExportStatusClass(proto: BoundEndpointProtocolItem): string {
+  if (proto.pillTone === 'down') return 'ep-status--down'
+  if (proto.pillTone === 'warn') return 'ep-status--warn'
+  if (proto.pillTone === 'muted' || !proto.enabled) return 'ep-status--muted'
+  return proto.benchmarkable ? 'ep-status--ok' : 'ep-status--muted'
+}
+
+function buildExportCardCorner(group: BoundEndpointGroup, hasMixedSources: boolean): string {
+  const parts: string[] = []
+  if (hasMixedSources) parts.push(group.sourceLabel)
+  if (group.providerName) parts.push(group.providerName)
+  return parts.join(' · ')
+}
+
+function buildExportCardMeta(group: BoundEndpointGroup): string {
+  const parts: string[] = []
+  if (group.deploymentName && !group.name.startsWith(group.deploymentName)) {
+    parts.push(`部署 ${group.deploymentName}`)
+  }
+  if (group.upstreamType === 'external' && group.servedModel && group.servedModel !== group.name) {
+    parts.push(group.servedModel)
+  }
+  if (group.uniformRouting && group.weight != null && group.priority != null) {
+    parts.push(`权重 ${group.weight} · 优先级 ${group.priority}`)
+  }
+  return parts.join(' · ')
+}
+
+function renderBoundEndpointsHtml(
+  bindings: readonly BenchmarkBindingSnapshot[] | null | undefined,
+  deployments: readonly BenchmarkDeploymentSnapshot[] | null | undefined,
+): string {
+  const summary = buildBoundEndpointGroups(bindings, deployments)
+  if (!summary.totalBindings) {
+    return '<h2>绑定端点</h2><div class="empty-block"><p>暂无绑定端点快照</p></div>'
+  }
+
+  const metaParts = [
+    `${formatNumber(summary.groupCount)} 个端点`,
+    `可压测 ${formatNumber(summary.benchmarkableCount)} / ${formatNumber(summary.totalBindings)}`,
+    ...(summary.abnormalCount > 0 ? [`异常 ${formatNumber(summary.abnormalCount)}`] : []),
+  ]
+
+  const cardsHtml = summary.groups
+    .map((group) => {
+      const corner = buildExportCardCorner(group, summary.hasMixedSources)
+      const cornerHtml = corner ? `<span class="ep-corner">${escapeHtml(corner)}</span>` : ''
+      const meta = buildExportCardMeta(group)
+      const metaHtml = meta ? `<div class="ep-sub">${escapeHtml(meta)}</div>` : ''
+      const rowsHtml = group.protocols
+        .map((proto) => {
+          const routingTag = !group.uniformRouting
+            ? `<span class="ep-proto-routing">权重 ${escapeHtml(String(proto.weight))} / 优先级 ${escapeHtml(String(proto.priority))}</span>`
+            : ''
+          const benchmarkHtml = proto.benchmarkable
+            ? '<span class="ep-sep">·</span><span class="ep-bench">可压测</span>'
+            : ''
+          return `<div class="ep-row"><div class="ep-proto"><span>${escapeHtml(proto.protocolLabel)}</span>${routingTag}</div><div class="ep-state"><i class="ep-dot ep-dot--${proto.pillTone}"></i><span class="${resolveExportStatusClass(proto)}">${escapeHtml(formatExportPrimaryStatus(proto))}</span>${benchmarkHtml}</div></div>`
+        })
+        .join('')
+
+      return `<div class="ep-card"><div class="ep-card-head"><div class="ep-name">${escapeHtml(group.name)}</div>${cornerHtml}</div>${metaHtml}<div class="ep-card-body">${rowsHtml}</div></div>`
+    })
+    .join('')
+
+  return `<h2>绑定端点</h2>
+    <div class="section-meta">${escapeHtml(metaParts.join(' · '))}</div>
+    <div class="ep-grid">${cardsHtml}</div>`
+}
+
 /** 基于 GET /runs/{id}/report 的同一份数据源，生成可离线浏览并支持打印另存 PDF 的 HTML 报告 */
 export function buildReportHtml(
   report: BenchmarkReportData,
@@ -479,6 +562,12 @@ export function buildReportHtml(
     )
     .join('')
 
+  const detailFields = profile.details.filter(([label]) => label !== BOUND_ENDPOINTS_DETAIL_LABEL)
+  const boundEndpointsHtml = renderBoundEndpointsHtml(
+    run.model_snapshot.bindings,
+    run.model_snapshot.deployments,
+  )
+
   const definitionsHtml = (definitions ?? []).length
     ? `<h2>统计口径</h2>
     <ul class="notes">${definitions
@@ -531,6 +620,29 @@ ${faviconLinkHtml}
   th, td { border-bottom: 1px solid #eceef2; padding: 8px 10px; text-align: right; }
   th:first-child, td:first-child { text-align: left; }
   th { background: #fbfbfd; color: #4b5563; font-weight: 600; }
+  .section-meta { margin: -4px 0 10px; font-size: 12px; color: #6b7280; font-variant-numeric: tabular-nums; }
+  .ep-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+  .ep-card { background: #fbfbfd; border: 1px solid #eceef2; border-radius: 8px; padding: 11px 14px; break-inside: avoid; }
+  .ep-card-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+  .ep-name { font-size: 13px; font-weight: 600; color: #111827; word-break: break-word; }
+  .ep-corner { font-size: 11px; color: #6b7280; flex-shrink: 0; }
+  .ep-sub { margin-top: 2px; font-size: 11px; color: #6b7280; font-variant-numeric: tabular-nums; }
+  .ep-card-body { margin-top: 8px; padding-top: 7px; border-top: 1px solid #eceef2; display: flex; flex-direction: column; gap: 4px; }
+  .ep-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; font-size: 12px; font-variant-numeric: tabular-nums; }
+  .ep-proto { display: inline-flex; align-items: center; gap: 6px; color: #374151; font-weight: 500; min-width: 0; }
+  .ep-proto-routing { font-size: 11px; font-weight: 400; color: #6b7280; }
+  .ep-state { display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; }
+  .ep-dot { display: inline-block; width: 6px; height: 6px; border-radius: 999px; flex-shrink: 0; }
+  .ep-dot--ok { background: #16a34a; }
+  .ep-dot--warn { background: #d97706; }
+  .ep-dot--down { background: #dc2626; }
+  .ep-dot--muted { background: #9ca3af; }
+  .ep-status--ok { color: #374151; }
+  .ep-status--muted { color: #6b7280; }
+  .ep-status--warn { color: #b45309; font-weight: 500; }
+  .ep-status--down { color: #b91c1c; font-weight: 500; }
+  .ep-sep { color: #d1d5db; }
+  .ep-bench { color: ${safePrimary}; font-weight: 500; }
   ul.notes { margin: 8px 0 0; padding-left: 18px; color: #4b5563; font-size: 12px; }
   ul.notes li { margin-bottom: 6px; }
   .footer { margin-top: 24px; padding-top: 12px; border-top: 1px solid #e9e9e9; display: flex; justify-content: space-between; font-size: 12px; color: #6b7280; }
@@ -561,7 +673,8 @@ ${faviconLinkHtml}
     <h2>测试配置</h2>
     ${renderFieldGrid(configFields, 3)}
     <h2>模型与网关详情</h2>
-    ${renderFieldGrid(profile.details, 3)}
+    ${renderFieldGrid(detailFields, 3)}
+    ${boundEndpointsHtml}
     ${
       rows.length
         ? `<h2>时段明细 / 性能指标</h2>

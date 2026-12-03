@@ -58,11 +58,10 @@ const groups = computed(() =>
     segmented
   >
     <div class="flex flex-col gap-[1.2rem] pt-[.5rem]">
-      <!-- min-h 定面板高度基线:tab 切入时 rows 尚未返回,若随空态塌陷,面板高度过渡会
-           先收缩再被数据撑开(两段跳动);取略高于加载完成态,spinner 在此范围内居中 -->
+      <!-- 仅冷启动无预填行时给加载态兜底高度;正常切入由 auth.menus 首帧直接撑出真实高度 -->
       <n-spin
         :show="loading"
-        class="min-h-[48rem]"
+        :class="loading && !rows.length ? 'min-h-[48rem]' : undefined"
       >
         <div
           v-if="rows.length"
@@ -134,7 +133,7 @@ const groups = computed(() =>
           </div>
         </div>
         <n-empty
-          v-else
+          v-else-if="!loading"
           class="py-[2rem]"
           description="暂无可配置的菜单"
         />

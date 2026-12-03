@@ -70,7 +70,10 @@ const groups = computed(() =>
     segmented
   >
     <div class="flex flex-col gap-[1.2rem] pt-[.5rem]">
-      <n-spin :show="loading">
+      <n-spin
+        :show="loading"
+        :class="loading && !rows.length ? 'min-h-[48rem]' : undefined"
+      >
         <div
           v-if="rows.length"
           class="flex flex-col gap-[1.6rem]"
@@ -141,7 +144,7 @@ const groups = computed(() =>
           </div>
         </div>
         <n-empty
-          v-else
+          v-else-if="!loading"
           class="py-[2rem]"
           description="暂无可配置的菜单"
         />

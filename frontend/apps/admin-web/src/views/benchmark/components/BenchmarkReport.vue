@@ -34,6 +34,7 @@ import {
   type BenchmarkStageRow,
   type BenchmarkTableView,
 } from '../useStore'
+import BenchmarkBoundEndpoints from './BenchmarkBoundEndpoints.vue'
 import BenchmarkChart, { type BenchmarkChartSeries } from './BenchmarkChart.vue'
 import BenchmarkStagePerfTable from './BenchmarkStagePerfTable.vue'
 import BenchmarkStageUsageTable from './BenchmarkStageUsageTable.vue'
@@ -977,6 +978,13 @@ function stepStage(delta: -1 | 1): void {
             </dd>
           </div>
         </dl>
+
+        <BenchmarkBoundEndpoints
+          :run-id="run.id"
+          :bindings="run.model_snapshot.bindings"
+          :deployments="run.model_snapshot.deployments"
+          :landing="landing"
+        />
 
         <div v-if="definitions.length" class="border-t border-line pt-[1.4rem]">
           <div class="mb-[.8rem] text-xs font-semibold text-strong">统计口径说明</div>

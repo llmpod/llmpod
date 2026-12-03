@@ -172,6 +172,62 @@ export interface DetailSnapshotItem {
   wide?: boolean
 }
 
+export type BoundEndpointHealthTone = 'ok' | 'warn' | 'down' | 'muted'
+export type BoundEndpointFilter = 'all' | 'benchmarkable' | 'abnormal'
+
+export interface BoundEndpointProtocolItem {
+  endpointId: number
+  protocol: string
+  protocolLabel: string
+  healthStatus: string
+  healthLabel: string
+  healthTone: BoundEndpointHealthTone
+  pillTone: BoundEndpointHealthTone
+  pillStatusLabel: string
+  benchmarkable: boolean
+  bindingEnabled: boolean
+  endpointEnabled: boolean
+  enabled: boolean
+  abnormal: boolean
+  statusText: string
+  weight: number
+  priority: number
+  engineType: string | null
+  servedModel: string | null
+  contextWindow: number | null
+  runtimeContext: number | null
+  capabilities: readonly string[]
+}
+
+export interface BoundEndpointGroup {
+  key: string
+  name: string
+  upstreamType: string
+  sourceLabel: string
+  providerName: string | null
+  servedModel: string | null
+  deploymentId: string | null
+  deploymentName: string | null
+  uniformRouting: boolean
+  weight: number | null
+  priority: number | null
+  benchmarkableCount: number
+  healthyCount: number
+  abnormalCount: number
+  protocols: BoundEndpointProtocolItem[]
+}
+
+export interface BoundEndpointsSummary {
+  totalBindings: number
+  groupCount: number
+  benchmarkableCount: number
+  healthyCount: number
+  abnormalCount: number
+  hasMixedSources: boolean
+  hasVariedRouting: boolean
+  groups: BoundEndpointGroup[]
+}
+
 export interface BenchmarkModeTagConfig {
   label: string
   type?: TagProps['type']
@@ -662,6 +718,272 @@ export function buildModelProfile(snapshot: BenchmarkModelSnapshot): BenchmarkMo
     fields,
     details,
   }
+}
+
+export const BOUND_ENDPOINTS_DETAIL_LABEL = '绑定端点'
+
+const PROTOCOL_SORT_ORDER: Record<string, number> = {
+  openai: 0,
+  anthropic: 1,
+}
+
+const UPSTREAM_TYPE_LABELS: Record<string, string> = {
+  local: '本地',
+  external: '外部',
+}
+
+function resolveHealthTone(healthStatus: string): BoundEndpointHealthTone {
+  if (healthStatus === 'healthy') return 'ok'
+  if (healthStatus === 'degraded') return 'warn'
+  if (healthStatus === 'stopped') return 'muted'
+  return 'down'
+}
+
+/** 将同一目标（如多副本中的同副本多协议绑定）聚合为结构化分组，供报告详情页与 HTML 导出共用 */
+export function buildBoundEndpointGroups(
+  bindings: readonly BenchmarkBindingSnapshot[] | null | undefined,
+  deployments: readonly BenchmarkDeploymentSnapshot[] | null | undefined = [],
+): BoundEndpointsSummary {
+  const list = bindings ?? []
+  const deploymentNames = new Map<string, string>()
+  for (const dep of deployments ?? []) {
+    if (dep.deployment_id && dep.name) {
+      deploymentNames.set(dep.deployment_id, dep.name)
+    }
+  }
+
+  const groupMap = new Map<
+    string,
+    {
+      key: string
+      name: string
+      upstreamType: string
+      sourceLabel: string
+      providerName: string | null
+      servedModel: string | null
+      deploymentId: string | null
+      deploymentName: string | null
+      protocols: BoundEndpointProtocolItem[]
+    }
+  >()
+
+  const upstreamTypes = new Set<string>()
+  const routingKeys = new Set<string>()
+  let benchmarkableCount = 0
+  let healthyCount = 0
+  let abnormalCount = 0
+
+  for (const binding of list) {
+    const enabled = binding.binding_enabled && binding.endpoint_enabled
+    const healthLabel = HEALTH_STATUS_LABELS[binding.health_status] ?? binding.health_status
+    const healthTone = resolveHealthTone(binding.health_status)
+    const abnormal = !enabled || binding.health_status !== 'healthy'
+    const pillTone: BoundEndpointHealthTone = !enabled
+      ? healthTone === 'down'
+        ? 'down'
+        : 'muted'
+      : healthTone
+    const statusText = binding.benchmarkable
+      ? '可压测'
+      : !enabled
+        ? '已停用'
+        : '非 OpenAI'
+    const pillStatusLabel = !enabled
+      ? binding.health_status === 'healthy'
+        ? '已停用'
+        : `${healthLabel} · 已停用`
+      : binding.benchmarkable
+        ? `${healthLabel} · 可压测`
+        : healthLabel
+
+    if (binding.benchmarkable) benchmarkableCount += 1
+    if (abnormal) {
+      abnormalCount += 1
+    } else {
+      healthyCount += 1
+    }
+
+    upstreamTypes.add(binding.upstream_type)
+    routingKeys.add(`${binding.weight}:${binding.priority}`)
+
+    const protocolItem: BoundEndpointProtocolItem = {
+      endpointId: binding.endpoint_id,
+      protocol: binding.protocol,
+      protocolLabel: PROTOCOL_LABELS[binding.protocol] ?? binding.protocol,
+      healthStatus: binding.health_status,
+      healthLabel,
+      healthTone,
+      pillTone,
+      pillStatusLabel,
+      benchmarkable: binding.benchmarkable,
+      bindingEnabled: binding.binding_enabled,
+      endpointEnabled: binding.endpoint_enabled,
+      enabled,
+      abnormal,
+      statusText,
+      weight: binding.weight,
+      priority: binding.priority,
+      engineType: binding.engine_type,
+      servedModel: binding.served_model,
+      contextWindow: binding.context_window,
+      runtimeContext: binding.runtime_context,
+      capabilities: binding.capabilities ?? [],
+    }
+
+    const groupKey = [
+      binding.upstream_type,
+      binding.deployment_id ?? '',
+      binding.provider_name ?? '',
+      binding.name,
+    ].join('::')
+
+    const existing = groupMap.get(groupKey)
+    if (existing) {
+      existing.protocols.push(protocolItem)
+      if (!existing.servedModel && binding.served_model) {
+        existing.servedModel = binding.served_model
+      }
+    } else {
+      groupMap.set(groupKey, {
+        key: groupKey,
+        name: binding.name,
+        upstreamType: binding.upstream_type,
+        sourceLabel: UPSTREAM_TYPE_LABELS[binding.upstream_type] ?? binding.upstream_type,
+        providerName: binding.provider_name,
+        servedModel: binding.served_model,
+        deploymentId: binding.deployment_id,
+        deploymentName: binding.deployment_id
+          ? (deploymentNames.get(binding.deployment_id) ?? null)
+          : null,
+        protocols: [protocolItem],
+      })
+    }
+  }
+
+  const groups: BoundEndpointGroup[] = Array.from(groupMap.values()).map((entry) => {
+    const sortedProtocols = [...entry.protocols].sort((left, right) => {
+      if (left.benchmarkable !== right.benchmarkable) {
+        return Number(right.benchmarkable) - Number(left.benchmarkable)
+      }
+      const orderDiff =
+        (PROTOCOL_SORT_ORDER[left.protocol] ?? 99) - (PROTOCOL_SORT_ORDER[right.protocol] ?? 99)
+      if (orderDiff !== 0) return orderDiff
+      const labelDiff = left.protocol.localeCompare(right.protocol)
+      if (labelDiff !== 0) return labelDiff
+      return left.endpointId - right.endpointId
+    })
+
+    const firstProto = sortedProtocols[0]
+    const uniformRouting =
+      firstProto != null &&
+      sortedProtocols.every(
+        (proto) => proto.weight === firstProto.weight && proto.priority === firstProto.priority,
+      )
+
+    let groupBenchmarkable = 0
+    let groupHealthy = 0
+    let groupAbnormal = 0
+    for (const proto of sortedProtocols) {
+      if (proto.benchmarkable) groupBenchmarkable += 1
+      if (proto.abnormal) {
+        groupAbnormal += 1
+      } else {
+        groupHealthy += 1
+      }
+    }
+
+    return {
+      key: entry.key,
+      name: entry.name,
+      upstreamType: entry.upstreamType,
+      sourceLabel: entry.sourceLabel,
+      providerName: entry.providerName,
+      servedModel: entry.servedModel,
+      deploymentId: entry.deploymentId,
+      deploymentName: entry.deploymentName,
+      uniformRouting,
+      weight: uniformRouting && firstProto ? firstProto.weight : null,
+      priority: uniformRouting && firstProto ? firstProto.priority : null,
+      benchmarkableCount: groupBenchmarkable,
+      healthyCount: groupHealthy,
+      abnormalCount: groupAbnormal,
+      protocols: sortedProtocols,
+    }
+  })
+
+  return {
+    totalBindings: list.length,
+    groupCount: groups.length,
+    benchmarkableCount,
+    healthyCount,
+    abnormalCount,
+    hasMixedSources: upstreamTypes.size > 1,
+    hasVariedRouting: routingKeys.size > 1,
+    groups,
+  }
+}
+
+/** 按状态筛选与关键词过滤聚合后的绑定端点组（组名命中时保留组内已筛协议，仅协议命中时保留命中协议） */
+export function filterBoundEndpointGroups(
+  groups: readonly BoundEndpointGroup[],
+  filter: BoundEndpointFilter = 'all',
+  keyword = '',
+): BoundEndpointGroup[] {
+  const normalizedKeyword = keyword.trim().toLowerCase()
+  const matched: BoundEndpointGroup[] = []
+
+  for (const group of groups) {
+    const byStatus = group.protocols.filter((proto) => {
+      if (filter === 'benchmarkable') return proto.benchmarkable
+      if (filter === 'abnormal') return proto.abnormal
+      return true
+    })
+    if (!byStatus.length) continue
+
+    if (!normalizedKeyword) {
+      matched.push({ ...group, protocols: byStatus })
+      continue
+    }
+
+    const groupHaystack = [
+      group.name,
+      group.sourceLabel,
+      group.providerName,
+      group.servedModel,
+      group.deploymentName,
+    ]
+      .filter(Boolean)
+      .join(' ')
+      .toLowerCase()
+
+    if (groupHaystack.includes(normalizedKeyword)) {
+      matched.push({ ...group, protocols: byStatus })
+      continue
+    }
+
+    const byKeyword = byStatus.filter((proto) => {
+      const protoHaystack = [
+        proto.protocol,
+        proto.protocolLabel,
+        proto.healthStatus,
+        proto.healthLabel,
+        proto.statusText,
+        proto.pillStatusLabel,
+        proto.servedModel,
+        proto.engineType,
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase()
+      return protoHaystack.includes(normalizedKeyword)
+    })
+
+    if (byKeyword.length) {
+      matched.push({ ...group, protocols: byKeyword })
+    }
+  }
+
+  return matched
 }
 
 // === 计划估算与配置校验 ===
@@ -1270,7 +1592,9 @@ export function buildDetailSnapshot(
 
   items.push(
     ...profile.fields.map(([label, value]) => ({ label, value })),
-    ...profile.details.map(([label, value]) => ({ label, value: value ?? '—' })),
+    ...profile.details
+      .filter(([label]) => label !== BOUND_ENDPOINTS_DETAIL_LABEL)
+      .map(([label, value]) => ({ label, value: value ?? '—' })),
   )
 
   if (run.executor_info) {

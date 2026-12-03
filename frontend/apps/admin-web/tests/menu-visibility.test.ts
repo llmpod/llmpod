@@ -165,4 +165,64 @@ describe('设置页「模块管理」tab(本人自助 GET/POST /auth/menus)', ()
     await vi.waitFor(() => expect(wrapper.text()).toContain('暂无可配置的菜单'))
     wrapper.unmount()
   })
+
+  it('首帧同步预填:getMenus 返回前即按 auth.menus 渲染行且不闪空态与遮罩,返回后静默同步最新态', async () => {
+    let resolveMenus!: (dict: Record<string, { enabled: boolean }>) => void
+    vi.mocked(getMenus).mockImplementation(
+      () => new Promise((resolve) => { resolveMenus = resolve }),
+    )
+    const wrapper = mountPage()
+    // 挂载同步帧即有完整模块行(避免 <n-tabs animated> 量到空态高度先收缩再撑开)
+    expect(wrapper.text()).toContain('总览大屏')
+    expect(wrapper.text()).toContain('模型市场')
+    expect(wrapper.text()).not.toContain('暂无可配置的菜单')
+    expect(wrapper.find('.n-spin-content--spinning').exists()).toBe(false)
+    expect(wrapper.findAll('.n-switch')[1].classes()).not.toContain('n-switch--active')
+    // 服务端最新态返回后静默刷新行与 store
+    resolveMenus({
+      '/admin/dashboard': { enabled: true },
+      '/admin/model-mark': { enabled: true },
+      '/admin/config': { enabled: true },
+    })
+    await vi.waitFor(() =>
+      expect(wrapper.findAll('.n-switch')[1].classes()).toContain('n-switch--active'),
+    )
+    expect(useAuthStore().menus['/admin/model-mark']).toEqual({ enabled: true })
+    wrapper.unmount()
+  })
+
+  it('首帧预填竞态:挂载 getMenus 挂起时切换开关,旧拉取晚到不会冲掉新态', async () => {
+    let resolveMenus!: (dict: Record<string, { enabled: boolean }>) => void
+    vi.mocked(getMenus).mockImplementation(
+      () => new Promise((resolve) => { resolveMenus = resolve }),
+    )
+    vi.mocked(updateMyMenus).mockResolvedValue({ user_id: 1, disabled: [] })
+    const wrapper = mountPage()
+    // 未等 getMenus 返回即开启「模型市场」
+    await wrapper.findAll('.n-switch')[1].trigger('click')
+    await vi.waitFor(() =>
+      expect(wrapper.findAll('.n-switch')[1].classes()).toContain('n-switch--active'),
+    )
+    // 挂载时的旧 getMenus(模型市场为关)此时才返回:应被丢弃,不得回滚开关与 store
+    resolveMenus(makeDict())
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(wrapper.findAll('.n-switch')[1].classes()).toContain('n-switch--active')
+    expect(useAuthStore().menus['/admin/model-mark']).toEqual({ enabled: true })
+    wrapper.unmount()
+  })
+
+  it('冷启动(auth.menus 为空):加载期间展示遮罩且不闪空态文案,返回空字典后才显示空态', async () => {
+    let resolveMenus!: (dict: Record<string, { enabled: boolean }>) => void
+    vi.mocked(getMenus).mockImplementation(
+      () => new Promise((resolve) => { resolveMenus = resolve }),
+    )
+    const wrapper = mount(MenuVisibility)
+    await vi.waitFor(() => expect(wrapper.find('.n-spin-content--spinning').exists()).toBe(true))
+    expect(wrapper.text()).not.toContain('暂无可配置的菜单')
+    resolveMenus({})
+    await vi.waitFor(() => expect(wrapper.text()).toContain('暂无可配置的菜单'))
+    expect(wrapper.find('.n-spin-content--spinning').exists()).toBe(false)
+    wrapper.unmount()
+  })
 })
