@@ -139,12 +139,6 @@ curl -fsSL https://llmpod.ai/src/download/install.sh -o install.sh && sudo bash 
 
 完整文档见[文档目录](docs/README.md)，包含部署指南、API 接入与后端开发环境。
 
-## 交流反馈
-
-欢迎加入 QQ 交流群，交流安装部署、模型适配和使用经验，也欢迎反馈问题、提出功能建议。
-
-**QQ 交流群：836253774** · [点击加入交流群](https://qm.qq.com/q/o9aWnbPMnS)
-
 ## 参与贡献
 
 欢迎提交问题、改进文档或贡献代码。
@@ -156,3 +150,12 @@ curl -fsSL https://llmpod.ai/src/download/install.sh -o install.sh && sudo bash 
 ## 许可证
 
 本项目采用 [GNU Affero General Public License v3.0（AGPL-3.0-only）](LICENSE)。第三方依赖、推理引擎、模型文件及其他外部组件遵循各自的许可条款。
+
+## 交流反馈
+
+用微信扫码关注 LLMPod 公众号，或加入 QQ 群交流安装部署、模型适配和使用经验。
+
+| 微信公众号 | QQ 交流群 |
+| :---: | :---: |
+| <img src="docs/images/readme/wechat-official.webp" alt="LLMPod 微信公众号二维码" width="160"> | <img src="docs/images/readme/qq-group.webp" alt="LLMPod 官方 QQ 群二维码" width="160"> |
+| 微信扫一扫 | [点击加入 QQ 群 · 836253774](https://qm.qq.com/q/o9aWnbPMnS) |
