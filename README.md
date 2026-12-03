@@ -18,11 +18,7 @@ LLMPod 帮助个人、团队和企业将自有算力上的模型交付为可用�
 
 **让模型跑起来，让业务接得上，让资源和用量看得清。**
 
-<p align="center">
-  <a href="https://llmpod.ai/film/">
-    <img src="docs/images/readme/promo-cover.png" alt="观看 LLMPod 宣传片（50 秒）" width="1440" />
-  </a>
-</p>
+https://github.com/user-attachments/assets/1ddb82f5-6f57-44da-8753-4d6d25b70a9a
 
 ## 适用场景
 
