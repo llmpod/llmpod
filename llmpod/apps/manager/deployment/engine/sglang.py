@@ -184,8 +184,12 @@ class SGLangAdapter(EngineAdapter):
     default_ipc = "host"
     default_shm_size = "16g"
     default_restart_policy = "no"
-    # SGLang http_server 自带 anthropic 兼容层（/v1/messages 与 openai 面同进程同端口，无需启动 flag）
-    supported_protocols = ["openai", "anthropic"]
+    # SGLang http_server 自带 anthropic 兼容层（/v1/messages 与 openai 面同进程同端口，无需启动 flag）；
+    # /v1/responses 同理。responses 地板 0.5.1（0.5.0 无——GitHub tag 逐版核验
+    # serving_responses.py，0.5.1 起 @app.post("/v1/responses") 默认注册、init 无 flag
+    # 门控；0.5.17 本地镜像工件复核，未真机实测）
+    supported_protocols = ["openai", "anthropic", "responses"]
+    protocol_floors = {"responses": "0.5.1"}
     default_protocol = "openai"
     # 显存占比 flag：用户熟悉的首要依据（账本预留与注入均取它）
     memory_utilization_flag = "--mem-fraction-static"

@@ -29,14 +29,22 @@ CATEGORY_PATHS: dict[ModelType, str] = {
 # 可达——类别判定用 ModelType.is_generative 唯一定义处，与 engine.protocols_for 同源）
 ANTHROPIC_MESSAGE_PATH = "messages"
 
+# responses 协议（OpenAI Responses API /v1/responses）的主端点子路径。同挂在
+# 引擎的 chat serving 上（vLLM/SGLang 同进程同端口，无需启动 flag），仅生成类
+# 可达；引擎版本地板（vLLM 0.15.0 / SGLang 0.5.1 起）见各引擎适配器的
+# protocol_floors 声明。
+RESPONSES_PATH = "responses"
+
 
 def category_to_path(category: str, protocol: str = "openai") -> str | None:
     """category → 主端点 path；未知 category 返回 None（由调用方决定默认/报错）。
 
     ``ModelType`` 为 ``StrEnum``，成员与字符串等值同 hash，故 ``CATEGORY_PATHS`` 以枚举为键
     但可直接用字符串查表——enum 键只换得字典字面量的拼写期 typo 检查，查表无需枚举转换。
-    ``protocol="anthropic"`` 查 anthropic 面 path（仅生成类有值）。
+    ``protocol="anthropic"`` / ``"responses"`` 查对应协议面 path（仅生成类有值）。
     """
     if protocol == "anthropic":
         return ANTHROPIC_MESSAGE_PATH if ModelType.is_generative(category) else None
+    if protocol == "responses":
+        return RESPONSES_PATH if ModelType.is_generative(category) else None
     return CATEGORY_PATHS.get(category)

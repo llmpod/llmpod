@@ -39,6 +39,17 @@ class TestAnthropicPath:
         assert category_to_path("llm", protocol="anthropic") is not None
         assert category_to_path("multimodal", protocol="anthropic") is not None
 
+
+class TestResponsesPath:
+    def test_responses_generate_categories(self):
+        assert category_to_path("llm", protocol="responses") == "responses"
+        assert category_to_path("multimodal", protocol="responses") == "responses"
+
+    def test_responses_pooling_categories_none(self):
+        """embedding/rerank 无 responses 面——path=None（调用方不建该协议行）。"""
+        assert category_to_path("embedding", protocol="responses") is None
+        assert category_to_path("rerank", protocol="responses") is None
+
     def test_openai_default_protocol_unchanged(self):
         assert category_to_path("llm") == category_to_path("llm", protocol="openai")
 
@@ -54,17 +65,38 @@ class TestAdapterCategories:
 
 
 class TestAdapterProtocols:
-    def test_generate_model_gets_both_protocols(self):
-        """vLLM/SGLang 生成类模型同时暴露 openai + anthropic 面。"""
+    def test_generate_model_gets_all_protocols(self):
+        """vLLM/SGLang 生成类模型同时暴露 openai + anthropic + responses 面。"""
         for adapter in (VLLMAdapter, SGLangAdapter):
-            assert adapter.protocols_for("llm") == ["openai", "anthropic"]
-            assert adapter.protocols_for("multimodal") == ["openai", "anthropic"]
+            assert adapter.protocols_for("llm") == ["openai", "anthropic", "responses"]
+            assert adapter.protocols_for("multimodal") == ["openai", "anthropic", "responses"]
 
-    def test_pooling_model_anthropic_stripped(self):
-        """embedding/rerank 只有 openai 面（引擎无 anthropic pooling 兼容层）。"""
+    def test_pooling_model_extra_protocols_stripped(self):
+        """embedding/rerank 只有 openai 面（引擎无 anthropic/responses pooling 兼容层）。"""
         for adapter in (VLLMAdapter, SGLangAdapter):
             assert adapter.protocols_for("embedding") == ["openai"]
             assert adapter.protocols_for("rerank") == ["openai"]
+
+    def test_responses_floor_vllm(self):
+        """vLLM responses 地板 0.15.0：低于不出面（面挂着也是永远 404 的空面）。
+
+        边界证据见 VLLMAdapter.protocol_floors 注释（tag 逐版核验 + 镜像复核 + 真机）。
+        """
+        assert VLLMAdapter.protocols_for("llm", "0.14.1") == ["openai", "anthropic"]
+        assert VLLMAdapter.protocols_for("llm", "0.15.0") == ["openai", "anthropic", "responses"]
+        assert VLLMAdapter.protocols_for("llm", "0.34.0") == ["openai", "anthropic", "responses"]
+        # 版本未知（未显式选 image_tag）：不猜测、保守出面，由上游 404 反馈
+        assert VLLMAdapter.protocols_for("llm") == ["openai", "anthropic", "responses"]
+
+    def test_responses_floor_sglang(self):
+        """SGLang responses 地板 0.5.1（tag 源码核验；未真机，见适配器注释）。"""
+        assert SGLangAdapter.protocols_for("llm", "0.5.0") == ["openai", "anthropic"]
+        assert SGLangAdapter.protocols_for("llm", "0.5.1") == ["openai", "anthropic", "responses"]
+
+    def test_floor_does_not_apply_to_other_protocols(self):
+        """地板只门控声明了的协议：anthropic 无地板，旧版本部署照常出面。"""
+        assert "anthropic" in VLLMAdapter.protocols_for("llm", "0.10.0")
+        assert VLLMAdapter.protocol_floors.get("anthropic") is None
 
     def test_mindie_openai_only(self):
         """MindIE 仅 openai 面：编排器据此只建 openai 端点行（编排端点投影的既定口径）。

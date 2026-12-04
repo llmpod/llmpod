@@ -268,7 +268,10 @@ class TestResolve:
             image_catalog.pick_image(engine="vllm", arch="nvidia", driver_version="595.84", engine_version="0.34.0")
             == "vllm/vllm-openai:v0.34.0"
         )
-        assert image_catalog.pick_image(engine="vllm", arch="nvidia", driver_version="575.64", engine_version="0.34.0") is None
+        assert (
+            image_catalog.pick_image(engine="vllm", arch="nvidia", driver_version="575.64", engine_version="0.34.0")
+            is None
+        )
         for driver in ("535.288.01", "570.211.01"):
             entry = image_catalog.pick_entry(
                 engine="vllm",
@@ -876,7 +879,18 @@ class TestRocmEntries:
     def test_vllm_rocm_025_plus_versions_all_selectable(self):
         """0.25 以上每个版本都有通用镜像条目（tag 均已核实存在于 Docker Hub），
         全部非 default（默认仍是 0.34.0）。"""
-        for version in ("0.25.1", "0.26.0", "0.27.1", "0.28.0", "0.29.0", "0.30.0", "0.31.0", "0.32.0", "0.33.0", "0.34.0"):
+        for version in (
+            "0.25.1",
+            "0.26.0",
+            "0.27.1",
+            "0.28.0",
+            "0.29.0",
+            "0.30.0",
+            "0.31.0",
+            "0.32.0",
+            "0.33.0",
+            "0.34.0",
+        ):
             entry = image_catalog.pick_entry(engine="vllm", arch="rocm", engine_version=version)
             assert entry is not None, version
             assert entry.image == f"vllm/vllm-openai-rocm:v{version}", version
@@ -898,3 +912,4 @@ class TestRocmEntries:
             if e.engine_version and image_catalog.engine_vocab(e.engine, e.engine_version) is None
         ]
         assert missing == []
+

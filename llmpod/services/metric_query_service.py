@@ -23,10 +23,11 @@ from llmpod.utils.time import now_local
 # 分位数插值/桶合并都按它对位，新增边界只改打点端一处
 LATENCY_BUCKET_BOUNDS = _LATENCY_BUCKETS
 
-# 上游表示「生成撞到输出上限」的结束原因：openai 用 length、anthropic 用 max_tokens。
+# 上游表示「生成撞到输出上限」的结束原因：openai 用 length、anthropic 用
+# max_tokens、responses 的 incomplete_details.reason 用 max_output_tokens。
 # ``request_log.finish_reason`` 原样存上游取值，翻译只在本处一处做——截断率
 # （/realtime 的 KPI 与 /models 的列）都从这里取口径。
-TRUNCATED_FINISH_REASONS = ("length", "max_tokens")
+TRUNCATED_FINISH_REASONS = ("length", "max_tokens", "max_output_tokens")
 
 GRANULARITY_MINUTES = {"5m": 5, "1h": 60, "1d": 1440}
 

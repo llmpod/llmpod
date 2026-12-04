@@ -41,7 +41,10 @@ class ModelEndpoint(Base, IntIdMixin, TimestampMixin):
         String(50), nullable=False, comment="引擎类型：vllm | sglang | ...；外部=external"
     )
     protocol: Mapped[str] = mapped_column(
-        String(50), nullable=False, server_default="openai", comment="协议：openai | anthropic（一协议一条记录）"
+        String(50),
+        nullable=False,
+        server_default="openai",
+        comment="协议：openai | anthropic | responses（一协议一条记录）",
     )
     api_base: Mapped[str] = mapped_column(
         String(512), nullable=False, comment="当前实际转发地址（快照；本地由部署同步，外部写死）"

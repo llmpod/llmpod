@@ -11,8 +11,9 @@ from llmpod.db.base import Base, IntIdMixin, TimestampMixin
 class RouteBinding(Base, IntIdMixin, TimestampMixin):
     """路由成员（Route ↔ ModelEndpoint 多对多带属性）。
 
-    每个成员一个来源端点，weight 为「协议内归一权重」（openai 成员间比、anthropic 成员间比）；
-    priority 大者先选（故障降级）；enabled=false 手动移除候选（保留记录）。
+    每个成员一个来源端点，weight 为「协议内归一权重」（openai 成员间比、anthropic
+    成员间比、responses 成员间比，跨协议不混）；priority 大者先选（故障降级）；
+    enabled=false 手动移除候选（保留记录）。
     """
 
     __tablename__ = "route_binding"

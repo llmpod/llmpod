@@ -61,7 +61,9 @@ class CreateEndpointItem(BaseModel):
 class CreateEndpointRequest(BaseModel):
     """登记入参：共享一份连接配置，收模型数组（1..100；单条录入即长度 1 的数组）。"""
 
-    protocol: str = Field(..., pattern="^(openai|anthropic)$", description="协议：openai | anthropic")
+    protocol: str = Field(
+        ..., pattern="^(openai|anthropic|responses)$", description="协议：openai | anthropic | responses"
+    )
     api_base: str = Field(..., min_length=1, max_length=512, description="转发基址（如 https://api.openai.com/v1）")
     api_key: str | None = Field(None, max_length=255, description="外部 API Key")
     provider_name: str | None = Field(None, max_length=100, description="供应商名（前端分组）")
@@ -94,7 +96,7 @@ class TestEndpointRequest(BaseModel):
     """探测入参：任一项不传就回落 ``endpoint_id`` 那行的存储值（编辑弹窗不回传已存 Key）。"""
 
     endpoint_id: int | None = Field(None, description="已登记端点 ID；不传则全部字段由本次入参给出")
-    protocol: str | None = Field(None, pattern="^(openai|anthropic)$", description="协议；不传则用已存行的")
+    protocol: str | None = Field(None, pattern="^(openai|anthropic|responses)$", description="协议；不传则用已存行的")
     api_base: str | None = Field(None, min_length=1, max_length=512, description="转发基址；不传则用已存行的")
     served_model: str | None = Field(None, min_length=1, max_length=255, description="上游模型名；不传则用已存行的")
     api_key: str | None = Field(None, max_length=255, description="外部 API Key；不传则用已存行的")
@@ -107,7 +109,9 @@ class FetchModelsRequest(BaseModel):
     不收 ``path``：它是 chat 主路径，与清单地址（固定 ``{api_base}/models``）无关。
     """
 
-    protocol: str = Field(..., pattern="^(openai|anthropic)$", description="协议：openai | anthropic")
+    protocol: str = Field(
+        ..., pattern="^(openai|anthropic|responses)$", description="协议：openai | anthropic | responses"
+    )
     api_base: str = Field(..., min_length=1, max_length=512, description="转发基址（如 https://api.openai.com/v1）")
     api_key: str | None = Field(None, max_length=255, description="外部 API Key")
 

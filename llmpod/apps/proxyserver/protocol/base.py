@@ -1,6 +1,6 @@
 """协议层抽象：抽象基类 + 转发结果类型 + 共享工具。
 
-每个协议（openai chat / embeddings / anthropic messages / rerank）实现一个
+每个协议（openai chat / embeddings / anthropic messages / responses / rerank）实现一个
 ``ProtocolAdapter`` 子类，把协议专属逻辑收口到实现类：
 
 - 转发参数：model 别名 → served_model、流式注入；

@@ -39,9 +39,13 @@ class RequestLog(Base, IntIdMixin):
     model_alias: Mapped[str] = mapped_column(String(255), nullable=False, comment="对外模型别名")
     served_model: Mapped[str | None] = mapped_column(String(255), nullable=True, comment="引擎内部模型名")
     operation: Mapped[str] = mapped_column(
-        String(32), nullable=False, comment="操作：chat.completions | anthropic.messages | embeddings | rerank"
+        String(32),
+        nullable=False,
+        comment="操作：chat.completions | anthropic.messages | responses | embeddings | rerank",
     )
-    protocol: Mapped[str | None] = mapped_column(String(32), nullable=True, comment="协议：openai | anthropic")
+    protocol: Mapped[str | None] = mapped_column(
+        String(32), nullable=True, comment="协议：openai | anthropic | responses"
+    )
     engine: Mapped[str | None] = mapped_column(String(50), nullable=True, comment="引擎类型（vllm/sglang/...）")
     upstream_type: Mapped[str | None] = mapped_column(
         String(20),
@@ -78,6 +82,11 @@ class RequestLog(Base, IntIdMixin):
     cached_tokens: Mapped[int | None] = mapped_column(
         Integer, nullable=True, comment="缓存命中 token（prompt 子集）；NULL=引擎未上报，0=明确无命中"
     )
+    reasoning_tokens: Mapped[int | None] = mapped_column(
+        Integer,
+        nullable=True,
+        comment="推理 token（responses 的 output 子集，output_tokens 已含）；NULL=协议无此口径或未上报",
+    )
     cost: Mapped[Decimal | None] = mapped_column(Numeric(12, 6), nullable=True, comment="费用（usage × 定价）")
     latency_ms: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="端到端延迟（毫秒）")
     ttft_ms: Mapped[int | None] = mapped_column(
@@ -86,7 +95,7 @@ class RequestLog(Base, IntIdMixin):
     finish_reason: Mapped[str | None] = mapped_column(
         String(32),
         nullable=True,
-        comment="上游结束原因原样存（openai finish_reason / anthropic stop_reason；length/max_tokens = 被输出上限截断）",
+        comment="上游结束原因原样存（openai finish_reason / anthropic stop_reason / responses incomplete_details.reason；length、max_tokens、max_output_tokens = 被输出上限截断）",
     )
     status: Mapped[str] = mapped_column(
         String(20),

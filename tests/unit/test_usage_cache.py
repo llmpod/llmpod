@@ -13,7 +13,43 @@ total/prompt 全量计（引擎总 token 已含缓存部分，再扣会双算）
 
 from __future__ import annotations
 
-from llmpod.apps.proxyserver.usage_cache import extract_cached_tokens, normalize_anthropic_usage
+from llmpod.apps.proxyserver.usage_cache import (
+    extract_cached_tokens,
+    extract_reasoning_tokens,
+    normalize_anthropic_usage,
+)
+
+
+class TestReasoningTokens:
+    """responses 的 output_tokens_details.reasoning_tokens 提取（落账明细列口径）。"""
+
+    def test_responses_output_tokens_details(self):
+        usage = {"output_tokens": 5, "output_tokens_details": {"reasoning_tokens": 3}}
+        assert extract_reasoning_tokens(usage) == 3
+
+    def test_chat_completion_tokens_details_not_read(self):
+        # 该列只在 responses 面回填：chat 面 completion_tokens_details 的同名字段不读
+        usage = {"completion_tokens": 5, "completion_tokens_details": {"reasoning_tokens": 2}}
+        assert extract_reasoning_tokens(usage) is None
+
+    def test_missing_details_returns_none(self):
+        assert extract_reasoning_tokens({"output_tokens": 5}) is None
+
+    def test_none_usage(self):
+        assert extract_reasoning_tokens(None) is None
+
+
+class TestResponsesCachedSource:
+    def test_input_tokens_details_source(self):
+        usage = {"input_tokens": 100, "input_tokens_details": {"cached_tokens": 40}}
+        assert extract_cached_tokens(usage) == 40
+
+    def test_openai_source_wins_on_conflict(self):
+        usage = {
+            "prompt_tokens_details": {"cached_tokens": 10},
+            "input_tokens_details": {"cached_tokens": 40},
+        }
+        assert extract_cached_tokens(usage) == 10
 
 
 class TestOpenAIStyle:

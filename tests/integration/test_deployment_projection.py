@@ -561,19 +561,19 @@ class TestFinalizeEndpointProjection:
         return dep, model, specs
 
     async def test_multi_replica_creates_endpoint_per_replica(self):
-        """3 副本 → 3×2 协议 = 6 行端点；名字 ·副本1..·副本3；api_endpoint = 第一份。"""
+        """3 副本 → 3×3 协议 = 9 行端点；名字 ·副本1..·副本3；api_endpoint = 第一份。"""
         session = FakeSession()
         dep, model, specs = self._stack(session, copies=3)
 
         await get_orchestrator()._finalize(session, dep, specs, get_adapter("vllm"), model)
 
         endpoints = list(session._store.get(ModelEndpoint, {}).values())
-        assert len(endpoints) == 6
+        assert len(endpoints) == 9
         by_replica: dict[str, set[str]] = {}
         for ep in endpoints:
             by_replica.setdefault(ep.model_deployment_replica_id, set()).add(ep.protocol)
         assert set(by_replica) == {"rep-0", "rep-1", "rep-2"}
-        assert all(v == {"openai", "anthropic"} for v in by_replica.values())
+        assert all(v == {"openai", "anthropic", "responses"} for v in by_replica.values())
         names = {ep.name for ep in endpoints}
         # base 是部署名（dep.name="f1"），不是模型名（model.name="Qwen2.5-0.5B"）
         assert names == {"f1·副本1", "f1·副本2", "f1·副本3"}
@@ -592,7 +592,7 @@ class TestFinalizeEndpointProjection:
         await get_orchestrator()._finalize(session, dep, specs, get_adapter("vllm"), model)
 
         endpoints = list(session._store.get(ModelEndpoint, {}).values())
-        assert len(endpoints) == 2
+        assert len(endpoints) == 3
         assert all(ep.name == "f1" for ep in endpoints)
 
     async def test_finalize_idempotent_reentry_fills_missing_only(self):
@@ -616,7 +616,7 @@ class TestFinalizeEndpointProjection:
         await get_orchestrator()._finalize(session, dep, specs, get_adapter("vllm"), model)
 
         endpoints = list(session._store.get(ModelEndpoint, {}).values())
-        assert len(endpoints) == 4  # 2 副本 × 2 协议，rep-0/openai 复用既有行
+        assert len(endpoints) == 6  # 2 副本 × 3 协议，rep-0/openai 复用既有行
 
     async def test_orphan_endpoint_and_binding_cleaned(self):
         """改拓扑遗留的孤儿端点行（replica 已不存在）连绑定一并清，防残留端点进路由。"""
@@ -708,8 +708,8 @@ class TestFinalizeEndpointProjection:
         await get_orchestrator()._finalize(session, dep, specs, get_adapter("vllm"), model)
 
         endpoints = list(session._store.get(ModelEndpoint, {}).values())
-        # 只 decode 引擎出端点（2 协议）；api_base 取 decode head 分片（8001）
-        assert len(endpoints) == 2
+        # 只 decode 引擎出端点（3 协议：openai/anthropic/responses）；api_base 取 decode head 分片（8001）
+        assert len(endpoints) == 3
         assert all(ep.api_base == "http://10.0.1.5:8001/v1" for ep in endpoints)
         assert all(ep.model_deployment_replica_id == "rep-pd" for ep in endpoints)
 

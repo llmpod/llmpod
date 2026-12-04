@@ -1260,7 +1260,12 @@ class DeploymentOrchestrator:
         if self._cancel_event(deployment_id).is_set():
             raise LLMPodError(f"部署 {deployment_id} 在达成确认前被取消")
 
-        protocols = adapter.protocols_for(model.model_type) or [adapter.default_protocol or "openai"]
+        config = DeploymentConfig.model_validate(dep.spec or {})
+        # 协议集 = 引擎面声明按类别 + 版本地板裁剪（protocols_for 唯一口径；存量
+        # running 部署不重跑本投影，升级时由 alembic 0023 一次性补齐 responses 行）
+        protocols = adapter.protocols_for(model.model_type, config.image_tag) or [
+            adapter.default_protocol or "openai"
+        ]
         replicas = await deployment_projection.replica_rows_of(db, deployment_id)
         replicas.sort(key=lambda r: r.seq)
         engines = await deployment_projection.engine_rows_of(db, [r.replica_id for r in replicas])
@@ -1365,7 +1370,7 @@ class DeploymentOrchestrator:
         # 路由查一次、成员逐协议 append（route 复用，避免每端点重复 SELECT）。路由名唯一索引
         # 并发冲突（uq_route_name）不翻部署为 failed——endpoint 已可用，发布缺失可由重入/管理员补。
         try:
-            config = DeploymentConfig.model_validate(dep.spec or {})
+            # config 复用函数前段的解析（同一 dep.spec，pydantic 模型中途无人改写）
             pub = config.publish
             if not pub.auto_publish:
                 return  # 只部署不发布：端点已建，路由/绑定不建（管理员事后手动发布）

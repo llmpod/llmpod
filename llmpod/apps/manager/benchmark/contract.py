@@ -279,7 +279,7 @@ class BenchmarkBindingSnapshot(BaseModel):
 
     endpoint_id: int
     name: str = Field(..., description="端点展示名")
-    protocol: str = Field(..., description="端点协议：openai | anthropic")
+    protocol: str = Field(..., description="端点协议：openai | anthropic | responses")
     upstream_type: str = Field(..., description="上游流向：local | external")
     binding_enabled: bool = Field(..., description="路由绑定是否启用")
     endpoint_enabled: bool = Field(..., description="端点手动启用开关")

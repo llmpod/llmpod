@@ -25,6 +25,7 @@ from llmpod.apps.proxyserver.protocol.openai import (
     get_openai_client,
 )
 from llmpod.apps.proxyserver.protocol.rerank import RerankAdapter, get_rerank_http_client
+from llmpod.apps.proxyserver.protocol.responses import OpenAIResponsesAdapter, get_responses_client
 
 # 操作名 → 适配器实例（与 request_log.operation 同 key；inference_handler 按 operation 索引）
 ADAPTERS: dict[str, ProtocolAdapter] = {
@@ -33,6 +34,7 @@ ADAPTERS: dict[str, ProtocolAdapter] = {
     "anthropic.messages": AnthropicMessagesAdapter(),
     "anthropic.count_tokens": AnthropicCountTokensAdapter(),
     "rerank": RerankAdapter(),
+    "responses": OpenAIResponsesAdapter(),
 }
 
 __all__ = [
@@ -44,9 +46,11 @@ __all__ = [
     "AnthropicMessagesAdapter",
     "AnthropicCountTokensAdapter",
     "RerankAdapter",
+    "OpenAIResponsesAdapter",
     "get_openai_client",
     "get_anthropic_client",
     "get_rerank_http_client",
+    "get_responses_client",
     "close_shared_clients",
     "collect_passthrough_headers",
     "json_payload",

@@ -305,8 +305,12 @@ class VLLMAdapter(EngineAdapter):
     default_ipc = "host"
     default_shm_size = "16g"
     default_restart_policy = "no"
-    # vLLM serve 自带 anthropic 兼容层（/v1/messages 与 openai 面同进程同端口，无需启动 flag）
-    supported_protocols = ["openai", "anthropic"]
+    # vLLM serve 自带 anthropic 兼容层（/v1/messages 与 openai 面同进程同端口，无需启动 flag）；
+    # /v1/responses 同理。responses 地板 0.15.0（0.14.2 无——GitHub tag 逐版核验
+    # responses/api_router.py 且 0.15.1 起无条件挂载；0.23.0/0.26.0/0.27.1/0.30.0/0.34.0
+    # 本地镜像工件复核，0.34.0 真机 E2E 全通）
+    supported_protocols = ["openai", "anthropic", "responses"]
+    protocol_floors = {"responses": "0.15.0"}
     default_protocol = "openai"
     # tool calling 解析器兜底值：对多数 instruct 模型合适，也是未知家族的默认值。
     # --enable-auto-tool-choice 必须配 --tool-call-parser（vLLM 启动即强校验），故不能为 None。

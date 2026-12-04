@@ -4,6 +4,9 @@
 1. 规范化 JSON：解析后 sort_keys + 稳定分隔符重序列化再哈希（语义相同即同哈希）；
 2. 有效前缀按协议：OpenAI chat = tools + messages[:-1]（system 在数组头自然包含）；
    Anthropic = 顶层 system + tools + messages[:-1]；
+   Responses = 顶层 instructions + tools + input 项[:-1]（无 messages 数组，
+   会话语义由 input 项列表承载，user/assistant 消息与 function_call/_output
+   项混编；instructions 同 anthropic 的 system——位于消息之前、不随轮次累积）；
 3. 二进制降噪：base64 图片等长值替换为占位符后再参与规范化（哈希=存储内容的纯度）；
 4. 垫场消息（开场的 system / developer）不产出边界：它们跨会话几乎一字不差，若
    参与计数，「只有一段系统提示词」也会成为可命中边界，共享同一段提示词的无关
@@ -58,14 +61,29 @@ def _preamble(messages: list) -> list:
 def _protocol_head(operation: str, payload: dict) -> dict:
     """协议前缀里位于消息之前的部分（整段指纹与链式种子的共同头部）。
 
-    Anthropic 的 system 在顶层，属于头部；OpenAI 的 system / developer 是 messages
-    头部的垫场消息，不属于此（它们的身份由链种子的 ``preamble`` 承担）。``tools``
-    是两者的共同项。头部字段清单是「什么算会话身份」的唯一定义处，两处口径必须同源。
+    Anthropic 的 system 与 Responses 的 instructions 都在顶层，属于头部；OpenAI 的
+    system / developer 是 messages 头部的垫场消息，不属于此（它们的身份由链种子的
+    ``preamble`` 承担）。``tools`` 是三者的共同项。头部字段清单是「什么算会话身份」
+    的唯一定义处，两处口径必须同源。
     """
     head = {"tools": payload.get("tools") or []}
     if operation == "anthropic.messages":
         head["system"] = payload.get("system")
+    if operation == "responses":
+        head["instructions"] = payload.get("instructions")
     return head
+
+
+def _session_items(operation: str, payload: dict) -> list:
+    """会话链的消息序列：chat/anthropic 取 messages；responses 取 input 项列表。
+
+    responses 的字符串 input 是单条当前消息（单轮），无前缀可匹配 → 空列表
+    （无边界产出；身份仍由头部种子承载）。
+    """
+    if operation == "responses":
+        items = payload.get("input")
+        return items if isinstance(items, list) else []
+    return payload.get("messages") or []
 
 
 def compute_conv_prefix_hash(operation: str, payload: dict) -> str | None:
@@ -73,8 +91,8 @@ def compute_conv_prefix_hash(operation: str, payload: dict) -> str | None:
     if operation in _NO_SESSION_OPERATIONS:
         return None
 
-    messages = payload.get("messages") or []
-    prefix = {**_protocol_head(operation, payload), "messages": messages[:-1]}
+    items = _session_items(operation, payload)
+    prefix = {**_protocol_head(operation, payload), "messages": items[:-1]}
     return hashlib.sha256(lenient_utf8(canonical_json(_denoise(prefix)))).hexdigest()
 
 
@@ -112,9 +130,9 @@ def compute_boundary_hashes(operation: str, payload: dict) -> list[str] | None:
     if operation in _NO_SESSION_OPERATIONS:
         return None
 
-    messages = payload.get("messages") or []
-    preamble = _preamble(messages)
-    effective = messages[len(preamble) :]
+    items = _session_items(operation, payload)
+    preamble = _preamble(items)
+    effective = items[len(preamble) :]
     acc = hashlib.sha256(lenient_utf8(_chain_seed(operation, payload, preamble))).hexdigest()
     out: list[str] = []
     for message in effective:

@@ -50,7 +50,7 @@ from llmpod.models import ModelEndpoint
 
 # 端点未登记主路径时的协议缺省主路径（登记了 path 时被 resolve_url 忽略）。
 # 与网关适配器同值，由 tests/unit/test_endpoint_probe.py 的一致性守卫锁住。
-_CHAT_PATH = {"openai": "/chat/completions", "anthropic": "/messages"}
+_CHAT_PATH = {"openai": "/chat/completions", "anthropic": "/messages", "responses": "/responses"}
 # anthropic 版本缺省值：适配器里那份是 ``protocol/anthropic.py`` 的模块私有常量，管理端
 # 不去把它公开化（那是别人的文件），手抄一份 + 守卫测试比对适配器实际发出的请求。
 _ANTHROPIC_VERSION = "2023-06-01"
@@ -353,6 +353,10 @@ def _probe_request(target: ProbeTarget) -> tuple[dict, dict]:
         if target.api_key:
             headers["x-api-key"] = target.api_key
         return body, headers
+    if target.protocol == "responses":
+        # responses 面：input 代替 messages（最小单轮），max_output_tokens 封顶输出
+        body = {"model": target.served_model, "input": _PROBE_PROMPT, "max_output_tokens": 16}
+        return body, bearer_headers(target.api_key)
     return body, bearer_headers(target.api_key)
 
 

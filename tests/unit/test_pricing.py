@@ -41,6 +41,31 @@ class TestComputeCost:
         usage = {"prompt_tokens": 1000, "completion_tokens": 500}
         assert compute_cost(entry, "chat.completions", usage) == Decimal("0.004")
 
+    def test_responses_output_includes_reasoning(self):
+        """responses 计费：output_tokens 已含推理 token，整量按输出价（无推理加价档）。"""
+        entry = _entry(input_price_per_mtok=Decimal("2"), output_price_per_mtok=Decimal("4"))
+        usage = {
+            "prompt_tokens": 1000,
+            "completion_tokens": 500,
+            "output_tokens_details": {"reasoning_tokens": 300},
+        }
+        assert compute_cost(entry, "responses", usage) == Decimal("0.004")
+
+    def test_responses_cached_input_not_double_counted(self):
+        """responses 的 input_tokens 已含 cached：cached 只换档价、不从 prompt 里再扣。"""
+        entry = _entry(
+            input_price_per_mtok=Decimal("2"),
+            output_price_per_mtok=Decimal("0"),
+            cached_input_price_per_mtok=Decimal("0.5"),
+        )
+        usage = {
+            "prompt_tokens": 1000,  # 含 cached 400（responses 口径）
+            "input_tokens_details": {"cached_tokens": 400},
+            "completion_tokens": 0,
+        }
+        # uncached=600 → 600/1e6*2=0.0012；cached=400 → 400/1e6*0.5=0.0002；合计 0.0014
+        assert compute_cost(entry, "responses", usage) == Decimal("0.0014")
+
     def test_chat_cached_differentiated(self):
         entry = _entry(
             input_price_per_mtok=Decimal("2"),
@@ -123,6 +148,27 @@ class TestEstimateCost:
         payload = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 100}
         # est_completion = max_tokens = 100
         assert estimate_cost(entry, "chat.completions", payload) == Decimal("100") / 1_000_000 * Decimal("4")
+
+    def test_responses_max_output_tokens_estimate(self):
+        """responses 预扣：max_output_tokens 封顶输出估算，instructions+input 进输入估算。"""
+        entry = _entry(input_price_per_mtok=Decimal("2"), output_price_per_mtok=Decimal("4"))
+        payload = {
+            "instructions": "be brief",  # 8 ascii
+            "input": [
+                {"type": "message", "role": "user", "content": "hi"},  # 2 ascii
+                {"type": "function_call", "call_id": "c", "name": "f", "arguments": "{}"},  # 2 ascii
+                {"type": "function_call_output", "call_id": "c", "output": "done"},  # 4 ascii
+            ],
+            "max_output_tokens": 100,
+        }
+        # 拼接后 16 ascii → ceil(16/4)=4
+        expected = Decimal("4") / 1_000_000 * Decimal("2") + Decimal("100") / 1_000_000 * Decimal("4")
+        assert estimate_cost(entry, "responses", payload) == expected
+
+    def test_responses_string_input_estimate(self):
+        entry = _entry(input_price_per_mtok=Decimal("2"), output_price_per_mtok=Decimal("0"))
+        payload = {"input": "汉" * 100}
+        assert estimate_cost(entry, "responses", payload) == Decimal("100") / 1_000_000 * Decimal("2")
 
     def test_embeddings_estimate(self):
         """embeddings 预扣估算同样走 input 价。"""

@@ -11,12 +11,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
 
 import httpx
 import pytest
 
 from llmpod.apps.proxyserver.protocol.anthropic import AnthropicMessagesAdapter
 from llmpod.apps.proxyserver.protocol.openai import OpenAIChatAdapter
+from llmpod.apps.proxyserver.protocol.responses import OpenAIResponsesAdapter
 from llmpod.apps.webserver.services import endpoint_probe
 from llmpod.apps.webserver.services.endpoint_probe import (
     ProbeTarget,
@@ -276,6 +278,23 @@ class TestProbeEndpoint:
         assert seen[1].headers["anthropic-version"] == "2023-06-01"
         assert '"max_tokens":1' in seen[1].read().decode()
 
+    async def test_responses_default_path_and_body(self, monkeypatch):
+        """responses 协议：缺省主路径 /responses，input 代替 messages、Bearer 头。"""
+        seen = install_probe_transport(monkeypatch, replies(200))
+
+        result = await probe_endpoint(
+            probe_target(protocol="responses", api_base="https://api.example.com", served_model="gpt-5", api_key="sk-r")
+        )
+
+        assert result.healthy is True
+        assert result.url == "https://api.example.com/v1/responses"
+        assert seen[0].headers["authorization"] == "Bearer sk-r"
+        body = json.loads(seen[0].read())
+        assert body["model"] == "gpt-5"
+        assert body["input"] == "ping"
+        assert body["max_output_tokens"] == 16
+        assert "messages" not in body
+
 
 class TestEnsureReachable:
     """接入/编辑前置闸门：不通即 422，安静时才不打扰。"""
@@ -349,7 +368,11 @@ class TestDataPlaneParity:
     ``forward()``**、拿它实际发出的 URL 与头来比，而不是对着测试里的第三份抄件比。
     """
 
-    @pytest.mark.parametrize("adapter", [OpenAIChatAdapter(), AnthropicMessagesAdapter()], ids=["openai", "anthropic"])
+    @pytest.mark.parametrize(
+        "adapter",
+        [OpenAIChatAdapter(), AnthropicMessagesAdapter(), OpenAIResponsesAdapter()],
+        ids=["openai", "anthropic", "responses"],
+    )
     async def test_probe_request_matches_adapter(self, monkeypatch, adapter):
         for path in (None, "custom/path"):
             cfg = probe_target(protocol=adapter.protocol, path=path, api_key="sk-k")

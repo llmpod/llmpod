@@ -19,7 +19,7 @@ from typing import Any, Callable
 
 from llmpod.apps.proxyserver.bodystore import BodyStore
 from llmpod.apps.proxyserver.routing import compute_conv_prefix_hash
-from llmpod.apps.proxyserver.usage_cache import extract_cached_tokens, usage_totals
+from llmpod.apps.proxyserver.usage_cache import extract_cached_tokens, extract_reasoning_tokens, usage_totals
 from llmpod.core.encoding import canonical_json, lenient_utf8
 from llmpod.models import RequestLog
 from llmpod.models.request_log import PROVIDER_NAME_MAX_CHARS
@@ -55,6 +55,7 @@ class _PreparedRow:
     completion_tokens: int
     total_tokens: int
     cached_tokens: int | None
+    reasoning_tokens: int | None
 
 
 @dataclass
@@ -179,6 +180,7 @@ class RequestLogger:
             total_tokens=prepared.total_tokens,
             usage_estimated=record.usage_estimated,
             cached_tokens=prepared.cached_tokens,
+            reasoning_tokens=prepared.reasoning_tokens,
             cost=record.cost,
             latency_ms=record.latency_ms,
             ttft_ms=record.ttft_ms,
@@ -244,4 +246,5 @@ class RequestLogger:
             completion_tokens=completion,
             total_tokens=total,
             cached_tokens=extract_cached_tokens(record.usage),
+            reasoning_tokens=extract_reasoning_tokens(record.usage),
         )

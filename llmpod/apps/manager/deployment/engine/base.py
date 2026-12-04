@@ -245,21 +245,38 @@ class EngineAdapter(ABC):
     # 本引擎「显存占比」flag 名（用户熟悉的引擎参数，作为显存占比取值依据；空串=引擎无此 flag）
     memory_utilization_flag: str = ""
     # 本引擎对外协议（生成一个 ModelEndpoint 行/协议；权威来源——多协议支持改这里，不动 DB）。
-    # anthropic 仅 generate 类模型有效（引擎侧 /v1/messages 挂在 chat serving 上），
-    # embedding/rerank 等 pooling 服务无 anthropic 面。
+    # anthropic / responses 仅 generate 类模型有效（引擎侧 /v1/messages、/v1/responses
+    # 都挂在 chat serving 上），embedding/rerank 等 pooling 服务无这两个面。
     supported_protocols: list[str] = []
     default_protocol: str | None = None  # 首个端点行的 protocol（openai）
+    # 各协议的引擎版本地板（protocol → 引入版本，如 {"responses": "0.15.0"}）：低于该
+    # 版本的部署不登记该协议端点行（面挂了也是永远 404 的空面）。收录即历史事实，
+    # 修改/新增须带一手核验证据（tag 源码逐版 + 本地镜像工件复核，方法见各引擎注释）。
+    # 缺省空 = 声明的协议全版本可用。
+    protocol_floors: dict[str, str] = {}
 
     @classmethod
-    def protocols_for(cls, model_type: str) -> list[str]:
-        """模型类别实际可用的协议集：supported_protocols 按类别裁剪。
+    def protocols_for(cls, model_type: str, engine_version: str | None = None) -> list[str]:
+        """模型类别实际可用的协议集：supported_protocols 依次按类别、版本地板裁剪。
 
-        anthropic 面（/v1/messages）只在生成类模型上存在（ModelType.is_generative
-        唯一定义处）；其余类别仅 openai（embeddings/rerank 等无 anthropic 兼容层）。
+        anthropic / responses 面（/v1/messages、/v1/responses）只在生成类模型上存在
+        （ModelType.is_generative 唯一定义处）；其余类别仅 openai（embeddings/rerank
+        等无 anthropic 兼容层）。带版本地板的协议（protocol_floors）在 engine_version
+        低于地板时裁掉；版本未知（None，部署未显式选 image_tag）不猜测、保守放行，
+        由上游 404 反馈（与镜像解析的保守姿态一致）。
         """
-        if "anthropic" in cls.supported_protocols and not ModelType.is_generative(model_type):
-            return [p for p in cls.supported_protocols if p != "anthropic"]
-        return list(cls.supported_protocols)
+        from llmpod.apps.manager.deployment.image_catalog import version_key
+
+        protocols = cls.supported_protocols
+        if not ModelType.is_generative(model_type):
+            protocols = [p for p in protocols if p not in ("anthropic", "responses")]
+        out: list[str] = []
+        for protocol in protocols:
+            floor = cls.protocol_floors.get(protocol)
+            if floor is not None and engine_version is not None and version_key(engine_version) < version_key(floor):
+                continue
+            out.append(protocol)
+        return out
 
     @property
     def default_arch(self) -> str:

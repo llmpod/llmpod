@@ -34,6 +34,39 @@ def _turn(n: int) -> dict:
 
 
 class TestBoundaryHashes:
+    def test_responses_input_items_chain(self):
+        """responses 的会话链在 input 项列表上：追加轮次延伸同一条链。"""
+        base = {
+            "model": "m1",
+            "instructions": "be brief",
+            "tools": [{"type": "function", "name": "f"}],
+            "input": [
+                {"type": "message", "role": "user", "content": "q1"},
+                {"type": "function_call", "call_id": "c1", "name": "f", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "c1", "output": "ok"},
+            ],
+        }
+        extended = dict(base)
+        extended["input"] = base["input"] + [{"type": "message", "role": "user", "content": "q2"}]
+
+        short = compute_boundary_hashes("responses", base)
+        long = compute_boundary_hashes("responses", extended)
+
+        assert len(short) == 3  # 每项一个边界（function_call/_output 也是链节点）
+        assert long[:3] == short  # 前缀一致：客户端回放历史 + 新轮 = 同链延伸
+
+    def test_responses_instructions_participate_in_chain(self):
+        """instructions 同 anthropic 的 system：变则链变（进种子不进边界）。"""
+        base = {"model": "m1", "input": [{"type": "message", "role": "user", "content": "q"}]}
+        changed = {**base, "instructions": "different"}
+
+        assert compute_boundary_hashes("responses", base) != compute_boundary_hashes("responses", changed)
+
+    def test_responses_string_input_yields_no_boundary(self):
+        """字符串 input 是单条当前消息（单轮），无前缀可匹配 → 空链。"""
+        hashes = compute_boundary_hashes("responses", {"model": "m1", "input": "hello"})
+        assert hashes == []
+
     def test_one_hash_per_message(self):
         hashes = compute_boundary_hashes("chat.completions", _turn(3))
         assert hashes is not None

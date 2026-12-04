@@ -1,9 +1,11 @@
 """计费纯函数：真实费用（compute_cost）与预扣估算（estimate_cost）。
 
 单位：元（Decimal）。定价口径 = 每百万 token（per_mtok）。Route = 单模型别名，
-input 价是唯一输入 token 单价（chat 的 prompt、embeddings/rerank 的全部 token）。
-估算用启发式：ASCII/4 + 非 ASCII×1（CJK 取 1 为安全高估），completion 兜底
-max_tokens 或 4096（o1 等模型不支持 max_tokens，无值时给大兜底防欠扣）。
+input 价是唯一输入 token 单价（chat 的 prompt、responses 的 input_tokens、
+embeddings/rerank 的全部 token）。responses 的 output_tokens 已含推理 token，
+按输出价整量计（推理不加价档）。估算用启发式：ASCII/4 + 非 ASCII×1（CJK 取 1 为
+安全高估），completion 兜底 max_tokens 或 4096（o1 等模型不支持 max_tokens，
+无值时给大兜底防欠扣）。
 """
 
 from __future__ import annotations
@@ -25,7 +27,7 @@ def compute_cost(entry: RouteEntry, operation: str, usage: dict | None) -> Decim
         return None
     if operation == "anthropic.messages":
         usage = normalize_anthropic_usage(usage)
-    if operation in ("chat.completions", "anthropic.messages"):
+    if operation in ("chat.completions", "anthropic.messages", "responses"):
         return _compute_llm_cost(entry, usage)
     # embeddings / rerank：input-only 操作，全量 token 按输入价计
     if operation in ("embeddings", "rerank"):
@@ -72,7 +74,7 @@ def estimate_cost(entry: RouteEntry, operation: str, payload: dict | None, est_p
     if not payload:
         return Decimal(0)
     est_prompt = est_prompt if est_prompt is not None else estimate_prompt_tokens(payload, operation)
-    if operation in ("chat.completions", "anthropic.messages"):
+    if operation in ("chat.completions", "anthropic.messages", "responses"):
         cost = Decimal(0)
         if entry.input_price_per_mtok is not None:
             cost += Decimal(est_prompt) / _MT * entry.input_price_per_mtok
@@ -108,7 +110,8 @@ def _text_token_estimate(text: str) -> int:
 
 
 def _extract_max_tokens(payload: dict) -> int | None:
-    for key in ("max_tokens", "max_completion_tokens"):
+    # responses 用 max_output_tokens（chat 家族是 max_tokens / max_completion_tokens）
+    for key in ("max_tokens", "max_completion_tokens", "max_output_tokens"):
         v = payload.get(key)
         if isinstance(v, int) and v > 0:
             return v
@@ -124,12 +127,41 @@ def _extract_input_text(payload: dict, operation: str) -> str:
         if isinstance(docs, list):
             parts.extend(str(d) for d in docs)
         return "".join(parts)
+    if operation == "responses":
+        # Responses：instructions（system 语义，顶层）+ input 项列表/字符串
+        parts = [payload.get("instructions") or ""]
+        parts.append(_responses_input_text(payload.get("input")))
+        return "".join(parts)
     # chat.completions / anthropic.messages：system + messages content。
     # anthropic 的 system 允许字符串或内容块数组两种形态，统一走 _content_to_text。
     parts = [_content_to_text(payload.get("system"))]
     for msg in payload.get("messages") or []:
         if isinstance(msg, dict):
             parts.append(_content_to_text(msg.get("content")))
+    return "".join(parts)
+
+
+def _responses_input_text(inp) -> str:
+    """Responses ``input`` 字段 → 文本（预扣估算口径，宽松不精确）。
+
+    字符串直取（单轮）；项列表逐项抽：消息项的 content（字符串或内容块数组）、
+    function_call 的 arguments、function_call_output 的 output。加密推理项
+    （encrypted_content）不计——密文长度与 token 数无关，宁少勿多（预扣偏大靠
+    completion 兜底补）。
+    """
+    if isinstance(inp, str):
+        return inp
+    if not isinstance(inp, list):
+        return ""
+    parts: list[str] = []
+    for item in inp:
+        if not isinstance(item, dict):
+            continue
+        parts.append(_content_to_text(item.get("content")))
+        arguments = item.get("arguments")
+        if isinstance(arguments, str):
+            parts.append(arguments)
+        parts.append(_content_to_text(item.get("output")))
     return "".join(parts)
 
 

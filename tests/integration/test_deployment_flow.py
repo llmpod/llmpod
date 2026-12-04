@@ -1715,15 +1715,17 @@ class TestReconcilerAdvance:
         assert d.status == "running" and d.phase == "RUNNING"
         assert d.api_endpoint.startswith("http://10.0.1.5:8000")
         endpoints = list(session._store.get(ModelEndpoint, {}).values())
-        # 一协议一行：vLLM 生成类模型同时暴露 openai 面与 anthropic 面（同 api_base）
-        assert len(endpoints) == 2
+        # 一协议一行：vLLM 生成类模型同时暴露 openai / anthropic / responses 三面（同 api_base；
+        # responses 面受引擎版本地板门控——本用例 spec 未设 image_tag，版本未知不门控全出面）
+        assert len(endpoints) == 3
         by_protocol = {ep.protocol: ep for ep in endpoints}
-        assert set(by_protocol) == {"openai", "anthropic"}
+        assert set(by_protocol) == {"openai", "anthropic", "responses"}
         assert all(ep.engine_type == "vllm" for ep in endpoints)
         assert all(ep.served_model == "Qwen2.5-0.5B" for ep in endpoints)
         assert all(ep.health_status == "healthy" for ep in endpoints)
         assert by_protocol["openai"].path == "chat/completions"  # 按 category=llm 派生（子路径，无版本根）
         assert by_protocol["anthropic"].path == "messages"
+        assert by_protocol["responses"].path == "responses"
         assert by_protocol["anthropic"].api_base == by_protocol["openai"].api_base
 
     async def test_finalize_idempotent_no_duplicate_endpoint(self, deployed_stack, monkeypatch):
@@ -1742,8 +1744,8 @@ class TestReconcilerAdvance:
         await advance_deployment(dep.deployment_id)
 
         endpoints = list(session._store.get(ModelEndpoint, {}).values())
-        assert len(endpoints) == 2  # openai + anthropic 各一行，不因重入翻倍
-        assert {ep.protocol for ep in endpoints} == {"openai", "anthropic"}
+        assert len(endpoints) == 3  # openai + anthropic + responses 各一行，不因重入翻倍
+        assert {ep.protocol for ep in endpoints} == {"openai", "anthropic", "responses"}
 
     async def test_finalize_auto_publishes_route_and_binding(self, deployed_stack, monkeypatch):
         """部署 READY 联动自动发布：默认路由(served_model)+每协议各一成员(weight=1)。"""
@@ -1761,8 +1763,8 @@ class TestReconcilerAdvance:
         assert route.name == "Qwen2.5-0.5B" and route.status == "published"
         endpoints = {ep.id: ep.protocol for ep in session._store.get(ModelEndpoint, {}).values()}
         bindings = list(session._store.get(RouteBinding, {}).values())
-        assert len(bindings) == 2  # openai/anthropic 两端点都挂默认路由
-        assert {endpoints[b.endpoint_id] for b in bindings} == {"openai", "anthropic"}
+        assert len(bindings) == 3  # openai/anthropic/responses 三端点都挂默认路由
+        assert {endpoints[b.endpoint_id] for b in bindings} == {"openai", "anthropic", "responses"}
         assert all(b.route_id == route.id and b.weight == 1 for b in bindings)
 
     async def test_finalize_skips_route_when_auto_publish_false(self, deployed_stack, monkeypatch):
@@ -1778,7 +1780,7 @@ class TestReconcilerAdvance:
 
         d = await session.get(ModelDeployment, dep.deployment_id)
         assert d.status == "running"
-        assert len(session._store.get(ModelEndpoint, {}).values()) == 2  # 端点仍建
+        assert len(session._store.get(ModelEndpoint, {}).values()) == 3  # 端点仍建
         assert list(session._store.get(Route, {}).values()) == []  # 路由/绑定不建
         assert list(session._store.get(RouteBinding, {}).values()) == []
 
@@ -2760,3 +2762,4 @@ class TestDeleteDeploymentCascade:
         assert await session.get(ModelDeployment, "dep-1") is None
         assert list(session._store.get(RouteBinding, {}).values()) == []  # binding 仍清
         assert [r.id for r in session._store.get(Route, {}).values()] == [1]  # 手工 route 保留
+

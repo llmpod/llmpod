@@ -1,7 +1,9 @@
-"""usage 口径归一：缓存命中 token 提取 + prompt/completion/total 三段抽取。
+"""usage 口径归一：缓存/推理 token 提取 + prompt/completion/total 三段抽取。
 
-口径：OpenAI = prompt_tokens_details.cached_tokens（顶层 cached_tokens 兜底）；
-Anthropic = cache_read_input_tokens；缺失 → None（未知）与 0（明确无命中）区分。
+口径：OpenAI chat = prompt_tokens_details.cached_tokens（顶层 cached_tokens 兜底）；
+Responses = input_tokens_details.cached_tokens（input_tokens 已含 cached，不做
+求和——anthropic 的「三项求和」口径在这里会把 cached 双计）；Anthropic =
+cache_read_input_tokens。缺失 → None（未知）与 0（明确无命中）区分。
 token 三段以 prompt_tokens/input_tokens 同义对取值，total 缺失按两段之和补。
 """
 
@@ -41,12 +43,15 @@ def extract_cached_tokens(usage: dict | None) -> int | None:
     if not isinstance(usage, dict):
         return None
 
-    details = usage.get("prompt_tokens_details")
-    if isinstance(details, dict) and "cached_tokens" in details:
-        v = _as_int(details["cached_tokens"])
-        if v is not None and v >= 0:
-            return v
-        return None
+    # 同义 detail 源依次取：openai chat = prompt_tokens_details；responses =
+    # input_tokens_details。先命中先返回，源冲突（两处都带）以 openai 家族名为准。
+    for details_key in ("prompt_tokens_details", "input_tokens_details"):
+        details = usage.get(details_key)
+        if isinstance(details, dict) and "cached_tokens" in details:
+            v = _as_int(details["cached_tokens"])
+            if v is not None and v >= 0:
+                return v
+            return None
 
     if "cached_tokens" in usage:
         v = _as_int(usage["cached_tokens"])
@@ -60,6 +65,24 @@ def extract_cached_tokens(usage: dict | None) -> int | None:
             return v
         return None
 
+    return None
+
+
+def extract_reasoning_tokens(usage: dict | None) -> int | None:
+    """从 usage dict 提取推理 token 数（Responses 的 output_tokens_details.reasoning_tokens）。
+
+    Responses 的 output_tokens 已含推理 token（计费整量按输出价），此值仅是
+    request_log.reasoning_tokens 落账明细；该列只在 responses 面回填——只认
+    output_tokens_details 键，chat 面的 completion_tokens_details 同名字段不读
+    （返回 None）。未上报 → None。
+    """
+    if not isinstance(usage, dict):
+        return None
+    details = usage.get("output_tokens_details")
+    if isinstance(details, dict) and "reasoning_tokens" in details:
+        v = _as_int(details["reasoning_tokens"])
+        if v is not None and v >= 0:
+            return v
     return None
 
 

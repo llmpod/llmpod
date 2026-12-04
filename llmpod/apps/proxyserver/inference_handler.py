@@ -1263,7 +1263,9 @@ async def _stream_body(
                 break
         # Anthropic 的 message_start 已带占位 output_tokens=1；若没有带 stop_reason
         # 的 message_delta，正常迭代结束也可能只是上游提前 EOF，仍须按已收到内容估算。
-        if status == "success" and operation == "anthropic.messages" and finish_reason is None:
+        # Responses 无 [DONE] 尾哨兵：终态事件（completed/incomplete/failed/done，
+        # 适配器映射为 finish_reason）即正常收尾的标志——EOF 未见到终态事件同判 interrupted。
+        if status == "success" and operation in ("anthropic.messages", "responses") and finish_reason is None:
             status = "interrupted"
     except (GeneratorExit, asyncio.CancelledError):
         status = "interrupted"

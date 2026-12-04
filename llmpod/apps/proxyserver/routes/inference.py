@@ -23,6 +23,7 @@ from llmpod.apps.proxyserver.protocol import (
     get_anthropic_client,
     get_openai_client,
     get_rerank_http_client,
+    get_responses_client,
 )
 from llmpod.db import get_db, get_redis
 from llmpod.services.model_block_service import active_blocked_route_ids
@@ -112,6 +113,27 @@ async def rerank(
         redis,
         operation="rerank",
         get_client=get_rerank_http_client,
+    )
+
+
+@router.post("/v1/responses")
+async def responses(
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    redis=Depends(get_redis),
+):
+    """OpenAI Responses API（Codex 等编码代理的原生协议）。
+
+    纯透传：仅回写 model 别名；usage/终态事件由适配器逐帧抽出（计费/落账用），
+    客户端收到的事件流与直连引擎一致（无 [DONE] 尾哨兵）。
+    """
+    return await handle_inference_request(
+        request.app.state.proxy,
+        request,
+        db,
+        redis,
+        operation="responses",
+        get_client=get_responses_client,
     )
 
 

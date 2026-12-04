@@ -50,10 +50,10 @@ class ModelType(StrEnum):
     def is_generative(cls, model_type: str | None) -> bool:
         """是否对话生成类模型（llm / multimodal）。未知/空 → False。
 
-        生成类才有 chat 面（openai /v1/chat/completions 与 anthropic /v1/messages
-        都挂在引擎的 chat serving 上）；embedding/rerank 等池化服务只有各自的
-        openai 端点。协议面裁剪（engine.protocols_for）与 path 映射
-        （category.CATEGORY_PATHS / ANTHROPIC_MESSAGE_PATH）共用本判定。
+        生成类才有 chat 面（openai /v1/chat/completions、anthropic /v1/messages 与
+        responses /v1/responses 都挂在引擎的生成式 serving 上）；embedding/rerank
+        等池化服务只有各自的 openai 端点。协议面裁剪（engine.protocols_for）与
+        path 映射（category.CATEGORY_PATHS / RESPONSES_PATH）共用本判定。
         """
         return model_type in (cls.LLM.value, cls.MULTIMODAL.value)
 
