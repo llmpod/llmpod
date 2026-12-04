@@ -302,6 +302,10 @@ class Settings(BaseSettings):
     # 探测与删除都强制落在这些根之内，防止借管理端操作碰到节点上的其它目录。
     model_import_roots: str = ""
     download_min_free_gb: float = 10.0  # Node 下载前磁盘剩余空间下限（GB，不足即 INSUFFICIENT_DISK）
+    # 单文件下载无进展看门狗（秒）：字节超过该时长不涨即判连接挂死、放弃下载线程走重试。
+    # 需容忍镜像站限流退避与慢元数据请求（节流下单个 HEAD 可拖 90 秒、429 退避链数分钟），
+    # 故取分钟级而非秒级；这是 Node 侧分钟粒度的兜底，manager 侧另有 12h 墙钟看门狗。
+    download_stall_timeout_seconds: float = 600.0
 
     # ===== 模型分发 V1.1（local 源：Manager 文件服务下发）=====
     # TTL 取 24h：令牌在每次 attempt 下发时重铸，任务执行受 12h 看门狗上限约束，

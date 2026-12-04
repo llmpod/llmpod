@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+from pathlib import Path
 
 import pytest
 
@@ -548,3 +550,105 @@ class TestDownloadHf:
         )
         assert all(c["extra"]["bytes_total"] is None for c in calls)
         assert calls[-1]["extra"]["bytes_done"] == 0  # 未知 size 不累加
+
+    async def test_stall_watchdog_abandons_thread(self, tmp_path, monkeypatch):
+        """无进展看门狗：下载线程挂死（字节不涨）→ 抛 DownloadStalled 而非永等。
+
+        复现 2026-12-04 事故形态：hf_xet 连接半死，线程永不返回。看门狗在事件循环侧
+        按「字节超时不涨」判死并放弃线程。用户取消事件不得被置位（否则上层误判用户
+        取消、不走重试）。
+        """
+        import threading
+
+        release = threading.Event()
+
+        class _HungHfApi:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def repo_info(self, repo_id, revision=None, files_metadata=False):
+                return _FakeRepoInfo([_FakeSibling("model.bin", 100)])
+
+            def hf_hub_download(self, *, repo_id, filename, revision, local_dir, tqdm_class=None):
+                release.wait(30)  # 模拟挂死：永不返回（测试收尾放行，防线程滞留）
+
+        monkeypatch.setattr("huggingface_hub.HfApi", _HungHfApi)
+        monkeypatch.setattr(_hf, "_PROGRESS_POLL_SECONDS", 0.05)
+        monkeypatch.setattr(_hf.settings, "download_stall_timeout_seconds", 0.2)
+        cancel = asyncio.Event()
+        calls, report = _recorder()
+
+        try:
+            with pytest.raises(_hf.DownloadStalled, match="无进展"):
+                await _hf.download_hf(
+                    source_url="org/m",
+                    revision="main",
+                    source_subpath=None,
+                    token=None,
+                    local_dir=tmp_path / "m",
+                    report=report,
+                    cancel_event=cancel,
+                )
+        finally:
+            release.set()
+        assert not cancel.is_set()  # 挂死 ≠ 用户取消：重试语义不能被污染
+
+    async def test_stall_watchdog_silent_while_bytes_flow(self, tmp_path, monkeypatch):
+        """字节持续增长（慢但在动）→ 看门狗不触发，正常完成。"""
+        import time as _time
+
+        class _SlowHfApi:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def repo_info(self, repo_id, revision=None, files_metadata=False):
+                return _FakeRepoInfo([_FakeSibling("model.bin", 30)])
+
+            def hf_hub_download(self, *, repo_id, filename, revision, local_dir, tqdm_class=None):
+                p = Path(local_dir) / filename
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("data")
+                bar = tqdm_class(total=30)
+                for _ in range(3):  # 每 0.06s 到一个 chunk，总耗时远超单次轮询周期
+                    _time.sleep(0.06)
+                    bar.update(10)
+
+        monkeypatch.setattr("huggingface_hub.HfApi", _SlowHfApi)
+        monkeypatch.setattr(_hf, "_PROGRESS_POLL_SECONDS", 0.02)
+        monkeypatch.setattr(_hf.settings, "download_stall_timeout_seconds", 0.3)
+        calls, report = _recorder()
+
+        await _hf.download_hf(
+            source_url="org/m",
+            revision="main",
+            source_subpath=None,
+            token=None,
+            local_dir=tmp_path / "m",
+            report=report,
+            cancel_event=asyncio.Event(),
+        )
+        # download_hf 正常返回即未触发看门狗；终态 SUCCESS 由 executor 另报
+        assert (tmp_path / "m" / _MANIFEST_NAME).exists()
+
+    async def test_mirror_endpoint_disables_xet(self, tmp_path, monkeypatch):
+        """镜像站 endpoint → 进程置 HF_HUB_DISABLE_XET=1；官方 endpoint 不置。"""
+        file_specs = [("config.json", 10)]
+        monkeypatch.delenv("HF_HUB_DISABLE_XET", raising=False)
+
+        async def _run(source_url):
+            monkeypatch.setattr("huggingface_hub.HfApi", _make_fake_hfapi(file_specs, []))
+            await _hf.download_hf(
+                source_url=source_url,
+                revision="main",
+                source_subpath=None,
+                token=None,
+                local_dir=tmp_path / "m",
+                report=_recorder()[1],
+                cancel_event=asyncio.Event(),
+            )
+
+        await _run("https://huggingface.co/org/m")
+        assert "HF_HUB_DISABLE_XET" not in os.environ  # 官方端点不动
+
+        await _run("https://hf-mirror.com/org/m")
+        assert os.environ.get("HF_HUB_DISABLE_XET") == "1"  # 镜像端点关闭 xet
