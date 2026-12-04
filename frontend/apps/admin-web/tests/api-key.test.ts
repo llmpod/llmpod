@@ -14,6 +14,7 @@ vi.mock('@/api/api-key', () => ({
 }))
 vi.mock('@/api/tenant', () => ({ listTenants: vi.fn() }))
 vi.mock('@/api/publish', () => ({ listPublishes: vi.fn() }))
+vi.mock('@/api/proxy-endpoint', () => ({ getProxyEndpoint: vi.fn() }))
 vi.mock('@/views/api-key/ApiKeyForm.vue', () => ({ default: {} }))
 // useTable 替换为桩以捕获列定义;useOperate 保留真实现(操作列 render 可断言)
 const useTableMock = vi.fn()
@@ -26,6 +27,7 @@ vi.mock('@repo/hooks', async (importOriginal) => {
     useDialog: vi.fn(),
     useConfirm: vi.fn(),
     useEntryAction: vi.fn(),
+    copyToClipboard: vi.fn(),
     message: { error: vi.fn(), success: vi.fn(), info: vi.fn(), warning: vi.fn() },
   }
 })
@@ -43,9 +45,19 @@ import {
 } from '@/api/api-key'
 import { listTenants } from '@/api/tenant'
 import { listPublishes } from '@/api/publish'
-import { useDialog, useConfirm, message } from '@repo/hooks'
+import { getProxyEndpoint } from '@/api/proxy-endpoint'
+import { useDialog, useConfirm, copyToClipboard, message } from '@repo/hooks'
 import type { LmSelectAction } from '@repo/naive-ui'
-import { useStore, formatDecimal, hasAdvancedLimits, localInputToIso, isoToLocalInput, type ApiKeyFormValues } from '@/views/api-key/useStore'
+import {
+  useStore,
+  API_DOCS_URL,
+  buildApiBaseUrls,
+  formatDecimal,
+  hasAdvancedLimits,
+  localInputToIso,
+  isoToLocalInput,
+  type ApiKeyFormValues,
+} from '@/views/api-key/useStore'
 import { useController } from '@/views/api-key/useController'
 
 function makeKey(overrides: Partial<ApiKeyData> = {}): ApiKeyData {
@@ -75,6 +87,15 @@ const store = useStore()
 
 beforeEach(() => {
   vi.clearAllMocks()
+  store.proxyBaseUrl.value = null
+  store.proxyBaseUrlLoading.value = true
+  vi.mocked(copyToClipboard).mockResolvedValue(undefined)
+  vi.mocked(getProxyEndpoint).mockResolvedValue({
+    base_url: 'https://api.example.com/',
+    proxy_host: '0.0.0.0',
+    proxy_port: 8090,
+    advertise_url_configured: true,
+  })
   vi.mocked(listApiKeys).mockResolvedValue([
     makeKey({ id: 1, name: 'key-a', status: 'active', tenant_id: 3 }),
     makeKey({ id: 2, name: 'key-b', status: 'disabled', tenant_id: null }),
@@ -251,6 +272,44 @@ describe('api-key useStore', () => {
     expect(isoToLocalInput(null)).toBeNull()
     expect(isoToLocalInput('bad')).toBeNull()
   })
+
+  it('buildApiBaseUrls: 按 OpenAI(/v1) 与 Claude(根地址) 协议生成两项及占位文案', () => {
+    expect(API_DOCS_URL).toBe('https://docs.llmpod.ai/reference/api/')
+
+    const loadingItems = buildApiBaseUrls(null, true)
+    expect(loadingItems.map((i) => [i.key, i.label, i.value])).toEqual([
+      ['openai', 'OpenAI 协议', '接入地址加载中…'],
+      ['claude', 'Claude 协议', '接入地址加载中…'],
+    ])
+
+    const emptyItems = buildApiBaseUrls(null, false)
+    expect(emptyItems.map((i) => i.value)).toEqual(['暂未获取到接入地址', '暂未获取到接入地址'])
+
+    const readyItems = buildApiBaseUrls('https://api.example.com', false)
+    expect(readyItems.map((i) => [i.key, i.label, i.endpointHint, i.value])).toEqual([
+      ['openai', 'OpenAI 协议', 'POST /v1/chat/completions', 'https://api.example.com/v1'],
+      ['claude', 'Claude 协议', 'POST /v1/messages', 'https://api.example.com'],
+    ])
+  })
+
+  it('fetchProxyEndpoint: 失败静默并回落 loading;成功去尾斜杠且透传 signal', async () => {
+    const controller = new AbortController()
+    vi.mocked(getProxyEndpoint).mockRejectedValueOnce(new Error('network'))
+    await expect(store.fetchProxyEndpoint(controller.signal)).resolves.toBeUndefined()
+    expect(getProxyEndpoint).toHaveBeenCalledWith(controller.signal)
+    expect(store.proxyBaseUrl.value).toBeNull()
+    expect(store.proxyBaseUrlLoading.value).toBe(false)
+
+    vi.mocked(getProxyEndpoint).mockResolvedValueOnce({
+      base_url: 'https://gateway.example.com///',
+      proxy_host: '0.0.0.0',
+      proxy_port: 8090,
+      advertise_url_configured: true,
+    })
+    await store.fetchProxyEndpoint()
+    expect(store.proxyBaseUrl.value).toBe('https://gateway.example.com')
+    expect(store.proxyBaseUrlLoading.value).toBe(false)
+  })
 })
 
 // ---------- controller: 编排 ----------
@@ -320,6 +379,59 @@ describe('api-key useController', () => {
 
     expect(useConfirm).toHaveBeenCalledWith(expect.objectContaining({ title: '删除 API Key' }))
     expect(deleteApiKey).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('挂载自动拉取 Base URL 并暴露 OpenAI/Claude 地址与 API 文档详情链接', async () => {
+    const { controller, wrapper } = mountController()
+    await vi.waitFor(() => expect(controller.proxyBaseUrl.value).toBe('https://api.example.com'))
+    expect(controller.apiDocsUrl).toBe('https://docs.llmpod.ai/reference/api/')
+    expect(controller.apiBaseUrls.value.map((item) => [item.key, item.value])).toEqual([
+      ['openai', 'https://api.example.com/v1'],
+      ['claude', 'https://api.example.com'],
+    ])
+    wrapper.unmount()
+  })
+
+  it('copyBaseUrl: 未就绪时不复制;就绪后复制并置对勾;失败提示错误', async () => {
+    vi.mocked(getProxyEndpoint).mockRejectedValueOnce(new Error('offline'))
+    const { controller, wrapper } = mountController()
+    await vi.waitFor(() => expect(getProxyEndpoint).toHaveBeenCalledTimes(1))
+
+    await controller.copyBaseUrl(controller.apiBaseUrls.value[0])
+    expect(copyToClipboard).not.toHaveBeenCalled()
+
+    await store.fetchProxyEndpoint()
+    const [openaiItem, claudeItem] = controller.apiBaseUrls.value
+    await controller.copyBaseUrl(openaiItem)
+    expect(copyToClipboard).toHaveBeenCalledWith('https://api.example.com/v1')
+    expect(controller.copiedBaseUrlKey.value).toBe('openai')
+
+    vi.mocked(copyToClipboard).mockRejectedValueOnce(new Error('denied'))
+    await controller.copyBaseUrl(claudeItem)
+    expect(copyToClipboard).toHaveBeenLastCalledWith('https://api.example.com')
+    expect(message.error).toHaveBeenCalledWith('复制失败，请手动复制')
+    wrapper.unmount()
+  })
+
+  it('onBaseUrlPopoverShow: 默认隐藏;首次拉取失败后展开 Popover 自动重试', async () => {
+    vi.mocked(getProxyEndpoint).mockRejectedValueOnce(new Error('offline'))
+    const { controller, wrapper } = mountController()
+    expect(controller.baseUrlPopoverShow.value).toBe(false)
+    await vi.waitFor(() => expect(getProxyEndpoint).toHaveBeenCalledTimes(1))
+    await vi.waitFor(() => expect(store.proxyBaseUrlLoading.value).toBe(false))
+    expect(controller.proxyBaseUrl.value).toBeNull()
+
+    // 打开 Popover 触发重试并恢复展示
+    controller.onBaseUrlPopoverShow(true)
+    expect(controller.baseUrlPopoverShow.value).toBe(true)
+    await vi.waitFor(() => expect(controller.proxyBaseUrl.value).toBe('https://api.example.com'))
+    expect(getProxyEndpoint).toHaveBeenCalledTimes(2)
+
+    // 已有地址后再收起/展开不重复请求
+    controller.onBaseUrlPopoverShow(false)
+    controller.onBaseUrlPopoverShow(true)
+    expect(getProxyEndpoint).toHaveBeenCalledTimes(2)
     wrapper.unmount()
   })
 })

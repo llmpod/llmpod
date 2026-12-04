@@ -1,4 +1,6 @@
-import type { TableRequestContext } from '@repo/hooks'
+import { ref } from 'vue'
+import { PROTOCOL_BRAND_HEX, type TableRequestContext } from '@repo/hooks'
+import { getProxyEndpoint } from '@/api/proxy-endpoint'
 import {
   listApiKeys,
   createApiKey,
@@ -15,6 +17,57 @@ import {
 } from '@/api/api-key'
 
 export type { ApiKeyData, ApiKeyCreatedData, ApiKeyStatus, CreateApiKeyPayload, UpdateApiKeyPayload }
+
+/** API 接入文档详情地址 */
+export const API_DOCS_URL = 'https://docs.llmpod.ai/reference/api/'
+
+/** 单条协议的 API Base URL 展示项 */
+export interface ApiBaseUrlItem {
+  key: 'openai' | 'claude'
+  label: string
+  /** 对应协议的典型调用路径说明 */
+  endpointHint: string
+  value: string
+  tagColor: {
+    textColor: string
+    borderColor: string
+    color: string
+  }
+}
+
+/** 构造柔和品牌色协议徽章配置（10% 浅底 + 25% 细描边，兼容明暗主题） */
+function softProtocolBadge(hex: string): ApiBaseUrlItem['tagColor'] {
+  return {
+    textColor: hex,
+    color: `${hex}18`,
+    borderColor: `${hex}40`,
+  }
+}
+
+/**
+ * 按协议生成可直贴 SDK 的 API Base URL 列表：
+ * - OpenAI 协议 SDK 需含版本根 /v1（SDK 自拼 /chat/completions 等路径）
+ * - Claude 协议（Anthropic SDK）不含 /v1（SDK 自拼 /v1/messages）
+ */
+export function buildApiBaseUrls(baseUrl: string | null, loading = false): ApiBaseUrlItem[] {
+  const placeholder = loading ? '接入地址加载中…' : '暂未获取到接入地址'
+  return [
+    {
+      key: 'openai',
+      label: 'OpenAI 协议',
+      endpointHint: 'POST /v1/chat/completions',
+      value: baseUrl ? `${baseUrl}/v1` : placeholder,
+      tagColor: softProtocolBadge(PROTOCOL_BRAND_HEX.openai),
+    },
+    {
+      key: 'claude',
+      label: 'Claude 协议',
+      endpointHint: 'POST /v1/messages',
+      value: baseUrl ?? placeholder,
+      tagColor: softProtocolBadge(PROTOCOL_BRAND_HEX.anthropic),
+    },
+  ]
+}
 
 /** 表单模型:id 可选(新增时无) */
 export interface ApiKeyFormValues {
@@ -102,11 +155,29 @@ function notify(): void {
   listeners.forEach((fn) => fn())
 }
 
+/** 数据面接入基址（来自 /api/v1/proxy-endpoint；未就绪或失败为 null） */
+const proxyBaseUrl = ref<string | null>(null)
+/** 接入地址加载中标记（初始 true 避免首帧闪烁失败占位，首轮请求结束回落） */
+const proxyBaseUrlLoading = ref(true)
+
 /**
  * API Key 数据 store:表格请求、创建、禁用/启用、调整、删除、重置预算均走此单例,
  * 数据来源于 /api/v1/admin/api-keys 接口（全量返回，前端 local 模式分页）。
  */
 export function useStore() {
+  /** 拉取数据面接入基址（失败静默，不阻塞 API Key 列表；有缓存值时静默刷新） */
+  const fetchProxyEndpoint = async (signal?: AbortSignal): Promise<void> => {
+    proxyBaseUrlLoading.value = true
+    try {
+      const endpoint = await getProxyEndpoint(signal)
+      const normalized = endpoint.base_url.trim().replace(/\/+$/, '')
+      proxyBaseUrl.value = normalized || null
+    } catch {
+      // 加载失败保持当前值，不阻塞页面主流程
+    } finally {
+      proxyBaseUrlLoading.value = false
+    }
+  }
   /** 全量请求(供 useTable.request，local 模式前端分页+筛选)
    *  GET /admin/api-keys 无分页参数，全量返回；status 在此前端过滤 */
   const request = async (
@@ -184,5 +255,17 @@ export function useStore() {
     }
   }
 
-  return { request, create, update, disable, enable, remove, resetBudget, subscribe }
+  return {
+    proxyBaseUrl,
+    proxyBaseUrlLoading,
+    fetchProxyEndpoint,
+    request,
+    create,
+    update,
+    disable,
+    enable,
+    remove,
+    resetBudget,
+    subscribe,
+  }
 }

@@ -8,6 +8,18 @@ const {
   LmRefresh,
   LmColumn,
   LmSearch,
+  CopyOutline,
+  CheckmarkOutline,
+  OpenOutline,
+  GlobeOutline,
+  ChevronDownOutline,
+  apiDocsUrl,
+  proxyBaseUrl,
+  apiBaseUrls,
+  copiedBaseUrlKey,
+  baseUrlPopoverShow,
+  onBaseUrlPopoverShow,
+  copyBaseUrl,
   param,
   statusFilterOptions,
   onStatusChange,
@@ -39,6 +51,95 @@ const {
           </n-button>
         </template>
         <template #header-right>
+          <!-- API 地址 Popover：点击右侧工具栏文字按钮展开 OpenAI / Claude 协议 Base URL 与文档详情入口 -->
+          <n-popover
+            :show="baseUrlPopoverShow"
+            trigger="click"
+            placement="bottom-start"
+            :show-arrow="false"
+            @update:show="onBaseUrlPopoverShow"
+          >
+            <template #trigger>
+              <n-button
+                text
+                class="shrink-0"
+              >
+                <template #icon>
+                  <n-icon :component="GlobeOutline" />
+                </template>
+                <span class="inline-flex items-center gap-[.25rem]">
+                  <span>API 地址</span>
+                  <n-icon
+                    :size="14"
+                    :component="ChevronDownOutline"
+                    class="transition-transform duration-200"
+                    :class="baseUrlPopoverShow ? 'rotate-180' : ''"
+                  />
+                </span>
+              </n-button>
+            </template>
+
+            <div class="flex w-[38rem] max-w-[90vw] flex-col gap-[1rem] p-[.2rem]">
+              <div class="flex items-center justify-between gap-[.75rem] border-b border-line pb-[.8rem]">
+                <span class="text-sm font-semibold text-strong">API 地址</span>
+                <a
+                  :href="apiDocsUrl"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="inline-flex shrink-0 items-center gap-[.3rem] text-xs font-medium text-primary no-underline transition-opacity hover:opacity-80"
+                >
+                  <span>查看详情</span>
+                  <n-icon
+                    :size="13"
+                    :component="OpenOutline"
+                  />
+                </a>
+              </div>
+
+              <div class="flex flex-col gap-[1rem]">
+                <div
+                  v-for="item in apiBaseUrls"
+                  :key="item.key"
+                  class="flex flex-col gap-[.45rem]"
+                >
+                  <div class="flex items-center justify-between gap-[.75rem]">
+                    <n-tag
+                      size="small"
+                      :color="item.tagColor"
+                      class="font-medium"
+                    >
+                      {{ item.label }}
+                    </n-tag>
+                    <span class="font-mono text-xs text-secondary">{{ item.endpointHint }}</span>
+                  </div>
+                  <div class="flex items-center justify-between gap-[.8rem] rounded-md border border-line-strong bg-fill-4 px-[1rem] py-[.6rem]">
+                    <code
+                      class="min-w-0 flex-1 break-all font-mono text-sm font-medium"
+                      :class="proxyBaseUrl ? 'text-strong' : 'text-secondary'"
+                    >{{ item.value }}</code>
+                    <n-button
+                      quaternary
+                      size="tiny"
+                      :type="copiedBaseUrlKey === item.key ? 'primary' : 'default'"
+                      :disabled="!proxyBaseUrl"
+                      :title="copiedBaseUrlKey === item.key ? '已复制' : '复制'"
+                      :aria-label="`复制 ${item.label} Base URL`"
+                      class="shrink-0"
+                      @click="copyBaseUrl(item)"
+                    >
+                      <template #icon>
+                        <n-icon
+                          :size="15"
+                          :component="copiedBaseUrlKey === item.key ? CheckmarkOutline : CopyOutline"
+                        />
+                      </template>
+                      <span v-if="copiedBaseUrlKey === item.key">已复制</span>
+                    </n-button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </n-popover>
           <LmSelect
             :value="param.status"
             :options="statusFilterOptions"

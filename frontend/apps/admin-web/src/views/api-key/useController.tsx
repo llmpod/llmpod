@@ -1,6 +1,12 @@
-import { onBeforeUnmount, ref, onMounted } from 'vue'
+import { computed, onBeforeUnmount, ref, onMounted } from 'vue'
 import { NTag, NButton, NIcon } from 'naive-ui'
-import { CopyOutline, CheckmarkOutline } from '@vicons/ionicons5'
+import {
+  CopyOutline,
+  CheckmarkOutline,
+  OpenOutline,
+  GlobeOutline,
+  ChevronDownOutline,
+} from '@vicons/ionicons5'
 import { LmTableGroup, renderEllipsisTag } from '@repo/naive-ui'
 import type { LmSelectAction } from '@repo/naive-ui'
 import type { SelectOption } from 'naive-ui'
@@ -10,15 +16,28 @@ import { listPublishes } from '@/api/publish'
 import ApiKeyForm from './ApiKeyForm.vue'
 import {
   useStore,
+  API_DOCS_URL,
+  buildApiBaseUrls,
   apiKeyStatusMap,
   statusFilterOptions,
   formatDecimal,
   formatDateTime,
+  type ApiBaseUrlItem,
   type ApiKeyData,
 } from './useStore'
 
 export function useController() {
-  const { request, disable, enable, remove, resetBudget, subscribe } = useStore()
+  const {
+    proxyBaseUrl,
+    proxyBaseUrlLoading,
+    fetchProxyEndpoint,
+    request,
+    disable,
+    enable,
+    remove,
+    resetBudget,
+    subscribe,
+  } = useStore()
 
   /** 租户 ID → 名称 映射（供表格展示租户名） */
   const tenantMap = ref<Map<number, string>>(new Map())
@@ -30,6 +49,25 @@ export function useController() {
   /** 复制成功后短暂显示对勾的记录 id */
   const copiedId = ref<number | string>('')
   let copyTimer: ReturnType<typeof setTimeout> | undefined
+
+  /** API Base URL 复制成功后短暂显示对勾的协议 key */
+  const copiedBaseUrlKey = ref('')
+  /** API 地址 Popover 展开状态（点击右侧工具栏文字按钮切换） */
+  const baseUrlPopoverShow = ref(false)
+  let baseUrlCopyTimer: ReturnType<typeof setTimeout> | undefined
+  let proxyEndpointAbort: AbortController | undefined
+
+  /** 按协议分项的 API Base URL 展示列表（OpenAI 含 /v1，Claude 不含 /v1） */
+  const apiBaseUrls = computed(() =>
+    buildApiBaseUrls(proxyBaseUrl.value, proxyBaseUrlLoading.value),
+  )
+
+  /** 发起数据面接入地址拉取（自动中止上一次未完成请求） */
+  function loadProxyEndpoint() {
+    proxyEndpointAbort?.abort()
+    proxyEndpointAbort = new AbortController()
+    void fetchProxyEndpoint(proxyEndpointAbort.signal)
+  }
 
   /** 拉取租户列表与已发布模型别名（供表格展示与表单选项） */
   async function fetchOptions() {
@@ -49,7 +87,33 @@ export function useController() {
     }
   }
 
-  onMounted(fetchOptions)
+  onMounted(() => {
+    void fetchOptions()
+    loadProxyEndpoint()
+  })
+
+  /** Popover 显隐变更：若此前拉取失败，再次打开时自动重试 */
+  function onBaseUrlPopoverShow(show: boolean) {
+    baseUrlPopoverShow.value = show
+    if (show && !proxyBaseUrl.value && !proxyBaseUrlLoading.value) {
+      loadProxyEndpoint()
+    }
+  }
+
+  /** 复制指定协议的 API Base URL 到剪贴板 */
+  async function copyBaseUrl(item: ApiBaseUrlItem) {
+    if (!proxyBaseUrl.value) return
+    try {
+      await copyToClipboard(item.value)
+      copiedBaseUrlKey.value = item.key
+      clearTimeout(baseUrlCopyTimer)
+      baseUrlCopyTimer = setTimeout(() => {
+        copiedBaseUrlKey.value = ''
+      }, 1500)
+    } catch {
+      message.error('复制失败，请手动复制')
+    }
+  }
 
   /** Key 明文/哈希等长串中间省略展示：保留前 8 位与后 4 位 */
   function maskSecret(secret: string) {
@@ -276,7 +340,12 @@ export function useController() {
   const unsubscribe = subscribe(() => {
     void refresh()
   })
-  onBeforeUnmount(unsubscribe)
+  onBeforeUnmount(() => {
+    unsubscribe()
+    if (copyTimer) clearTimeout(copyTimer)
+    if (baseUrlCopyTimer) clearTimeout(baseUrlCopyTimer)
+    proxyEndpointAbort?.abort()
+  })
 
   /** 状态筛选变更：local 模式下前端过滤 */
   function onStatusChange(value: string | number) {
@@ -325,6 +394,18 @@ export function useController() {
     LmRefresh,
     LmColumn,
     LmSearch,
+    CopyOutline,
+    CheckmarkOutline,
+    OpenOutline,
+    GlobeOutline,
+    ChevronDownOutline,
+    apiDocsUrl: API_DOCS_URL,
+    proxyBaseUrl,
+    apiBaseUrls,
+    copiedBaseUrlKey,
+    baseUrlPopoverShow,
+    onBaseUrlPopoverShow,
+    copyBaseUrl,
     param,
     statusFilterOptions,
     onStatusChange,
