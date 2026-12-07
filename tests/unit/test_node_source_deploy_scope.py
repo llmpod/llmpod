@@ -10,7 +10,10 @@ import pytest
 from httpx import AsyncClient
 
 from llmpod.app import app
-from _fakes import FakeSession
+# tests/ 是无 __init__.py 的命名空间包；这里必须走点路径——本文件若用裸 `_fakes`，
+# 与 tests/integration/ 的同名模块在「unit+integration 合跑」时会按目录顺序抢注
+# sys.modules（rootdir 相同、两边都有 `_fakes.py`），合跑必炸 ImportError
+from tests.unit._fakes import FakeSession
 
 from llmpod.apps.manager.deployment.schemas import DeploymentConfig
 from llmpod.apps.webserver.auth.deps import get_current_user
