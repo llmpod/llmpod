@@ -273,7 +273,7 @@ async def _scope_node_source(db: AsyncSession, c: InspectState) -> None:
         # _pick_cluster 在副本集群里挑
         c.request.cluster_id = next(iter(c.copy_cluster_ids))
 
-    errors = await deployment_service.node_source_scope_errors(db, c.model, c.request.topology, c.request.gpu_selector)
+    errors = await deployment_service.node_source_scope_errors(db, c.model, c.request.gpu_selector)
     for _code, message in errors:
         c.fail(message)
 

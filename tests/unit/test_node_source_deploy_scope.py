@@ -1,7 +1,7 @@
 """节点目录模型的部署限制测试。
 
-覆盖服务层硬限制（副本节点集合非空、单机、显式选择校验、不注入选择器）与路由层的
-创建拦截。使用 FakeSession，不连接真实 PG/Redis。
+覆盖服务层硬限制（副本节点集合非空、显式选择逐节点都在副本集合内、不注入选择器）
+与路由层的创建拦截。使用 FakeSession，不连接真实 PG/Redis。
 """
 
 from __future__ import annotations
@@ -102,13 +102,36 @@ class TestValidateNodeSourceSpec:
 
         assert copy_nodes == {"n1", "n2"}
 
-    async def test_multi_node_rejected(self):
+    async def test_multi_node_not_rejected_by_scope(self):
+        """跨机（nnodes>1）不做份数预判：只要显式选择的节点都在副本集合内即放行，
+        实际能否选出 nnodes 个互异节点由调度器（卡池已收缩到副本节点）判。"""
         session = FakeSession()
         session.preload(_copy("n1"))
         session.preload(_copy("n2"))
-        spec = DeploymentConfig(topology={"tp": 1, "nnodes": 2})
-        with pytest.raises(LLMPodValidationError, match="单台节点"):
+        spec = DeploymentConfig(topology={"tp": 2, "nnodes": 2})
+
+        copy_nodes = await deployment_service.validate_node_source_spec(session, _node_model(), spec)
+
+        assert copy_nodes == {"n1", "n2"}
+
+    async def test_multi_node_selector_outside_copy_rejected(self):
+        """跨机显式选节点：任一节点不在副本集合内即拒（挑选的节点必须都持有副本）。"""
+        session = FakeSession()
+        session.preload(_copy("n1"))
+        spec = DeploymentConfig(topology={"tp": 2, "nnodes": 2}, gpu_selector={"node_ids": ["n1", "n2"]})
+        with pytest.raises(LLMPodValidationError, match="副本在节点：n1"):
             await deployment_service.validate_node_source_spec(session, _node_model(), spec)
+
+    async def test_multi_node_selector_within_copy_accepted(self):
+        """跨机显式选节点：全部在副本集合内即放行（nnodes 数量配对由 topology 校验）。"""
+        session = FakeSession()
+        session.preload(_copy("n1"))
+        session.preload(_copy("n2"))
+        spec = DeploymentConfig(topology={"tp": 2, "nnodes": 2}, gpu_selector={"node_ids": ["n1", "n2"]})
+
+        copy_nodes = await deployment_service.validate_node_source_spec(session, _node_model(), spec)
+
+        assert copy_nodes == {"n1", "n2"}
 
     async def test_no_present_copy_rejected(self):
         """副本行全都不是 present（failed/absent）= 没有可用副本，拒绝。"""

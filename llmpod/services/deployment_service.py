@@ -182,20 +182,18 @@ async def require_model_copy_present(db: AsyncSession, model: Model) -> None:
         raise Conflict(NO_PRESENT_COPY_MESSAGE)
 
 
-async def node_source_scope_errors(db: AsyncSession, model: Model, topology, selector) -> list[tuple[str, str]]:
+async def node_source_scope_errors(db: AsyncSession, model: Model, selector) -> list[tuple[str, str]]:
     """节点目录模型部署约束的全部违反项（code, message）；空 = 通过。
 
-    预检与创建共用这一份判据，避免两处各自维护「副本集合非空 / 只能单机 / 显式
-    选择都在副本节点上」的规则。
+    判据只有两条：副本集合非空 + 显式选择的节点/卡都在副本节点上。不做「nnodes 与
+    副本节点数」的份数预判——实际落点由两条既有闸门保证：显式选择在此逐节点校验；
+    自动调度的卡池由调用方收缩到副本节点集合（选不出 nnodes 个互异节点时调度器
+    以 422 报错），重启/扩容另有逐实例节点校验。
     """
     copy_nodes = await node_source_copy_nodes(db, model)
     if copy_nodes is None:
         return []
     errors: list[tuple[str, str]] = []
-    # 异构 copies 的后续份各自可能带 nnodes>1：逐份检查，不能只看归一化后的首份
-    units = topology.per_copy_units() if topology is not None else []
-    if any((unit.nnodes or 1) > 1 for unit in units):
-        errors.append(("multi_node", "节点目录导入的模型只能在单台节点部署（nnodes 必须为 1）"))
     if not copy_nodes:
         errors.append(("no_copy", NO_PRESENT_COPY_MESSAGE))
         return errors
@@ -217,15 +215,17 @@ async def node_source_scope_errors(db: AsyncSession, model: Model, topology, sel
 async def validate_node_source_spec(db: AsyncSession, model: Model, spec: DeploymentConfig) -> set[str] | None:
     """节点目录模型的部署硬限制（预检、创建、重规划、重启、在线扩缩共用同一份判据）。
 
-    - 至少一台节点持有 present 副本，且只允许单机部署；
-    - 显式指定节点/卡时逐一校验都在副本节点集合内；
+    - 至少一台节点持有 present 副本（权重只在副本节点上，manager 无副本不代下载）；
+    - 显式指定节点/卡时逐一校验都在副本节点集合内（跨机 nnodes 的显式节点集同此，
+      数量与 nnodes 的配对由 validate_topology 负责）；自动调度由调用方把卡池收缩到
+      副本节点集合保证不越界；
     - 返回副本节点集合供调用方收缩调度池（不往空选择器注入节点——多副本时调度器
       应在集合内自由选卡，本地性偏好自然生效）；非节点目录模型返回 None。
     """
     copy_nodes = await node_source_copy_nodes(db, model)
     if copy_nodes is None:
         return None
-    errors = await node_source_scope_errors(db, model, spec.topology, spec.gpu_selector)
+    errors = await node_source_scope_errors(db, model, spec.gpu_selector)
     if errors:
         code, message = errors[0]
         # 「没有可用副本」是状态冲突（409），其余是请求越界（422）
