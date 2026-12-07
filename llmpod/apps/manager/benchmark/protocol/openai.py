@@ -145,7 +145,7 @@ def build_chat_payload(
     tool_choice: dict | str | None = None,
     reasoning_effort: str | None = None,
 ) -> dict:
-    """组装 chat.completions 请求体。
+    """组装 openai.chat 请求体（POST /v1/chat/completions）。
 
     流式显式带 ``stream_options.include_usage``：网关转发时也会补这一项，这里带上是
     为了让执行器构造的请求自洽——不依赖「对面一定会替我改请求体」。

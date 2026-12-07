@@ -92,6 +92,7 @@ async def update_endpoint(
     name: str | None = None,
     provider_name: str | None = None,
     path: str | None = None,
+    operations: list | None = None,
     enabled: bool | None = None,
     health_status: str | None = None,
 ) -> ModelEndpoint:
@@ -109,6 +110,8 @@ async def update_endpoint(
         endpoint.provider_name = provider_name
     if path is not None:
         endpoint.path = path
+    if operations is not None:
+        endpoint.operations = operations
     if enabled is not None:
         endpoint.enabled = enabled
     if health_status is not None:

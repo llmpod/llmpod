@@ -25,7 +25,7 @@ def _record(**ovr) -> RequestLogRecord:
         tenant_id=None,
         model_alias="m1",
         served_model="internal-m1",
-        operation="chat.completions",
+        operation="openai.chat",
         protocol="openai",
         engine="vllm",
         usage={"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5},
@@ -51,9 +51,7 @@ class TestLog:
     async def test_writes_row_with_block_refs_and_prefix_hash(self, tmp_path):
         db = FakeSession()
         store = LocalFileBodyStore(root=tmp_path)
-        logger = RequestLogger(
-            db_factory=None, store=store, snapshot_enabled=lambda: True
-        )
+        logger = RequestLogger(db_factory=None, store=store, snapshot_enabled=lambda: True)
 
         await logger.log(_record(), db=db)
 
@@ -128,7 +126,7 @@ class TestLog:
 
         await logger.log(
             _record(
-                operation="embeddings",
+                operation="openai.embeddings",
                 request_payload={"model": "m1", "input": ["x"]},
                 response_payload={"data": []},
             ),

@@ -25,6 +25,7 @@ from llmpod.apps.manager.deployment.schemas import (
     Topology,
 )
 from llmpod.config.enums import ModelType
+from llmpod.config.operations import OPENAI_CHAT, OPENAI_EMBEDDINGS
 
 # 非 f16 档的 KV 量化类型：量化 V cache 必须开 flash-attn，否则 llama-server 启动即拒
 # （``V cache quantization requires flash_attn``）。
@@ -47,7 +48,9 @@ class LlamaCppAdapter(EngineAdapter):
     supported_gpu_archs = ["nvidia", "cpu"]
     # 多模态：GGUF 仓库带 mmproj 视觉投影器时由 ``--mmproj`` 启用（见 generate_start_args）
     supported_categories = [ModelType.LLM, ModelType.MULTIMODAL, ModelType.EMBEDDING]
-    supported_operations = ["chat.completions", "embeddings"]
+    supported_operations = [OPENAI_CHAT, OPENAI_EMBEDDINGS]
+    supported_protocols = ["openai"]
+    default_protocol = "openai"
     supported_parallel = []
     # 单机引擎：无 rendezvous / 无集合通信，多机（nnodes>1）恒拒（validate_cross_node）
     supports_multinode = False

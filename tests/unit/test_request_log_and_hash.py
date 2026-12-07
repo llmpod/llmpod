@@ -14,6 +14,7 @@ from datetime import datetime, timedelta, timezone
 
 from llmpod.apps.proxyserver.request_logger import _MAX_LIST_ITEMS, _truncate_strings
 from llmpod.apps.proxyserver.routing import compute_conv_prefix_hash
+from llmpod.config.operations import OPENAI_CHAT, OPENAI_EMBEDDINGS, OPENAI_RERANK
 from llmpod.db.base import Base
 from llmpod.models import RequestLog  # noqa: F401 — 触发表注册
 from llmpod.utils.time import as_utc as _as_utc
@@ -87,7 +88,7 @@ def test_request_id_unique_index():
 class TestOpenAIChatPrefix:
     def test_tools_and_all_but_last_message(self):
         p1 = compute_conv_prefix_hash(
-            "chat.completions",
+            OPENAI_CHAT,
             {
                 "tools": [{"id": "t1"}],
                 "messages": [
@@ -100,7 +101,7 @@ class TestOpenAIChatPrefix:
         )
         # 同前缀 + 相同末条消息 → 同哈希（末条不属于前缀）
         p2 = compute_conv_prefix_hash(
-            "chat.completions",
+            OPENAI_CHAT,
             {
                 "tools": [{"id": "t1"}],
                 "messages": [
@@ -115,7 +116,7 @@ class TestOpenAIChatPrefix:
 
         # 前缀变化（改 system）→ 哈希变化
         p3 = compute_conv_prefix_hash(
-            "chat.completions",
+            OPENAI_CHAT,
             {
                 "tools": [{"id": "t1"}],
                 "messages": [
@@ -131,13 +132,13 @@ class TestOpenAIChatPrefix:
     def test_canonical_json_key_order_insensitive(self):
         """键序不同语义相同 → 同哈希（规范化 JSON 规定）。"""
         a = compute_conv_prefix_hash(
-            "chat.completions",
+            OPENAI_CHAT,
             {
                 "messages": [{"content": "x", "role": "user"}, {"content": "y", "role": "user"}],
             },
         )
         b = compute_conv_prefix_hash(
-            "chat.completions",
+            OPENAI_CHAT,
             {
                 "messages": [{"role": "user", "content": "x"}, {"role": "user", "content": "y"}],
             },
@@ -149,7 +150,7 @@ class TestOpenAIChatPrefix:
         img1 = "iVBORw0KGgo=" + "A" * 400
         img2 = "iVBORw0KGgo=" + "B" * 400
         a = compute_conv_prefix_hash(
-            "chat.completions",
+            OPENAI_CHAT,
             {
                 "messages": [
                     {
@@ -161,7 +162,7 @@ class TestOpenAIChatPrefix:
             },
         )
         b = compute_conv_prefix_hash(
-            "chat.completions",
+            OPENAI_CHAT,
             {
                 "messages": [
                     {
@@ -198,8 +199,8 @@ class TestAnthropicPrefix:
 
 class TestNoSessionSemantics:
     def test_embeddings_and_rerank_null(self):
-        assert compute_conv_prefix_hash("embeddings", {"input": ["x"]}) is None
-        assert compute_conv_prefix_hash("rerank", {"query": "q", "documents": []}) is None
+        assert compute_conv_prefix_hash(OPENAI_EMBEDDINGS, {"input": ["x"]}) is None
+        assert compute_conv_prefix_hash(OPENAI_RERANK, {"query": "q", "documents": []}) is None
 
 
 class TestAsUtc:

@@ -2,7 +2,7 @@
 
 ``category`` 即 ``Model.model_type`` 字段（字符串，非 enum；已知值见 models/model.py 列注释）。
 每个 category 对应一个主服务 path（OpenAI 兼容）：
-  - 编排器 ``_finalize`` 据此写 ``ModelEndpoint.path``；
+  - 编排器 ``_finalize`` 据此写 ``ModelEndpoint.path``（族行的主面路径）；
   - API 网关 ``ProxyServer`` 据此暴露端点。
 
 加新类别 = 在 ``CATEGORY_PATHS`` 加一行（不改表结构/迁移）。
@@ -25,15 +25,9 @@ CATEGORY_PATHS: dict[ModelType, str] = {
     ModelType.TTS: "audio/speech",
 }
 
-# anthropic 协议的主端点子路径（messages 挂在 chat serving 上，仅生成类模型
+# anthropic 族的主端点子路径（messages 挂在 chat serving 上，仅生成类模型
 # 可达——类别判定用 ModelType.is_generative 唯一定义处，与 engine.protocols_for 同源）
 ANTHROPIC_MESSAGE_PATH = "messages"
-
-# responses 协议（OpenAI Responses API /v1/responses）的主端点子路径。同挂在
-# 引擎的 chat serving 上（vLLM/SGLang 同进程同端口，无需启动 flag），仅生成类
-# 可达；引擎版本地板（vLLM 0.15.0 / SGLang 0.5.1 起）见各引擎适配器的
-# protocol_floors 声明。
-RESPONSES_PATH = "responses"
 
 
 def category_to_path(category: str, protocol: str = "openai") -> str | None:
@@ -41,10 +35,9 @@ def category_to_path(category: str, protocol: str = "openai") -> str | None:
 
     ``ModelType`` 为 ``StrEnum``，成员与字符串等值同 hash，故 ``CATEGORY_PATHS`` 以枚举为键
     但可直接用字符串查表——enum 键只换得字典字面量的拼写期 typo 检查，查表无需枚举转换。
-    ``protocol="anthropic"`` / ``"responses"`` 查对应协议面 path（仅生成类有值）。
+    ``protocol="anthropic"`` 查 anthropic 族主面 path（仅生成类有值）。responses 面
+    不再有独立行——它与 chat 同属 openai 族行，路径由适配器按面派生（base.face_url）。
     """
     if protocol == "anthropic":
         return ANTHROPIC_MESSAGE_PATH if ModelType.is_generative(category) else None
-    if protocol == "responses":
-        return RESPONSES_PATH if ModelType.is_generative(category) else None
     return CATEGORY_PATHS.get(category)

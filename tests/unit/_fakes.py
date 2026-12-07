@@ -98,9 +98,14 @@ class FixedClock:
         self.now += seconds
 
 
-def route_target(endpoint_id, priority=0, weight=1):
-    """RouteTarget 替身（端点选择器 / 亲和单测共用；按内容直命名，避免各文件各造）。"""
+def route_target(endpoint_id, priority=0, weight=1, operations=None):
+    """RouteTarget 替身（端点选择器 / 亲和单测共用；按内容直命名，避免各文件各造）。
+
+    ``operations`` 缺省给 openai 族全承接面——等价旧「族等值过滤」下的候选语义，
+    选择机制类用例不必关心面；要测面级过滤的用例显式传。
+    """
     from llmpod.apps.proxyserver.snapshot import RouteTarget
+    from llmpod.config.operations import OPENAI_CHAT, OPENAI_EMBEDDINGS, OPENAI_RESPONSES, OPENAI_RERANK
 
     return RouteTarget(
         endpoint_id=endpoint_id,
@@ -111,6 +116,9 @@ def route_target(endpoint_id, priority=0, weight=1):
         engine_type="vllm",
         weight=weight,
         priority=priority,
+        operations=operations
+        if operations is not None
+        else (OPENAI_CHAT, OPENAI_RESPONSES, OPENAI_EMBEDDINGS, OPENAI_RERANK),
     )
 
 

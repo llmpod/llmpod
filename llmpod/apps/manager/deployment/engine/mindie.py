@@ -37,6 +37,7 @@ from typing import Any, Callable
 from llmpod.apps.manager.deployment.engine.base import EngineAdapter
 from llmpod.apps.manager.deployment.schemas import DeviceConfig, EngineConfig, InstanceSpec, Topology
 from llmpod.config.enums import ModelType
+from llmpod.config.operations import OPENAI_CHAT
 from llmpod.core.exceptions import LLMPodValidationError
 
 # 容器内路径/入口常量（MindIE Service 3.1.0 镜像实测：310P3 x86_64 / 驱动 25.2.3 / CANN 9.0.1）
@@ -77,7 +78,7 @@ def _bootstrap_script(conf: dict, model_path: str) -> str:
         # Qwen 系官方权重 bf16 落盘——幂等改写模型 config.json 为 fp16（已是 fp16 则无操作）。
         # 模型卷 rw 挂载可写；意外只读时 || true 吸收，daemon 会以原始报错暴露
         f'sed -i \'s/"torch_dtype": *"bfloat16"/"torch_dtype": "float16"/\' '
-        f'{shlex.quote(model_path + "/config.json")} 2>/dev/null || true\n'
+        f"{shlex.quote(model_path + '/config.json')} 2>/dev/null || true\n"
         + "".join(f"{s}\n" for s in _ENV_SOURCES)
         # source 链会把 PYTORCH_INSTALL_PATH 覆盖成多行脏值（见 _TORCH_INSTALL_PATH
         # 注释），空值兜底拦不住非空的脏值——不信任探测结果，直接覆写并把 torch/lib
@@ -95,10 +96,10 @@ def _bootstrap_script(conf: dict, model_path: str) -> str:
         + "child=$!\n"
         + "trap 'kill -TERM \"$child\" 2>/dev/null' TERM INT\n"
         + "status=0\n"
-        + "wait \"$child\" || status=$?\n"
-        + "wait \"$child\" 2>/dev/null\n"
+        + 'wait "$child" || status=$?\n'
+        + 'wait "$child" 2>/dev/null\n'
         + "trap - TERM INT\n"
-        + "exit \"$status\"\n"
+        + 'exit "$status"\n'
     )
     return script
 
@@ -115,7 +116,7 @@ class MindIEAdapter(EngineAdapter):
     supported_gpu_archs = ["cann"]
     # 首期只声明已验证的 LLM chat（embedding/rerank 未验证，fail-closed 不声明）
     supported_categories = [ModelType.LLM]
-    supported_operations = ["chat.completions"]
+    supported_operations = [OPENAI_CHAT]
     supported_parallel = []  # 单机单组为主；tp 由 worldSize=npu 数表达，不设并行 flag
     supports_multinode = False  # 多机需 ranktable 编排且量化不支持多机
     trust_remote_code_flag = None  # 无 CLI flag——由 config 的 trustRemoteCode 表达

@@ -1,4 +1,4 @@
-"""OpenAI 系协议适配器：chat.completions 与 embeddings。
+"""OpenAI 系协议适配器：openai.chat 与 openai.embeddings。
 
 转发走 httpx 裸调用（宽松解析，容忍引擎兼容层的未知/缺失字段），官方 openai SDK
 不实例化客户端、不承担网络层。响应全量透传，仅 model 回写别名——别名契约：客户端
@@ -42,7 +42,7 @@ class OpenAIAdapterBase(ProtocolAdapter):
 
 
 def _chat_finish_reason(shaped: Any) -> str | None:
-    """chat.completions 响应的结束原因（第一个带值的 choice）。
+    """openai.chat 响应的结束原因（第一个带值的 choice）。
 
     收尾 chunk 才有值（``"length"`` = 撞到 max_tokens，``"stop"`` = 自然结束），
     中间帧是 null——调用方按「最后一个非空」收口。
@@ -56,7 +56,7 @@ def _chat_finish_reason(shaped: Any) -> str | None:
 
 
 class OpenAIChatAdapter(OpenAIAdapterBase):
-    """chat.completions 适配：全量透传 + model 回写别名 + 流式 SSE。"""
+    """openai.chat 适配：全量透传 + model 回写别名 + 流式 SSE。"""
 
     async def forward(
         self,

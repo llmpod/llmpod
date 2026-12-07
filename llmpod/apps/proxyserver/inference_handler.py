@@ -44,6 +44,7 @@ from llmpod.apps.proxyserver.request_logger import RequestLogRecord
 from llmpod.apps.proxyserver.routing import compute_boundary_hashes, route_reason
 from llmpod.apps.proxyserver.snapshot import MaintenanceState, RouteEntry, RouteTarget
 from llmpod.config.enums import AffinityFailoverPolicy
+from llmpod.config.operations import ANTHROPIC_MESSAGES, OPENAI_RESPONSES
 from llmpod.config.settings import settings
 
 log = logging.getLogger("llmpod.proxyserver")
@@ -222,14 +223,15 @@ def _failure_counts_toward_cooldown(e: Exception, candidate_count: int) -> bool:
     return endpoint_level or candidate_count > 1
 
 
-def _protocol_candidates(entry: RouteEntry, adapter: ProtocolAdapter) -> tuple[RouteTarget, ...]:
-    """该路由下与本次操作同协议的候选端点（协议内过滤，不做协议转换）。
+def _face_candidates(entry: RouteEntry, operation: str) -> tuple[RouteTarget, ...]:
+    """该路由下声明承接本次操作的候选端点（面级过滤，不做协议转换）。
 
-    选路与失败分类共用同一份候选集——候选数是「本次实际可选范围」的度量，用未过滤
-    的全部绑定会让混合协议路由（同一条路由同时挂 openai 与 anthropic 端点）下的
-    「唯一候选不熔断」判定翻转。
+    端点行的 operations 是承接面清单（openai.chat 等操作常量），成员判断即过滤——
+    族段蕴含在操作常量里，protocol 等值不再单独判。选路与失败分类共用同一份候选集——
+    候选数是「本次实际可选范围」的度量，用未过滤的全部绑定会让混合面路由（同一条
+    路由同时挂 chat 与 embeddings 端点）下的「唯一候选不熔断」判定翻转。
     """
-    return tuple(t for t in entry.targets if t.protocol == adapter.protocol)
+    return tuple(t for t in entry.targets if operation in t.operations)
 
 
 def _note_endpoint_success(runtime, target: RouteTarget, hashes: list[str] | None, scope: str) -> None:
@@ -935,8 +937,8 @@ async def _forward_with_failover(
     passthrough_headers,
 ):
     """协议过滤 → 选择器 → failover 循环 → 整形 → 结算/记账（guard 由调用方兜底）。"""
-    # 协议内过滤（不做协议转换）：/v1/chat/completions 只选 openai、/v1/messages 只选 anthropic
-    candidates = _protocol_candidates(entry, adapter)
+    # 面级过滤（不做协议转换）：/v1/chat/completions 只选声明承接 openai.chat 的端点
+    candidates = _face_candidates(entry, operation)
     if not candidates:
         return reject_response(
             {"key_id": ctx.key_id, "tenant_id": ctx.tenant_id, "model_alias": entry.name},
@@ -944,18 +946,18 @@ async def _forward_with_failover(
             error_response(
                 adapter.protocol,
                 503,
-                f"no available endpoint for {entry.name!r} ({adapter.protocol})",
+                f"no available endpoint for {entry.name!r} ({operation})",
                 "service_unavailable",
                 "no_available_endpoint",
             ),
             "no_endpoint",
         )
 
-    # 会话前缀边界（内容派生；无会话语义的操作返回 None）+ 亲和作用域（路由名 + 协议，
-    # 避免两条路由的端点池在同一个前缀 hash 上互相串味）。亲和关着时消费侧都不看，
-    # 不白付哈希开销
+    # 会话前缀边界（内容派生；无会话语义的操作返回 None）+ 亲和作用域（路由名 + 操作，
+    # 避免两条路由的端点池在同一个前缀 hash 上互相串味；hash 形状本就按操作分实现，
+    # scope 跟面走）。亲和关着时消费侧都不看，不白付哈希开销
     hashes = compute_boundary_hashes(operation, body) if runtime.selector.affinity_enabled else None
-    scope = f"{entry.name}:{adapter.protocol}"
+    scope = f"{entry.name}:{operation}"
 
     deadline = _upstream_deadline_seconds(body)
     max_retries = entry.failover_max_retries if entry.failover_enabled else 0
@@ -1182,7 +1184,7 @@ def _complete_stream_usage(
     # 按需拼接扫描，长流不再为弃用值白付一次 O(输出) 的 join
     need_estimate = reported is None or reported == 0 or status != "success"
     estimated = estimate_text_tokens("".join(billable_parts)) if need_estimate else 0
-    result = normalize_anthropic_usage(usage) if operation == "anthropic.messages" else dict(usage or {})
+    result = normalize_anthropic_usage(usage) if operation == ANTHROPIC_MESSAGES else dict(usage or {})
     result = result or {}
     used_estimate = False
     if "prompt_tokens" not in result and "input_tokens" not in result:
@@ -1265,7 +1267,7 @@ async def _stream_body(
         # 的 message_delta，正常迭代结束也可能只是上游提前 EOF，仍须按已收到内容估算。
         # Responses 无 [DONE] 尾哨兵：终态事件（completed/incomplete/failed/done，
         # 适配器映射为 finish_reason）即正常收尾的标志——EOF 未见到终态事件同判 interrupted。
-        if status == "success" and operation in ("anthropic.messages", "responses") and finish_reason is None:
+        if status == "success" and operation in (ANTHROPIC_MESSAGES, OPENAI_RESPONSES) and finish_reason is None:
             status = "interrupted"
     except (GeneratorExit, asyncio.CancelledError):
         status = "interrupted"
@@ -1275,7 +1277,7 @@ async def _stream_body(
         error_message = f"stream failed: {type(e).__name__}"
         runtime.selector.report_failure(
             target.endpoint_id,
-            cooldown=_failure_counts_toward_cooldown(e, len(_protocol_candidates(entry, adapter))),
+            cooldown=_failure_counts_toward_cooldown(e, len(_face_candidates(entry, operation))),
         )
         log.warning("stream died mid-flight (endpoint=%s op=%s): %r", target.endpoint_id, operation, e)
         raise

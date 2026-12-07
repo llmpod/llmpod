@@ -18,6 +18,12 @@ from _fakes import FakeSession
 
 import llmpod.apps.proxyserver.routes.inference as app_mod
 from llmpod.apps.proxyserver.app import create_proxy_app
+from llmpod.config.operations import (
+    OPENAI_CHAT,
+    OPENAI_EMBEDDINGS,
+    OPENAI_RESPONSES,
+    OPENAI_RERANK,
+)
 from llmpod.models import ApiKey, ModelEndpoint, RequestLog, Route, RouteBinding
 
 
@@ -96,7 +102,7 @@ def _seeded_db() -> FakeSession:
             served_model="internal-m1",
             name="m1",
             context_window=None,
-            operations=["generate"],
+            operations=[OPENAI_CHAT, OPENAI_RESPONSES, OPENAI_EMBEDDINGS, OPENAI_RERANK],
             capabilities=[],
             enabled=True,
             health_status="healthy",
@@ -208,7 +214,7 @@ def _add_failover_endpoint(db):
             served_model="internal-m1",
             name="m1",
             context_window=None,
-            operations=["generate"],
+            operations=[OPENAI_CHAT],
             capabilities=[],
             enabled=True,
             health_status="healthy",
@@ -539,8 +545,14 @@ class TestModelsList:
         assert resp.headers["x-request-id"]
 
 
-def _add_endpoint_with_binding(db, *, route_id: int, name: str, endpoint_id: int, binding_id: int) -> None:
-    """给 route_id 挂上一个健康端点成员（端点登记 + 发布中心绑成员两行）。"""
+def _add_endpoint_with_binding(
+    db, *, route_id: int, name: str, endpoint_id: int, binding_id: int, operations: list | None = None
+) -> None:
+    """给 route_id 挂上一个健康端点成员（端点登记 + 发布中心绑成员两行）。
+
+    ``operations`` 缺省承接 openai 族全部面——旧「族等值过滤」下的候选语义，
+    一般转发/落账用例不必关心面；要测面级过滤的用例显式传。
+    """
     now = datetime(2024, 1, 1, tzinfo=timezone.utc)
     db.preload(
         ModelEndpoint(
@@ -555,7 +567,9 @@ def _add_endpoint_with_binding(db, *, route_id: int, name: str, endpoint_id: int
             served_model=f"internal-{name}",
             name=name,
             context_window=None,
-            operations=["generate"],
+            operations=operations
+            if operations is not None
+            else [OPENAI_CHAT, OPENAI_RESPONSES, OPENAI_EMBEDDINGS, OPENAI_RERANK],
             capabilities=[],
             enabled=True,
             health_status="healthy",
@@ -889,7 +903,9 @@ class TestRequestLogging:
         def handler(request: httpx.Request) -> httpx.Response:
             return httpx.Response(
                 400,
-                json={"error": {"message": "This model's maximum context length is 8 tokens.", "type": "BadRequestError"}},
+                json={
+                    "error": {"message": "This model's maximum context length is 8 tokens.", "type": "BadRequestError"}
+                },
             )
 
         fake_client = httpx.AsyncClient(transport=httpx.MockTransport(handler), timeout=10)
@@ -924,7 +940,9 @@ class TestRequestLogging:
         def handler(request: httpx.Request) -> httpx.Response:
             return httpx.Response(
                 400,
-                json={"error": {"message": "This model's maximum context length is 8 tokens.", "type": "BadRequestError"}},
+                json={
+                    "error": {"message": "This model's maximum context length is 8 tokens.", "type": "BadRequestError"}
+                },
             )
 
         fake_client = httpx.AsyncClient(transport=httpx.MockTransport(handler), timeout=10)
@@ -1177,7 +1195,7 @@ class TestEmbeddingsAndRerankRoutes:
         await asyncio.sleep(0.05)
         rows = db.all(RequestLog)
         assert len(rows) == 1
-        assert rows[0].operation == "embeddings"
+        assert rows[0].operation == "openai.embeddings"
         assert rows[0].total_tokens == 2
 
     async def test_rerank_route(self, client, monkeypatch):
@@ -1243,7 +1261,7 @@ class TestEmbeddingsAndRerankRoutes:
         rows = db.all(RequestLog)
         assert len(rows) == 1
         row = rows[0]
-        assert row.operation == "rerank" and row.model_alias == "m1"
+        assert row.operation == "openai.rerank" and row.model_alias == "m1"
         assert row.total_tokens == 4 and row.status == "success"
         assert row.request_ref and row.response_ref
 

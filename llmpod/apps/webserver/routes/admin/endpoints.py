@@ -32,6 +32,7 @@ from llmpod.apps.webserver.services.endpoint_probe import (
     probe_endpoint,
 )
 from llmpod.core.exceptions import LLMPodValidationError
+from llmpod.config.operations import ALL_OPERATIONS, ANTHROPIC_COUNT_TOKENS, ANTHROPIC_MESSAGES, OPENAI_CHAT
 from llmpod.db import get_db
 from llmpod.models import AuditLog, ModelEndpoint
 from llmpod.permission.permissions import ENDPOINT_READ, ENDPOINT_UPDATE
@@ -49,20 +50,44 @@ log = logging.getLogger("llmpod.apps.webserver.admin.endpoints")
 
 router = APIRouter()
 
+# 登记时的承接面缺省（按协议族）：openai 探 chat（登记探测即 chat 强验证）、
+# anthropic 探 messages。声明别的面（如 responses-only 外部端点）由请求显式给出。
+_FAMILY_DEFAULT_OPERATIONS: dict[str, list[str]] = {
+    "openai": [OPENAI_CHAT],
+    "anthropic": [ANTHROPIC_MESSAGES, ANTHROPIC_COUNT_TOKENS],
+}
+
+
+def _validate_operations(operations: list[str] | None, protocol: str) -> list[str] | None:
+    """承接面声明校验：每项须是操作常量且族段与行的协议族一致（None = 缺省由调用方定）。
+
+    族段校验是网关过滤的前置一致位：openai 族行声明 anthropic.messages 这种组合
+    在运行时永远选不中（过滤按 operation ∈ operations），登记期就该拒。
+    """
+    if operations is None:
+        return None
+    unknown = [op for op in operations if op not in ALL_OPERATIONS]
+    if unknown:
+        raise LLMPodValidationError(f"未知的操作面声明：{'、'.join(unknown)}（取值域：{'、'.join(ALL_OPERATIONS)}）")
+    wrong_family = [op for op in operations if op.split(".", 1)[0] != protocol]
+    if wrong_family:
+        raise LLMPodValidationError(f"操作面与协议族不符：{'、'.join(wrong_family)} 不属于 {protocol} 族")
+    return operations
+
 
 class CreateEndpointItem(BaseModel):
     """登记的单个模型项（共享请求顶层的连接配置）。"""
 
     served_model: str = Field(..., min_length=1, max_length=255, description="上游模型名（如 gpt-4o）")
     name: str | None = Field(None, min_length=1, max_length=255, description="端点展示名；缺省=served_model")
-    operations: list[str] | None = Field(None, description="支持的操作（可空）")
+    operations: list[str] | None = Field(None, description="承接的操作面（openai.chat 等操作常量；缺省按协议族主面）")
 
 
 class CreateEndpointRequest(BaseModel):
     """登记入参：共享一份连接配置，收模型数组（1..100；单条录入即长度 1 的数组）。"""
 
     protocol: str = Field(
-        ..., pattern="^(openai|anthropic|responses)$", description="协议：openai | anthropic | responses"
+        ..., pattern="^(openai|anthropic)$", description="协议族：openai | anthropic（承接面见各模型 operations）"
     )
     api_base: str = Field(..., min_length=1, max_length=512, description="转发基址（如 https://api.openai.com/v1）")
     api_key: str | None = Field(None, max_length=255, description="外部 API Key")
@@ -85,7 +110,10 @@ class UpdateEndpointRequest(BaseModel):
     path: str | None = Field(
         None,
         max_length=255,
-        description="协议端点子路径（不含版本根 /v1）；不传则不改",
+        description="主面端点子路径（不含版本根 /v1）；不传则不改",
+    )
+    operations: list[str] | None = Field(
+        None, description="承接的操作面（openai.chat 等操作常量）；不传则不改——错声明的修正入口"
     )
     enabled: bool | None = Field(None, description="启用开关，不传则不改")
     health_status: str | None = Field(None, pattern="^(healthy|degraded|down)$", description="健康状态")
@@ -96,7 +124,7 @@ class TestEndpointRequest(BaseModel):
     """探测入参：任一项不传就回落 ``endpoint_id`` 那行的存储值（编辑弹窗不回传已存 Key）。"""
 
     endpoint_id: int | None = Field(None, description="已登记端点 ID；不传则全部字段由本次入参给出")
-    protocol: str | None = Field(None, pattern="^(openai|anthropic|responses)$", description="协议；不传则用已存行的")
+    protocol: str | None = Field(None, pattern="^(openai|anthropic)$", description="协议族；不传则用已存行的")
     api_base: str | None = Field(None, min_length=1, max_length=512, description="转发基址；不传则用已存行的")
     served_model: str | None = Field(None, min_length=1, max_length=255, description="上游模型名；不传则用已存行的")
     api_key: str | None = Field(None, max_length=255, description="外部 API Key；不传则用已存行的")
@@ -106,12 +134,10 @@ class TestEndpointRequest(BaseModel):
 class FetchModelsRequest(BaseModel):
     """拉取上游模型清单入参：登记前的发现动作，全部字段由本次入参给出。
 
-    不收 ``path``：它是 chat 主路径，与清单地址（固定 ``{api_base}/models``）无关。
+    不收 ``path``：它是主面路径，与清单地址（固定 ``{api_base}/models``）无关。
     """
 
-    protocol: str = Field(
-        ..., pattern="^(openai|anthropic|responses)$", description="协议：openai | anthropic | responses"
-    )
+    protocol: str = Field(..., pattern="^(openai|anthropic)$", description="协议族：openai | anthropic")
     api_base: str = Field(..., min_length=1, max_length=512, description="转发基址（如 https://api.openai.com/v1）")
     api_key: str | None = Field(None, max_length=255, description="外部 API Key")
 
@@ -218,7 +244,11 @@ async def post_endpoint(
             api_key=body.api_key,
             provider_name=body.provider_name,
             path=body.path,
-            operations=item.operations,
+            operations=(
+                _validate_operations(item.operations, body.protocol)
+                if item.operations is not None
+                else _FAMILY_DEFAULT_OPERATIONS[body.protocol]
+            ),
         )
         endpoints.append(endpoint)
     await db.commit()
@@ -387,6 +417,7 @@ async def update_endpoint_route(
         api_key=body.api_key or None,
         provider_name=body.provider_name,
         path=body.path or None,
+        operations=(_validate_operations(body.operations, stored.protocol) if body.operations is not None else None),
         enabled=body.enabled,
         health_status=health_status,
     )

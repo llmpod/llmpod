@@ -15,6 +15,7 @@ from _fakes import FakeSession
 import llmpod.apps.proxyserver.routes.inference as app_mod
 from llmpod.apps.proxyserver.app import create_proxy_app
 from llmpod.apps.proxyserver.billing import BillingService, InsufficientBalance, KeyBudgetExceeded
+from llmpod.config.operations import OPENAI_CHAT
 from llmpod.models import ApiKey, ModelEndpoint, Route, RouteBinding, Tenant
 
 
@@ -53,7 +54,7 @@ def _seeded_db() -> FakeSession:
             served_model="internal-m1",
             name="m1",
             context_window=None,
-            operations=["generate"],
+            operations=[OPENAI_CHAT],
             capabilities=[],
             enabled=True,
             health_status="healthy",

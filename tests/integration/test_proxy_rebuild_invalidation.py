@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from _fakes import FakeSession
 
 from llmpod.apps.proxyserver.app import ProxyRuntime
+from llmpod.config.operations import OPENAI_CHAT
 from llmpod.models import ModelEndpoint, Route, RouteBinding, SystemConfig
 
 _NOW = datetime(2024, 1, 1, tzinfo=timezone.utc)
@@ -43,7 +44,7 @@ def _seeded_db() -> FakeSession:
             served_model="internal-m1",
             name="m1",
             context_window=None,
-            operations=["generate"],
+            operations=[OPENAI_CHAT],
             capabilities=[],
             enabled=True,
             health_status="healthy",

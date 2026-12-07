@@ -38,19 +38,33 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import httpx
 
-from llmpod.apps.proxyserver.protocol.base import bearer_headers, json_payload, normalize_api_base, resolve_url
+from llmpod.apps.proxyserver.protocol.base import (
+    bearer_headers,
+    face_url,
+    json_payload,
+    normalize_api_base,
+    resolve_url,
+)
 from llmpod.apps.proxyserver.snapshot import RouteTarget
+from llmpod.config.operations import (
+    ANTHROPIC_MESSAGES,
+    OPENAI_CHAT,
+    OPENAI_RESPONSES,
+)
 from llmpod.config.settings import settings
 from llmpod.core.exceptions import LLMPodValidationError
 from llmpod.models import ModelEndpoint
 
-# 端点未登记主路径时的协议缺省主路径（登记了 path 时被 resolve_url 忽略）。
-# 与网关适配器同值，由 tests/unit/test_endpoint_probe.py 的一致性守卫锁住。
-_CHAT_PATH = {"openai": "/chat/completions", "anthropic": "/messages", "responses": "/responses"}
+# 探测按声明的承接面发请求（面 → 缺省主路径；登记了主路径时 chat/messages 走行 path，
+# responses 恒走面标准路径——与网关适配器同规则）。与网关适配器同值，由
+# tests/unit/test_endpoint_probe.py 的一致性守卫锁住。
+_FACE_PATH = {OPENAI_CHAT: "/chat/completions", ANTHROPIC_MESSAGES: "/messages", OPENAI_RESPONSES: "/responses"}
+# 族缺省探测面：行未声明 operations 时按族探主面（openai→chat、anthropic→messages）
+_FAMILY_FACE = {"openai": OPENAI_CHAT, "anthropic": ANTHROPIC_MESSAGES}
 # anthropic 版本缺省值：适配器里那份是 ``protocol/anthropic.py`` 的模块私有常量，管理端
 # 不去把它公开化（那是别人的文件），手抄一份 + 守卫测试比对适配器实际发出的请求。
 _ANTHROPIC_VERSION = "2023-06-01"
@@ -79,7 +93,8 @@ class ProbeTarget:
 
     值语义（``==`` 即「同一份连接配置」）是刻意的：闸门据此判定「这次编辑到底有没有动
     连接配置」，/test 据此判定「探的是不是该行存的那份配置」。字段清单只有这一份，
-    「少比一个字段」在结构上不可能发生。
+    「少比一个字段」在结构上不可能发生。``operation`` 刻意**不参与**等值比较——它是
+    探测目标的面选择，不是连接配置；改声明不该触发「配置变了」的重新探测。
     """
 
     protocol: str
@@ -87,16 +102,20 @@ class ProbeTarget:
     path: str | None
     served_model: str
     api_key: str | None
+    # 探测的承接面（操作常量）：决定探测地址与请求体形状。行未声明时按族缺省主面
+    operation: str = field(compare=False, default=OPENAI_CHAT)
 
     @classmethod
     def from_stored(cls, endpoint: ModelEndpoint) -> ProbeTarget:
-        """已存行的连接配置（探测的回落来源与同一性基准）。"""
+        """已存行的连接配置（探测的回落来源与同一性基准）；探测面取声明的首个承接面。"""
+        declared = endpoint.operations or []
         return cls(
             protocol=endpoint.protocol,
             api_base=endpoint.api_base,
             path=endpoint.path,
             served_model=endpoint.served_model,
             api_key=endpoint.api_key,
+            operation=declared[0] if declared else _FAMILY_FACE.get(endpoint.protocol, OPENAI_CHAT),
         )
 
     def matches(self, stored: ProbeTarget | None) -> bool:
@@ -162,12 +181,20 @@ def merge_target(
         merged_api_key = None  # 换地址不带走存储 Key：宁可探出 401（结论仍真实），不外发凭据
     else:
         merged_api_key = api_key if api_key else base.api_key
+    merged_protocol = protocol if protocol is not None else base.protocol
+    # 显式换了族 → 探测面回落该族缺省主面（原面属于旧族，地址/请求体形状都不对）
+    merged_operation = (
+        _FAMILY_FACE.get(merged_protocol, OPENAI_CHAT)
+        if protocol is not None and protocol != base.protocol
+        else base.operation
+    )
     return ProbeTarget(
-        protocol=protocol if protocol is not None else base.protocol,
+        protocol=merged_protocol,
         api_base=api_base if api_base is not None else base.api_base,
         path=path if path else base.path,
         served_model=served_model if served_model is not None else base.served_model,
         api_key=merged_api_key,
+        operation=merged_operation,
     )
 
 
@@ -292,20 +319,25 @@ async def ensure_reachable(
 
 
 def _probe_url(target: ProbeTarget) -> str:
-    """探测地址：与真实转发同一份 URL 规则（登记了主路径走主路径，否则接协议缺省主路径）。
+    """探测地址：与真实转发同一份 URL 规则（responses 面恒走标准路径不消费行 path——
+    行 path 属于主面，见网关 base.face_url；其余面登记了主路径走主路径、否则接面缺省）。
 
     缺省主路径表与网关适配器同值，由 tests/unit/test_endpoint_probe.py 的一致性守卫
     对着适配器本体锁住——探的地址一旦与真实流量分叉，「探 A 的结论写去 B 的健康」就回来了。
 
-    协议未知（含空串，如 ``/test`` 既不给 ``endpoint_id`` 又不给 ``protocol``）时**抛错
-    而非回落 openai**：静默按 openai 探一个 anthropic 端点，探的是错地址，结论要么是假
-    健康、要么是假 422——正是本能力要消灭的那类信号。这是本模块唯一的「入参问题」抛错。
+    面未知或面与族不符（含空串，如 ``/test`` 既不给 ``endpoint_id`` 又不给 ``protocol``，
+    此时族为空串、与任何面的族段都不匹配）时**抛错而非回落 chat**：静默按 chat 探一个
+    声明了别的面的端点，探的是错地址，结论要么是假健康、要么是假 422——正是本能力
+    要消灭的那类信号。这是本模块唯一的「入参问题」抛错。
     """
-    default_path = _CHAT_PATH.get(target.protocol)
-    if default_path is None:
+    default_path = _FACE_PATH.get(target.operation)
+    if default_path is None or target.operation.split(".", 1)[0] != target.protocol:
         raise LLMPodValidationError(
-            f"无法推导探测地址：协议 {target.protocol!r} 未知（应为 {' / '.join(sorted(_CHAT_PATH))}）"
+            f"无法推导探测地址：探测面 {target.operation!r} 与协议族 {target.protocol!r} 不符"
+            f"（面应为 {' / '.join(sorted(_FACE_PATH))} 且族段一致）"
         )
+    if target.operation == OPENAI_RESPONSES:
+        return face_url(_route_target(target), default_path)
     return resolve_url(_route_target(target), default_path)
 
 
@@ -353,7 +385,7 @@ def _probe_request(target: ProbeTarget) -> tuple[dict, dict]:
         if target.api_key:
             headers["x-api-key"] = target.api_key
         return body, headers
-    if target.protocol == "responses":
+    if target.operation == OPENAI_RESPONSES:
         # responses 面：input 代替 messages（最小单轮），max_output_tokens 封顶输出
         body = {"model": target.served_model, "input": _PROBE_PROMPT, "max_output_tokens": 16}
         return body, bearer_headers(target.api_key)

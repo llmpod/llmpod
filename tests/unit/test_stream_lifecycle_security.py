@@ -15,6 +15,7 @@ from llmpod.apps.proxyserver.billing import HeldReservation
 from llmpod.apps.proxyserver.limits import ReservedUsage
 from llmpod.apps.proxyserver.protocol.base import ForwardResult, StreamEvent, _chain
 from llmpod.apps.proxyserver.snapshot import RouteEntry
+from llmpod.config.operations import OPENAI_CHAT
 
 
 class Hold:
@@ -201,13 +202,13 @@ async def test_disconnect_finishes_settlement_and_logs_once(monkeypatch, asgi_ve
         SimpleNamespace(protocol="openai", records_logs=True),
         ForwardResult(stream=Upstream()),
         {"model": "m1"},
-        "chat.completions",
+        OPENAI_CHAT,
         "disconnect-test",
         time.monotonic(),
         retry_count=0,
         route_reason="weighted",
     )
-    _attach_stream_close(response, held, reserved, redis, "chat.completions", "disconnect-test", response.stream_exited)
+    _attach_stream_close(response, held, reserved, redis, OPENAI_CHAT, "disconnect-test", response.stream_exited)
     call = response({"type": "http", "asgi": {"spec_version": asgi_version}}, receive, send)
     if asgi_version == "2.4":
         with pytest.raises(asyncio.CancelledError):

@@ -20,6 +20,7 @@ from llmpod.apps.manager.deployment.command import command_needs_shell
 from llmpod.apps.manager.deployment.image_catalog import engine_vocab, version_key
 from llmpod.apps.manager.deployment.schemas import DeviceConfig, EngineConfig, InstanceSpec, Topology
 from llmpod.config.enums import ModelType
+from llmpod.config.operations import OPENAI_CHAT, OPENAI_EMBEDDINGS, OPENAI_RESPONSES, OPENAI_RERANK
 from llmpod.core.exceptions import LLMPodValidationError
 
 # 并发序列上限的平台默认值：它决定 CUDA graph 要捕获多少个 batch 尺寸（见 assemble_args）。
@@ -54,7 +55,7 @@ class VLLMAdapter(EngineAdapter):
         ModelType.EMBEDDING,
         ModelType.RERANK,
     ]
-    supported_operations = ["chat.completions", "embeddings", "rerank"]
+    supported_operations = [OPENAI_CHAT, OPENAI_RESPONSES, OPENAI_EMBEDDINGS, OPENAI_RERANK]
     supported_parallel = ["tp", "pp"]  # ep 未测不声明；cann 的 pp 硬拒见 single_node_arch_labels
     supports_multinode = True  # nvidia 走 torch-elastic；cann 的多机硬拒见 single_node_arch_labels
     # 只支持单机的软件栈：cann 分支从未组装多机 rendezvous 五件套，放行只会拉起互不相识的
@@ -309,8 +310,8 @@ class VLLMAdapter(EngineAdapter):
     # /v1/responses 同理。responses 地板 0.15.0（0.14.2 无——GitHub tag 逐版核验
     # responses/api_router.py 且 0.15.1 起无条件挂载；0.23.0/0.26.0/0.27.1/0.30.0/0.34.0
     # 本地镜像工件复核，0.34.0 真机 E2E 全通）
-    supported_protocols = ["openai", "anthropic", "responses"]
-    protocol_floors = {"responses": "0.15.0"}
+    supported_protocols = ["openai", "anthropic"]
+    protocol_floors = {OPENAI_RESPONSES: "0.15.0"}
     default_protocol = "openai"
     # tool calling 解析器兜底值：对多数 instruct 模型合适，也是未知家族的默认值。
     # --enable-auto-tool-choice 必须配 --tool-call-parser（vLLM 启动即强校验），故不能为 None。

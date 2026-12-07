@@ -15,6 +15,14 @@ from decimal import Decimal
 
 from llmpod.apps.proxyserver.snapshot import RouteEntry
 from llmpod.apps.proxyserver.usage_cache import extract_cached_tokens, normalize_anthropic_usage, usage_totals
+from llmpod.config.operations import (
+    ANTHROPIC_MESSAGES,
+    GENERATIVE_OPERATIONS,
+    INPUT_ONLY_OPERATIONS,
+    OPENAI_EMBEDDINGS,
+    OPENAI_RESPONSES,
+    OPENAI_RERANK,
+)
 
 
 _MT = Decimal(1_000_000)
@@ -25,12 +33,12 @@ def compute_cost(entry: RouteEntry, operation: str, usage: dict | None) -> Decim
     """按真实 usage 计算费用（元）。未配置定价或 usage 为空 → None（不计费）。"""
     if not usage:
         return None
-    if operation == "anthropic.messages":
+    if operation == ANTHROPIC_MESSAGES:
         usage = normalize_anthropic_usage(usage)
-    if operation in ("chat.completions", "anthropic.messages", "responses"):
+    if operation in GENERATIVE_OPERATIONS:
         return _compute_llm_cost(entry, usage)
     # embeddings / rerank：input-only 操作，全量 token 按输入价计
-    if operation in ("embeddings", "rerank"):
+    if operation in INPUT_ONLY_OPERATIONS:
         return _input_only_cost(entry.input_price_per_mtok, usage)
     return None
 
@@ -74,7 +82,7 @@ def estimate_cost(entry: RouteEntry, operation: str, payload: dict | None, est_p
     if not payload:
         return Decimal(0)
     est_prompt = est_prompt if est_prompt is not None else estimate_prompt_tokens(payload, operation)
-    if operation in ("chat.completions", "anthropic.messages", "responses"):
+    if operation in GENERATIVE_OPERATIONS:
         cost = Decimal(0)
         if entry.input_price_per_mtok is not None:
             cost += Decimal(est_prompt) / _MT * entry.input_price_per_mtok
@@ -82,7 +90,7 @@ def estimate_cost(entry: RouteEntry, operation: str, payload: dict | None, est_p
         if entry.output_price_per_mtok is not None:
             cost += Decimal(est_completion) / _MT * entry.output_price_per_mtok
         return cost
-    if operation in ("embeddings", "rerank") and entry.input_price_per_mtok is not None:
+    if operation in INPUT_ONLY_OPERATIONS and entry.input_price_per_mtok is not None:
         return Decimal(est_prompt) / _MT * entry.input_price_per_mtok
     return Decimal(0)
 
@@ -119,20 +127,20 @@ def _extract_max_tokens(payload: dict) -> int | None:
 
 
 def _extract_input_text(payload: dict, operation: str) -> str:
-    if operation == "embeddings":
+    if operation == OPENAI_EMBEDDINGS:
         return _input_field_to_text(payload.get("input"))
-    if operation == "rerank":
+    if operation == OPENAI_RERANK:
         parts = [payload.get("query") or ""]
         docs = payload.get("documents")
         if isinstance(docs, list):
             parts.extend(str(d) for d in docs)
         return "".join(parts)
-    if operation == "responses":
+    if operation == OPENAI_RESPONSES:
         # Responses：instructions（system 语义，顶层）+ input 项列表/字符串
         parts = [payload.get("instructions") or ""]
         parts.append(_responses_input_text(payload.get("input")))
         return "".join(parts)
-    # chat.completions / anthropic.messages：system + messages content。
+    # openai.chat / anthropic.messages：system + messages content。
     # anthropic 的 system 允许字符串或内容块数组两种形态，统一走 _content_to_text。
     parts = [_content_to_text(payload.get("system"))]
     for msg in payload.get("messages") or []:

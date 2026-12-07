@@ -18,7 +18,7 @@ def _row(key_id=1, model="m1", total=10, id=1) -> RequestLog:
         api_key_id=key_id,
         model_alias=model,
         served_model=None,
-        operation="chat.completions",
+        operation="openai.chat",
         protocol="openai",
         engine=None,
         upstream_type="local",

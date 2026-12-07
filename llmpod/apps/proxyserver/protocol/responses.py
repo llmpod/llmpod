@@ -29,6 +29,7 @@ from llmpod.apps.proxyserver.protocol.base import (
     StreamEvent,
     bearer_headers,
     eager_stream,
+    face_url,
     json_payload,
 )
 from llmpod.apps.proxyserver.snapshot import RouteTarget
@@ -105,9 +106,13 @@ def _delta_billable(dumped: dict) -> str | None:
 
 
 class OpenAIResponsesAdapter(ProtocolAdapter):
-    """Responses API 原生直通（不翻译），usage/文本增量在流式逐事件抽出。"""
+    """Responses API 原生直通（不翻译），usage/文本增量在流式逐事件抽出。
 
-    protocol = "responses"
+    Responses 是 openai 族的面（与 chat 同属一个 openai 族端点行）——protocol 属性
+    是族值，候选过滤按行声明的承接面（operations）判，族等值不再是判据。
+    """
+
+    protocol = "openai"
 
     async def forward(
         self,
@@ -120,7 +125,9 @@ class OpenAIResponsesAdapter(ProtocolAdapter):
     ) -> ForwardResult:
         body = dict(payload)
         body["model"] = target.served_model
-        url = self._url(target, "/responses")
+        # responses 是非主面（与 chat 同属一个 openai 族行，行 path 属于 chat 主面）：
+        # 恒走面标准路径，不消费行 path（见 base.face_url）
+        url = face_url(target, "/responses")
         headers = bearer_headers(target.api_key)
 
         if body.get("stream"):

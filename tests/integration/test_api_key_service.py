@@ -100,7 +100,7 @@ def _ledger_row(id: int, key_id: int, model: str, total: int) -> RequestLog:
         tenant_id=None,
         api_key_id=key_id,
         model_alias=model,
-        operation="chat.completions",
+        operation="openai.chat",
         protocol="openai",
         upstream_type="local",
         retry_count=0,

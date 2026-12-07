@@ -45,17 +45,17 @@ def _proxy_text(
     le = _LATENCY_BUCKETS[bucket] if bucket < len(_LATENCY_BUCKETS) else "+Inf"
     return (
         "# TYPE llmpod_proxy_requests_total counter\n"
-        f'llmpod_proxy_requests_total{{api_key_id="1",model_alias="m1",operation="chat.completions",'
+        f'llmpod_proxy_requests_total{{api_key_id="1",model_alias="m1",operation="openai.chat",'
         f'status="{status}",tenant_id="",endpoint_id="",deployment_id="",engine="",upstream_type=""}} {requests}\n'
         "# TYPE llmpod_proxy_tokens_total counter\n"
-        f'llmpod_proxy_tokens_total{{api_key_id="1",model_alias="m1",operation="chat.completions",'
+        f'llmpod_proxy_tokens_total{{api_key_id="1",model_alias="m1",operation="openai.chat",'
         f'kind="total",tenant_id="",endpoint_id="",deployment_id="",engine="",upstream_type=""}} {tokens}\n'
         "# TYPE llmpod_proxy_request_latency_ms histogram\n"
-        f'llmpod_proxy_request_latency_ms_bucket{{api_key_id="1",model_alias="m1",operation="chat.completions",'
+        f'llmpod_proxy_request_latency_ms_bucket{{api_key_id="1",model_alias="m1",operation="openai.chat",'
         f'tenant_id="",endpoint_id="",deployment_id="",engine="",upstream_type="",le="{le}"}} {latency_count}\n'
-        f'llmpod_proxy_request_latency_ms_sum{{api_key_id="1",model_alias="m1",operation="chat.completions",'
+        f'llmpod_proxy_request_latency_ms_sum{{api_key_id="1",model_alias="m1",operation="openai.chat",'
         f'tenant_id="",endpoint_id="",deployment_id="",engine="",upstream_type=""}} {latency_sum}\n'
-        f'llmpod_proxy_request_latency_ms_count{{api_key_id="1",model_alias="m1",operation="chat.completions",'
+        f'llmpod_proxy_request_latency_ms_count{{api_key_id="1",model_alias="m1",operation="openai.chat",'
         f'tenant_id="",endpoint_id="",deployment_id="",engine="",upstream_type=""}} {latency_count}\n'
     )
 
@@ -189,10 +189,10 @@ class TestRejectsStatusLabel:
         s = MetricsScraper(_cfg())
         text = (
             "# TYPE llmpod_proxy_rejects_total counter\n"
-            'llmpod_proxy_rejects_total{api_key_id="1",model_alias="m1",operation="chat.completions",'
+            'llmpod_proxy_rejects_total{api_key_id="1",model_alias="m1",operation="openai.chat",'
             'reject_reason="invalid_key",tenant_id="",endpoint_id="",deployment_id="",engine="",upstream_type=""} 3\n'
             "# TYPE llmpod_proxy_requests_total counter\n"
-            'llmpod_proxy_requests_total{api_key_id="1",model_alias="m1",operation="chat.completions",'
+            'llmpod_proxy_requests_total{api_key_id="1",model_alias="m1",operation="openai.chat",'
             'status="rejected",tenant_id="",endpoint_id="",deployment_id="",engine="",upstream_type=""} 3\n'
         )
         s._ingest("http://t1/metrics", text, NOW)
@@ -320,7 +320,12 @@ class TestEngineIngest:
             'vllm:prefix_cache_hits_total{engine_index="1"} 3\n'
         )
         s._ingest_engine_text(_target(), text, NOW)
-        text2 = text.replace("} 10\n", "} 20\n").replace("} 30\n", "} 40\n").replace("} 5\n", "} 10\n").replace("} 3\n", "} 5\n")
+        text2 = (
+            text.replace("} 10\n", "} 20\n")
+            .replace("} 30\n", "} 40\n")
+            .replace("} 5\n", "} 10\n")
+            .replace("} 3\n", "} 5\n")
+        )
         s._ingest_engine_text(_target(), text2, NOW)
         # Δ查询 = 10 + 10，Δ命中 = 5 + 2
         assert s._engine_snapshots["i-1"].prefix_cache_hit_rate == pytest.approx(0.35)
@@ -492,7 +497,7 @@ class TestHotLayer:
         s = MetricsScraper(_cfg())
         rej_text = (
             "# TYPE llmpod_proxy_rejects_total counter\n"
-            'llmpod_proxy_rejects_total{api_key_id="",model_alias="m1",operation="chat.completions",'
+            'llmpod_proxy_rejects_total{api_key_id="",model_alias="m1",operation="openai.chat",'
             'reject_reason="invalid_key",tenant_id="",endpoint_id="",deployment_id="",engine="",upstream_type=""} 0\n'
         )
         t1 = datetime(2026, 8, 28, 12, 0, 30, tzinfo=timezone.utc)
@@ -823,12 +828,18 @@ class TestScraperFixes:
         """实例下线：发现轮除了清快照，连它的引擎 counter 差分基线一起清——否则同名实例 id
         复现时会拿旧值算增量（首见本该只建基线）。"""
         s = MetricsScraper(_cfg())
-        s._ingest_engine_text(_target(instance_id="i-1"), _vllm_prefix_text('{model_name="m"} 100', '{model_name="m"} 50'), NOW)
         s._ingest_engine_text(
-            _target(instance_id="i-2", url="http://10.0.0.6:8000/metrics"), _vllm_prefix_text('{model_name="m"} 9', '{model_name="m"} 9'), NOW
+            _target(instance_id="i-1"), _vllm_prefix_text('{model_name="m"} 100', '{model_name="m"} 50'), NOW
         )
         s._ingest_engine_text(
-            _target(instance_id="i-2", url="http://10.0.0.6:8000/metrics"), "# TYPE vllm:num_preemptions_total counter\nvllm:num_preemptions_total 3\n", NOW
+            _target(instance_id="i-2", url="http://10.0.0.6:8000/metrics"),
+            _vllm_prefix_text('{model_name="m"} 9', '{model_name="m"} 9'),
+            NOW,
+        )
+        s._ingest_engine_text(
+            _target(instance_id="i-2", url="http://10.0.0.6:8000/metrics"),
+            "# TYPE vllm:num_preemptions_total counter\nvllm:num_preemptions_total 3\n",
+            NOW,
         )
         assert ("i-2", "prefix_cache_queries") in s._engine_counter_last
         assert ("i-2", "num_preemptions") in s._engine_counter_last

@@ -25,6 +25,15 @@ from llmpod.apps.proxyserver.protocol import (
     get_rerank_http_client,
     get_responses_client,
 )
+from llmpod.config.operations import (
+    ANTHROPIC_COUNT_TOKENS,
+    ANTHROPIC_MESSAGES,
+    OPENAI_CHAT,
+    OPENAI_EMBEDDINGS,
+    OPENAI_MODELS,
+    OPENAI_RESPONSES,
+    OPENAI_RERANK,
+)
 from llmpod.db import get_db, get_redis
 from llmpod.services.model_block_service import active_blocked_route_ids
 
@@ -42,7 +51,7 @@ async def chat_completions(
         request,
         db,
         redis,
-        operation="chat.completions",
+        operation=OPENAI_CHAT,
         get_client=get_openai_client,
     )
 
@@ -58,7 +67,7 @@ async def messages(
         request,
         db,
         redis,
-        operation="anthropic.messages",
+        operation=ANTHROPIC_MESSAGES,
         get_client=get_anthropic_client,
     )
 
@@ -79,7 +88,7 @@ async def messages_count_tokens(
         request,
         db,
         redis,
-        operation="anthropic.count_tokens",
+        operation=ANTHROPIC_COUNT_TOKENS,
         get_client=get_anthropic_client,
     )
 
@@ -95,7 +104,7 @@ async def embeddings(
         request,
         db,
         redis,
-        operation="embeddings",
+        operation=OPENAI_EMBEDDINGS,
         get_client=get_openai_client,
     )
 
@@ -111,7 +120,7 @@ async def rerank(
         request,
         db,
         redis,
-        operation="rerank",
+        operation=OPENAI_RERANK,
         get_client=get_rerank_http_client,
     )
 
@@ -132,7 +141,7 @@ async def responses(
         request,
         db,
         redis,
-        operation="responses",
+        operation=OPENAI_RESPONSES,
         get_client=get_responses_client,
     )
 
@@ -150,7 +159,7 @@ async def list_models(
         ctx = await authenticate_http(request, db, redis)
     except HandledError as e:
         if e.reject_reason is not None:
-            response = reject_response(e.meta, "models.list", e.response, e.reject_reason)
+            response = reject_response(e.meta, OPENAI_MODELS, e.response, e.reject_reason)
         else:
             response = e.response
         response.headers["x-request-id"] = request_id
@@ -162,7 +171,7 @@ async def list_models(
     rejected = maintenance_reject(snap.maintenance, ctx)
     if rejected is not None:
         response = reject_response(
-            {"key_id": ctx.key_id, "tenant_id": ctx.tenant_id}, "models.list", rejected, "maintenance"
+            {"key_id": ctx.key_id, "tenant_id": ctx.tenant_id}, OPENAI_MODELS, rejected, "maintenance"
         )
         response.headers["x-request-id"] = request_id
         return response

@@ -26,6 +26,7 @@ from llmpod.apps.webserver.services.endpoint_probe import (
     merge_target,
     probe_endpoint,
 )
+from llmpod.config.operations import ANTHROPIC_MESSAGES, OPENAI_CHAT, OPENAI_RESPONSES
 from llmpod.core.exceptions import ErrorCode, LLMPodValidationError
 
 from _endpoint_probe_helpers import (
@@ -133,7 +134,9 @@ class TestProbeEndpoint:
         """anthropic 的 messages API 必填 max_tokens：给最小值省一次完整生成。"""
         seen = install_probe_transport(monkeypatch, replies(200, '{"content":[]}'))
 
-        result = await probe_endpoint(probe_target(protocol="anthropic", api_base="https://api.anthropic.com/v1"))
+        result = await probe_endpoint(
+            probe_target(protocol="anthropic", operation=ANTHROPIC_MESSAGES, api_base="https://api.anthropic.com/v1")
+        )
 
         assert result.healthy is True
         body = seen[0].read().decode()
@@ -261,13 +264,17 @@ class TestProbeEndpoint:
         assert str(seen[0].url) == result.url
 
     async def test_default_path_by_protocol(self, monkeypatch):
-        """未登记主路径：归一化 api_base 后接协议缺省路径。"""
+        """未登记主路径：归一化 api_base 后接面缺省路径（族+面成对给出）。"""
         seen = install_probe_transport(monkeypatch, replies(200))
 
         openai_result = await probe_endpoint(probe_target(api_base="https://api.example.com", api_key=None))
         anthropic_result = await probe_endpoint(
             probe_target(
-                protocol="anthropic", api_base="https://api.anthropic.com", served_model="claude-3-5", api_key="k"
+                protocol="anthropic",
+                operation=ANTHROPIC_MESSAGES,
+                api_base="https://api.anthropic.com",
+                served_model="claude-3-5",
+                api_key="k",
             )
         )
 
@@ -279,11 +286,17 @@ class TestProbeEndpoint:
         assert '"max_tokens":1' in seen[1].read().decode()
 
     async def test_responses_default_path_and_body(self, monkeypatch):
-        """responses 协议：缺省主路径 /responses，input 代替 messages、Bearer 头。"""
+        """responses 面（openai 族）：恒走面标准路径 /responses，input 代替 messages、Bearer 头。"""
         seen = install_probe_transport(monkeypatch, replies(200))
 
         result = await probe_endpoint(
-            probe_target(protocol="responses", api_base="https://api.example.com", served_model="gpt-5", api_key="sk-r")
+            probe_target(
+                protocol="openai",
+                operation=OPENAI_RESPONSES,
+                api_base="https://api.example.com",
+                served_model="gpt-5",
+                api_key="sk-r",
+            )
         )
 
         assert result.healthy is True
@@ -369,13 +382,17 @@ class TestDataPlaneParity:
     """
 
     @pytest.mark.parametrize(
-        "adapter",
-        [OpenAIChatAdapter(), AnthropicMessagesAdapter(), OpenAIResponsesAdapter()],
+        ("adapter", "operation"),
+        [
+            (OpenAIChatAdapter(), OPENAI_CHAT),
+            (AnthropicMessagesAdapter(), ANTHROPIC_MESSAGES),
+            (OpenAIResponsesAdapter(), OPENAI_RESPONSES),
+        ],
         ids=["openai", "anthropic", "responses"],
     )
-    async def test_probe_request_matches_adapter(self, monkeypatch, adapter):
+    async def test_probe_request_matches_adapter(self, monkeypatch, adapter, operation):
         for path in (None, "custom/path"):
-            cfg = probe_target(protocol=adapter.protocol, path=path, api_key="sk-k")
+            cfg = probe_target(protocol=adapter.protocol, operation=operation, path=path, api_key="sk-k")
             seen = install_probe_transport(monkeypatch, replies(200))
 
             await probe_endpoint(cfg)

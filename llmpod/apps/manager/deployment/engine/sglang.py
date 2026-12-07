@@ -20,6 +20,7 @@ from llmpod.apps.manager.deployment.engine.base import (
 from llmpod.apps.manager.deployment.image_catalog import engine_vocab
 from llmpod.apps.manager.deployment.schemas import DeviceConfig, EngineConfig, InstanceSpec, Topology
 from llmpod.config.enums import ModelType
+from llmpod.config.operations import OPENAI_CHAT, OPENAI_EMBEDDINGS, OPENAI_RESPONSES, OPENAI_RERANK
 from llmpod.core.exceptions import LLMPodValidationError
 
 
@@ -29,7 +30,7 @@ class SGLangAdapter(EngineAdapter):
     supported_formats = ["safetensors"]
     supported_gpu_archs = ["nvidia", "rocm"]
     supported_categories = [ModelType.LLM, ModelType.MULTIMODAL, ModelType.EMBEDDING, ModelType.RERANK]
-    supported_operations = ["chat.completions", "embeddings", "rerank"]
+    supported_operations = [OPENAI_CHAT, OPENAI_RESPONSES, OPENAI_EMBEDDINGS, OPENAI_RERANK]
     supported_parallel = ["tp", "pp"]  # ep 未测不声明
     supports_multinode = True  # --nnodes/--node-rank/--dist-init-addr（词表按版本再判）
     # rocm 的 pp>1 与多机都不支持（判据与文案由基类统一出，与 vLLM 同口径）
@@ -188,8 +189,8 @@ class SGLangAdapter(EngineAdapter):
     # /v1/responses 同理。responses 地板 0.5.1（0.5.0 无——GitHub tag 逐版核验
     # serving_responses.py，0.5.1 起 @app.post("/v1/responses") 默认注册、init 无 flag
     # 门控；0.5.17 本地镜像工件复核，未真机实测）
-    supported_protocols = ["openai", "anthropic", "responses"]
-    protocol_floors = {"responses": "0.5.1"}
+    supported_protocols = ["openai", "anthropic"]
+    protocol_floors = {OPENAI_RESPONSES: "0.5.1"}
     default_protocol = "openai"
     # 显存占比 flag：用户熟悉的首要依据（账本预留与注入均取它）
     memory_utilization_flag = "--mem-fraction-static"

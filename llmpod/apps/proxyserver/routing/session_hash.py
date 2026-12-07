@@ -23,9 +23,8 @@ from __future__ import annotations
 import hashlib
 import re
 
+from llmpod.config.operations import ANTHROPIC_MESSAGES, NO_SESSION_OPERATIONS, OPENAI_RESPONSES
 from llmpod.core.encoding import canonical_json, lenient_utf8
-
-_NO_SESSION_OPERATIONS = {"embeddings", "rerank", "anthropic.count_tokens"}
 
 # 开场垫场角色：跨会话几乎一字不差（同产品共用同一段系统提示词），单独成为边界
 # 会把无关会话吸到同一端点，故只允许它们参与链身份、不产出可命中边界
@@ -67,9 +66,9 @@ def _protocol_head(operation: str, payload: dict) -> dict:
     的唯一定义处，两处口径必须同源。
     """
     head = {"tools": payload.get("tools") or []}
-    if operation == "anthropic.messages":
+    if operation == ANTHROPIC_MESSAGES:
         head["system"] = payload.get("system")
-    if operation == "responses":
+    if operation == OPENAI_RESPONSES:
         head["instructions"] = payload.get("instructions")
     return head
 
@@ -80,7 +79,7 @@ def _session_items(operation: str, payload: dict) -> list:
     responses 的字符串 input 是单条当前消息（单轮），无前缀可匹配 → 空列表
     （无边界产出；身份仍由头部种子承载）。
     """
-    if operation == "responses":
+    if operation == OPENAI_RESPONSES:
         items = payload.get("input")
         return items if isinstance(items, list) else []
     return payload.get("messages") or []
@@ -88,7 +87,7 @@ def _session_items(operation: str, payload: dict) -> list:
 
 def compute_conv_prefix_hash(operation: str, payload: dict) -> str | None:
     """计算会话前缀指纹；无会话语义操作返回 None。"""
-    if operation in _NO_SESSION_OPERATIONS:
+    if operation in NO_SESSION_OPERATIONS:
         return None
 
     items = _session_items(operation, payload)
@@ -127,7 +126,7 @@ def compute_boundary_hashes(operation: str, payload: dict) -> list[str] | None:
     是落账列的历史口径（有查询过滤依赖），定义不能动；本函数产出的是逐边界序列，
     供路由侧做「最长边界优先」匹配。无会话语义的操作返回 None。
     """
-    if operation in _NO_SESSION_OPERATIONS:
+    if operation in NO_SESSION_OPERATIONS:
         return None
 
     items = _session_items(operation, payload)

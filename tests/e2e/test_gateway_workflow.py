@@ -255,7 +255,7 @@ def test_gateway_protocols_billing_isolation_and_revocation(admin_client, base_u
                 expected[request_id] = (
                     payload,
                     endpoint,
-                    "anthropic.messages" if protocol == "anthropic" else "chat.completions",
+                    "anthropic.messages" if protocol == "anthropic" else "openai.chat",
                     COMPLETION_TOKENS,
                 )
 

@@ -1261,11 +1261,10 @@ class DeploymentOrchestrator:
             raise LLMPodError(f"部署 {deployment_id} 在达成确认前被取消")
 
         config = DeploymentConfig.model_validate(dep.spec or {})
-        # 协议集 = 引擎面声明按类别 + 版本地板裁剪（protocols_for 唯一口径；存量
-        # running 部署不重跑本投影，升级时由 alembic 0023 一次性补齐 responses 行）
-        protocols = adapter.protocols_for(model.model_type, config.image_tag) or [
-            adapter.default_protocol or "openai"
-        ]
+        # 协议族 = 引擎面声明按类别裁剪（protocols_for 唯一口径；版本地板不在这层——
+        # 它管面，投影行 operations 由 faces_for 裁。存量 running 部署不重跑本投影，
+        # 升级时由 alembic 0025 一次性把 responses 行并入 openai 族行）
+        protocols = adapter.protocols_for(model.model_type, config.image_tag) or [adapter.default_protocol or "openai"]
         replicas = await deployment_projection.replica_rows_of(db, deployment_id)
         replicas.sort(key=lambda r: r.seq)
         engines = await deployment_projection.engine_rows_of(db, [r.replica_id for r in replicas])
@@ -1326,8 +1325,8 @@ class DeploymentOrchestrator:
             api_base, name = plan[(replica_id, protocol)]
             endpoint_path = category_to_path(model.model_type, protocol)
             if endpoint_path is None:
-                # category×protocol 无已知 path→该协议行 path=NULL（正常路径下 _plan 已
-                # 校验 category，此处仅兜底告警）；API 网关按协议约定 URL 转发
+                # category×protocol 无已知 path→该族行 path=NULL（正常路径下 _plan 已
+                # 校验 category，此处仅兜底告警）；主面路径由适配器缺省兜底
                 log.warning(
                     "deployment %s: no endpoint path for category=%r protocol=%r (path=NULL)",
                     deployment_id[:8],
@@ -1344,7 +1343,9 @@ class DeploymentOrchestrator:
                     path=endpoint_path,
                     served_model=model.name,
                     name=name,
-                    operations=adapter.supported_operations,
+                    # 承接面按族×类别×版本地板裁剪（responses 地板低即整个面不进清单，
+                    # 网关对该面早拒）；operations 是运行时候选过滤判据，不再是词表直抄
+                    operations=adapter.faces_for(protocol, model.model_type, config.image_tag),
                     capabilities=list(adapter.supported_features),
                     health_status="healthy",
                 )

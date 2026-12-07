@@ -23,6 +23,7 @@ from _fakes import FakeRedis, FakeSession
 
 import llmpod.apps.proxyserver.routes.inference as app_mod
 from llmpod.apps.proxyserver.app import create_proxy_app
+from llmpod.config.operations import ANTHROPIC_COUNT_TOKENS, ANTHROPIC_MESSAGES, OPENAI_CHAT
 from llmpod.models import ApiKey, ModelEndpoint, Route, RouteBinding
 
 CLIENT_KEY = "sk-anthropic-live"
@@ -41,7 +42,8 @@ def _endpoint(
     api_key: str | None,
     now: datetime,
 ) -> ModelEndpoint:
-    """端点桩：一协议一条记录（protocol 决定 /v1/messages 能否选到它）。"""
+    """端点桩：按族给承接面（protocol=openai 只承接 chat → /v1/messages 无候选）。"""
+    operations = [ANTHROPIC_MESSAGES, ANTHROPIC_COUNT_TOKENS] if protocol == "anthropic" else [OPENAI_CHAT]
     return ModelEndpoint(
         id=endpoint_id,
         deployment_id=None,
@@ -56,7 +58,7 @@ def _endpoint(
         name=f"{route_name}-{protocol}",
         provider_name="stub",
         context_window=None,
-        operations=[],
+        operations=operations,
         capabilities=[],
         enabled=True,
         health_status="healthy",

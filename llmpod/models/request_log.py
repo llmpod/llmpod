@@ -41,10 +41,10 @@ class RequestLog(Base, IntIdMixin):
     operation: Mapped[str] = mapped_column(
         String(32),
         nullable=False,
-        comment="操作：chat.completions | anthropic.messages | responses | embeddings | rerank",
+        comment="操作（协议家族.端点面）：openai.chat | anthropic.messages | openai.responses | openai.embeddings | openai.rerank",
     )
     protocol: Mapped[str | None] = mapped_column(
-        String(32), nullable=True, comment="协议：openai | anthropic | responses"
+        String(32), nullable=True, comment="协议族：openai | anthropic（面见 operation）"
     )
     engine: Mapped[str | None] = mapped_column(String(50), nullable=True, comment="引擎类型（vllm/sglang/...）")
     upstream_type: Mapped[str | None] = mapped_column(

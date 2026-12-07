@@ -1,4 +1,4 @@
-"""协议层 chat.completions 转发与响应整形。
+"""协议层 openai.chat 转发与响应整形。
 
 假引擎经 httpx.MockTransport 注入（与 SDK 契约测试同模式）。锁定：
 - 请求侧：model 换 served_model、未知参数 extra_body 透传；

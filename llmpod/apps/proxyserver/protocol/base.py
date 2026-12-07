@@ -118,6 +118,10 @@ def resolve_url(target: RouteTarget, default_path: str, sub_path: str = "") -> s
     主路径之下的子路径（如 /messages/count_tokens）走 ``sub_path``，**不要**把它并进
     ``default_path``：那样在端点登记了主路径的分支里会被整个丢掉，请求落到主端点
     （对 /messages 而言就是真跑一次生成）。斜杠归一由本函数统一收口。
+
+    行 path 是**主面**的路径：与别的面共行的适配器（responses 与 chat 同属一个
+    openai 族行）不得走本函数消费行 path——行 path 属于主面，错拿会把请求拼到主面
+    地址上。这类适配器直接用 :func:`face_url` 按面派生。
     """
     if target.path:
         base = target.api_base.rstrip("/") + "/" + target.path.lstrip("/")
@@ -126,6 +130,16 @@ def resolve_url(target: RouteTarget, default_path: str, sub_path: str = "") -> s
     if not sub_path:
         return base
     return base.rstrip("/") + "/" + sub_path.lstrip("/")
+
+
+def face_url(target: RouteTarget, face_path: str) -> str:
+    """非主面的转发地址：恒走归一化 api_base + 面标准路径，不消费行 path。
+
+    行 path 只描述主面（见 resolve_url）；非主面共行时（responses 挂在 openai 族
+    行、主面是 chat）拿行 path 会拼错地址。自定义路径不支持非主面——标准路径即
+    协议约定，罕见需求，明确不支持。
+    """
+    return normalize_api_base(target.api_base).rstrip("/") + face_path
 
 
 async def eager_stream(gen: AsyncIterator[StreamEvent]) -> ForwardResult:

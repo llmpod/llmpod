@@ -17,6 +17,12 @@ from llmpod.apps.proxyserver.routing import (
     compute_conv_prefix_hash,
 )
 from llmpod.config.enums import AffinityFailoverPolicy
+from llmpod.config.operations import (
+    OPENAI_CHAT,
+    OPENAI_EMBEDDINGS,
+    OPENAI_RESPONSES,
+    OPENAI_RERANK,
+)
 
 
 def _msg(role: str, text: str) -> dict:
@@ -49,8 +55,8 @@ class TestBoundaryHashes:
         extended = dict(base)
         extended["input"] = base["input"] + [{"type": "message", "role": "user", "content": "q2"}]
 
-        short = compute_boundary_hashes("responses", base)
-        long = compute_boundary_hashes("responses", extended)
+        short = compute_boundary_hashes(OPENAI_RESPONSES, base)
+        long = compute_boundary_hashes(OPENAI_RESPONSES, extended)
 
         assert len(short) == 3  # 每项一个边界（function_call/_output 也是链节点）
         assert long[:3] == short  # 前缀一致：客户端回放历史 + 新轮 = 同链延伸
@@ -60,15 +66,15 @@ class TestBoundaryHashes:
         base = {"model": "m1", "input": [{"type": "message", "role": "user", "content": "q"}]}
         changed = {**base, "instructions": "different"}
 
-        assert compute_boundary_hashes("responses", base) != compute_boundary_hashes("responses", changed)
+        assert compute_boundary_hashes(OPENAI_RESPONSES, base) != compute_boundary_hashes(OPENAI_RESPONSES, changed)
 
     def test_responses_string_input_yields_no_boundary(self):
         """字符串 input 是单条当前消息（单轮），无前缀可匹配 → 空链。"""
-        hashes = compute_boundary_hashes("responses", {"model": "m1", "input": "hello"})
+        hashes = compute_boundary_hashes(OPENAI_RESPONSES, {"model": "m1", "input": "hello"})
         assert hashes == []
 
     def test_one_hash_per_message(self):
-        hashes = compute_boundary_hashes("chat.completions", _turn(3))
+        hashes = compute_boundary_hashes(OPENAI_CHAT, _turn(3))
         assert hashes is not None
         assert len(hashes) == 5  # 3 轮 = user/assistant ×2 + 新问题
 
@@ -77,17 +83,17 @@ class TestBoundaryHashes:
 
         这正是「跨轮最长边界匹配」成立的前提——上一轮存的边界仍是下一轮序列里的前缀。
         """
-        h1 = compute_boundary_hashes("chat.completions", _turn(1))
-        h2 = compute_boundary_hashes("chat.completions", _turn(2))
-        h3 = compute_boundary_hashes("chat.completions", _turn(3))
+        h1 = compute_boundary_hashes(OPENAI_CHAT, _turn(1))
+        h2 = compute_boundary_hashes(OPENAI_CHAT, _turn(2))
+        h3 = compute_boundary_hashes(OPENAI_CHAT, _turn(3))
 
         assert h2[: len(h1)] == h1
         assert h3[: len(h2)] == h2
 
     def test_append_only_chain_is_what_makes_lookup_work(self):
         """逐轮验证：第 N 轮绑的最长边界，第 N+1 轮一定在候选边界里。"""
-        h_next = compute_boundary_hashes("chat.completions", _turn(2))
-        h_now = compute_boundary_hashes("chat.completions", _turn(3))
+        h_next = compute_boundary_hashes(OPENAI_CHAT, _turn(2))
+        h_now = compute_boundary_hashes(OPENAI_CHAT, _turn(3))
 
         longest_last_turn = h_next[len(h_next) - 1]
         assert longest_last_turn in h_now
@@ -101,25 +107,25 @@ class TestBoundaryHashes:
 
     def test_openai_tools_participate_in_chain(self):
         base = {"messages": [_msg("user", "hi")]}
-        a = compute_boundary_hashes("chat.completions", {**base, "tools": [{"name": "t1"}]})
-        b = compute_boundary_hashes("chat.completions", {**base, "tools": [{"name": "t2"}]})
+        a = compute_boundary_hashes(OPENAI_CHAT, {**base, "tools": [{"name": "t1"}]})
+        b = compute_boundary_hashes(OPENAI_CHAT, {**base, "tools": [{"name": "t2"}]})
         assert a != b
 
     def test_semantically_equal_payloads_share_hashes(self):
         """规范化（sort_keys）后语义相同即同 hash——键序不同不该算成两个会话。"""
-        a = compute_boundary_hashes("chat.completions", {"messages": [{"role": "user", "content": "hi"}]})
-        b = compute_boundary_hashes("chat.completions", {"messages": [{"content": "hi", "role": "user"}]})
+        a = compute_boundary_hashes(OPENAI_CHAT, {"messages": [{"role": "user", "content": "hi"}]})
+        b = compute_boundary_hashes(OPENAI_CHAT, {"messages": [{"content": "hi", "role": "user"}]})
         assert a == b
 
     def test_long_base64_denoised(self):
         """图片体积不进指纹：同一张图换编码细节仍算同一会话。"""
         blob_a = "data:image/png;base64," + "A" * 400
         blob_b = "data:image/png;base64," + "B" * 400
-        a = compute_boundary_hashes("chat.completions", {"messages": [_msg("user", blob_a)]})
-        b = compute_boundary_hashes("chat.completions", {"messages": [_msg("user", blob_b)]})
+        a = compute_boundary_hashes(OPENAI_CHAT, {"messages": [_msg("user", blob_a)]})
+        b = compute_boundary_hashes(OPENAI_CHAT, {"messages": [_msg("user", blob_b)]})
         assert a == b
 
-    @pytest.mark.parametrize("operation", ["embeddings", "rerank"])
+    @pytest.mark.parametrize("operation", [OPENAI_EMBEDDINGS, OPENAI_RERANK])
     def test_no_session_operations_return_none(self, operation):
         assert compute_boundary_hashes(operation, {"input": "x"}) is None
 
@@ -127,21 +133,21 @@ class TestBoundaryHashes:
         """操作注册与会话语义声明对账：新操作加入 ADAPTERS 时必须显式二选一。
 
         忘了把消息形但无会话语义的操作（如 count_tokens）登记进
-        _NO_SESSION_OPERATIONS，它会白算边界、还可能建出误导性的绑定。
+        NO_SESSION_OPERATIONS，它会白算边界、还可能建出误导性的绑定。
         """
         from llmpod.apps.proxyserver.protocol import ADAPTERS
-        from llmpod.apps.proxyserver.routing.session_hash import _NO_SESSION_OPERATIONS
+        from llmpod.config.operations import NO_SESSION_OPERATIONS
 
         payload = {"messages": [{"role": "user", "content": "hi"}], "input": "hi"}
         for operation in ADAPTERS:
             hashes = compute_boundary_hashes(operation, payload)
-            if operation in _NO_SESSION_OPERATIONS:
+            if operation in NO_SESSION_OPERATIONS:
                 assert hashes is None, operation
             else:
                 assert hashes is not None, operation
 
     def test_empty_messages_yields_empty_list(self):
-        assert compute_boundary_hashes("chat.completions", {"messages": []}) == []
+        assert compute_boundary_hashes(OPENAI_CHAT, {"messages": []}) == []
 
     def test_preamble_only_conversation_yields_no_boundary(self):
         """只有垫场消息的请求没有可命中边界——共享同一段系统提示词的无关会话
@@ -152,18 +158,18 @@ class TestBoundaryHashes:
                 {"role": "user", "content": "你好"},
             ]
         }
-        assert compute_boundary_hashes("chat.completions", payload) is not None
-        assert len(compute_boundary_hashes("chat.completions", payload)) == 1
+        assert compute_boundary_hashes(OPENAI_CHAT, payload) is not None
+        assert len(compute_boundary_hashes(OPENAI_CHAT, payload)) == 1
 
         system_only = {"messages": [{"role": "system", "content": "你是一个专业助手"}]}
-        assert compute_boundary_hashes("chat.completions", system_only) == []
+        assert compute_boundary_hashes(OPENAI_CHAT, system_only) == []
 
     def test_preamble_participates_in_chain_identity(self):
         """垫场消息不产出边界，但身份必须进链种子——否则共享同一段系统提示词的
         不同会话从第一个非垫场边界起算成同一条链。"""
         base = {"messages": [{"role": "system", "content": "共享提示词"}, {"role": "user", "content": "hi"}]}
         other = {"messages": [{"role": "system", "content": "另一段提示词"}, {"role": "user", "content": "hi"}]}
-        assert compute_boundary_hashes("chat.completions", base) != compute_boundary_hashes("chat.completions", other)
+        assert compute_boundary_hashes(OPENAI_CHAT, base) != compute_boundary_hashes(OPENAI_CHAT, other)
 
     def test_mid_conversation_system_message_still_yields_boundary(self):
         """中段插入的 system（客户端注入 reminder 等）不算垫场——只有开场连续的
@@ -175,21 +181,19 @@ class TestBoundaryHashes:
                 {"role": "user", "content": "q2"},
             ]
         }
-        assert len(compute_boundary_hashes("chat.completions", payload)) == 3
+        assert len(compute_boundary_hashes(OPENAI_CHAT, payload)) == 3
 
     def test_lone_surrogate_does_not_crash(self):
         """JSON 转义出的孤立代理项（\\ud800）不该把请求路径打成裸 500。"""
         payload = {"messages": [{"role": "user", "content": "坏字符:\ud800续"}]}
-        hashes = compute_boundary_hashes("chat.completions", payload)
+        hashes = compute_boundary_hashes(OPENAI_CHAT, payload)
         assert hashes is not None and len(hashes) == 1
-        assert compute_conv_prefix_hash("chat.completions", payload) is not None
+        assert compute_conv_prefix_hash(OPENAI_CHAT, payload) is not None
 
     def test_distinct_from_log_fingerprint(self):
         """两个入口口径不同：落账列取整段一次算、路由侧要逐边界序列，不能互代。"""
         payload = _turn(3)
-        assert compute_conv_prefix_hash("chat.completions", payload) not in compute_boundary_hashes(
-            "chat.completions", payload
-        )
+        assert compute_conv_prefix_hash(OPENAI_CHAT, payload) not in compute_boundary_hashes(OPENAI_CHAT, payload)
 
 
 class TestClientHintsAreNotRoutingKeys:
@@ -209,7 +213,7 @@ class TestClientHintsAreNotRoutingKeys:
             "conversation_id": "conv-xyz",
             "user": "device-abc",
         }
-        assert compute_boundary_hashes("chat.completions", hinted) == compute_boundary_hashes("chat.completions", base)
+        assert compute_boundary_hashes(OPENAI_CHAT, hinted) == compute_boundary_hashes(OPENAI_CHAT, base)
 
     def test_anthropic_metadata_user_id_does_not_change_boundary_hashes(self):
         base = {"messages": [_msg("user", "q1")]}
@@ -516,11 +520,11 @@ class TestConversationStickiness:
         targets = (route_target(10), route_target(20))
         scope = "m1:openai"
 
-        turn1 = sel.select(targets, hashes=compute_boundary_hashes("chat.completions", _turn(1)), scope=scope)
+        turn1 = sel.select(targets, hashes=compute_boundary_hashes(OPENAI_CHAT, _turn(1)), scope=scope)
         assert turn1 is not None
-        sel.bind_affinity(compute_boundary_hashes("chat.completions", _turn(1)), turn1.target.endpoint_id, scope=scope)
+        sel.bind_affinity(compute_boundary_hashes(OPENAI_CHAT, _turn(1)), turn1.target.endpoint_id, scope=scope)
 
-        turn2 = sel.select(targets, hashes=compute_boundary_hashes("chat.completions", _turn(2)), scope=scope)
+        turn2 = sel.select(targets, hashes=compute_boundary_hashes(OPENAI_CHAT, _turn(2)), scope=scope)
 
         assert turn2 is not None
         assert turn2.via_affinity is True
@@ -536,7 +540,7 @@ class TestConversationStickiness:
         bound: set[int] = set()
 
         for n in range(1, 12):
-            hashes = compute_boundary_hashes("chat.completions", _turn(n))
+            hashes = compute_boundary_hashes(OPENAI_CHAT, _turn(n))
             picked = sel.select(targets, hashes=hashes, scope=scope)
             assert picked is not None
             sel.bind_affinity(hashes, picked.target.endpoint_id, scope=scope)
@@ -553,7 +557,7 @@ class TestConversationStickiness:
         targets = (route_target(10), route_target(20))
         scope = "m1:openai"
 
-        hashes = compute_boundary_hashes("chat.completions", _turn(4))
+        hashes = compute_boundary_hashes(OPENAI_CHAT, _turn(4))
         picked = sel.select(targets, hashes=hashes, scope=scope)
         assert picked is not None
         sel.bind_affinity(hashes, picked.target.endpoint_id, scope=scope)
@@ -566,7 +570,7 @@ class TestConversationStickiness:
                 _msg("user", "继续"),
             ]
         }
-        after = sel.select(targets, hashes=compute_boundary_hashes("chat.completions", compacted), scope=scope)
+        after = sel.select(targets, hashes=compute_boundary_hashes(OPENAI_CHAT, compacted), scope=scope)
 
         assert after is not None
         assert after.via_affinity is False

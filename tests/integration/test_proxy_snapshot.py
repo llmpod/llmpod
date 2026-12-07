@@ -14,6 +14,7 @@ from decimal import Decimal
 from _fakes import FakeSession
 
 from llmpod.apps.proxyserver.snapshot import build_config_snapshot, load_route_entry
+from llmpod.config.operations import OPENAI_CHAT
 from llmpod.models import ModelEndpoint, Route, RouteBinding
 
 _NOW = datetime(2024, 1, 1, tzinfo=timezone.utc)
@@ -64,7 +65,7 @@ def _endpoint(
         served_model=served_model,
         name=f"ep{id}",
         context_window=None,
-        operations=["generate"],
+        operations=[OPENAI_CHAT],
         capabilities=[],
         enabled=enabled,
         health_status=health,

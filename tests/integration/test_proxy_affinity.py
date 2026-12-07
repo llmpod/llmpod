@@ -21,6 +21,7 @@ from _fakes import FakeRedis, FakeSession
 import llmpod.apps.proxyserver.routes.inference as app_mod
 from llmpod.apps.proxyserver.app import create_proxy_app
 from llmpod.config.enums import AffinityFailoverPolicy
+from llmpod.config.operations import ANTHROPIC_MESSAGES
 from llmpod.config.settings import settings
 from llmpod.models import ApiKey, ModelEndpoint, RequestLog, Route, RouteBinding
 
@@ -92,7 +93,7 @@ def _seeded_db() -> FakeSession:
                 name=host,
                 provider_name=f"provider-{endpoint_id}",
                 context_window=None,
-                operations=[],
+                operations=[ANTHROPIC_MESSAGES],
                 capabilities=[],
                 enabled=True,
                 health_status="healthy",

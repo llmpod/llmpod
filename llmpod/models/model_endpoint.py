@@ -1,8 +1,9 @@
 """ModelEndpoint ORM 模型（来源端点：本地部署产出或外部登记）。
 
-本地部署一副本一协议一条（(deployment_id, replica_id, protocol) 唯一）——多副本
-部署每副本各一行进路由成员池；同一物理来源多协议建多条记录。deployment_id 可空
-（NULL=外部登记端点）；api_base 是当前转发快照（本地由部署投影同步，外部写死）。
+本地部署一副本一协议族一条（(deployment_id, replica_id, protocol) 唯一）——多副本
+部署每副本各一行进路由成员池；同一物理来源多族（openai / anthropic）建多条记录。
+deployment_id 可空（NULL=外部登记端点）；api_base 是当前转发快照（本地由部署投影
+同步，外部写死）。
 """
 
 from __future__ import annotations
@@ -44,7 +45,7 @@ class ModelEndpoint(Base, IntIdMixin, TimestampMixin):
         String(50),
         nullable=False,
         server_default="openai",
-        comment="协议：openai | anthropic | responses（一协议一条记录）",
+        comment="协议族：openai | anthropic（一族一条记录；承接哪些面见 operations）",
     )
     api_base: Mapped[str] = mapped_column(
         String(512), nullable=False, comment="当前实际转发地址（快照；本地由部署同步，外部写死）"
@@ -52,7 +53,7 @@ class ModelEndpoint(Base, IntIdMixin, TimestampMixin):
     path: Mapped[str | None] = mapped_column(
         String(255),
         nullable=True,
-        comment="协议端点子路径（不含版本根 /v1；api_base 携带版本根；本地部署由 category 派生）",
+        comment="主面端点子路径（不含版本根 /v1；api_base 携带版本根；本地部署由 category 派生；非主面路径由适配器按面派生）",
     )
     api_key: Mapped[str | None] = mapped_column(String(255), nullable=True, comment="API Key（外部必填；本地可空）")
     served_model: Mapped[str] = mapped_column(
@@ -68,7 +69,11 @@ class ModelEndpoint(Base, IntIdMixin, TimestampMixin):
     )
     context_window: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="上下文窗口（可空）")
     operations: Mapped[list] = mapped_column(
-        JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb"), comment="支持的操作列表（JSON 数组）"
+        JSONB,
+        nullable=False,
+        default=list,
+        server_default=text("'[]'::jsonb"),
+        comment="承接的操作列表（openai.chat 等操作常量数组，运行时候选过滤判据；族段须等于 protocol）",
     )
     capabilities: Mapped[list] = mapped_column(
         JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb"), comment="能力标签（JSON 数组）"
@@ -95,8 +100,8 @@ class ModelEndpoint(Base, IntIdMixin, TimestampMixin):
             "health_status IN ('healthy', 'degraded', 'down', 'stopped')",
             name="ck_model_endpoint_health",
         ),
-        # 一协议一条端点：本地 (deployment_id, replica_id, protocol) 唯一（一副本一
-        # 协议一行；replica_id 恒非空）；外部 deployment_id=NULL 允许多条（PG 唯一索引
+        # 一族一条端点：本地 (deployment_id, replica_id, protocol) 唯一（一副本一族
+        # 一行；replica_id 恒非空）；外部 deployment_id=NULL 允许多条（PG 唯一索引
         # 对 NULL 互不相等，天然放行）
         Index(
             "uq_model_endpoint_deployment_replica_protocol",

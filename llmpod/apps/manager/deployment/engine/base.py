@@ -25,7 +25,23 @@ from llmpod.apps.manager.deployment.constants import MISSING_RENDER_NODE_DETAIL
 from llmpod.apps.manager.deployment import resource
 from llmpod.apps.manager.deployment.resource_ledger import DEFAULT_GPU_MEMORY_UTILIZATION
 from llmpod.config.enums import ModelType
+from llmpod.config.operations import (
+    ANTHROPIC_COUNT_TOKENS,
+    ANTHROPIC_MESSAGES,
+    OPENAI_CHAT,
+    OPENAI_EMBEDDINGS,
+    OPENAI_RESPONSES,
+    OPENAI_RERANK,
+)
 from llmpod.core.exceptions import LLMPodValidationError
+
+# 模型类别 → openai 族的非生成面（faces_for 的类别候选来源；生成类的 openai.chat
+# 是代码分支不进表）。无操作常量的类别（image/stt/tts）不收录——投影行 operations
+# 留空，纯登记展示无流量。
+_CATEGORY_OPENAI_FACES: dict[str, str] = {
+    ModelType.EMBEDDING: OPENAI_EMBEDDINGS,
+    ModelType.RERANK: OPENAI_RERANK,
+}
 
 # —— 所需显存估算（feasibility + estimate_vram_gb 同源，保证 inspect/预检/部署口径一致）——
 # 架构元数据齐备时走 KV 真公式，缺失时退回「权重的 KV_BASE_RATIO 倍 @KV_BASE_CONTEXT」启发式
@@ -145,7 +161,7 @@ class EngineAdapter(ABC):
     supported_formats: list[str] = []  # 权重格式：safetensors / gguf / ...
     supported_gpu_archs: list[str] = []  # 软件栈：nvidia / cann / cpu
     supported_categories: list[str] = []  # llm / embedding / rerank / image / stt / tts（= Model.model_type）
-    supported_operations: list[str] = []  # chat.completions / embeddings / ...
+    supported_operations: list[str] = []  # 操作常量取值见 llmpod.config.operations
     supported_parallel: list[str] = []  # tp / pp / ep
     # 只支持单机（多机与 pp>1 都服务不了）的软件栈 → 展示名（如 ``{"rocm": "AMD(rocm)"}``）。
     # 基类 ``topology_conflict`` 据此判定，适配器不必再逐个覆写——漏写一处会让 pp/多机的
@@ -244,39 +260,64 @@ class EngineAdapter(ABC):
     default_gpu_memory_utilization: float = DEFAULT_GPU_MEMORY_UTILIZATION
     # 本引擎「显存占比」flag 名（用户熟悉的引擎参数，作为显存占比取值依据；空串=引擎无此 flag）
     memory_utilization_flag: str = ""
-    # 本引擎对外协议（生成一个 ModelEndpoint 行/协议；权威来源——多协议支持改这里，不动 DB）。
-    # anthropic / responses 仅 generate 类模型有效（引擎侧 /v1/messages、/v1/responses
-    # 都挂在 chat serving 上），embedding/rerank 等 pooling 服务无这两个面。
+    # 本引擎对外协议族（一族生成一个 ModelEndpoint 行；权威来源——多族支持改这里，
+    # 不动 DB）。取值域恒 openai | anthropic（responses 是 openai 族的面，不是族，
+    # 见 config.operations 词表）。anthropic 族仅 generate 类模型有效（引擎侧
+    # /v1/messages 挂在 chat serving 上），embedding/rerank 等 pooling 服务无该族。
     supported_protocols: list[str] = []
     default_protocol: str | None = None  # 首个端点行的 protocol（openai）
-    # 各协议的引擎版本地板（protocol → 引入版本，如 {"responses": "0.15.0"}）：低于该
-    # 版本的部署不登记该协议端点行（面挂了也是永远 404 的空面）。收录即历史事实，
-    # 修改/新增须带一手核验证据（tag 源码逐版 + 本地镜像工件复核，方法见各引擎注释）。
-    # 缺省空 = 声明的协议全版本可用。
+    # 各面的引擎版本地板（操作常量 → 引入版本，如 {OPENAI_RESPONSES: "0.15.0"}）：
+    # 低于该版本的部署不把该面写进端点行的 operations（面挂了也是永远 404 的空面）。
+    # 收录即历史事实，修改/新增须带一手核验证据（tag 源码逐版 + 本地镜像工件复核，
+    # 方法见各引擎注释）。缺省空 = 声明的协议全版本可用。
     protocol_floors: dict[str, str] = {}
 
     @classmethod
     def protocols_for(cls, model_type: str, engine_version: str | None = None) -> list[str]:
-        """模型类别实际可用的协议集：supported_protocols 依次按类别、版本地板裁剪。
+        """模型类别实际可用的协议族：supported_protocols 按类别裁剪（非生成类只留
+        openai 族——anthropic 面（/v1/messages）挂在 chat serving 上，pooling 服务没有）。
 
-        anthropic / responses 面（/v1/messages、/v1/responses）只在生成类模型上存在
-        （ModelType.is_generative 唯一定义处）；其余类别仅 openai（embeddings/rerank
-        等无 anthropic 兼容层）。带版本地板的协议（protocol_floors）在 engine_version
-        低于地板时裁掉；版本未知（None，部署未显式选 image_tag）不猜测、保守放行，
-        由上游 404 反馈（与镜像解析的保守姿态一致）。
+        版本地板不在此层裁剪——它管的是面不是族（见 faces_for）。
+        """
+        protocols = cls.supported_protocols
+        if not ModelType.is_generative(model_type):
+            protocols = [p for p in protocols if p != "anthropic"]
+        return list(protocols)
+
+    @classmethod
+    def faces_for(cls, family: str, model_type: str, engine_version: str | None = None) -> list[str]:
+        """该族在模型类别与引擎版本下承接的面清单（端点行 operations 的权威来源）。
+
+        - anthropic 族：生成类恒 [anthropic.messages, anthropic.count_tokens]（族声明
+          即门槛，两面都挂在 messages 主路径下）；非生成类不该被调用（protocols_for
+          已裁，此处防御性返回空）。
+        - openai 族：按类别得候选面 ∩ supported_operations（引擎面词表在此生效——
+          词表没声明的面不投影），再按 protocol_floors 做版本地板裁剪（responses
+          低于地板不进清单，网关据此对老引擎早拒）。版本未知（None，部署未显式选
+          image_tag）不猜测、保守放行，由上游 404 反馈（与镜像解析的保守姿态一致）。
         """
         from llmpod.apps.manager.deployment.image_catalog import version_key
 
-        protocols = cls.supported_protocols
-        if not ModelType.is_generative(model_type):
-            protocols = [p for p in protocols if p not in ("anthropic", "responses")]
+        if family == "anthropic":
+            if not ModelType.is_generative(model_type):
+                return []
+            return [ANTHROPIC_MESSAGES, ANTHROPIC_COUNT_TOKENS]
         out: list[str] = []
-        for protocol in protocols:
-            floor = cls.protocol_floors.get(protocol)
+        if ModelType.is_generative(model_type):
+            out.append(OPENAI_CHAT)
+            out.append(OPENAI_RESPONSES)
+        else:
+            category_face = _CATEGORY_OPENAI_FACES.get(model_type)
+            if category_face is not None:
+                out.append(category_face)
+        out = [op for op in out if op in cls.supported_operations]
+        result: list[str] = []
+        for operation in out:
+            floor = cls.protocol_floors.get(operation)
             if floor is not None and engine_version is not None and version_key(engine_version) < version_key(floor):
                 continue
-            out.append(protocol)
-        return out
+            result.append(operation)
+        return result
 
     @property
     def default_arch(self) -> str:
@@ -784,7 +825,7 @@ class EngineAdapter(ABC):
                 raise LLMPodValidationError(
                     f"完整启动命令中 {flag} 的值不是合法 JSON（{e}）。"
                     "JSON 需整体用引号包成一个参数，"
-                    f"如 --compilation-config '{{\"cudagraph_mode\": \"FULL_DECODE_ONLY\"}}'"
+                    f'如 --compilation-config \'{{"cudagraph_mode": "FULL_DECODE_ONLY"}}\''
                 ) from e
 
     def split_command(self, tokens: list[str], arch: str) -> tuple[list[str] | None, list[str]]:

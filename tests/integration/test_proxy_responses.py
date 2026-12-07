@@ -18,6 +18,7 @@ from _fakes import FakeRedis, FakeSession
 
 import llmpod.apps.proxyserver.routes.inference as app_mod
 from llmpod.apps.proxyserver.app import create_proxy_app
+from llmpod.config.operations import OPENAI_CHAT, OPENAI_RESPONSES
 from llmpod.models import ApiKey, ModelEndpoint, RequestLog, Route, RouteBinding
 
 
@@ -27,8 +28,8 @@ def _hash(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
 
-def _seeded_db(protocol: str, path: str) -> FakeSession:
-    """配置态：路由 m1(published, 1 端点) + Key sk-live123。protocol 决定端点行形态。"""
+def _seeded_db(protocol: str, path: str, operations: list[str]) -> FakeSession:
+    """配置态：路由 m1(published, 1 端点) + Key sk-live123。protocol/path/operations 决定端点行形态。"""
     db = FakeSession()
     now = datetime(2024, 1, 1, tzinfo=timezone.utc)
     db.preload(
@@ -57,7 +58,7 @@ def _seeded_db(protocol: str, path: str) -> FakeSession:
             served_model="internal-m1",
             name="m1",
             context_window=None,
-            operations=["generate"],
+            operations=operations,
             capabilities=[],
             enabled=True,
             health_status="healthy",
@@ -97,10 +98,10 @@ def _seeded_db(protocol: str, path: str) -> FakeSession:
     return db
 
 
-async def _proxy_app_client(protocol: str, path: str):
+async def _proxy_app_client(protocol: str, path: str, operations: list[str]):
     """按端点协议形态建 app + client（FakeSession 配置态 + 内存 Redis 桩）。"""
     app = create_proxy_app()
-    db = _seeded_db(protocol=protocol, path=path)
+    db = _seeded_db(protocol=protocol, path=path, operations=operations)
     redis = FakeRedis()
 
     async def _db_gen():
@@ -122,15 +123,15 @@ async def _proxy_app_client(protocol: str, path: str):
 
 @pytest.fixture
 async def client():
-    """responses 端点形态的 app + client。"""
-    async for value in _proxy_app_client("responses", "/v1/responses"):
+    """responses 面承接形态的 app + client（openai 族行声明承接 openai.responses）。"""
+    async for value in _proxy_app_client("openai", "/v1/responses", [OPENAI_RESPONSES]):
         yield value
 
 
 @pytest.fixture
 async def chat_only_client():
-    """只有 openai 端点的 app（验证 responses 请求 503 无可用端点）。"""
-    async for value in _proxy_app_client("openai", "/v1/chat/completions"):
+    """只承接 openai.chat 的 app（验证 responses 请求 503 无可用端点——面级过滤）。"""
+    async for value in _proxy_app_client("openai", "/v1/chat/completions", [OPENAI_CHAT]):
         yield value
 
 
@@ -264,8 +265,8 @@ class TestResponsesRouteContract:
         rows = db.all(RequestLog)
         assert len(rows) == 1
         row = rows[0]
-        assert row.operation == "responses"
-        assert row.protocol == "responses"
+        assert row.operation == "openai.responses"
+        assert row.protocol == "openai"
         assert row.prompt_tokens == 100  # input_tokens（含 cached，不求和）
         assert row.completion_tokens == 5
         assert row.total_tokens == 105
