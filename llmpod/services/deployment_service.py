@@ -197,8 +197,11 @@ async def node_source_scope_errors(db: AsyncSession, model: Model, selector) -> 
     if not copy_nodes:
         errors.append(("no_copy", NO_PRESENT_COPY_MESSAGE))
         return errors
-    # 副本在哪些节点上：错误文案直接列出，用户不用再去查
-    copy_hint = "、".join(sorted(copy_nodes))
+    # 副本在哪些节点上：错误文案直接列节点名（节点行查不到或 hostname 为空时回退
+    # 节点 ID），用户不用拿着一串 UUID 去节点列表里对
+    node_rows = list((await db.execute(select(Node).where(Node.id.in_(sorted(copy_nodes))))).scalars())
+    name_by_id = {n.id: (n.hostname or n.id) for n in node_rows}
+    copy_hint = "、".join(name_by_id.get(nid, nid) for nid in sorted(copy_nodes))
     if selector is not None:
         if selector.node_id and selector.node_id not in copy_nodes:
             errors.append(("other_node", f"所选节点没有此模型的副本，无法部署（副本在节点：{copy_hint}）"))

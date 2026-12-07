@@ -19,6 +19,7 @@ from llmpod.core.exceptions import Conflict, LLMPodValidationError
 from llmpod.db import get_db
 from llmpod.models.gpu import Gpu
 from llmpod.models.model import Model
+from llmpod.models.node import Node
 from llmpod.models.node_model import NodeModel
 from llmpod.services import deployment_service
 
@@ -35,6 +36,10 @@ def _copy(node_id: str = "n1", *, present: bool = True) -> NodeModel:
 
 def _gpu(uuid: str, node_id: str) -> Gpu:
     return Gpu(uuid=uuid, node_id=node_id, index=0, name="A100", arch="nvidia", total_vram_gb=80.0)
+
+
+def _node(node_id: str, hostname: str) -> Node:
+    return Node(id=node_id, hostname=hostname, ip="1.1.1.1", status="online")
 
 
 class TestValidateNodeSourceSpec:
@@ -132,6 +137,26 @@ class TestValidateNodeSourceSpec:
         copy_nodes = await deployment_service.validate_node_source_spec(session, _node_model(), spec)
 
         assert copy_nodes == {"n1", "n2"}
+
+    async def test_copy_hint_lists_node_names(self):
+        """错误文案的副本清单展示节点名（hostname），不展示节点 ID。"""
+        session = FakeSession()
+        session.preload(_copy("n1"))
+        session.preload(_copy("n2"))
+        session.preload(_node("n1", "gpu-box-1"))
+        session.preload(_node("n2", "gpu-box-2"))
+        spec = DeploymentConfig(topology={"tp": 1}, gpu_selector={"node_id": "n3"})
+
+        with pytest.raises(LLMPodValidationError, match="副本在节点：gpu-box-1、gpu-box-2"):
+            await deployment_service.validate_node_source_spec(session, _node_model(), spec)
+
+    async def test_copy_hint_falls_back_to_id_without_node_row(self):
+        """节点行查不到（已注销/未同步）时回退展示节点 ID，错误信息仍可定位。"""
+        session = FakeSession()
+        session.preload(_copy("n1"))
+        spec = DeploymentConfig(topology={"tp": 1}, gpu_selector={"node_id": "n2"})
+        with pytest.raises(LLMPodValidationError, match="副本在节点：n1"):
+            await deployment_service.validate_node_source_spec(session, _node_model(), spec)
 
     async def test_no_present_copy_rejected(self):
         """副本行全都不是 present（failed/absent）= 没有可用副本，拒绝。"""
