@@ -107,10 +107,11 @@ class SettingsPayload(BaseModel):
     # 看不到出入参原文）。快照含明文出入参（排障口径，不脱敏），默认关闭；
     # 排障窗口内临时打开（网关 ≤1 个轮询周期热生效）
     bodySnapshot: bool = False
-    # body 块轮转方式（size=按容量 / time=按时间）与数值：随快照下发，网关每轮
-    # 扫盘按当前值重建策略（管理端改完 ≤1 个轮询周期生效）。留空回落部署级
-    # env（LLMPOD_BODY_RETENTION_MODE 等）；扫描周期 env-only（body_sweep_interval_seconds）
-    bodyRetentionMode: str | None = None  # size / time；非法值读侧丢弃、写侧 422
+    # body 块轮转方式（size=按容量 / time=按时间 / off=关闭）与数值：随快照下发，
+    # 网关每轮扫盘按当前值重建策略（管理端改完 ≤1 个轮询周期生效）。留空回落
+    # 部署级 env（LLMPOD_BODY_RETENTION_MODE 等）；扫描周期 env-only
+    # （body_sweep_interval_seconds）
+    bodyRetentionMode: str | None = None  # size / time / off；非法值读侧丢弃、写侧 422
     bodyRetentionDays: int | None = None  # time 模式保留天数（正整数）
     bodyMaxBytes: int | None = None  # size 模式总量上限（字节，正整数；前端按 GiB 换算展示）
 
@@ -145,8 +146,8 @@ def _field_invalid_reason(name: str, raw: str) -> str | None:
         return "需 3/6 位 hex 主色（如 #1a2b3c）"
     if name == "mode" and raw not in _VALID_MODES:
         return "mode 仅支持 light/dark/auto"
-    if name == "bodyRetentionMode" and raw not in ("size", "time"):
-        return "bodyRetentionMode 仅支持 size/time"
+    if name == "bodyRetentionMode" and raw not in ("size", "time", "off"):
+        return "bodyRetentionMode 仅支持 size/time/off"
     if name in _SCHEME_FIELDS and not _safe_url_or_text(raw):
         return "仅支持 http(s)/data:image URL 或普通文本"
     return None

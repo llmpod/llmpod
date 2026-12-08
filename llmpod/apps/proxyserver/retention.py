@@ -1,10 +1,12 @@
 """BodyStore 块的轮转策略：纯决策，无 I/O。
 
-两种轮转方式：
+三种轮转方式：
 - 按时间（TimeRetentionPolicy）：mtime 早于保留期的块全删——保留期固定，
   磁盘占用量随流量浮动；
 - 按容量（SizeRetentionPolicy）：块目录总量超上限时按 mtime 从最旧删到
-  水位（80%）——磁盘占用量封顶，回看窗口 ≈ 上限 ÷ 日增。
+  水位（80%）——磁盘占用量封顶，回看窗口 ≈ 上限 ÷ 日增；
+- 关闭（NoopRetentionPolicy）：不删任何块——磁盘随快照写入无界增长，
+  由操作者自行监控。
 
 策略只回答「选哪些块删」；扫描目录、限速分批、实际删除由 sweep 循环调
 BodyStore 完成（见 proxyserver/background.sweep_body_store_once）。新增轮转
@@ -70,6 +72,13 @@ class SizeRetentionPolicy(RetentionPolicy):
         return doomed
 
 
+class NoopRetentionPolicy(RetentionPolicy):
+    """关闭轮转：恒不选块。块文件只进不出，磁盘随快照写入无界增长。"""
+
+    def select(self, blocks: list[BlockInfo], *, now: float) -> list[BlockInfo]:
+        return []
+
+
 def build_retention_policy(
     cfg: Settings,
     *,
@@ -81,10 +90,12 @@ def build_retention_policy(
 
     ``mode`` 合法性双闸：env 侧由 Settings 的 ``BodyRetentionMode`` 枚举在配置
     装配期把守（拼错启动即报）；覆盖值来自管理端设置（settings_service 写路径
-    已校验 size/time 与下限），此处不重复设防。``None`` 覆盖值 = 未配置，
+    已校验 size/time/off 与下限），此处不重复设防。``None`` 覆盖值 = 未配置，
     回落 env 缺省。
     """
     effective_mode = mode or cfg.body_retention_mode
+    if effective_mode == BodyRetentionMode.OFF:
+        return NoopRetentionPolicy()
     if effective_mode == BodyRetentionMode.TIME:
         return TimeRetentionPolicy(days=days or cfg.body_retention_days)
     return SizeRetentionPolicy(max_bytes=max_bytes or cfg.body_max_bytes)

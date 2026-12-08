@@ -68,8 +68,9 @@ class Settings(BaseSettings):
     # 秒级完成；快照关闭的部署目录基本为空，更密的频率没有收益
     body_sweep_interval_seconds: int = 86400
     # body 块轮转方式：size=按容量（总量超 body_max_bytes 从最旧删到 80% 水位，
-    # 不设年龄豁免）；time=按时间（超 body_retention_days 即删）。取值合法性由
-    # BodyRetentionMode 枚举把守（拼错启动即报）
+    # 不设年龄豁免）；time=按时间（超 body_retention_days 即删）；off=关闭
+    # （不删块，磁盘无界增长）。取值合法性由 BodyRetentionMode 枚举把守
+    # （拼错启动即报）
     body_retention_mode: BodyRetentionMode = BodyRetentionMode.SIZE
     # 按容量轮转的总量上限（字节，默认 5 GiB）
     body_max_bytes: int = 5 * 1024**3

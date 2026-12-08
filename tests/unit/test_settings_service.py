@@ -274,6 +274,9 @@ class TestBodyRetentionFields:
     def test_sanitize_keeps_valid_mode(self):
         assert sanitize_settings({"bodyRetentionMode": "time"}).bodyRetentionMode == "time"
 
+    def test_sanitize_keeps_off_mode(self):
+        assert sanitize_settings({"bodyRetentionMode": "off"}).bodyRetentionMode == "off"
+
     def test_sanitize_drops_non_int_and_below_floor(self):
         out = sanitize_settings({"bodyRetentionDays": "7", "bodyMaxBytes": 1024})
         assert out.bodyRetentionDays is None  # 字符串丢弃
@@ -289,6 +292,12 @@ class TestBodyRetentionFields:
         assert out.bodyRetentionDays == 14
         out = await update_settings(db, {"bodyMaxBytes": 10 * 1024**3}, updated_by=1)
         assert out.bodyMaxBytes == 10 * 1024**3
+
+    async def test_update_accepts_off_mode(self):
+        """关闭轮转是合法档位：写侧放行，不会被 size/time 白名单 422。"""
+        db = _FakeSession(_Row({}))
+        out = await update_settings(db, {"bodyRetentionMode": "off"}, updated_by=1)
+        assert out.bodyRetentionMode == "off"
 
     async def test_update_null_clears_to_env_fallback(self):
         db = _FakeSession(_Row({"bodyRetentionDays": 14}))

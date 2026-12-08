@@ -2,6 +2,7 @@
 
 - 按时间：超保留期全选，未超期不选；
 - 按容量：未超上限不动；超限从最旧删到 80% 水位，不设年龄豁免；
+- 关闭：任何块都不选；
 - 工厂：mode 配置 → 对应策略类。
 """
 
@@ -12,6 +13,7 @@ from pydantic import ValidationError
 
 from llmpod.apps.proxyserver.bodystore import BlockInfo
 from llmpod.apps.proxyserver.retention import (
+    NoopRetentionPolicy,
     SizeRetentionPolicy,
     TimeRetentionPolicy,
     build_retention_policy,
@@ -71,6 +73,14 @@ class TestSizePolicy:
         assert [b.hash for b in doomed] == ["old", "new"]
 
 
+class TestNoopPolicy:
+    def test_selects_nothing(self):
+        """关闭轮转：超期块、超量块一概不选。"""
+        policy = NoopRetentionPolicy()
+        blocks = [_block("old", 90, size=10**9), _block("new", 0.1)]
+        assert policy.select(blocks, now=_NOW) == []
+
+
 class TestFactory:
     def test_size_mode_default(self):
         policy = build_retention_policy(Settings(body_retention_mode="size"))
@@ -97,6 +107,16 @@ class TestFactory:
         cfg = Settings(body_retention_mode="time", body_retention_days=7, body_max_bytes=4096)
         assert build_retention_policy(cfg, days=14)._seconds == 14 * 86400
         assert build_retention_policy(cfg, mode="size", max_bytes=2048)._max_bytes == 2048
+
+    def test_off_mode(self):
+        cfg = Settings(body_retention_mode="off", body_retention_days=1, body_max_bytes=1)
+        assert isinstance(build_retention_policy(cfg), NoopRetentionPolicy)
+
+    def test_admin_override_off_beats_env(self):
+        """管理端覆盖 mode=off，压过 env 的 size 默认；days/max_bytes 不参与。"""
+        cfg = Settings(body_retention_mode="size", body_max_bytes=4096)
+        policy = build_retention_policy(cfg, mode="off", days=1, max_bytes=1)
+        assert isinstance(policy, NoopRetentionPolicy)
 
     def test_none_overrides_fall_back_to_env(self):
         """覆盖值全 None = 管理端未配置，回落 env 缺省。"""
