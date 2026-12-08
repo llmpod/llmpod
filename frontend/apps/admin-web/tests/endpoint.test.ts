@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { h } from 'vue'
 import type { VNode } from 'vue'
-import { NSwitch } from 'naive-ui'
+import { NIcon, NSwitch } from 'naive-ui'
 import type { DataTableColumn } from 'naive-ui'
 import type { LmSelectAction } from '@repo/naive-ui'
 import { mount } from '@vue/test-utils'
@@ -336,6 +336,26 @@ describe('endpoint useController', () => {
 
     expect(useConfirm).toHaveBeenCalledWith(expect.objectContaining({ title: '删除端点' }))
     expect(deleteEndpoint).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('协议列:openai/anthropic 在协议名开头渲染对应品牌图标,未知协议回退纯大写文案', () => {
+    const { wrapper } = mountController()
+    const render = columnRender('protocol') as unknown as (row: EndpointData) => VNode | string
+
+    const openaiVNode = render(makeEndpoint({ protocol: 'openai' })) as VNode
+    const openaiChildren = openaiVNode.children as VNode[]
+    expect(openaiChildren[0].type).toBe(NIcon)
+    expect((openaiChildren[0].props?.component as { name?: string })?.name).toBe('BrandOpenai')
+    expect(openaiChildren[1].children).toBe('OPENAI')
+
+    const anthropicVNode = render(makeEndpoint({ protocol: 'anthropic' })) as VNode
+    const anthropicChildren = anthropicVNode.children as VNode[]
+    expect(anthropicChildren[0].type).toBe(NIcon)
+    expect((anthropicChildren[0].props?.component as { name?: string })?.name).toBe('BrandAnthropic')
+    expect(anthropicChildren[1].children).toBe('ANTHROPIC')
+
+    expect(render(makeEndpoint({ protocol: 'custom' as EndpointData['protocol'] }))).toBe('CUSTOM')
     wrapper.unmount()
   })
 

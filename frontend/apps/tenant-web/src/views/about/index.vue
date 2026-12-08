@@ -118,7 +118,7 @@ onBeforeUnmount(() => {
             接口协议
           </span>
           <span class="text-small font-medium text-default">
-            OpenAI Compatible API / Claude API
+            OpenAI API / Claude API
           </span>
         </div>
 

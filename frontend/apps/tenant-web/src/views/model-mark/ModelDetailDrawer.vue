@@ -19,7 +19,7 @@ const innerShow = computed({
 
 const router = useRouter()
 
-/** API Base URL:按协议分行——OpenAI SDK 的 baseURL 需含版本根 /v1(SDK 只拼 /chat/completions),
+/** API Base URL:按协议分行——OpenAI SDK 的 baseURL 需含版本根 /v1(SDK 只拼 /chat/completions 或 /responses),
  *  Anthropic SDK 的 baseURL 不含 /v1(SDK 自拼 /v1/messages),二者不同,分行展示各自可直贴 SDK 的地址 */
 const apiBaseUrls = computed(() => {
   const base = proxyBaseUrl.value
@@ -47,6 +47,12 @@ const apiEndpoints = [
     label: 'OpenAI',
     path: 'POST /v1/chat/completions',
     // 协议品牌色(品牌固定色,不走主题 token)
+    tagColor: protocolTagColor('openai'),
+  },
+  {
+    key: 'openai-responses',
+    label: 'OpenAI Responses',
+    path: 'POST /v1/responses',
     tagColor: protocolTagColor('openai'),
   },
   {

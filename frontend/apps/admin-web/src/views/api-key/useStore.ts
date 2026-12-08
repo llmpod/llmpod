@@ -1,5 +1,6 @@
-import { ref } from 'vue'
+import { ref, type Component } from 'vue'
 import { PROTOCOL_BRAND_HEX, type TableRequestContext } from '@repo/hooks'
+import { protocolBrandIcon } from '@/views/node-pool/topology/components/brandIcons'
 import { getProxyEndpoint } from '@/api/proxy-endpoint'
 import {
   listApiKeys,
@@ -25,8 +26,10 @@ export const API_DOCS_URL = 'https://docs.llmpod.ai/reference/api/'
 export interface ApiBaseUrlItem {
   key: 'openai' | 'claude'
   label: string
-  /** 对应协议的典型调用路径说明 */
-  endpointHint: string
+  /** 对应协议的品牌图标 */
+  icon: Component | null
+  /** 对应协议的典型调用路径说明列表 */
+  endpointHints: string[]
   value: string
   tagColor: {
     textColor: string
@@ -46,7 +49,7 @@ function softProtocolBadge(hex: string): ApiBaseUrlItem['tagColor'] {
 
 /**
  * 按协议生成可直贴 SDK 的 API Base URL 列表：
- * - OpenAI 协议 SDK 需含版本根 /v1（SDK 自拼 /chat/completions 等路径）
+ * - OpenAI 协议（Chat Completions / Responses）SDK 需含版本根 /v1（SDK 自拼 /chat/completions、/responses 等路径）
  * - Claude 协议（Anthropic SDK）不含 /v1（SDK 自拼 /v1/messages）
  */
 export function buildApiBaseUrls(baseUrl: string | null, loading = false): ApiBaseUrlItem[] {
@@ -55,14 +58,16 @@ export function buildApiBaseUrls(baseUrl: string | null, loading = false): ApiBa
     {
       key: 'openai',
       label: 'OpenAI 协议',
-      endpointHint: 'POST /v1/chat/completions',
+      icon: protocolBrandIcon('openai'),
+      endpointHints: ['POST /v1/chat/completions', 'POST /v1/responses'],
       value: baseUrl ? `${baseUrl}/v1` : placeholder,
       tagColor: softProtocolBadge(PROTOCOL_BRAND_HEX.openai),
     },
     {
       key: 'claude',
       label: 'Claude 协议',
-      endpointHint: 'POST /v1/messages',
+      icon: protocolBrandIcon('anthropic'),
+      endpointHints: ['POST /v1/messages'],
       value: baseUrl ?? placeholder,
       tagColor: softProtocolBadge(PROTOCOL_BRAND_HEX.anthropic),
     },

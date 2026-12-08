@@ -20,7 +20,7 @@ const routerMock = { push: vi.fn() }
 import { listTenantModels, type RouteData } from '@/api/model'
 import { getProxyEndpoint } from '@/api/proxy-endpoint'
 import { useStore, brandIconOf, modelTypeMap, formatContextLength, type RouteData as StoreRouteData } from '@/views/model-mark/useStore'
-import { engineBrandIcon, gpuBrandIcon } from '@/views/model-mark/brandIcons'
+import { engineBrandIcon, gpuBrandIcon, protocolBrandIcon } from '@/views/model-mark/brandIcons'
 import { useController } from '@/views/model-mark/useController'
 
 /** 取组件名用于断言命中了哪个品牌 */
@@ -140,6 +140,12 @@ describe('model-mark useStore', () => {
     expect(nameOf(engineBrandIcon('MindIE'))).toBe('BrandMindie')
     expect(nameOf(engineBrandIcon('mindie'))).toBe('BrandMindie')
     expect(nameOf(engineBrandIcon('Ascend Serving', 'mind-ie'))).toBe('BrandMindie')
+  })
+
+  it('protocolBrandIcon 同步支持 OpenAI/Anthropic 协议图标识别', () => {
+    expect(nameOf(protocolBrandIcon('openai'))).toBe('BrandOpenai')
+    expect(nameOf(protocolBrandIcon('anthropic'))).toBe('BrandAnthropic')
+    expect(protocolBrandIcon('unknown')).toBeNull()
   })
 })
 

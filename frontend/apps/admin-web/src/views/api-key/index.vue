@@ -92,11 +92,26 @@ const {
                     <n-tag
                       size="small"
                       :color="item.tagColor"
-                      class="font-medium"
+                      class="shrink-0 font-medium"
                     >
+                      <template
+                        v-if="item.icon"
+                        #icon
+                      >
+                        <n-icon
+                          :size="13"
+                          :component="item.icon"
+                        />
+                      </template>
                       {{ item.label }}
                     </n-tag>
-                    <span class="font-mono text-xs text-secondary">{{ item.endpointHint }}</span>
+                    <div class="flex flex-col items-end gap-[.15rem]">
+                      <span
+                        v-for="hint in item.endpointHints"
+                        :key="hint"
+                        class="font-mono text-xs text-secondary"
+                      >{{ hint }}</span>
+                    </div>
                   </div>
                   <div class="flex items-center justify-between gap-[.8rem] rounded-md border border-line-strong bg-fill-4 px-[1rem] py-[.6rem]">
                     <code

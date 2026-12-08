@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest'
+import { PROTOCOL_BRAND_HEX } from '@repo/hooks'
 
 import {
   engineBrandIcon,
   gpuBrandIcon,
   modelBrandIcon,
+  protocolBrandIcon,
 } from '@/views/node-pool/topology/components/brandIcons'
 
 /** 取组件名用于断言命中了哪个品牌 */
@@ -105,5 +107,28 @@ describe('brandIcons 拓扑节点品牌图标匹配', () => {
     // Ascend 名称不应误命中 NVIDIA 型号词(a10 等)
     expect(nameOf(gpuBrandIcon('Ascend 910B'))).toBe('BrandAscend')
     expect(nameOf(gpuBrandIcon('Atlas 800I A2'))).toBe('BrandAscend')
+  })
+
+  it('接入协议:OpenAI/Anthropic(大小写与别名)命中官方品牌图标,未知协议返回 null', () => {
+    const openaiIcon = protocolBrandIcon('openai') as {
+      name?: string
+      render?: () => { type: string; props: Record<string, unknown>; children: Array<{ props: Record<string, unknown> }> }
+    } | null
+    const anthropicIcon = protocolBrandIcon('ANTHROPIC') as {
+      name?: string
+      render?: () => { type: string; props: Record<string, unknown>; children: Array<{ props: Record<string, unknown> }> }
+    } | null
+
+    expect(openaiIcon?.name).toBe('BrandOpenai')
+    expect(openaiIcon?.render?.().props.viewBox).toBe('0 0 24 24')
+    expect(openaiIcon?.render?.().children[0].props.fill).toBe(PROTOCOL_BRAND_HEX.openai)
+
+    expect(anthropicIcon?.name).toBe('BrandAnthropic')
+    expect(anthropicIcon?.render?.().props.viewBox).toBe('0 0 24 24')
+    expect(anthropicIcon?.render?.().children[0].props.fill).toBe(PROTOCOL_BRAND_HEX.anthropic)
+    expect(nameOf(protocolBrandIcon('claude'))).toBe('BrandAnthropic')
+
+    expect(protocolBrandIcon('custom-protocol')).toBeNull()
+    expect(protocolBrandIcon('')).toBeNull()
   })
 })

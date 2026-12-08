@@ -273,7 +273,7 @@ describe('api-key useStore', () => {
     expect(isoToLocalInput('bad')).toBeNull()
   })
 
-  it('buildApiBaseUrls: 按 OpenAI(/v1) 与 Claude(根地址) 协议生成两项及占位文案', () => {
+  it('buildApiBaseUrls: 按 OpenAI(/v1，含 chat/completions 与 responses) 与 Claude(根地址) 生成两项并附品牌图标', () => {
     expect(API_DOCS_URL).toBe('https://docs.llmpod.ai/reference/api/')
 
     const loadingItems = buildApiBaseUrls(null, true)
@@ -286,9 +286,29 @@ describe('api-key useStore', () => {
     expect(emptyItems.map((i) => i.value)).toEqual(['暂未获取到接入地址', '暂未获取到接入地址'])
 
     const readyItems = buildApiBaseUrls('https://api.example.com', false)
-    expect(readyItems.map((i) => [i.key, i.label, i.endpointHint, i.value])).toEqual([
-      ['openai', 'OpenAI 协议', 'POST /v1/chat/completions', 'https://api.example.com/v1'],
-      ['claude', 'Claude 协议', 'POST /v1/messages', 'https://api.example.com'],
+    expect(
+      readyItems.map((i) => [
+        i.key,
+        i.label,
+        (i.icon as { name?: string } | null)?.name,
+        i.endpointHints,
+        i.value,
+      ]),
+    ).toEqual([
+      [
+        'openai',
+        'OpenAI 协议',
+        'BrandOpenai',
+        ['POST /v1/chat/completions', 'POST /v1/responses'],
+        'https://api.example.com/v1',
+      ],
+      [
+        'claude',
+        'Claude 协议',
+        'BrandAnthropic',
+        ['POST /v1/messages'],
+        'https://api.example.com',
+      ],
     ])
   })
 

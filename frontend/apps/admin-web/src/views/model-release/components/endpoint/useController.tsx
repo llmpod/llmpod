@@ -1,8 +1,9 @@
 import { onBeforeUnmount } from 'vue'
-import { NSwitch, NTag } from 'naive-ui'
+import { NIcon, NSwitch, NTag } from 'naive-ui'
 import { LmTableGroup } from '@repo/naive-ui'
 import type { LmSelectAction } from '@repo/naive-ui'
 import { useTable, useOperate, useDialog, useConfirm, useEntryAction, message } from '@repo/hooks'
+import { protocolBrandIcon } from '@/views/node-pool/topology/components/brandIcons'
 import EndpointForm from './EndpointForm.vue'
 import {
   useStore,
@@ -100,8 +101,16 @@ export function useController() {
         {
           title: '协议',
           key: 'protocol',
-          width: 100,
-          render: (row) => row.protocol.toUpperCase(),
+          width: 136,
+          render: (row) => {
+            const icon = protocolBrandIcon(row.protocol)
+            const label = row.protocol.toUpperCase()
+            if (!icon) return label
+            return h('div', { class: 'inline-flex items-center gap-[.5rem]' }, [
+              h(NIcon, { size: 15, component: icon, class: 'shrink-0' }),
+              h('span', label),
+            ])
+          },
         },
         { title: '转发基址', key: 'api_base', minWidth: 200, ellipsis: { tooltip: true } },
         { title: '上游模型', key: 'served_model', minWidth: 120, ellipsis: { tooltip: true } },
