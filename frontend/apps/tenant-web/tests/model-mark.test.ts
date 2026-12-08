@@ -144,7 +144,7 @@ describe('model-mark useStore', () => {
 
   it('protocolBrandIcon 同步支持 OpenAI/Anthropic 协议图标识别', () => {
     expect(nameOf(protocolBrandIcon('openai'))).toBe('BrandOpenai')
-    expect(nameOf(protocolBrandIcon('anthropic'))).toBe('BrandAnthropic')
+    expect(nameOf(protocolBrandIcon('anthropic'))).toBe('BrandClaude')
     expect(protocolBrandIcon('unknown')).toBeNull()
   })
 })

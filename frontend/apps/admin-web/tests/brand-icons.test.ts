@@ -123,10 +123,10 @@ describe('brandIcons 拓扑节点品牌图标匹配', () => {
     expect(openaiIcon?.render?.().props.viewBox).toBe('0 0 24 24')
     expect(openaiIcon?.render?.().children[0].props.fill).toBe(PROTOCOL_BRAND_HEX.openai)
 
-    expect(anthropicIcon?.name).toBe('BrandAnthropic')
+    expect(anthropicIcon?.name).toBe('BrandClaude')
     expect(anthropicIcon?.render?.().props.viewBox).toBe('0 0 24 24')
     expect(anthropicIcon?.render?.().children[0].props.fill).toBe(PROTOCOL_BRAND_HEX.anthropic)
-    expect(nameOf(protocolBrandIcon('claude'))).toBe('BrandAnthropic')
+    expect(nameOf(protocolBrandIcon('claude'))).toBe('BrandClaude')
 
     expect(protocolBrandIcon('custom-protocol')).toBeNull()
     expect(protocolBrandIcon('')).toBeNull()

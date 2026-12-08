@@ -352,7 +352,7 @@ describe('endpoint useController', () => {
     const anthropicVNode = render(makeEndpoint({ protocol: 'anthropic' })) as VNode
     const anthropicChildren = anthropicVNode.children as VNode[]
     expect(anthropicChildren[0].type).toBe(NIcon)
-    expect((anthropicChildren[0].props?.component as { name?: string })?.name).toBe('BrandAnthropic')
+    expect((anthropicChildren[0].props?.component as { name?: string })?.name).toBe('BrandClaude')
     expect(anthropicChildren[1].children).toBe('ANTHROPIC')
 
     expect(render(makeEndpoint({ protocol: 'custom' as EndpointData['protocol'] }))).toBe('CUSTOM')

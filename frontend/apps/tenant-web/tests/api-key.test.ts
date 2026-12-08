@@ -293,7 +293,7 @@ describe('api-key useStore', () => {
       [
         'claude',
         'Claude 协议',
-        'BrandAnthropic',
+        'BrandClaude',
         ['POST /v1/messages'],
         'https://api.example.com',
       ],
