@@ -81,11 +81,16 @@ async def execute_request(
     now_ms,
     request_seconds: float,
     sink: CallResult | None = None,
+    on_stream_tokens: Callable[[float, int], None] | None = None,
 ) -> None:
     """发送一个请求并把结果写进 ``sample``；传了 ``sink`` 就把完整响应攒进去。
 
     ``request_seconds`` 是单请求总墙钟，由这里的 ``asyncio.timeout`` 强制：到点计失败，
     不自动重试。
+
+    ``on_stream_tokens(到达时刻偏移, 估算 token 数)`` 是实时层的出口：流式每个内容
+    增量到达即回调一次（时刻与首 / 末内容时刻同一时钟），供采集器不等请求结束就
+    入账。非流式没有增量，不会回调。
     """
     payload = build_chat_payload(
         model=spec.model,
@@ -102,7 +107,7 @@ async def execute_request(
         try:
             async with asyncio.timeout(request_seconds):
                 if spec.stream:
-                    await _execute_stream(client, payload, sample, result, now_ms)
+                    await _execute_stream(client, payload, sample, result, now_ms, on_stream_tokens)
                 else:
                     await _execute_json(client, payload, sample, result)
         except TimeoutError:
@@ -137,11 +142,23 @@ async def _execute_stream(
     sample: RequestSample,
     result: CallResult,
     now_ms,
+    on_stream_tokens: Callable[[float, int], None] | None,
 ) -> None:
-    """流式：按事件计时（首内容 / 末内容），收 usage 与内容，判定是否走到结束标记。"""
+    """流式：按事件计时（首内容 / 末内容），收 usage 与内容，判定是否走到结束标记。
+
+    传了 ``on_stream_tokens`` 时，实时层随到达增量入账。估算按**请求内累计**字符数
+    取整、只发新增量（ASCII 累计 ÷ 4 + 非 ASCII 每字 1，与计费预估
+    ``estimate_text_tokens`` 同口径）：逐片独立取整会 `Σ ceil(片/4) ≥ ceil(Σ片/4)`
+    只高不低——引擎按 token 出片（英文 3~6 字符）时实时曲线虚高一到三成。累计增量
+    发出后 telescoping 求和恒等于合并内容的估算，聚合偏差归零。
+    """
     saw_done = False
     error_message: str | None = None
     content_chars = 0
+    # 实时层估算的请求内累计：ASCII 总字符、非 ASCII 总字符、已发出的 token 数
+    ascii_chars_total = 0
+    other_chars_total = 0
+    tokens_emitted = 0
     tools = ToolCallAccumulator()
     async with client.stream("POST", CHAT_COMPLETIONS_PATH, json=payload) as response:
         sample.http_status = response.status_code
@@ -161,7 +178,17 @@ async def _execute_stream(
                 if sample.first_content_ms is None:
                     sample.first_content_ms = stamp
                 sample.last_content_ms = stamp
-                content_chars += len(event.text or "")
+                text = event.text or ""
+                content_chars += len(text)
+                if on_stream_tokens is not None:
+                    if text.isascii():
+                        ascii_chars_total += len(text)
+                    else:
+                        other_chars_total += len(text)
+                    tokens_now = ascii_chars_total // 4 + other_chars_total
+                    if tokens_now > tokens_emitted:
+                        on_stream_tokens(stamp, tokens_now - tokens_emitted)
+                        tokens_emitted = tokens_now
                 if event.kind is StreamEventKind.TEXT_DELTA:
                     result.content += event.text or ""
                 elif event.kind is StreamEventKind.REASONING_DELTA:

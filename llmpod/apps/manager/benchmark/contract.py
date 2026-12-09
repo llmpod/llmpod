@@ -23,7 +23,7 @@ from typing import Literal, Self
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 # 统计口径版本：随 run 落库、随报告返回。口径变更时递增，旧报告按其自带版本解释。
-STATISTICS_VERSION = "v1"
+STATISTICS_VERSION = "v2"
 
 # 使用者可填的数值（并发、时长、token 数、会话数、轮数、往返次数）不设上限，只要求至少为 1：
 # 压多大的规模由使用者按被测模型的承受能力决定。真正起约束作用的是两处事实上的边界——
@@ -460,7 +460,17 @@ class Percentiles(BaseModel):
 
 
 class IntervalStats(BaseModel):
-    """一个时间窗口内的聚合。不可测值一律 null（前端显示 —，不显示假零）。"""
+    """一个时间窗口内的聚合。口径分三层（``STATISTIC_DEFINITIONS`` 同步说明）：
+
+    - 请求数 / 延迟 / 成功率 / 每请求均值按**完成时刻**归窗（请求在哪窗结束就记在哪窗），
+      不可测仍为 None，不产出假零；
+    - 产出量按**区间分布**：输出 token 摊到成功请求的 decode 区间（首内容到结束），
+      输入 / 缓存 token 记在派发窗（引擎 prefill 时消费）——长请求不再把产出全砸进
+      完成窗，窗口数值反映引擎在该窗的真实消耗与产出；引擎该窗确实没产出已计量的
+      token 时是 0（真零，不是 None）；
+    - ``live_output_tokens`` 是实时层：内容增量到达即按估算口径折算入账，窗口关闭即
+      定稿、不回填；最终失败 / 取消的请求在结束前已收到的部分照常保留（引擎确实吐了）。
+    """
 
     model_config = ConfigDict(extra="forbid")
 
@@ -470,6 +480,11 @@ class IntervalStats(BaseModel):
     cancelled: int = 0
     input_tokens: int | None = None
     output_tokens: int | None = None
+    # 实时层的到达估算量。与上面两个摊分口径的字段并存：实时页画它（append-only、
+    # 无回填），报告页画摊分实测值（各窗之和与全程汇总一致）
+    live_output_tokens: int = Field(
+        0, ge=0, description="该窗内容增量到达即按估算折算的输出 token（实时层，含最终失败/取消请求已收到的部分）"
+    )
     input_tokens_known: int = 0
     output_tokens_known: int = 0
     # 用量来自估算（上游没报 usage，按已收内容长度估）的成功请求数。估算值计入总量，
@@ -604,7 +619,20 @@ STATISTIC_DEFINITIONS: tuple[MetricDefinition, ...] = (
     ),
     MetricDefinition(
         name="输出吞吐量",
-        definition="时间窗内成功请求的输出 token 合计 / 该窗真实秒数。全程吞吐 = 全程输出 token / 全程实际时长。",
+        definition="时间窗的产出量按区间分布：成功请求的输出 token 摊到其 decode 区间（首内容时刻"
+        "到结束时刻）后按窗求和，除以该窗真实秒数；窗口内引擎没有已计量的产出时为 0（真零）。"
+        "全程吞吐 = 全程输出 token / 全程实际时长。请求数 / 延迟 / 成功率仍按完成时刻归窗。",
+    ),
+    MetricDefinition(
+        name="实时输出量",
+        definition="实时层的到达估算：流式内容增量到达执行器即按裸文本口径（ASCII 约 4 字符 1 token）"
+        "折算入账到到达时刻所在窗，窗口关闭即定稿、不回填。最终失败或被取消的请求在结束前已"
+        "收到的部分照常计入（引擎确实吐出了这些 token）；因此实时层与终态报告的摊分实测值"
+        "可能不同，实时页看它、报告页看摊分口径。",
+    ),
+    MetricDefinition(
+        name="输入 token 归窗",
+        definition="成功请求的输入 / 缓存 token 记在派发时刻所在窗（引擎 prefill 时消费），不随完成时刻押后。",
     ),
     MetricDefinition(
         name="对话并发数",

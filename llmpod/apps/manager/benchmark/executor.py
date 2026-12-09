@@ -690,7 +690,14 @@ def _run_closed(
             max_tokens=config.max_output_tokens,
             stream=config.stream,
         )
-        await execute_request(client, spec, sample, now_ms=state.now_ms, request_seconds=timeouts.request_seconds)
+        await execute_request(
+            client,
+            spec,
+            sample,
+            now_ms=state.now_ms,
+            request_seconds=timeouts.request_seconds,
+            on_stream_tokens=state.collector.stream_tokens,
+        )
 
     return run_closed_loop(
         build_schedule(config),
@@ -729,7 +736,13 @@ def _run_agent(
             reasoning_effort=effort,
         )
         await execute_request(
-            client, spec, sample, now_ms=state.now_ms, request_seconds=timeouts.request_seconds, sink=result
+            client,
+            spec,
+            sample,
+            now_ms=state.now_ms,
+            request_seconds=timeouts.request_seconds,
+            sink=result,
+            on_stream_tokens=state.collector.stream_tokens,
         )
 
     counted = counting_send(send, state.session_counters)

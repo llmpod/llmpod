@@ -162,6 +162,107 @@ class TestStreamingUsage:
         assert sample.input_tokens is None and sample.output_tokens is None
 
 
+class TestStreamTokenCallback:
+    """实时层出口：每个内容增量到达即回调（时刻 + 估算 token），不等请求结束。"""
+
+    async def test_callback_fires_per_content_delta(self, server, client):
+        """两个内容片 → 两次回调，时刻与首/末内容同钟，token 按字符估算。"""
+        server.on(PATH, _reply(srv.sse(ttfb=0.02, texts=["abcd", "efgh"], interval=0.10)))
+        events: list[tuple[float, int]] = []
+        clock = Clock()
+        sample = _sample()
+
+        async def run() -> None:
+            await execute_request(
+                client,
+                _spec(),
+                sample,
+                now_ms=clock.now_ms,
+                request_seconds=30.0,
+                on_stream_tokens=lambda at, tokens: events.append((at, tokens)),
+            )
+
+        await run()
+        assert sample.status == "succeeded"
+        assert [tokens for _at, tokens in events] == [1, 1]  # 各 4 个 ASCII 字符
+        # 回调时刻与首/末内容时刻同一时钟：首回调≈TTFT，两次回调间隔≈片间隔
+        assert events[0][0] == pytest.approx(sample.first_content_ms, abs=TOL * 1000)
+        assert events[1][0] - events[0][0] == pytest.approx(100, abs=TOL * 1000 * 2)
+
+    async def test_callback_emits_zero_aggregation_bias(self, server, client):
+        """估算按请求内累计取整、只发增量：逐片取整的向上偏差（Σceil ≥ ceil(Σ)）归零。
+
+        五个 1 字符片：逐片独立估会报 5，累计取整后整段 5 字符只报 1。
+        """
+        server.on(PATH, _reply(srv.sse(ttfb=0.0, texts=list("abcde"), interval=0.01)))
+        events: list[tuple[float, int]] = []
+        clock = Clock()
+        sample = _sample()
+        await execute_request(
+            client,
+            _spec(),
+            sample,
+            now_ms=clock.now_ms,
+            request_seconds=30.0,
+            on_stream_tokens=lambda at, tokens: events.append((at, tokens)),
+        )
+        assert sample.status == "succeeded"
+        assert sum(tokens for _at, tokens in events) == 1
+        # ASCII 与非 ASCII 分开累计：中文字符每字 1 token，不受 4 字符取整影响
+        assert events[-1][1] >= 1
+
+    async def test_callback_mixed_scripts_accumulate_separately(self, server, client):
+        """ASCII 池按 4 字符取整、CJK 每字 1 token：混合流的合计等于两池之和。"""
+        server.on(PATH, _reply(srv.sse(ttfb=0.0, texts=["ab", "cd", "中", "文"], interval=0.01)))
+        events: list[tuple[float, int]] = []
+        clock = Clock()
+        sample = _sample()
+        await execute_request(
+            client,
+            _spec(),
+            sample,
+            now_ms=clock.now_ms,
+            request_seconds=30.0,
+            on_stream_tokens=lambda at, tokens: events.append((at, tokens)),
+        )
+        assert sample.status == "succeeded"
+        # ascii 池 4 字符 → 1；CJK 2 字 → 2；合计 3
+        assert sum(tokens for _at, tokens in events) == 3
+
+    async def test_no_callback_for_non_streaming(self, server, client):
+        """非流式没有增量：不回调（实时层对流式才有意义）。"""
+        server.on(PATH, _reply(srv.json_completion(content="完整回答", usage=USAGE)))
+        events: list[tuple[float, int]] = []
+        clock = Clock()
+        sample = _sample()
+        await execute_request(
+            client,
+            _spec(stream=False),
+            sample,
+            now_ms=clock.now_ms,
+            request_seconds=30.0,
+            on_stream_tokens=lambda at, tokens: events.append((at, tokens)),
+        )
+        assert events == []
+
+    async def test_callback_keeps_firing_before_failure(self, server, client):
+        """中途断流的请求：已到达的增量照样回调过（实时层含最终失败请求的已收部分）。"""
+        server.on(PATH, _reply(srv.sse(ttfb=0.02, texts=["abcd", "efgh"], interval=0.05, truncate_after=1)))
+        events: list[tuple[float, int]] = []
+        clock = Clock()
+        sample = _sample()
+        await execute_request(
+            client,
+            _spec(),
+            sample,
+            now_ms=clock.now_ms,
+            request_seconds=30.0,
+            on_stream_tokens=lambda at, tokens: events.append((at, tokens)),
+        )
+        assert sample.status == "failed"
+        assert [tokens for _at, tokens in events] == [1]
+
+
 class TestNonStreaming:
     async def test_non_streaming_has_total_but_no_ttft(self, server, client):
         server.on(PATH, _reply(srv.json_completion(content="完整回答", ttfb=0.12, usage=USAGE)))

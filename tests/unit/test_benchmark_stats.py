@@ -65,6 +65,11 @@ def _cancelled(end_ms: float, *, start_ms: float = 0.0):
     )
 
 
+def _window0(collector: RunCollector, now_ms: float = 20_000.0):
+    """读第 0 窗的统计：样本都结束在前 10 秒时即第 0 窗。"""
+    return collector.timeline(now_ms)[0].stats
+
+
 class TestGenerationSpeed:
     """平均生成速度的分子分母口径。"""
 
@@ -91,7 +96,7 @@ class TestGenerationSpeed:
 
 
 class TestIntervalStatsNulls:
-    """不可测值一律 None，不产出假零。"""
+    """产出量三态：真零 / None（真未知）/ 实测；延时类不可测仍是 None。"""
 
     def test_empty_window(self):
         stats = interval_stats(SampleAccumulator(), window_seconds=10.0)
@@ -100,14 +105,17 @@ class TestIntervalStatsNulls:
         assert stats.avg_generation_speed is None
         assert stats.mean_total_ms is None
         assert stats.success_rate is None
-        assert stats.input_tokens is None and stats.output_tokens is None
+        # 产出量口径：引擎该窗没有已计量产出 → 真零（不是 None），线图不再断
+        assert stats.input_tokens == 0 and stats.output_tokens == 0
+        assert stats.output_throughput == 0.0
         # 计数类字段是真实的 0，不是 None
         assert stats.succeeded == 0 and stats.failed == 0
 
     def test_non_streaming_has_no_ttft_but_has_total(self):
-        acc = SampleAccumulator()
-        acc.add(_ok(2500.0, ttft_ms=None, output_tokens=40))
-        stats = interval_stats(acc, window_seconds=10.0)
+        """非流式：无 TTFT 与生成速度；输出没有中间时刻可摊，整笔记结束窗。"""
+        collector = RunCollector(window_ms=WINDOW)
+        collector.record(_ok(2500.0, ttft_ms=None, output_tokens=40))
+        stats = _window0(collector)
         assert stats.ttft_ms.p95 is None
         assert stats.mean_total_ms == pytest.approx(2500.0)
         assert stats.avg_generation_speed is None
@@ -115,21 +123,30 @@ class TestIntervalStatsNulls:
 
     def test_missing_usage_not_counted_as_zero_tokens(self):
         """usage 缺失的样本不拉低平均值，也不把总量算成 0。"""
-        acc = SampleAccumulator()
-        acc.add(_ok(1000.0, output_tokens=100, input_tokens=1000))
-        acc.add(_ok(2000.0, output_tokens=None, input_tokens=None))
-        stats = interval_stats(acc, window_seconds=10.0)
+        collector = RunCollector(window_ms=WINDOW)
+        collector.record(_ok(1000.0, output_tokens=100, input_tokens=1000))
+        collector.record(_ok(2000.0, output_tokens=None, input_tokens=None))
+        stats = _window0(collector)
         assert stats.output_tokens_known == 1
         assert stats.input_tokens_known == 1
         assert stats.output_tokens == 100
         assert stats.avg_output_tokens == pytest.approx(100.0)
 
     def test_all_usage_missing_gives_none_totals(self):
-        acc = SampleAccumulator()
-        acc.add(_ok(1000.0, output_tokens=None, input_tokens=None))
-        stats = interval_stats(acc, window_seconds=10.0)
+        collector = RunCollector(window_ms=WINDOW)
+        collector.record(_ok(1000.0, output_tokens=None, input_tokens=None))
+        stats = _window0(collector)
         assert stats.output_tokens is None
         assert stats.output_throughput is None
+
+    def test_failed_only_window_has_zero_tokens(self):
+        """整窗只有失败请求（如全超时窗）：产出量是真零，不是 None。"""
+        collector = RunCollector(window_ms=WINDOW)
+        collector.record(_fail(1000.0))
+        stats = _window0(collector)
+        assert stats.failed == 1
+        assert stats.output_tokens == 0
+        assert stats.input_tokens == 0
 
 
 class TestCountIdentity:
@@ -162,26 +179,28 @@ class TestCountIdentity:
         assert summary.cancelled == 1
         assert summary.requests == 1
 
-    def test_window_with_only_cancelled_has_no_measurable_values(self):
-        """整窗只有被取消的请求时，与空窗一样各指标为 None，不产假零。"""
+    def test_window_with_only_cancelled_has_zero_tokens(self):
+        """整窗只有被取消的请求时：延时类指标为 None，产出量为真零（引擎没吐）。"""
         acc = SampleAccumulator()
         acc.add(_cancelled(1000.0))
         stats = interval_stats(acc, window_seconds=10.0)
         assert stats.requests == 0
         assert stats.cancelled == 1
-        assert stats.output_throughput is None
+        assert stats.output_tokens == 0
+        assert stats.output_throughput == 0.0
         assert stats.ttft_ms.p50 is None
 
     def test_failed_tokens_not_in_totals(self):
-        """token 用量只累加成功请求。"""
+        """token 用量只累加成功请求：失败样本带的用量不入产出量。"""
         sample = _fail(1000.0)
         sample.input_tokens = 9999
         sample.output_tokens = 9999
-        acc = SampleAccumulator()
-        acc.add(sample)
-        stats = interval_stats(acc, window_seconds=10.0)
-        assert stats.input_tokens is None and stats.output_tokens is None
+        collector = RunCollector(window_ms=WINDOW)
+        collector.record(sample)
+        stats = _window0(collector)
+        assert stats.input_tokens == 0 and stats.output_tokens == 0
         assert stats.input_tokens_known == 0
+        assert stats.output_tokens_known == 0
 
     def test_summary_inflight_comes_from_caller(self):
         """在途数由执行器给，不从会话活跃数推。"""
@@ -213,13 +232,19 @@ class TestWindowAttribution:
         assert timeline[1].stats.requests == 1
 
     def test_tail_window_uses_real_length(self):
-        """尾窗按真实长度算：18 秒处定稿，尾窗是 10–18 秒而不是 10–20 秒。"""
+        """尾窗按真实长度算：18 秒处定稿，尾窗是 10–18 秒而不是 10–20 秒。
+
+        产出量按 decode 区间摊分：TTFT 100ms、18 秒结束的请求把产出摊到 [0.1, 18]，
+        尾窗 [10, 18] 拿到 80 × 8/17.9 ≈ 35.75，除以真实 8 秒。
+        """
         collector = RunCollector(window_ms=WINDOW)
         collector.record(_ok(18_000.0, output_tokens=80))
         timeline = collector.timeline(18_000.0)
         tail = timeline[-1]
         assert (tail.start_ms, tail.end_ms) == (10_000, 18_000)
-        assert tail.stats.output_throughput == pytest.approx(10.0)  # 80 token / 8 秒
+        # decode 区间 [100, 18000]：尾窗 [10, 18] 重叠 8000ms，份额 80 × 8/17.9（取整 35）
+        assert tail.stats.output_tokens == pytest.approx(80 * 8000.0 / 17900, abs=1)
+        assert tail.stats.output_throughput == pytest.approx(35 / 8.0, abs=0.1)
 
     def test_empty_windows_are_kept(self):
         """没有样本结束的窗口照样输出，时间轴才连续。"""
@@ -228,19 +253,38 @@ class TestWindowAttribution:
         timeline = collector.timeline(30_000.0)
         assert len(timeline) == 3
         assert [w.stats.requests for w in timeline] == [1, 0, 0]
-        assert timeline[1].stats.output_throughput is None
+        # 空窗的产出量是真零不是 None：吞吐线在无完成区间连续画 0，不再断开
+        assert timeline[1].stats.output_throughput == 0.0
 
-    def test_revision_advances_only_for_tail(self):
+    def test_revision_advances_for_tail_and_amendments(self):
+        """尾窗每次读出 +1；已关闭窗读出不再变，但被摊分回写改值时必须 +1。
+
+        (sequence, revision) 是前端合并增量的变更检测依据：长请求完成后把份额补进
+        早已关闭的窗口，值变了版本号不跟上，整段重拉带回的修正会被当「无变化」丢弃。
+        """
         collector = RunCollector(window_ms=WINDOW)
         collector.record(_ok(1000.0))
         first = collector.timeline(5000.0)
         again = collector.timeline(8000.0)
-        assert first[0].revision == 1
-        assert again[0].revision == 2
+        assert again[0].revision == first[0].revision + 1
         later = collector.timeline(15_000.0)
-        # 第 0 窗已关闭，revision 停在它当尾窗时累加到的值；第 1 窗成为新尾窗
-        assert later[0].revision == 2
-        assert later[1].revision == 1
+        # 第 0 窗已关闭：单纯读出不再加 revision；第 1 窗成为新尾窗
+        closed_revision = later[0].revision
+        assert later[1].revision >= 1
+        # 一个跨到第 2 窗才完成的长请求：回写第 0 窗的份额 → revision 前进
+        collector.record(_ok(25_000.0, output_tokens=300, ttft_ms=100.0, start_ms=0.0))
+        amended = collector.timeline(25_000.0)
+        assert amended[0].revision > closed_revision
+        assert amended[0].stats.output_tokens > later[0].stats.output_tokens
+
+    def test_amended_closed_window_revision_only_moves_with_value(self):
+        """失败样本不改任何窗口的值，也不动 revision。"""
+        collector = RunCollector(window_ms=WINDOW)
+        collector.record(_ok(1000.0))
+        closed = collector.timeline(15_000.0)[0]
+        collector.record(_fail(20_000.0))
+        after = collector.timeline(25_000.0)[0]
+        assert after.revision == closed.revision
 
     @pytest.mark.parametrize("now", [0.0, 1.0, 9999.0])
     def test_time_before_first_boundary_is_single_window(self, now):
@@ -293,6 +337,121 @@ class TestWindowAttribution:
                 if previous is not None:
                     assert window.revision >= previous
                 seen[window.sequence] = window.revision
+
+
+class TestUsageSpread:
+    """产出量按区间分布：输出摊 decode 区间、输入记派发窗、全程全额对账。"""
+
+    def test_output_spreads_across_flight_windows(self):
+        """0.1 秒首内容、25 秒结束的请求：产出按重叠时长摊进 [0,10) / [10,20) / [20,25)。"""
+        collector = RunCollector(window_ms=WINDOW)
+        collector.record(_ok(25_000.0, output_tokens=900, ttft_ms=100.0))
+        timeline = collector.timeline(25_000.0)
+        # decode 区间 [100, 25000] 长 24900ms：三窗各拿 9900 / 10000 / 5000 的比例
+        shares = [w.stats.output_tokens for w in timeline]
+        assert shares[0] == pytest.approx(900 * 9900 / 24900, abs=1)
+        assert shares[1] == pytest.approx(900 * 10000 / 24900, abs=1)
+        assert shares[2] == pytest.approx(900 * 5000 / 24900, abs=1)
+        # 对账：各窗之和 == 全程汇总（取整差 ±1 token 内）
+        assert sum(shares) == pytest.approx(900, abs=2)
+        assert collector.summary(elapsed_ms=25_000.0, inflight=0).output_tokens == 900
+
+    def test_input_goes_to_dispatch_window(self):
+        """第 0 窗派发、第 2 窗结束：输入记第 0 窗（prefill 时消费），不押后到完成窗。"""
+        collector = RunCollector(window_ms=WINDOW)
+        collector.record(_ok(25_000.0, input_tokens=1000, ttft_ms=100.0))
+        timeline = collector.timeline(25_000.0)
+        assert timeline[0].stats.input_tokens == 1000
+        assert timeline[1].stats.input_tokens == 0
+        assert timeline[2].stats.input_tokens == 0
+        # 完成窗只记完成口径的量
+        assert timeline[2].stats.requests == 1
+        assert timeline[2].stats.avg_input_tokens == pytest.approx(1000.0)
+
+    def test_staircase_windows_spread_by_real_bounds(self):
+        """阶梯的阶段窗不等长：摊分按各窗真实边界取重叠。"""
+        collector = RunCollector(window_ms=WINDOW, boundaries_ms=[30_000])
+        # decode 区间 [0, 45_000]：阶段窗 [0,30_000) + 排空窗 [30,40) [40,45)
+        collector.record(_ok(45_000.0, output_tokens=450, ttft_ms=0.0, start_ms=0.0))
+        timeline = collector.timeline(45_000.0)
+        assert timeline[0].stats.output_tokens == pytest.approx(450 * 30_000 / 45_000, abs=1)
+        assert timeline[1].stats.output_tokens == pytest.approx(450 * 10_000 / 45_000, abs=1)
+        assert timeline[2].stats.output_tokens == pytest.approx(450 * 5_000 / 45_000, abs=1)
+
+    def test_inflight_requests_fill_early_windows(self):
+        """闭环并发完成扎堆时，早期「零完成」窗仍有摊入的产出——曲线不再空窗。"""
+        collector = RunCollector(window_ms=WINDOW)
+        # 两个同质请求都在 ~30 秒完成（同批派发、同时长）：完成事件都落在第 3 窗
+        collector.record(_ok(30_000.0, output_tokens=300, ttft_ms=100.0, start_ms=0.0))
+        collector.record(_ok(30_500.0, output_tokens=300, ttft_ms=100.0, start_ms=0.0))
+        timeline = collector.timeline(31_000.0)
+        requests = [w.stats.requests for w in timeline]
+        assert requests == [0, 0, 0, 2]
+        # 前三窗没有完成事件，但有摊入的产出，吞吐是数值不是 None
+        assert timeline[0].stats.output_tokens > 0
+        assert timeline[1].stats.output_tokens > 0
+        assert timeline[2].stats.output_tokens > 0
+        assert timeline[0].stats.output_throughput > 0
+
+    def test_many_windows_sum_matches_total(self):
+        """长飞行请求摊过多窗：各窗向下取整，之和不多报、缺口每窗至多 1 token。"""
+        collector = RunCollector(window_ms=WINDOW)
+        collector.record(_ok(118_000.0, output_tokens=1200, ttft_ms=1_000.0, start_ms=0.0))
+        timeline = collector.timeline(120_000.0)
+        assert len(timeline) == 12
+        total = sum(w.stats.output_tokens for w in timeline)
+        assert 1200 - len(timeline) <= total <= 1200
+        assert collector.summary(elapsed_ms=118_000.0, inflight=0).output_tokens == 1200
+
+    def test_tiny_total_spread_wide_truncates_to_zero(self):
+        """份额不足 1 token 的窗显示 0（向下取整）：曲线量级在该尺度下本就不可见。"""
+        collector = RunCollector(window_ms=WINDOW)
+        collector.record(_ok(118_000.0, output_tokens=7, ttft_ms=1_000.0, start_ms=0.0))
+        timeline = collector.timeline(120_000.0)
+        assert sum(w.stats.output_tokens for w in timeline) == 0
+        # 全程汇总仍是精确的 7
+        assert collector.summary(elapsed_ms=118_000.0, inflight=0).output_tokens == 7
+
+
+class TestStreamTokens:
+    """实时层：内容增量到达即入账，窗口关闭即定稿不回填。"""
+
+    def test_arrivals_land_in_their_window(self):
+        collector = RunCollector(window_ms=WINDOW)
+        collector.stream_tokens(1_500.0, 12)
+        collector.stream_tokens(9_000.0, 8)
+        collector.stream_tokens(12_000.0, 30)
+        timeline = collector.timeline(15_000.0)
+        assert timeline[0].stats.live_output_tokens == 20
+        assert timeline[1].stats.live_output_tokens == 30
+
+    def test_closed_window_value_is_final(self):
+        """窗 0 关闭后，后续到达只进新窗——已关窗数值不变（append-only，不回填）。"""
+        collector = RunCollector(window_ms=WINDOW)
+        collector.stream_tokens(1_000.0, 10)
+        before = collector.timeline(10_000.0)[0].stats.live_output_tokens
+        collector.stream_tokens(11_000.0, 99)
+        after = collector.timeline(20_000.0)[0].stats.live_output_tokens
+        assert before == 10 and after == 10
+        assert collector.timeline(20_000.0)[1].stats.live_output_tokens == 99
+
+    def test_live_layer_independent_of_request_accounting(self):
+        """实时层与完成口径互不污染：流过的部分留在实时层，失败样本不影响它。"""
+        collector = RunCollector(window_ms=WINDOW)
+        collector.stream_tokens(1_000.0, 40)  # 这个请求最后失败了
+        failed = _fail(9_000.0)
+        collector.record(failed)
+        stats = collector.timeline(10_000.0)[0].stats
+        assert stats.live_output_tokens == 40
+        assert stats.output_tokens == 0  # 失败不摊
+
+    def test_arrival_before_any_sample_creates_window(self):
+        """首个增量先于任何样本到达：窗口建立，时间轴不缺。"""
+        collector = RunCollector(window_ms=WINDOW)
+        collector.stream_tokens(25_000.0, 5)
+        timeline = collector.timeline(30_000.0)
+        assert len(timeline) == 3
+        assert timeline[2].stats.live_output_tokens == 5
 
 
 class TestWindowBoundariesInverse:

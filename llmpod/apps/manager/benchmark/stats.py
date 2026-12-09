@@ -6,12 +6,22 @@
 
 口径（改任何一条都要同步改 contract.STATISTIC_DEFINITIONS 并递增 STATISTICS_VERSION）：
 
-- 请求数 / 用量 / 耗时按请求**结束时刻**归属到窗口；
-- 百分位用 nearest-rank，对该窗口内全部有效样本排序计算，全程汇总对全程全部样本
-  计算，不平均各窗口的百分位；
-- token 用量只累加**成功**请求；上游没上报 usage 的样本不补 0，单独计「已知」数；
+- 请求数 / 延时 / 成功率 / 每请求均值按请求**结束时刻**归属到窗口；百分位用
+  nearest-rank，对该窗口内全部有效样本排序计算，全程汇总对全程全部样本计算，
+  不平均各窗口的百分位；
+- **产出量按区间分布**：成功请求的输出 token 摊到它的 decode 区间（首内容时刻到
+  结束时刻），输入 / 缓存 token 记在派发窗（引擎 prefill 时消费）。闭环并发下完成
+  时刻会扎堆（同质负载整批同刻完成），产出全记在完成窗会把真实平滑的发射曲线记成
+  「空窗—尖峰」交替；按区间摊分后各窗反映引擎在该窗的真实产出；
+- **实时层**（:meth:`RunCollector.stream_tokens`）：流式内容增量到达即折算入账，
+  窗口关闭即定稿、不回填，供实时页画当前速度；最终失败 / 取消的请求已收到的部分
+  照常计入；
+- token 用量只累加**成功**请求（摊分与实时层同理：报告层失败不计）；上游没上报
+  usage 的样本不补 0，单独计「已知」数；非流式没有到达时刻，输出整笔记完成窗
+  （其响应本来就是末端一次到达）；
 - 成功率 = 成功 / (成功 + 失败)，用户取消不入分母；
-- 不可测的值一律 None（前端显示 —），不产出假零。
+- 请求数 / 延时 / 成功率不可测时为 None（前端显示 —）；产出量在引擎该窗确实没有
+  已计量产出时是 0（真零，不是 None）。
 
 样本纳入后即被聚合成累积量、不再保留——一次长时压测的样本可达数十万条，逐条留存
 没有消费者，却要占数百 MB 内存。
@@ -104,13 +114,20 @@ class SampleAccumulator:
         self.succeeded = 0
         self.failed = 0
         self.cancelled = 0
-        self.input_tokens = 0
-        self.output_tokens = 0
-        self.cached_tokens = 0
+        # 产出量按区间分布记账：全程拿全额（精确整数），窗口拿摊分份额（float 累加、
+        # 读出时取整）。与下面的完成口径合计是两套数，互不代偿
+        self.input_tokens = 0.0
+        self.output_tokens = 0.0
+        self.cached_tokens = 0.0
         self.input_tokens_known = 0
         self.output_tokens_known = 0
         self.cached_tokens_known = 0
         self.usage_estimated = 0
+        # 完成时刻归窗的用量合计：每请求均值（avg_*）的分子。均值是「该窗完成的请求
+        # 平均用了多少」的完成口径统计，不能拿摊分份额当分子
+        self._input_at_completion = 0
+        self._output_at_completion = 0
+        self._cached_at_completion = 0
         self.ttft_sorted: list[float] = []
         self.total_sorted: list[float] = []
         self._total_sum = 0.0
@@ -121,10 +138,11 @@ class SampleAccumulator:
         self.failure_details: dict[tuple[str, int | None], str | None] = {}
 
     def add(self, sample: RequestSample) -> None:
-        """纳入一个已结束的样本。
+        """纳入一个已结束的样本：计数 / 延时 / 失败分桶 / 完成口径的用量。
 
         ``requests`` 只数成功与失败，已取消的不算：停止时被取消的请求没有测到模型的
-        表现，计入会让列表里的「总请求数」比实际发出的有效请求多。
+        表现，计入会让列表里的「总请求数」比实际发出的有效请求多。产出量的区间分布
+        由 :meth:`spread_input` / :meth:`spread_output` 另行入账，这里不动它们。
         """
         if sample.status == CANCELLED:
             self.cancelled += 1
@@ -140,13 +158,13 @@ class SampleAccumulator:
         if sample.usage_source == "estimated":
             self.usage_estimated += 1
         if sample.input_tokens is not None:
-            self.input_tokens += sample.input_tokens
+            self._input_at_completion += sample.input_tokens
             self.input_tokens_known += 1
         if sample.output_tokens is not None:
-            self.output_tokens += sample.output_tokens
+            self._output_at_completion += sample.output_tokens
             self.output_tokens_known += 1
         if sample.cached_tokens is not None:
-            self.cached_tokens += sample.cached_tokens
+            self._cached_at_completion += sample.cached_tokens
             self.cached_tokens_known += 1
         ttft = sample.ttft_ms
         if ttft is not None:
@@ -159,6 +177,15 @@ class SampleAccumulator:
         if speed is not None:
             self._speed_sum += speed
             self._speed_count += 1
+
+    def spread_input(self, *, input_tokens: int = 0, cached_tokens: int = 0) -> None:
+        """输入 / 缓存 token 记进派发窗（引擎 prefill 时消费，不随完成押后）。"""
+        self.input_tokens += input_tokens
+        self.cached_tokens += cached_tokens
+
+    def spread_output(self, tokens: float) -> None:
+        """输出 token 按 decode 区间摊进各窗的累加入口（份额可为小数）。"""
+        self.output_tokens += tokens
 
     def failure_buckets(self) -> list[FailureBucket]:
         """失败分桶，按数量降序；数量相同的按错误类别与状态码排序，保证输出稳定。"""
@@ -185,30 +212,52 @@ def _truncate(text: str | None) -> str | None:
     return text[:_DETAIL_MAX_CHARS] + "…"
 
 
-def interval_stats(acc: SampleAccumulator, *, window_seconds: float | None) -> IntervalStats:
+def interval_stats(
+    acc: SampleAccumulator,
+    *,
+    window_seconds: float | None,
+    live_output_tokens: int = 0,
+) -> IntervalStats:
     """由累积量算一个时间窗口的统计。
 
     ``window_seconds`` 是该窗的真实秒数（尾窗不是整窗），给出时才算输出吞吐。
-    「没有样本」与「有样本但不知道用量」都算不可测：吞吐、总量为 None。只有确实有
-    样本且至少一条用量已知时，吞吐才是个数——否则会把「不知道」显示成 0 tok/s。
+    ``live_output_tokens`` 是实时层的到达估算量，由采集器按窗给出（全程汇总不传）。
+    产出量三态：有已计量的量（完成已知或摊入）→ 合计；成功过但该侧用量全未知且无
+    摊入 → None（真未知：请求成功了但上游没报 usage，这才是「不产出假零」要防的
+    场景）；没成功过 → 0（引擎该窗没有已计量产出，0 是事实）。均值 / 百分位 /
+    成功率等完成口径的统计量照旧：没有样本就是 None。
     """
-    has_samples = acc.requests > 0
-    output_known = acc.output_tokens_known > 0
+    # 产出量三态按「有没有成功过」判：成功过且该侧用量全未知 → None（真未知：请求
+    # 成功了但上游没报 usage，这才是「不产出假零」要防的场景）；没有成功过（空窗 /
+    # 全失败 / 全取消）→ 真零（引擎该窗没有已计量产出，0 是事实）。
+    # 派发摊入的输入不经过 known 计数（它不是「完成口径」的用量），判 None 前先看
+    # 有没有摊入量：有就出数，别把已入账的量藏成 None
+    if acc.succeeded > 0 and acc.input_tokens_known == 0 and acc.input_tokens == 0:
+        input_total: int | None = None
+    else:
+        input_total = int(acc.input_tokens)
+    if acc.succeeded > 0 and acc.output_tokens_known == 0 and acc.output_tokens == 0:
+        output_total: int | None = None
+    else:
+        output_total = int(acc.output_tokens)
     return IntervalStats(
         requests=acc.requests,
         succeeded=acc.succeeded,
         failed=acc.failed,
         cancelled=acc.cancelled,
-        input_tokens=acc.input_tokens if acc.input_tokens_known else None,
-        output_tokens=acc.output_tokens if output_known else None,
+        input_tokens=input_total,
+        output_tokens=output_total,
+        live_output_tokens=live_output_tokens,
         input_tokens_known=acc.input_tokens_known,
         output_tokens_known=acc.output_tokens_known,
         usage_estimated=acc.usage_estimated,
-        avg_input_tokens=_ratio(acc.input_tokens, acc.input_tokens_known),
-        avg_output_tokens=_ratio(acc.output_tokens, acc.output_tokens_known),
+        # 每请求均值是完成口径：分子用「完成时刻合计」不摊分——摊分份额会把还没到完成
+        # 时刻的请求的平均值算错
+        avg_input_tokens=_ratio(acc._input_at_completion, acc.input_tokens_known),
+        avg_output_tokens=_ratio(acc._output_at_completion, acc.output_tokens_known),
         ttft_ms=_percentiles(acc.ttft_sorted),
         avg_generation_speed=_ratio(acc._speed_sum, acc._speed_count),
-        output_throughput=_ratio(acc.output_tokens, window_seconds) if (has_samples and output_known) else None,
+        output_throughput=_ratio(output_total, window_seconds) if output_total is not None else None,
         mean_total_ms=_ratio(acc._total_sum, len(acc.total_sorted)),
         success_rate=_ratio(acc.succeeded, acc.succeeded + acc.failed),
     )
@@ -270,6 +319,9 @@ class RunCollector:
         self._window_targets: dict[int, int | None] = {}
         self._window_stage: dict[int, int | None] = {}
         self._window_revisions: dict[int, int] = {}
+        # 实时层：每个窗口「内容增量到达即折算」的输出 token 估算量。与 _window_peaks
+        # 同样的按窗字典，不进 SampleAccumulator——它不是样本的聚合，是到达事件的计数
+        self._window_live_tokens: dict[int, int] = {}
         self._highest_window = -1
         self._active = 0
         self.peak_active = 0
@@ -341,13 +393,77 @@ class RunCollector:
         self._ensure_window(self.window_index(offset_ms))
         self._active = max(self._active - 1, 0)
 
+    def stream_tokens(self, offset_ms: float, tokens: float) -> None:
+        """实时层：一段内容增量到达（执行器已在驱动里按字符折算好）。
+
+        到达即入账到到达时刻所在窗，窗口关闭后不再改动该窗的值（不回填），前端
+        增量轮询读到的是定稿值。失败 / 取消的请求在结束前到达的部分照常计入。
+        """
+        index = self.window_index(offset_ms)
+        self._ensure_window(index)
+        self._window_live_tokens[index] = self._window_live_tokens.get(index, 0) + int(tokens)
+
     def record(self, sample: RequestSample) -> None:
-        """纳入一个已结束的样本：计入全程累积量，并归入它结束时刻所在的窗口。"""
+        """纳入一个已结束的样本：计数 / 延时归结束窗，产出量按区间分布入账。
+
+        输出 token 摊到 decode 区间 ``[first_content_ms, end_ms]``（引擎在解码段
+        近似匀速发射，按重叠时长比例线性摊分）；输入 / 缓存 token 记在派发窗
+        （prefill 时消费）。非流式没有首内容时刻，输出整笔记结束窗——其响应本来
+        就是末端一次到达。失败 / 取消不摊（用量只记成功请求）。
+        """
         self.total.add(sample)
         if sample.status == SUCCEEDED and sample.gateway_request_id:
             self._succeeded_request_ids.append(sample.gateway_request_id)
         index = self.window_index(sample.end_ms)
         self._ensure_window(index).add(sample)
+        if sample.status != SUCCEEDED:
+            return
+        dispatch_index = self.window_index(sample.dispatch_ms)
+        self._ensure_window(dispatch_index).spread_input(
+            input_tokens=sample.input_tokens or 0,
+            cached_tokens=sample.cached_tokens or 0,
+        )
+        self.total.spread_input(input_tokens=sample.input_tokens or 0, cached_tokens=sample.cached_tokens or 0)
+        # 摊分回写的是「已经随落库发出过」的窗口（长请求完成时它早已关闭）：值变了
+        # revision 必须跟着 +1，否则前端按 (sequence, revision) 判变更会把整段重拉
+        # 带回的修正值当「无变化」丢掉。尾窗下次读出还会再 +1，多加无害
+        self._bump_revision(dispatch_index)
+        output_tokens = sample.output_tokens
+        if output_tokens is None:
+            return
+        decode_start = sample.first_content_ms
+        if decode_start is None or decode_start >= sample.end_ms:
+            # 非流式或零长度区间：没有中间时刻可摊，整笔记结束窗
+            self._windows[index].spread_output(float(output_tokens))
+            self.total.spread_output(float(output_tokens))
+            self._bump_revision(index)
+            return
+        self._spread_decode(decode_start, sample.end_ms, float(output_tokens))
+
+    def _bump_revision(self, index: int) -> None:
+        """让一个被回写改值的窗口 revision +1（变更检测靠它识别已关闭窗的补数）。"""
+        self._window_revisions[index] = self._window_revisions.get(index, 0) + 1
+
+    def _spread_decode(self, decode_start: float, end_ms: float, tokens: float) -> None:
+        """把 ``tokens`` 按重叠时长比例线性摊到 ``[decode_start, end_ms]`` 覆盖的各窗。
+
+        逐窗取「窗与 decode 区间的重叠时长 ÷ 区间总时长」的份额。摊分是 float 累加、
+        读出时向下取整：各窗只少不多报，与全程汇总的缺口每窗至多 1 token（份额不足
+        1 token 的窗显示 0）。全程累加器拿全额（精确）。
+        """
+        span = end_ms - decode_start
+        index = self.window_index(decode_start)
+        last = self.window_index(end_ms)
+        while index <= last:
+            window_start, grid_end = self._window_bounds(index)
+            overlap_start = max(window_start, decode_start)
+            overlap_end = min(grid_end, end_ms)
+            if overlap_end > overlap_start:
+                share = tokens * (overlap_end - overlap_start) / span
+                self._ensure_window(index).spread_output(share)
+                self._bump_revision(index)
+            index += 1
+        self.total.spread_output(tokens)
 
     # -- 读出 -----------------------------------------------------------------
     @property
@@ -395,7 +511,11 @@ class RunCollector:
                     stage_index=self._window_stage.get(index),
                     target_concurrency=self._window_targets.get(index),
                     active_conversations_peak=self._window_peaks.get(index, 0),
-                    stats=interval_stats(acc, window_seconds=seconds),
+                    stats=interval_stats(
+                        acc,
+                        window_seconds=seconds,
+                        live_output_tokens=self._window_live_tokens.get(index, 0),
+                    ),
                 )
             )
         return out
@@ -426,7 +546,7 @@ class RunCollector:
             success_rate=stats.success_rate,
             input_tokens=stats.input_tokens,
             output_tokens=stats.output_tokens,
-            cached_tokens=self.total.cached_tokens if self.total.cached_tokens_known else None,
+            cached_tokens=int(self.total.cached_tokens) if self.total.cached_tokens_known else None,
             cached_tokens_known=self.total.cached_tokens_known,
             usage_estimated=stats.usage_estimated,
             input_tokens_known=stats.input_tokens_known,
@@ -439,9 +559,7 @@ class RunCollector:
             elapsed_seconds=elapsed_seconds,
             ttft_ms=stats.ttft_ms,
             avg_generation_speed=stats.avg_generation_speed,
-            output_throughput=_ratio(self.total.output_tokens, elapsed_seconds)
-            if stats.requests > 0 and self.total.output_tokens_known > 0
-            else None,
+            output_throughput=_ratio(stats.output_tokens, elapsed_seconds) if stats.output_tokens is not None else None,
             mean_total_ms=stats.mean_total_ms,
             active_conversations_peak=self.peak_active,
             failures=self.total.failure_buckets(),
