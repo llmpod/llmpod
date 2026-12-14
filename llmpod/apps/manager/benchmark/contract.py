@@ -23,7 +23,7 @@ from typing import Literal, Self
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 # 统计口径版本：随 run 落库、随报告返回。口径变更时递增，旧报告按其自带版本解释。
-STATISTICS_VERSION = "v2"
+STATISTICS_VERSION = "v3"
 
 # 使用者可填的数值（并发、时长、token 数、会话数、轮数、往返次数）不设上限，只要求至少为 1：
 # 压多大的规模由使用者按被测模型的承受能力决定。真正起约束作用的是两处事实上的边界——
@@ -480,8 +480,9 @@ class IntervalStats(BaseModel):
     cancelled: int = 0
     input_tokens: int | None = None
     output_tokens: int | None = None
-    # 实时层的到达估算量。与上面两个摊分口径的字段并存：实时页画它（append-only、
-    # 无回填），报告页画摊分实测值（各窗之和与全程汇总一致）
+    # 到达口径独立于成功请求的报告口径。旧快照缺少实时延迟和速度时不补零。
+    live_ttft_ms: Percentiles | None = Field(None, description="本窗首次收到内容的请求的首 Token 延迟")
+    live_avg_generation_speed: float | None = Field(None, description="本窗有内容到达的请求各自最新估算速度的均值")
     live_output_tokens: int = Field(
         0, ge=0, description="该窗内容增量到达即按估算折算的输出 token（实时层，含最终失败/取消请求已收到的部分）"
     )
@@ -505,7 +506,7 @@ class BenchmarkInterval(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     sequence: int = Field(..., ge=0, description="窗口序号（0 起，数组序即序号）")
-    revision: int = Field(..., ge=0, description="尾窗每次刷新 +1；终态后冻结")
+    revision: int = Field(..., ge=0, description="尾窗刷新、封窗和已关闭窗回填时递增，终态后冻结")
     start_ms: int = Field(..., ge=0, description="窗口起点（相对 run 起点的毫秒偏移）")
     end_ms: int = Field(..., ge=0, description="窗口终点（毫秒偏移；尾窗按真实长度）")
     stage_index: int | None = Field(None, description="所属阶梯阶段（非阶梯为 null）")
@@ -566,6 +567,8 @@ class BenchmarkSummary(BaseModel):
     avg_input_tokens: float | None = None
     avg_output_tokens: float | None = None
     cached_token_rate: float | None = Field(None, description="缓存命中率 = cached_tokens / input_tokens（0..1）")
+    live_ttft_ms: Percentiles | None = Field(None, description="全程已收到首个内容的请求的首 Token 延迟")
+    live_output_tokens: int | None = Field(None, ge=0, description="全程已收到的输出 token 估算量")
     elapsed_seconds: float = Field(0.0, ge=0, description="实际测试时长（秒，含尾部排空）")
     ttft_ms: Percentiles = Field(default_factory=Percentiles, description="首 Token 延迟四分位（毫秒）")
     avg_generation_speed: float | None = Field(None, description="平均生成速度（tok/s，按请求算术平均）")
@@ -619,9 +622,9 @@ STATISTIC_DEFINITIONS: tuple[MetricDefinition, ...] = (
     ),
     MetricDefinition(
         name="输出吞吐量",
-        definition="时间窗的产出量按区间分布：成功请求的输出 token 摊到其 decode 区间（首内容时刻"
-        "到结束时刻）后按窗求和，除以该窗真实秒数；窗口内引擎没有已计量的产出时为 0（真零）。"
-        "全程吞吐 = 全程输出 token / 全程实际时长。请求数 / 延迟 / 成功率仍按完成时刻归窗。",
+        definition="成功的流式请求按首内容至结束的时长分摊输出 token，非流式请求全部计入结束窗。"
+        "窗口吞吐为该窗输出量除以该窗实际秒数，全程吞吐为成功请求输出总量除以实际时长。"
+        "报告中的请求数、延迟和成功率按结束时刻归窗。",
     ),
     MetricDefinition(
         name="实时输出量",
@@ -629,6 +632,17 @@ STATISTIC_DEFINITIONS: tuple[MetricDefinition, ...] = (
         "折算入账到到达时刻所在窗，窗口关闭即定稿、不回填。最终失败或被取消的请求在结束前已"
         "收到的部分照常计入（引擎确实吐出了这些 token）；因此实时层与终态报告的摊分实测值"
         "可能不同，实时页看它、报告页看摊分口径。",
+    ),
+    MetricDefinition(
+        name="实时首 Token 延迟",
+        definition="流式请求首次收到有效内容时即统计派发至该时刻的延迟，每个请求只计入首内容到达窗一次。"
+        "全程按所有已收到首内容的请求计算百分位，包含在途及最终失败、取消的请求。",
+    ),
+    MetricDefinition(
+        name="实时平均生成速度",
+        definition="流式请求每次内容到达按（累计估算输出 token − 1）/ 首内容至当前内容的秒数更新。"
+        "每窗对有内容到达且可测速的各请求取最后一次估算值再求平均，含在途及最终失败、取消的请求。"
+        "不足 2 个估算 token 或无时间差时不计。",
     ),
     MetricDefinition(
         name="输入 token 归窗",
@@ -645,8 +659,8 @@ STATISTIC_DEFINITIONS: tuple[MetricDefinition, ...] = (
     ),
     MetricDefinition(
         name="token 用量",
-        definition="成功请求的 usage 累加；多轮重复发送的历史每次都计入。上游未上报 usage 时记空，"
-        "并给出已知用量的请求数（覆盖不完整时对应指标带提示）。",
+        definition="累加成功请求的 usage，多轮重复发送的历史每次都计入。上游未上报 usage 时按内容估算，"
+        "缺少估算依据时记为未知。",
     ),
     MetricDefinition(
         name="成功率",

@@ -23,6 +23,7 @@ from llmpod.apps.manager.benchmark.driver import (
     RequestSpec,
     execute_request,
 )
+from llmpod.apps.manager.benchmark.stats import RunCollector
 from tests.unit import _bench_server as srv
 
 TOL = srv.TOLERANCE
@@ -192,7 +193,7 @@ class TestStreamTokenCallback:
     async def test_callback_emits_zero_aggregation_bias(self, server, client):
         """估算按请求内累计取整、只发增量：逐片取整的向上偏差（Σceil ≥ ceil(Σ)）归零。
 
-        五个 1 字符片：逐片独立估会报 5，累计取整后整段 5 字符只报 1。
+        五个 1 字符片按整段估算为 2，首片到达就有回调。
         """
         server.on(PATH, _reply(srv.sse(ttfb=0.0, texts=list("abcde"), interval=0.01)))
         events: list[tuple[float, int]] = []
@@ -207,13 +208,12 @@ class TestStreamTokenCallback:
             on_stream_tokens=lambda at, tokens: events.append((at, tokens)),
         )
         assert sample.status == "succeeded"
-        assert sum(tokens for _at, tokens in events) == 1
-        # ASCII 与非 ASCII 分开累计：中文字符每字 1 token，不受 4 字符取整影响
-        assert events[-1][1] >= 1
+        assert [tokens for _at, tokens in events] == [1, 0, 0, 0, 1]
+        assert events[0][0] == sample.first_content_ms
 
     async def test_callback_mixed_scripts_accumulate_separately(self, server, client):
         """ASCII 池按 4 字符取整、CJK 每字 1 token：混合流的合计等于两池之和。"""
-        server.on(PATH, _reply(srv.sse(ttfb=0.0, texts=["ab", "cd", "中", "文"], interval=0.01)))
+        server.on(PATH, _reply(srv.sse(ttfb=0.0, texts=["ab中", "cd文"], interval=0.01, usage=None)))
         events: list[tuple[float, int]] = []
         clock = Clock()
         sample = _sample()
@@ -227,7 +227,7 @@ class TestStreamTokenCallback:
         )
         assert sample.status == "succeeded"
         # ascii 池 4 字符 → 1；CJK 2 字 → 2；合计 3
-        assert sum(tokens for _at, tokens in events) == 3
+        assert sum(tokens for _at, tokens in events) == sample.output_tokens == 3
 
     async def test_no_callback_for_non_streaming(self, server, client):
         """非流式没有增量：不回调（实时层对流式才有意义）。"""
@@ -244,6 +244,13 @@ class TestStreamTokenCallback:
             on_stream_tokens=lambda at, tokens: events.append((at, tokens)),
         )
         assert events == []
+        collector = RunCollector(window_ms=10_000)
+        collector.record(sample)
+        stats = collector.timeline(1000)[0].stats
+        assert stats.output_throughput == USAGE["completion_tokens"]
+        assert stats.live_output_tokens == 0 and stats.live_ttft_ms.p95 is None
+        assert stats.ttft_ms.p95 is None and stats.avg_generation_speed is None
+        assert stats.live_avg_generation_speed is None and stats.mean_total_ms is not None
 
     async def test_callback_keeps_firing_before_failure(self, server, client):
         """中途断流的请求：已到达的增量照样回调过（实时层含最终失败请求的已收部分）。"""

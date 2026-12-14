@@ -696,7 +696,7 @@ def _run_closed(
             sample,
             now_ms=state.now_ms,
             request_seconds=timeouts.request_seconds,
-            on_stream_tokens=state.collector.stream_tokens,
+            on_stream_tokens=state.collector.stream_observer(sample) if spec.stream else None,
         )
 
     return run_closed_loop(
@@ -742,7 +742,7 @@ def _run_agent(
             now_ms=state.now_ms,
             request_seconds=timeouts.request_seconds,
             sink=result,
-            on_stream_tokens=state.collector.stream_tokens,
+            on_stream_tokens=state.collector.stream_observer(sample) if spec.stream else None,
         )
 
     counted = counting_send(send, state.session_counters)

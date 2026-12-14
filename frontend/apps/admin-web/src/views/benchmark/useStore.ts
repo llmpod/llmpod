@@ -1383,7 +1383,8 @@ export function mergeIntervals(
   let changed = false
   for (const item of incoming) {
     const prev = bySeq.get(item.sequence)
-    if (!prev || prev.revision !== item.revision) {
+    // 旧执行器封窗时可能只更新了终点，没有递增 revision。
+    if (!prev || prev.revision !== item.revision || prev.end_ms !== item.end_ms) {
       bySeq.set(item.sequence, item)
       changed = true
     }
@@ -1395,14 +1396,40 @@ export function mergeIntervals(
   return { intervals: sorted, changed: true }
 }
 
-/** 将后端时间窗口转为前端图表/表格统一行结构（严守 null → null，不伪造 0） */
+export function liveMetricsMode(run: BenchmarkRunData): 'stream' | 'throughput' | null {
+  if (!run.config.stream || !isActiveStatus(run.status)) return null
+  if (run.statistics_version === 'v3') return 'stream'
+  return run.statistics_version === 'v2' ? 'throughput' : null
+}
+
+/** 导出与终态报告使用成功请求的统计值。 */
 export function intervalToStageRow(
   interval: BenchmarkIntervalData,
   index: number,
 ): BenchmarkStageRow {
+  return stageRow(interval, index, null)
+}
+
+export function buildStageRows(run: BenchmarkRunData, intervals: readonly BenchmarkIntervalData[]) {
+  const live = liveMetricsMode(run)
+  return intervals.map((interval, index) => stageRow(interval, index, live, run.config.stream))
+}
+
+function stageRow(
+  interval: BenchmarkIntervalData,
+  index: number,
+  live: ReturnType<typeof liveMetricsMode>,
+  stream = true,
+): BenchmarkStageRow {
   const stats = interval.stats
   const from = interval.start_ms / 1000
   const to = interval.end_ms / 1000
+  const seconds = Math.max(0, (interval.end_ms - interval.start_ms) / 1000)
+  const ttft = !stream ? null : live === 'stream' ? stats.live_ttft_ms : stats.ttft_ms
+  const speed = !stream ? null : live === 'stream' ? stats.live_avg_generation_speed : stats.avg_generation_speed
+  const tps = live && stats.live_output_tokens != null
+    ? (seconds > 0 ? stats.live_output_tokens / seconds : null)
+    : stats.output_throughput
   return {
     index,
     sequence: interval.sequence,
@@ -1411,7 +1438,7 @@ export function intervalToStageRow(
     targetConcurrency: interval.target_concurrency,
     from,
     to,
-    seconds: Math.max(0, to - from),
+    seconds,
     concurrency: interval.active_conversations_peak,
     requests: stats.requests,
     succeeded: stats.succeeded,
@@ -1425,13 +1452,13 @@ export function intervalToStageRow(
     inputTokensKnown: stats.input_tokens_known,
     outputTokensKnown: stats.output_tokens_known,
     usageEstimated: stats.usage_estimated,
-    tps: stats.output_throughput,
-    ttft50: stats.ttft_ms?.p50 ?? null,
-    ttft90: stats.ttft_ms?.p90 ?? null,
-    ttft95: stats.ttft_ms?.p95 ?? null,
-    ttft99: stats.ttft_ms?.p99 ?? null,
+    tps,
+    ttft50: ttft?.p50 ?? null,
+    ttft90: ttft?.p90 ?? null,
+    ttft95: ttft?.p95 ?? null,
+    ttft99: ttft?.p99 ?? null,
     total: stats.mean_total_ms,
-    speed: stats.avg_generation_speed,
+    speed: speed ?? null,
   }
 }
 

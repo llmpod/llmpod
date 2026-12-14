@@ -39,6 +39,7 @@ import {
   buildConfigPlanPreview,
   buildCreateRunPayload,
   buildModelOptions,
+  buildStageRows,
   computeAfterSequence,
   CONTEXT_PRESETS,
   DEFAULT_BENCHMARK_CONFIG,
@@ -46,7 +47,6 @@ import {
   formatCompactToken,
   formatDateTime,
   generateIdempotencyKey,
-  intervalToStageRow,
   isActiveStatus,
   isModelBenchmarkable,
   isTerminalStatus,
@@ -645,7 +645,7 @@ export function useController() {
 
   // === 报告时间窗口派生 ===
   const observedRows = computed<BenchmarkStageRow[]>(() =>
-    rawIntervals.value.map(intervalToStageRow),
+    currentRun.value ? buildStageRows(currentRun.value, rawIntervals.value) : [],
   )
 
   const activeStageIndex = computed<number>(() => {
@@ -863,13 +863,14 @@ export function useController() {
     pollAbort = abort
     const afterSeq = computeAfterSequence(rawIntervals.value)
     try {
-      const [detail, deltaIntervals] = await Promise.all([
-        fetchRunDetail(runId, { signal: abort.signal, silentError: true }),
-        fetchRunIntervals(runId, afterSeq, { signal: abort.signal, silentError: true }),
-      ])
+      const options = { signal: abort.signal, silentError: true }
+      const detail = await fetchRunDetail(runId, options)
+      if (token !== pollToken) return
+      // 详情已带全量窗口，直接使用同一次落库的快照，跨窗完成后的早期用量回填也能同步。
+      const intervals = detail.intervals ?? await fetchRunIntervals(runId, afterSeq, options)
       if (token !== pollToken) return
       currentRun.value = detail
-      const merged = mergeIntervals(rawIntervals.value, deltaIntervals)
+      const merged = mergeIntervals(rawIntervals.value, intervals)
       if (merged.changed) {
         rawIntervals.value = merged.intervals
       }

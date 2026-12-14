@@ -416,6 +416,54 @@ class TestUsageSpread:
 class TestStreamTokens:
     """实时层：内容增量到达即入账，窗口关闭即定稿不回填。"""
 
+    def test_inflight_streams_are_weighted_once_per_window(self):
+        collector = RunCollector(window_ms=WINDOW, boundaries_ms=[10_000, 20_000])
+        first = collector.stream_observer(RequestSample(request_uid="a", dispatch_ms=900))
+        second = collector.stream_observer(RequestSample(request_uid="b", dispatch_ms=1000))
+        first(1000, 1)
+        early = collector.timeline(1100)[0].stats
+        assert early.live_ttft_ms.p95 == 100
+        assert early.live_avg_generation_speed is None
+        assert early.ttft_ms.p95 is None and early.success_rate is None
+        second(1300, 2)
+        first(2000, 10)
+        second(2300, 3)
+        first(3000, 2)
+        partial = collector.timeline(8100)[0]
+        assert partial.stats.live_avg_generation_speed == pytest.approx((6 + 4) / 2)
+        assert partial.stats.live_ttft_ms.p50 == 100
+        assert partial.stats.live_ttft_ms.p95 == 300
+        assert partial.stats.requests == 0
+        assert partial.stats.output_throughput == 0
+        summary = collector.summary(elapsed_ms=8100, inflight=2)
+        assert summary.live_output_tokens == 18
+        assert summary.live_ttft_ms.p95 == 300
+        assert summary.ttft_ms.p95 is None and summary.output_tokens == 0
+
+        first(9000, 4)
+        first(11_000, 14)
+        closed, tail = collector.timeline(11_100)
+        assert closed.end_ms == tail.start_ms == 10_000
+        assert closed.revision > partial.revision
+        assert closed.stats.live_output_tokens == 22
+        assert closed.stats.live_avg_generation_speed == pytest.approx((2 + 4) / 2)
+        assert tail.stats.live_ttft_ms.p95 is None
+        assert tail.stats.live_avg_generation_speed == pytest.approx(3)
+        assert collector.timeline(12_000)[0].revision == closed.revision
+        collector.record(_ok(13_000, start_ms=900, ttft_ms=100, output_tokens=121))
+        collector.record(_fail(13_100, start_ms=1000))
+        final = collector.summary(elapsed_ms=14_000, inflight=0)
+        assert final.ttft_ms.p95 == 100 and final.live_ttft_ms.p95 == 300
+        assert final.avg_generation_speed == 10 and final.success_rate == 0.5
+        assert final.output_tokens == 121 and final.live_output_tokens == 36
+
+    def test_close_without_any_arrivals_advances_revision(self):
+        collector = RunCollector(window_ms=WINDOW)
+        partial = collector.timeline(8100)[0]
+        closed = collector.timeline(10_300)[0]
+        assert closed.end_ms == WINDOW and closed.revision > partial.revision
+        assert collector.timeline(20_300)[0].revision == closed.revision
+
     def test_arrivals_land_in_their_window(self):
         collector = RunCollector(window_ms=WINDOW)
         collector.stream_tokens(1_500.0, 12)

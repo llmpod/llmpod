@@ -154,7 +154,6 @@ async def _execute_stream(
     """
     saw_done = False
     error_message: str | None = None
-    content_chars = 0
     # 实时层估算的请求内累计：ASCII 总字符、非 ASCII 总字符、已发出的 token 数
     ascii_chars_total = 0
     other_chars_total = 0
@@ -179,16 +178,15 @@ async def _execute_stream(
                     sample.first_content_ms = stamp
                 sample.last_content_ms = stamp
                 text = event.text or ""
-                content_chars += len(text)
+                # 同一片里可能混有中英文。按请求累计后向上取整，与整段文本的估算一致。
+                ascii_chars = len(text) if text.isascii() else sum(ch.isascii() for ch in text)
+                ascii_chars_total += ascii_chars
+                other_chars_total += len(text) - ascii_chars
+                tokens_now = (ascii_chars_total + 3) // 4 + other_chars_total
                 if on_stream_tokens is not None:
-                    if text.isascii():
-                        ascii_chars_total += len(text)
-                    else:
-                        other_chars_total += len(text)
-                    tokens_now = ascii_chars_total // 4 + other_chars_total
-                    if tokens_now > tokens_emitted:
-                        on_stream_tokens(stamp, tokens_now - tokens_emitted)
-                        tokens_emitted = tokens_now
+                    # 即使估算量没有进位，末内容时刻仍会影响生成速度。
+                    on_stream_tokens(stamp, tokens_now - tokens_emitted)
+                tokens_emitted = tokens_now
                 if event.kind is StreamEventKind.TEXT_DELTA:
                     result.content += event.text or ""
                 elif event.kind is StreamEventKind.REASONING_DELTA:
@@ -213,7 +211,7 @@ async def _execute_stream(
         error_message=error_message,
         saw_done=saw_done,
         usage=result.usage,
-        content_chars=content_chars,
+        output_estimate=tokens_emitted,
         # 估算输入长度只在「上游没报 usage」时要用；agent 模式的 payload 带着整段会话
         # 历史，每请求无条件重估会随轮次白白放大开销
         input_estimate=lambda: _estimate_input_tokens(payload),
@@ -256,7 +254,7 @@ def _settle_stream(
     error_message: str | None,
     saw_done: bool,
     usage: dict | None,
-    content_chars: int,
+    output_estimate: int,
     input_estimate: Callable[[], int],
 ) -> None:
     """流结束后的判定：先看有没有走完，再看用量。
@@ -274,8 +272,8 @@ def _settle_stream(
         return
     if usage is not None:
         _apply_protocol_usage(sample, usage)
-    elif content_chars > 0:
-        _apply_estimated_usage(sample, input_estimate(), estimate_text_tokens("x" * content_chars))
+    elif output_estimate > 0:
+        _apply_estimated_usage(sample, input_estimate(), output_estimate)
     else:
         # 走完了但既没有 usage 也没有任何内容：没有任何依据可估，记缺失
         sample.usage_source = "missing"

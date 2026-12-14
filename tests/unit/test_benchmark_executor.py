@@ -236,6 +236,49 @@ async def _run_until_terminal(wired, run_id: int) -> None:
 
 
 class TestNaturalCompletion:
+    @pytest.mark.parametrize("stream", [True, False])
+    async def test_arrival_metrics_before_completion_only_for_stream(self, wired, monkeypatch, stream):
+        async def handler(_payload, _headers):
+            if stream:
+                return srv.sse(ttfb=0.01, texts=["a", "中文", "回答"], interval=0.15)
+            return srv.json_completion(ttfb=0.45)
+
+        snapshots = []
+
+        async def capture(db, run_id, *, summary, timeline, executor_info):
+            if summary.inflight and not summary.requests:
+                snapshots.append((summary, timeline[0].stats))
+            await wired.store.flush_progress(
+                db, run_id, summary=summary, timeline=timeline, executor_info=executor_info
+            )
+
+        wired.server.on(PATH, handler)
+        monkeypatch.setattr(ex, "flush_progress", capture)
+        run_id = await _run_one(wired, _config(stream=stream))
+        assert snapshots
+        for summary, stats in snapshots:
+            assert stats.requests == 0 and stats.success_rate is None
+            assert stats.ttft_ms.p95 is None and stats.avg_generation_speed is None
+            assert summary.live_output_tokens == stats.live_output_tokens
+            assert summary.live_ttft_ms.p95 == stats.live_ttft_ms.p95
+        if stream:
+            assert any(
+                stats.live_output_tokens >= 2
+                and stats.live_ttft_ms.p95 is not None
+                and stats.live_avg_generation_speed is not None
+                for _, stats in snapshots
+            )
+        else:
+            assert all(
+                stats.live_output_tokens == 0
+                and stats.live_ttft_ms.p95 is None
+                and stats.live_avg_generation_speed is None
+                for _, stats in snapshots
+            )
+            final = wired.store.rows[run_id]["summary"]
+            assert final["output_throughput"] > 0 and final["mean_total_ms"] > 0
+            assert final["ttft_ms"]["p95"] is None and final["avg_generation_speed"] is None
+
     async def test_run_completes_and_flushes(self, wired):
         wired.server.on(PATH, _ok(ttfb=0.0, texts=["a", "b"]))
         run_id = await _run_one(wired)

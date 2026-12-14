@@ -249,6 +249,8 @@ export interface BenchmarkRunSummary {
   /** 0–1；无已知数据为 null */
   cached_token_rate: number | null
   elapsed_seconds: number | null
+  live_output_tokens?: number | null
+  live_ttft_ms?: BenchmarkTtftMs | null
   ttft_ms: BenchmarkTtftMs | null
   avg_generation_speed: number | null
   output_throughput: number | null
@@ -264,6 +266,10 @@ export interface BenchmarkRunSummary {
 
 /** 单个时间窗口的统计聚合 */
 export interface BenchmarkIntervalStats {
+  /** 流式内容到达口径，v2 提供输出量，v3 起同时提供首 Token 延迟和生成速度。 */
+  live_output_tokens?: number
+  live_ttft_ms?: BenchmarkTtftMs | null
+  live_avg_generation_speed?: number | null
   requests: number
   succeeded: number
   failed: number

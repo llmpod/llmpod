@@ -25,6 +25,7 @@ import {
   formatPercent,
   formatStageName,
   formatStageRangeLabel,
+  liveMetricsMode,
   MODE_NAMES,
   MODE_TAG_MAP,
   RUN_STATUS_MAP,
@@ -118,6 +119,20 @@ function toggleDetails(): void {
 }
 
 const summary = computed(() => props.run.summary)
+const liveMode = computed(() => liveMetricsMode(props.run))
+const liveSummary = computed(() => liveMode.value === 'stream')
+const outputTokens = computed(() =>
+  liveSummary.value ? summary.value?.live_output_tokens : summary.value?.output_tokens,
+)
+const throughput = computed(() => {
+  if (!liveSummary.value) return summary.value?.output_throughput
+  const seconds = summary.value?.elapsed_seconds
+  return seconds && seconds > 0 && outputTokens.value != null ? outputTokens.value / seconds : null
+})
+const ttftP95 = computed(() => {
+  if (!props.run.config.stream) return null
+  return liveSummary.value ? summary.value?.live_ttft_ms?.p95 : summary.value?.ttft_ms?.p95
+})
 const modeLabel = computed(() => MODE_NAMES[props.run.mode] ?? props.run.mode)
 const modeTag = computed(() => MODE_TAG_MAP[props.run.mode])
 const selectedRow = computed(() => props.observedRows[props.selectedIndex])
@@ -311,18 +326,27 @@ function resolveMetricDefinition(keyword: string, fallback: string): string {
 }
 
 const chartDefinitions = computed(() => ({
-  ttft: resolveMetricDefinition(
-    '首 Token',
-    '从发出请求到收到首个流式片段的耗时（TTFT），按分位统计 P50/P90/P95/P99，单位 ms。',
-  ),
-  tps: resolveMetricDefinition(
-    '输出吞吐',
-    '时间窗口内所有成功请求的输出 Token 合计除以统计时长，反映系统总输出速率（tok/s）。',
-  ),
-  speed: resolveMetricDefinition(
-    '生成速度',
-    '单条流式请求在首 Token 之后每秒生成的平均 Token 数（输出至少 2 Token 时统计，单位 tok/s）。',
-  ),
+  ttft: liveMode.value === 'stream'
+    ? resolveMetricDefinition('实时首 Token', '按首个有效内容到达的时段统计延迟，每个请求只记录一次，含在途请求。')
+    : resolveMetricDefinition(
+        '首 Token',
+        '从发出请求到收到首个流式片段的耗时（TTFT），按分位统计 P50/P90/P95/P99，单位 ms。',
+      ),
+  tps: liveMode.value
+    ? '本时段收到的估算输出 Token 数除以实际时长，包含最终失败或取消的请求已收到的内容。'
+    : resolveMetricDefinition(
+        '输出吞吐',
+        '时间窗口内成功请求的输出 Token 合计除以统计时长，反映系统总输出速率（tok/s）。',
+      ),
+  speed: liveMode.value === 'stream'
+    ? resolveMetricDefinition(
+        '实时平均生成速度',
+        '从首个内容到最新内容估算每个请求的生成速度。本时段内每个有内容到达的请求只取最后一次有效估算，再求平均。',
+      )
+    : resolveMetricDefinition(
+        '生成速度',
+        '单条流式请求在首 Token 之后每秒生成的平均 Token 数（输出至少 2 Token 时统计，单位 tok/s）。',
+      ),
   concurrency: resolveMetricDefinition(
     '并发',
     '该时间窗口内同时处于进行中的对话/请求数量峰值（单位：个会话）。',
@@ -473,8 +497,8 @@ function stepStage(delta: -1 | 1): void {
     >
       <div class="flex flex-col justify-between rounded-[1rem] border border-line-strong bg-fill-1 px-[1.8rem] py-[1.6rem]">
         <div class="flex items-center justify-between gap-[.6rem]">
-          <span class="text-xs font-medium text-default">全程输出吞吐</span>
-          <n-tooltip v-if="outputUsageIncomplete" trigger="hover">
+          <span class="text-xs font-medium text-default">全程输出吞吐{{ liveSummary ? '（估算）' : '' }}</span>
+          <n-tooltip v-if="!liveSummary && outputUsageIncomplete" trigger="hover">
             <template #trigger>
               <n-tag size="tiny" type="warning" :bordered="false">不完整</n-tag>
             </template>
@@ -487,14 +511,15 @@ function stepStage(delta: -1 | 1): void {
         </div>
         <div class="mt-[.9rem] flex items-baseline gap-[.5rem] tabular-nums">
           <span class="text-[2.6rem] font-semibold leading-none tracking-tight text-strong">
-            {{ formatNumber(summary?.output_throughput, 1) }}
+            {{ formatNumber(throughput, 1) }}
           </span>
-          <span v-if="summary?.output_throughput != null" class="text-xs font-medium text-secondary">
+          <span v-if="throughput != null" class="text-xs font-medium text-secondary">
             tok/s
           </span>
         </div>
         <div class="mt-[.8rem] text-xs text-secondary tabular-nums">
-          输出 {{ formatNumber(summary?.output_tokens) }} Token · 均 {{ formatNumber(summary?.avg_output_tokens) }}
+          <template v-if="liveSummary">已接收约 {{ formatNumber(outputTokens) }} Token</template>
+          <template v-else>输出 {{ formatNumber(outputTokens) }} Token · 均 {{ formatNumber(summary?.avg_output_tokens) }}</template>
         </div>
       </div>
 
@@ -505,9 +530,9 @@ function stepStage(delta: -1 | 1): void {
         </div>
         <div class="mt-[.9rem] flex items-baseline gap-[.5rem] tabular-nums">
           <span class="text-[2.6rem] font-semibold leading-none tracking-tight text-strong">
-            {{ formatNumber(summary?.ttft_ms?.p95) }}
+            {{ formatNumber(ttftP95) }}
           </span>
-          <span v-if="summary?.ttft_ms?.p95 != null" class="text-xs font-medium text-secondary">
+          <span v-if="ttftP95 != null" class="text-xs font-medium text-secondary">
             ms
           </span>
         </div>
@@ -639,6 +664,15 @@ function stepStage(delta: -1 | 1): void {
             </div>
           </div>
 
+          <div v-if="liveMode === 'stream'" class="mt-[1rem] text-xs text-secondary">
+            首 Token 延迟按首次收到内容的时段统计。吞吐量和生成速度按已收到的内容估算，含在途请求。成功率按已结束请求计算，最终报告按成功请求统计延迟和速度。
+          </div>
+          <div v-else-if="liveMode === 'throughput'" class="mt-[1rem] text-xs text-secondary">
+            时段吞吐量按已收到的流式内容估算。延迟和生成速度在请求结束后统计。
+          </div>
+          <div v-else-if="!run.config.stream" class="mt-[1rem] text-xs text-secondary">
+            非流式请求在响应结束时统计吞吐量和完整耗时，不采集首 Token 延迟和生成速度。
+          </div>
           <div
             v-if="showStagePills"
             class="mt-[1.2rem] flex flex-wrap items-center gap-[.55rem] border-t border-line pt-[1.2rem]"
@@ -844,6 +878,8 @@ function stepStage(delta: -1 | 1): void {
             </n-radio-group>
           </div>
           <span class="text-xs text-secondary tabular-nums">
+            <template v-if="liveMode === 'stream'">生成速度和吞吐量为实时估算 · </template>
+            <template v-else-if="liveMode === 'throughput'">吞吐量为实时估算 · </template>
             共 {{ observedRows.length }} 个时间窗口
           </span>
         </div>

@@ -119,6 +119,7 @@ import {
   buildModelProfile,
   buildPlanningSummary,
   buildResultNote,
+  buildStageRows,
   computeAfterSequence,
   DEFAULT_BENCHMARK_CONFIG,
   filterBoundEndpointGroups,
@@ -722,6 +723,37 @@ describe('benchmark useStore 纯函数与契约映射', () => {
     expect(row.requests).toBe(0)
   })
 
+  it('只有运行中的流式请求使用到达指标，非流式和终态都保留结算吞吐', () => {
+    const run = makeRun({ statistics_version: 'v3', status: 'running' })
+    const window = makeInterval(0, { end_ms: 8100 })
+    window.stats.live_output_tokens = 81
+    window.stats.live_ttft_ms = { p50: 11, p90: 22, p95: 33, p99: 44 }
+    window.stats.live_avg_generation_speed = 9
+    window.stats.success_rate = null
+    expect(buildStageRows(run, [window])[0]).toMatchObject({
+      ttft50: 11, ttft90: 22, ttft95: 33, ttft99: 44, speed: 9, tps: 10, success: null,
+    })
+    expect(buildStageRows({ ...run, status: 'stopping' }, [window])[0]?.speed).toBe(9)
+    const closed = { ...window, end_ms: 10000, stats: { ...window.stats, live_output_tokens: 120 } }
+    const merged = mergeIntervals([window], [closed])
+    expect(buildStageRows(run, merged.intervals)[0]).toMatchObject({ to: 10, tps: 12 })
+    expect(buildStageRows(run, [{ ...window, end_ms: 0 }])[0]?.tps).toBeNull()
+    expect(buildStageRows({ ...run, statistics_version: 'v2' }, [window])[0]).toMatchObject({
+      ttft95: 290, speed: 50, tps: 10,
+    })
+    for (const status of ['completed', 'stopped', 'failed'] as const) {
+      expect(buildStageRows({ ...run, status }, [window])[0]).toEqual(intervalToStageRow(window, 0))
+    }
+    const nonStream = { ...run, config: { ...run.config, stream: false } }
+    expect(buildStageRows(nonStream, [window])[0]).toMatchObject({
+      ttft95: null, speed: null, tps: 440, total: 8800,
+    })
+    window.stats.live_output_tokens = 0
+    window.stats.live_ttft_ms = null
+    window.stats.live_avg_generation_speed = null
+    expect(buildStageRows(run, [window])[0]).toMatchObject({ ttft95: null, speed: null, tps: 0 })
+  })
+
   it('计划计算、结果备注、详情快照、格式化与 9 列历史行映射准确', () => {
     expect(stagesFor({ ...DEFAULT_BENCHMARK_CONFIG, start: 4, step: 6, max: 17 })).toEqual([
       4, 10, 16, 17,
@@ -1154,6 +1186,37 @@ describe('benchmark reportExport 报告构建', () => {
 })
 
 describe('benchmark useController 交互编排、2 秒增量轮询与错误处理', () => {
+  it('优先使用详情内的完整快照，长请求跨越多个窗口后仍能接收早期修正', async () => {
+    vi.useFakeTimers()
+    const run = makeRun({ status: 'running', statistics_version: 'v3', timeline: [] })
+    const first = makeInterval(0, { end_ms: 8100 })
+    Object.assign(first.stats, {
+      requests: 0, succeeded: 0, success_rate: null, output_throughput: 0, output_tokens: 0,
+      live_output_tokens: 81, live_ttft_ms: { p95: 105 }, live_avg_generation_speed: 9,
+    })
+    const closed = { ...first, end_ms: 10000, stats: { ...first.stats, live_output_tokens: 110 } }
+    const amended = { ...closed, revision: 2, stats: { ...closed.stats, output_tokens: 92 } }
+    const tail = makeInterval(1, { start_ms: 10000, end_ms: 10300 })
+    vi.mocked(createBenchmarkRun).mockResolvedValue(run)
+    vi.mocked(getBenchmarkRun)
+      .mockResolvedValueOnce({ ...run, intervals: [first] })
+      .mockResolvedValueOnce({ ...run, intervals: [closed, tail] })
+      .mockResolvedValueOnce({ ...run, intervals: [amended, tail] })
+    const { wrapper, controller } = mountController()
+    await flushPromises()
+    await controller.startOrStopTest()
+    await vi.advanceTimersByTimeAsync(BENCHMARK_POLL_INTERVAL_MS)
+    expect(controller.observedRows.value[0]).toMatchObject({
+      requests: 0, success: null, to: 8.1, tps: 10, ttft95: 105, speed: 9,
+    })
+    await vi.advanceTimersByTimeAsync(BENCHMARK_POLL_INTERVAL_MS)
+    expect(controller.observedRows.value[0]).toMatchObject({ to: 10, tps: 11 })
+    await vi.advanceTimersByTimeAsync(BENCHMARK_POLL_INTERVAL_MS)
+    expect(controller.observedRows.value[0]).toMatchObject({ outputTokens: 92, tps: 11 })
+    expect(getBenchmarkRunIntervals).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it('挂载拉取模型目录并选中默认可压测模型；启动 → 2 秒增量轮询 → 终态拉取完整报告', async () => {
     vi.useFakeTimers()
     const queuedRun = makeRun({ id: 201, status: 'queued', summary: null, timeline: [] })
@@ -1655,6 +1718,43 @@ describe('BenchmarkReport 顶部参数摘要与性能趋势标题渲染', () => 
     BenchmarkStagePerfTable: true,
     BenchmarkStageUsageTable: true,
   }
+
+  it('流式汇总卡使用到达量和全程首 Token 分位，定稿或非流式时不显示实时估算', async () => {
+    const run = makeRun({
+      status: 'running',
+      statistics_version: 'v3',
+      summary: makeSummary({
+        elapsed_seconds: 8.1,
+        live_output_tokens: 81,
+        live_ttft_ms: { p50: 12, p90: 24, p95: 127, p99: 134 },
+      }),
+    })
+    const wrapper = mount(BenchmarkReport, {
+      props: {
+        run, running: true, stopping: false, configCollapsed: true, progress: 5,
+        reportTime: '', observedRows: buildStageRows(run, [makeInterval(0)]),
+        selectedIndex: 0, tableView: 'performance', downloading: false,
+        definitions: [], incomplete: false, incompleteReason: null,
+      },
+      global: { stubs: reportStubs },
+    })
+    expect(wrapper.text()).toContain('已接收约 81 Token')
+    expect(wrapper.text()).toContain('10.0')
+    expect(wrapper.text()).toContain('127')
+    expect(wrapper.text()).toContain('生成速度和吞吐量为实时估算')
+    await wrapper.setProps({ run: { ...run, status: 'completed' }, running: false })
+    expect(wrapper.text()).not.toContain('已接收约')
+    expect(wrapper.text()).toContain('433.3')
+    expect(wrapper.text()).toContain('310')
+    const nonStream = { ...run, config: { ...run.config, stream: false } }
+    await wrapper.setProps({
+      run: nonStream, running: true, observedRows: buildStageRows(nonStream, [makeInterval(0)]),
+    })
+    expect(wrapper.text()).toContain('不采集首 Token 延迟和生成速度')
+    expect(wrapper.text()).not.toContain('实时估算')
+    expect(wrapper.text()).not.toContain('已接收约')
+    wrapper.unmount()
+  })
 
   it('运行参数与时间独立于顶部标题行展示，性能趋势标题不附带结果描述', () => {
     const run = makeRun()

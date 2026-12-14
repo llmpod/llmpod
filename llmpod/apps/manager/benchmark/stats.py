@@ -13,7 +13,7 @@
   结束时刻），输入 / 缓存 token 记在派发窗（引擎 prefill 时消费）。闭环并发下完成
   时刻会扎堆（同质负载整批同刻完成），产出全记在完成窗会把真实平滑的发射曲线记成
   「空窗—尖峰」交替；按区间摊分后各窗反映引擎在该窗的真实产出；
-- **实时层**（:meth:`RunCollector.stream_tokens`）：流式内容增量到达即折算入账，
+- **实时层**（:meth:`RunCollector.stream_observer`）：流式内容增量到达即折算入账，
   窗口关闭即定稿、不回填，供实时页画当前速度；最终失败 / 取消的请求已收到的部分
   照常计入；
 - token 用量只累加**成功**请求（摊分与实时层同理：报告层失败不计）；上游没上报
@@ -30,6 +30,7 @@
 from __future__ import annotations
 
 from bisect import insort
+from collections.abc import Callable
 
 from llmpod.apps.manager.benchmark.contract import (
     BenchmarkInterval,
@@ -133,6 +134,11 @@ class SampleAccumulator:
         self._total_sum = 0.0
         self._speed_sum = 0.0
         self._speed_count = 0
+        # 到达口径独立累计，不改动完成样本。每个流在每窗只贡献一个最新速度。
+        self.live_output_tokens = 0
+        self.live_ttft_sorted: list[float] = []
+        self.live_speed_sum = 0.0
+        self.live_speed_count = 0
         # 失败按 (错误类别, HTTP 状态) 分桶：计数 + 该桶最近一条错误摘要
         self.failure_counts: dict[tuple[str, int | None], int] = {}
         self.failure_details: dict[tuple[str, int | None], str | None] = {}
@@ -216,12 +222,10 @@ def interval_stats(
     acc: SampleAccumulator,
     *,
     window_seconds: float | None,
-    live_output_tokens: int = 0,
 ) -> IntervalStats:
     """由累积量算一个时间窗口的统计。
 
     ``window_seconds`` 是该窗的真实秒数（尾窗不是整窗），给出时才算输出吞吐。
-    ``live_output_tokens`` 是实时层的到达估算量，由采集器按窗给出（全程汇总不传）。
     产出量三态：有已计量的量（完成已知或摊入）→ 合计；成功过但该侧用量全未知且无
     摊入 → None（真未知：请求成功了但上游没报 usage，这才是「不产出假零」要防的
     场景）；没成功过 → 0（引擎该窗没有已计量产出，0 是事实）。均值 / 百分位 /
@@ -247,7 +251,9 @@ def interval_stats(
         cancelled=acc.cancelled,
         input_tokens=input_total,
         output_tokens=output_total,
-        live_output_tokens=live_output_tokens,
+        live_output_tokens=acc.live_output_tokens,
+        live_ttft_ms=_percentiles(acc.live_ttft_sorted),
+        live_avg_generation_speed=_ratio(acc.live_speed_sum, acc.live_speed_count),
         input_tokens_known=acc.input_tokens_known,
         output_tokens_known=acc.output_tokens_known,
         usage_estimated=acc.usage_estimated,
@@ -319,9 +325,7 @@ class RunCollector:
         self._window_targets: dict[int, int | None] = {}
         self._window_stage: dict[int, int | None] = {}
         self._window_revisions: dict[int, int] = {}
-        # 实时层：每个窗口「内容增量到达即折算」的输出 token 估算量。与 _window_peaks
-        # 同样的按窗字典，不进 SampleAccumulator——它不是样本的聚合，是到达事件的计数
-        self._window_live_tokens: dict[int, int] = {}
+        self._open_tail: int | None = None
         self._highest_window = -1
         self._active = 0
         self.peak_active = 0
@@ -393,15 +397,45 @@ class RunCollector:
         self._ensure_window(self.window_index(offset_ms))
         self._active = max(self._active - 1, 0)
 
-    def stream_tokens(self, offset_ms: float, tokens: float) -> None:
+    def stream_tokens(self, offset_ms: float, tokens: int) -> SampleAccumulator:
         """实时层：一段内容增量到达（执行器已在驱动里按字符折算好）。
 
         到达即入账到到达时刻所在窗，窗口关闭后不再改动该窗的值（不回填），前端
         增量轮询读到的是定稿值。失败 / 取消的请求在结束前到达的部分照常计入。
         """
-        index = self.window_index(offset_ms)
-        self._ensure_window(index)
-        self._window_live_tokens[index] = self._window_live_tokens.get(index, 0) + int(tokens)
+        acc = self._ensure_window(self.window_index(offset_ms))
+        acc.live_output_tokens += tokens
+        self.total.live_output_tokens += tokens
+        return acc
+
+    def stream_observer(self, sample: RequestSample) -> Callable[[float, int], None]:
+        """每个流独立的回调。只保留该请求上一次贡献的速度，随请求结束释放。"""
+        first_ms: float | None = None
+        tokens_seen = 0
+        previous_window: SampleAccumulator | None = None
+        previous_speed = 0.0
+
+        def observe(offset_ms: float, tokens: int) -> None:
+            nonlocal first_ms, tokens_seen, previous_window, previous_speed
+            acc = self.stream_tokens(offset_ms, tokens)
+            tokens_seen += tokens
+            if first_ms is None:
+                first_ms = offset_ms
+                ttft = first_ms - sample.dispatch_ms
+                insort(acc.live_ttft_sorted, ttft)
+                insort(self.total.live_ttft_sorted, ttft)
+            if tokens_seen < 2 or offset_ms <= first_ms:
+                return
+            speed = (tokens_seen - 1) * 1000.0 / (offset_ms - first_ms)
+            # 同窗替换、跨窗新增。按片求平均会给出片频繁的请求更高权重。
+            if previous_window is acc:
+                acc.live_speed_sum -= previous_speed
+            else:
+                acc.live_speed_count += 1
+            acc.live_speed_sum += speed
+            previous_window, previous_speed = acc, speed
+
+        return observe
 
     def record(self, sample: RequestSample) -> None:
         """纳入一个已结束的样本：计数 / 延时归结束窗，产出量按区间分布入账。
@@ -477,11 +511,8 @@ class RunCollector:
         尾窗的终点按真实长度算，不按整窗截断：运行中就是「现在」（``now_ms``）；
         定稿时调用方传入的 ``now_ms`` 是排空结束的时刻，必然不早于最后一个样本的
         结束时刻，所以两种情况是同一个式子。终点不早于起点、不越过网格边界。
-        没有任何样本结束在其中的窗口，各指标为 None。
-
-        revision 只对尾窗有意义：它在运行期会被反复读出且内容在变，前端靠
-        ``(sequence, revision)`` 判断要不要重画；非尾窗一经关闭就不再变化，revision
-        停在它成为尾窗时累加到的值。
+        上次未满的尾窗转为整窗时也要递增 revision，否则前端会沿用上次轮询时的
+        终点和指标。封窗后只有成功请求回填用量时才再变更版本。
         """
         out: list[BenchmarkInterval] = []
         if now_ms < 0:
@@ -493,7 +524,10 @@ class RunCollector:
             now_index -= 1
         last_index = max(self._highest_window, now_index, 0)
         self._ensure_window(last_index)
-        self._window_revisions[last_index] = self._window_revisions.get(last_index, 0) + 1
+        if self._open_tail is not None and self._open_tail != last_index:
+            self._bump_revision(self._open_tail)
+        self._bump_revision(last_index)
+        self._open_tail = last_index if now_ms < self._window_bounds(last_index)[1] else None
         for index in range(last_index + 1):
             start_ms, grid_end_ms = self._window_bounds(index)
             if index == last_index:
@@ -511,11 +545,7 @@ class RunCollector:
                     stage_index=self._window_stage.get(index),
                     target_concurrency=self._window_targets.get(index),
                     active_conversations_peak=self._window_peaks.get(index, 0),
-                    stats=interval_stats(
-                        acc,
-                        window_seconds=seconds,
-                        live_output_tokens=self._window_live_tokens.get(index, 0),
-                    ),
+                    stats=interval_stats(acc, window_seconds=seconds),
                 )
             )
         return out
@@ -557,6 +587,8 @@ class RunCollector:
             avg_input_tokens=stats.avg_input_tokens,
             avg_output_tokens=stats.avg_output_tokens,
             elapsed_seconds=elapsed_seconds,
+            live_ttft_ms=stats.live_ttft_ms,
+            live_output_tokens=stats.live_output_tokens,
             ttft_ms=stats.ttft_ms,
             avg_generation_speed=stats.avg_generation_speed,
             output_throughput=_ratio(stats.output_tokens, elapsed_seconds) if stats.output_tokens is not None else None,
