@@ -13,14 +13,21 @@ from llmpod.apps.proxyserver.protocol import ADAPTERS
 from llmpod.config.operations import (
     ALL_OPERATIONS,
     GENERATIVE_OPERATIONS,
+    IMAGE_OPERATIONS,
     INPUT_ONLY_OPERATIONS,
     NO_SESSION_OPERATIONS,
+    OPENAI_AUDIO_SPEECH,
+    OPENAI_AUDIO_TRANSCRIPTIONS,
+    OPENAI_AUDIO_TRANSLATIONS,
     OPENAI_CHAT,
     OPENAI_EMBEDDINGS,
+    OPENAI_IMAGES_EDITS,
+    OPENAI_IMAGES_GENERATIONS,
     OPENAI_MODELS,
     OPENAI_RESPONSES,
     OPENAI_RERANK,
     OPERATION_RENAMES,
+    TRANSCRIPTION_OPERATIONS,
 )
 
 
@@ -30,6 +37,12 @@ def test_operation_values_pinned():
     assert OPENAI_RESPONSES == "openai.responses"
     assert OPENAI_EMBEDDINGS == "openai.embeddings"
     assert OPENAI_RERANK == "openai.rerank"
+    # 多模态面（Omni 首批）：两段式，面段下划线复合（count_tokens 先例）
+    assert OPENAI_AUDIO_SPEECH == "openai.audio_speech"
+    assert OPENAI_AUDIO_TRANSCRIPTIONS == "openai.audio_transcriptions"
+    assert OPENAI_AUDIO_TRANSLATIONS == "openai.audio_translations"
+    assert OPENAI_IMAGES_GENERATIONS == "openai.images_generations"
+    assert OPENAI_IMAGES_EDITS == "openai.images_edits"
 
 
 def test_operation_shape_two_segments():
@@ -39,14 +52,28 @@ def test_operation_shape_two_segments():
         head, _, face = operation.partition(".")
         assert head in known_families, operation
         assert face, operation
+        assert "." not in face, operation  # 面段内不得再出现点（恒两段的完整约束）
 
 
 def test_group_members_declared():
-    """语义分组的成员必须都在全集内，且全集被三组完全划分。"""
-    for group in (GENERATIVE_OPERATIONS, INPUT_ONLY_OPERATIONS, tuple(NO_SESSION_OPERATIONS)):
+    """语义分组的成员必须都在全集内，且全集被各分组完全划分。"""
+    for group in (
+        GENERATIVE_OPERATIONS,
+        INPUT_ONLY_OPERATIONS,
+        TRANSCRIPTION_OPERATIONS,
+        IMAGE_OPERATIONS,
+        tuple(NO_SESSION_OPERATIONS),
+    ):
         for operation in group:
             assert operation in ALL_OPERATIONS, operation
-    assert set(GENERATIVE_OPERATIONS) | set(INPUT_ONLY_OPERATIONS) | set(NO_SESSION_OPERATIONS) == set(ALL_OPERATIONS)
+    covered = (
+        set(GENERATIVE_OPERATIONS)
+        | set(INPUT_ONLY_OPERATIONS)
+        | set(TRANSCRIPTION_OPERATIONS)
+        | set(IMAGE_OPERATIONS)
+        | set(NO_SESSION_OPERATIONS)
+    )
+    assert covered == set(ALL_OPERATIONS)
 
 
 def test_renames_target_new_values():

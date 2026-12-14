@@ -13,7 +13,9 @@ from datetime import datetime, timezone
 
 import httpx
 import pytest
+from fastapi.testclient import TestClient
 from httpx import ASGITransport, AsyncClient
+from starlette.websockets import WebSocketDisconnect
 from _fakes import FakeSession
 
 import llmpod.apps.proxyserver.routes.inference as app_mod
@@ -25,6 +27,14 @@ from llmpod.config.operations import (
     OPENAI_RERANK,
 )
 from llmpod.models import ApiKey, ModelEndpoint, RequestLog, Route, RouteBinding
+
+
+@pytest.mark.parametrize("query", ["model=m1", "intent=transcription"])
+def test_removed_websocket_is_rejected_before_upgrade(query):
+    client = TestClient(create_proxy_app())
+    with pytest.raises(WebSocketDisconnect):
+        with client.websocket_connect(f"/v1/realtime?{query}"):
+            pytest.fail("unexpected WebSocket upgrade")
 
 
 class FakeRedis:

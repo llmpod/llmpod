@@ -14,7 +14,7 @@ from __future__ import annotations
 import json
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import AsyncIterator
+from typing import Any, AsyncIterator
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
@@ -31,9 +31,13 @@ PASSTHROUGH_HEADERS: tuple[str, ...] = ("anthropic-version", "anthropic-beta")
 
 @dataclass
 class StreamEvent:
-    """流式响应中的一个事件：待转发的 SSE 帧 + 本事件携带的 usage/文本增量。"""
+    """流式响应中的一个事件：待转发的帧 + 本事件携带的 usage/文本增量。
 
-    wire: bytes  # 待转发的 SSE 帧（含换行）
+    ``wire`` 不限 SSE——裸音频字节流（speech 的 stream_format=audio）按原始
+    chunk 作 wire，转发侧原样写出。
+    """
+
+    wire: bytes  # 待转发的帧（SSE 帧含换行；裸流为原始字节块）
     usage: dict | None = None  # 本事件 usage 增量（合并由 inference_handler 层做）
     text: str | None = None  # 本事件文本增量（日志还原 body 用）
     billable_text: str | None = None  # 非展示文本（工具参数/思考内容）也须计入断流估算
@@ -44,13 +48,39 @@ class StreamEvent:
 
 
 @dataclass
-class ForwardResult:
-    """一次转发的完整结果：非流式 body 或流式事件迭代器，二选一。"""
+class UploadPart:
+    """入站 multipart 的一个文件件：表单字段名 + 原文件名 + 类型 + 字节。
 
-    body: dict | None = None  # 非流式整形后响应体
+    转发侧按 (field_name, (filename, data, content_type)) 重建 multipart，
+    方括号字段名（``image[]`` 等）原样保留——上游靠它区分单文件与文件数组。
+    """
+
+    field_name: str
+    filename: str | None
+    content_type: str | None
+    data: bytes
+
+
+@dataclass
+class ForwardResult:
+    """一次转发的完整结果：非流式 body / 流式事件迭代器 / 二进制 raw，三选一。
+
+    raw 承载非 JSON 响应（TTS 二进制音频、images 的 file 模式、STT 的
+    text/srt/vtt 纯文本）：原始字节 + 上游 Content-Type 原样透传，无 model
+    字段可回写（响应体与头都没有 model）。raw_headers 携带须随体透传的头
+    （Content-Disposition 等），鉴权类头不带。
+    """
+
+    body: dict | None = None  # 非流式整形后响应体（dict 形态）
     stream: AsyncIterator[StreamEvent] | None = None
-    usage: dict | None = None  # 非流式 usage（= body 内 usage）
+    usage: dict | None = None  # 非流式 usage（= body 内 usage 或计量头合成）
     finish_reason: str | None = None  # 非流式结束原因（流式逐事件带）
+    raw: bytes | None = None  # 非流式二进制/纯文本响应字节
+    raw_content_type: str | None = None  # raw 的 Content-Type（透传上游值）
+    raw_headers: dict[str, str] | None = None  # raw 随体透传的响应头
+    # 流式响应的媒体类型：None = SSE 惯例 text/event-stream；裸音频流按上游
+    # Content-Type 透传（audio/pcm 等）
+    stream_media_type: str | None = None
 
 
 def collect_passthrough_headers(headers) -> dict[str, str]:
@@ -75,6 +105,39 @@ def json_payload(body: dict) -> bytes:
     在转发层被打成裸 500。键序保持客户端原样（排序是指纹口径，不是线上口径）。
     """
     return lenient_utf8(json.dumps(body, ensure_ascii=False, separators=(",", ":")))
+
+
+def multipart_args(body: dict, files: list[UploadPart] | None) -> dict:
+    """payload 字段集 + 文件件 → httpx 的 ``data``/``files`` 入参（dict 形态）。
+
+    **必须走 dict 不能用 (name, value) 序列**：httpx 对序列形态的 data 走同步
+    multipart 构建，AsyncClient 直接 RuntimeError；dict 值为 list 时展开成同名
+    重复字段（``timestamp_granularities[]`` 两次出现即两个 part）。bool 值
+    httpx 渲染为 "true"/"false"（OpenAI 表单惯例）。文件件字段名（含
+    ``image[]`` 方括号形态）原样保留——上游靠它区分单文件与文件数组。
+
+    两类键不进上游表单：``__`` 开头的管道自留键（multipart 落账的文件元信息）；
+    ``vllm_xargs``（vLLM 私有扩展口，调用方自定义模型 API——传了原样落引擎
+    会被上游按自己的 schema 消费，网关不代转）。
+    """
+    data: dict[str, object] = {}
+    for key, value in body.items():
+        if value is None or key.startswith("__") or key == "vllm_xargs":
+            continue
+        data[key] = value
+    files_param = []
+    for f in files or []:
+        filename = f.filename or f.field_name
+        content_type = f.content_type or "application/octet-stream"
+        files_param.append((f.field_name, (filename, f.data, content_type)))
+    return {"data": data, "files": files_param}
+
+
+def rewrite_model_if_present(dumped: Any, alias_name: str) -> Any:
+    """响应体带 model 字段才回写别名（STT 非流式与图片响应都没有该字段，加了反成形状变更）。"""
+    if isinstance(dumped, dict) and isinstance(dumped.get("model"), str):
+        return {**dumped, "model": alias_name}
+    return dumped
 
 
 def normalize_api_base(api_base: str, version_prefix: str = "/v1") -> str:
@@ -103,6 +166,17 @@ def bearer_headers(api_key: str | None) -> dict:
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
     return headers
+
+
+def bearer_auth_headers(api_key: str | None) -> dict:
+    """仅鉴权头（multipart 转发用），不带 content-type。
+
+    multipart 请求的 content-type 必须由 httpx 按分界（boundary）自动生成——
+    预先显式给出会覆盖掉 boundary 参数，上游解析直接失败。
+    """
+    if not api_key:
+        return {}
+    return {"Authorization": f"Bearer {api_key}"}
 
 
 def resolve_url(target: RouteTarget, default_path: str, sub_path: str = "") -> str:
@@ -208,6 +282,12 @@ class ProtocolAdapter(ABC):
     # 是否写 request_log 计量行（无 usage/计费语义的操作可关，如 count_tokens；
     # 关了也只关日志，计费走 held 独立判断——两者不是一回事）
     records_logs: bool = True
+    # 流式正常收尾是否以「见过终态事件（finish_reason 帧）」为必要条件：无
+    # [DONE] 尾哨兵的协议（anthropic messages / responses / speech 的 SSE 与
+    # 裸音频流）干净 EOF 不足以证明正常完成，未见终态事件按 interrupted 计；
+    # 有 [DONE] 哨兵的 openai chat 惯例协议收哨兵/EOF 即正常。管道流式收尾
+    # 读本标志判定，不枚举操作常量——新协议只声明自己的收尾语义。
+    requires_terminal_event: bool = False
 
     @classmethod
     def get_client(cls, api_base: str | None = None, api_key: str | None = None):
@@ -218,6 +298,15 @@ class ProtocolAdapter(ABC):
         """主端点地址；``sub_path`` 给主路径之下的子端点，拼接规则见 :func:`resolve_url`。"""
         return resolve_url(target, default_path, sub_path)
 
+    @staticmethod
+    def is_streaming(payload: dict) -> bool:
+        """入站请求是否走流式转发（墙钟上限分档：TTFB 档 / 非流式整体档）。
+
+        缺省按 JSON body 的 ``stream`` 标准字段判；speech 面另有
+        ``stream_format`` 扩展字段（omni 语义：优先于 stream），由该面覆写。
+        """
+        return bool(payload.get("stream"))
+
     @abstractmethod
     async def forward(
         self,
@@ -227,12 +316,14 @@ class ProtocolAdapter(ABC):
         alias_name: str,
         payload: dict,
         passthrough_headers: dict[str, str] | None = None,
+        files: list[UploadPart] | None = None,
     ) -> ForwardResult:
         """转发请求并整形响应；流式/非流式由 payload 决定，二选一产出。
 
         ``passthrough_headers`` 是客户端入站头中的协商头子集（见
         :data:`PASSTHROUGH_HEADERS`，anthropic 系版本 / beta 头）；openai 系协议无
-        对应语义，实现方可忽略该参数。
+        对应语义，实现方可忽略该参数。``files`` 是 multipart 入站解析出的文件件
+        （transcriptions / translations / images edits）；JSON 入站的操作恒 None。
         """
         raise NotImplementedError
 

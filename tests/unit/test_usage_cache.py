@@ -154,3 +154,15 @@ class TestNonDictInputs:
 
     def test_negative_is_none(self):
         assert extract_cached_tokens({"prompt_tokens_details": {"cached_tokens": -1}}) is None
+
+
+def test_audio_cached_tokens_are_already_in_input_tokens():
+    from llmpod.apps.proxyserver.usage_cache import usage_totals
+
+    usage = {
+        "input_tokens": 100,
+        "output_tokens": 20,
+        "input_token_details": {"text_tokens": 60, "audio_tokens": 40, "cached_tokens": 30},
+    }
+    assert extract_cached_tokens(usage) == 30
+    assert usage_totals(usage) == (100, 20, 120)

@@ -11,7 +11,10 @@
 
 from __future__ import annotations
 
+import base64
+import io
 import json
+import zipfile
 
 import httpx
 import pytest
@@ -562,3 +565,200 @@ class TestSharedClientLimits:
             await base.close_shared_clients()
         assert configured == Settings().upstream_max_connections
         assert configured > builtin_limit
+
+
+class TestImagesAdapter:
+    """images 适配器：JSON 响应字节透传（无可回写 model）与带 model 的回写路径。"""
+
+    _PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+
+    def _adapter(self):
+        from llmpod.apps.proxyserver.protocol.images import ImagesAdapter
+
+        return ImagesAdapter(face_path="/v1/images/generations")
+
+    def _target(self) -> RouteTarget:
+        return RouteTarget(
+            endpoint_id=1,
+            deployment_id="dep-1",
+            api_base="http://upstream",
+            path=None,
+            served_model="internal-m1",
+            engine_type="vllm",
+            weight=1,
+            priority=0,
+        )
+
+    async def test_json_without_model_passthrough_raw(self):
+        """无 model 键的 JSON 响应（官方图片形状）：校验后原始字节透传，免重序列化。"""
+        payload_bytes = json.dumps({"created": 1700000000, "data": [{"b64_json": self._PNG}]}).encode()
+        captured: dict = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            captured["content"] = request.content
+            return httpx.Response(200, content=payload_bytes, headers={"content-type": "application/json"})
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler), timeout=10)
+        try:
+            result = await self._adapter().forward(
+                client, self._target(), alias_name="m1", payload={"model": "m1", "prompt": "a cat", "n": 2}
+            )
+        finally:
+            await client.aclose()
+        assert result.raw == payload_bytes
+        assert result.raw_content_type == "application/json"
+        assert result.usage == {"images": 1, "image_size": ""}  # size 未传按空串口径
+        assert captured["content"]  # 请求体已发出
+
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_json_with_model_rewrites_alias(self, stream):
+        """上游忽略 stream 时也要改写别名。token 留作对账，按张计费的字段不能被覆盖。"""
+        upstream_usage = {
+            "input_tokens": 32,
+            "input_tokens_details": {"text_tokens": 20, "image_tokens": 12, "cached_tokens": 1},
+            "output_tokens": 10,
+            "total_tokens": 42,
+            "images": 99,
+            "image_size": "9000x9000",
+            "seconds": 24,
+            "cached_tokens": True,
+            "prompt_tokens": "invalid",
+            "completion_tokens": 2**40,
+            "output_tokens_details": {"image_tokens": 10, "text": "sensitive content"},
+        }
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "model": "internal-m1",
+                    "created": 1700000000,
+                    "data": [{"url": "https://cdn.example.org/example.png"}, {"b64_json": self._PNG}],
+                    "usage": upstream_usage,
+                },
+            )
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler), timeout=10)
+        try:
+            result = await self._adapter().forward(
+                client, self._target(), alias_name="m1", payload={"model": "m1", "prompt": "a cat", "stream": stream}
+            )
+        finally:
+            await client.aclose()
+        assert result.raw is None
+        assert result.body["model"] == "m1"
+        assert result.body["usage"] == upstream_usage
+        assert "upstream_usage" not in result.body
+        assert result.usage == {
+            "images": 1,
+            "image_size": "",
+            "upstream_usage": upstream_usage,
+        }
+
+    @pytest.mark.parametrize("vendor", [False, True])
+    async def test_image_edit_stream_batches(self, vendor):
+        from llmpod.apps.proxyserver.protocol.images import ImagesAdapter
+
+        item = {"url": "https://cdn.example.org/img.png"}
+        usage = {"input_tokens": 42, "output_tokens": 20, "input_tokens_details": {"image_tokens": 30}}
+        if vendor:
+            frame = {
+                "object": "image.edit.chunk",
+                "type": "image",
+                "model": "internal-m1",
+                "data": [item, {}, item, item],
+                "usage": usage,
+            }
+            wire = f"data: {json.dumps(frame)}\n\ndata: [DONE]\n\n"
+        else:
+            frame = {**item, "model": "internal-m1", "usage": usage}
+            wire = f"event: image_edit.completed\ndata: {json.dumps(frame)}\n\n" * 3
+
+        def handler(request):
+            return httpx.Response(200, content=wire, headers={"content-type": "text/event-stream"})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            result = await ImagesAdapter(face_path="/v1/images/edits").forward(
+                client, self._target(), alias_name="m1", payload={"stream": True, "n": "2"}
+            )
+            terminal = [ev async for ev in result.stream if ev.finish_reason == "stop"]
+        assert [ev.usage["images"] for ev in terminal] == ([2] if vendor else [1, 2, 2])
+        assert terminal[-1].usage["upstream_usage"] == usage
+        assert b"internal-m1" not in terminal[-1].wire
+        if not vendor:
+            assert b"event: image_edit.completed" in terminal[-1].wire
+            assert b'"type": "image_edit.completed"' in terminal[-1].wire
+
+    @pytest.mark.parametrize("index_key", ["index", "image_index"])
+    async def test_repeated_and_incomplete_stream_completions(self, index_key):
+        """显式编号重复只计一次，空行前断流视为未交付。"""
+
+        def frame(index):
+            image = {"type": "image_generation.completed", index_key: index, "b64_json": self._PNG}
+            return f"data: {json.dumps(image)}\n\n"
+
+        def handler(request):
+            wire = frame(0) + frame(0) + frame(1) + frame(2).rstrip()
+            return httpx.Response(200, content=wire, headers={"content-type": "text/event-stream"})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            result = await self._adapter().forward(
+                client, self._target(), alias_name="m1", payload={"stream": True, "n": 3}
+            )
+            counts = [event.usage["images"] async for event in result.stream if event.usage]
+        assert counts == [1, 1, 2]
+
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize("zipped", [False, True])
+    async def test_file_mode_binary_passthrough_with_disposition(self, stream, zipped):
+        """file 的单图、zip 和降级均按实收张数结算，保留附件头。"""
+        png = base64.b64decode(self._PNG)
+        payload = png
+        if zipped:
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as archive:
+                archive.writestr("image_0.png", png)
+                archive.writestr("image_1.png", png)
+                archive.writestr("bad.png", b"not an image")
+                archive.writestr("metadata.json", b"{}")
+            payload = buf.getvalue()
+        mime = "application/zip" if zipped else "image/png"
+        disposition = 'attachment; filename="img.zip"' if zipped else 'attachment; filename="img.png"'
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                content=payload,
+                headers={"content-type": mime, "content-disposition": disposition},
+            )
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler), timeout=10)
+        try:
+            result = await self._adapter().forward(
+                client, self._target(), alias_name="m1", payload={"n": 3, "response_format": "file", "stream": stream}
+            )
+        finally:
+            await client.aclose()
+        assert result.raw == payload
+        assert result.raw_content_type == mime
+        assert result.raw_headers == {"content-disposition": disposition}
+        assert result.usage == {"images": 2 if zipped else 1, "image_size": ""}
+
+    @pytest.mark.parametrize(
+        ("mime", "content"),
+        [
+            ("image/png", b""),
+            ("image/png", b"not an image"),
+            ("application/zip", b"PK..broken"),
+            ("application/octet-stream", b'{"error": "no image"}'),
+            ("text/html", b"failure"),
+        ],
+    )
+    async def test_non_image_binary_response_is_error(self, mime, content):
+        def handler(request):
+            return httpx.Response(200, content=content, headers={"content-type": mime})
+
+        adapter = self._adapter()
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            with pytest.raises(adapter.upstream_errors):
+                await adapter.forward(client, self._target(), alias_name="m1", payload={"response_format": "file"})

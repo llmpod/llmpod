@@ -74,6 +74,8 @@ async def create_route(
     input_price_per_mtok=None,
     output_price_per_mtok=None,
     cached_input_price_per_mtok=None,
+    stt_price_per_second=None,
+    image_tiers: list | None = None,
     failover_enabled: bool = FAILOVER_ENABLED_DEFAULT,
     failover_max_retries: int = FAILOVER_MAX_RETRIES_DEFAULT,
     bindings: list | None = None,
@@ -99,6 +101,8 @@ async def create_route(
         input_price_per_mtok=input_price_per_mtok,
         output_price_per_mtok=output_price_per_mtok,
         cached_input_price_per_mtok=cached_input_price_per_mtok,
+        stt_price_per_second=stt_price_per_second,
+        image_tiers=image_tiers,
         failover_enabled=failover_enabled,
         failover_max_retries=failover_max_retries,
     )
@@ -250,13 +254,15 @@ async def update_route(
     input_price_per_mtok: Decimal | None | _UnsetType = UNSET,
     output_price_per_mtok: Decimal | None | _UnsetType = UNSET,
     cached_input_price_per_mtok: Decimal | None | _UnsetType = UNSET,
+    stt_price_per_second: Decimal | None | _UnsetType = UNSET,
+    image_tiers: list | None | _UnsetType = UNSET,
     failover_enabled: bool | None = None,
     failover_max_retries: int | None | _UnsetType = UNSET,
 ) -> Route:
     """路由调整：改名/类型/描述/上下文长度/能力标签/定价/发布态/failover。
 
     两类字段走 ``tri_state`` 三态（不传=不改 / 显式 null=清空 / 传值=覆写），区别只在
-    「清空」落到哪：``context_length`` / 定价三列可空，落到 NULL（未设置 / 不计费）；
+    「清空」落到哪：``context_length`` / 定价列可空，落到 NULL（未设置 / 不计费）；
     ``failover_max_retries`` 是非空列，null 无处可落，落到 0（不切换）。其余仍为 ``None``
     = 不修改：``name`` / ``model_type`` / ``tags`` / ``failover_enabled`` 是 NOT NULL 列；
     ``description`` 虽可空，但更新路径恒收到空串且空串本就穿得过去（清空信号是空串，
@@ -280,6 +286,10 @@ async def update_route(
         route.output_price_per_mtok = output_price_per_mtok
     if cached_input_price_per_mtok is not UNSET:
         route.cached_input_price_per_mtok = cached_input_price_per_mtok
+    if stt_price_per_second is not UNSET:
+        route.stt_price_per_second = stt_price_per_second
+    if image_tiers is not UNSET:
+        route.image_tiers = image_tiers
     if failover_enabled is not None:
         route.failover_enabled = failover_enabled
     if failover_max_retries is not UNSET:

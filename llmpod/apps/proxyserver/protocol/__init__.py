@@ -11,15 +11,24 @@ from llmpod.apps.proxyserver.protocol.anthropic import (
     AnthropicMessagesAdapter,
     get_anthropic_client,
 )
+from llmpod.apps.proxyserver.protocol.audio import (
+    SpeechAdapter,
+    TranscriptionsAdapter,
+    get_speech_client,
+    get_transcriptions_client,
+)
 from llmpod.apps.proxyserver.protocol.base import (
     ForwardResult,
     ProtocolAdapter,
     StreamEvent,
+    UploadPart,
+    bearer_auth_headers,
     close_shared_clients,
     collect_passthrough_headers,
     face_url,
     json_payload,
 )
+from llmpod.apps.proxyserver.protocol.images import ImagesAdapter, get_images_client
 from llmpod.apps.proxyserver.protocol.openai import (
     OpenAIChatAdapter,
     OpenAIEmbeddingsAdapter,
@@ -30,8 +39,13 @@ from llmpod.apps.proxyserver.protocol.responses import OpenAIResponsesAdapter, g
 from llmpod.config.operations import (
     ANTHROPIC_COUNT_TOKENS,
     ANTHROPIC_MESSAGES,
+    OPENAI_AUDIO_SPEECH,
+    OPENAI_AUDIO_TRANSCRIPTIONS,
+    OPENAI_AUDIO_TRANSLATIONS,
     OPENAI_CHAT,
     OPENAI_EMBEDDINGS,
+    OPENAI_IMAGES_EDITS,
+    OPENAI_IMAGES_GENERATIONS,
     OPENAI_RESPONSES,
     OPENAI_RERANK,
 )
@@ -44,24 +58,39 @@ ADAPTERS: dict[str, ProtocolAdapter] = {
     ANTHROPIC_COUNT_TOKENS: AnthropicCountTokensAdapter(),
     OPENAI_RERANK: RerankAdapter(),
     OPENAI_RESPONSES: OpenAIResponsesAdapter(),
+    OPENAI_AUDIO_SPEECH: SpeechAdapter(),
+    # 面路径不带版本根：face_url 恒经 normalize_api_base（裸 host:port 补 /v1），
+    # 再带 /v1 会拼成 /v1/v1/...，上游必 404。参照 responses 面的 "/responses"
+    OPENAI_AUDIO_TRANSCRIPTIONS: TranscriptionsAdapter(face_path="/audio/transcriptions", mirror_eligible=True),
+    OPENAI_AUDIO_TRANSLATIONS: TranscriptionsAdapter(face_path="/audio/translations", mirror_eligible=False),
+    OPENAI_IMAGES_GENERATIONS: ImagesAdapter(face_path="/images/generations"),
+    OPENAI_IMAGES_EDITS: ImagesAdapter(face_path="/images/edits"),
 }
 
 __all__ = [
     "ForwardResult",
     "ProtocolAdapter",
     "StreamEvent",
+    "UploadPart",
     "OpenAIChatAdapter",
     "OpenAIEmbeddingsAdapter",
     "AnthropicMessagesAdapter",
     "AnthropicCountTokensAdapter",
     "RerankAdapter",
     "OpenAIResponsesAdapter",
+    "SpeechAdapter",
+    "TranscriptionsAdapter",
+    "ImagesAdapter",
     "get_openai_client",
     "get_anthropic_client",
     "get_rerank_http_client",
     "get_responses_client",
+    "get_speech_client",
+    "get_transcriptions_client",
+    "get_images_client",
     "close_shared_clients",
     "collect_passthrough_headers",
+    "bearer_auth_headers",
     "face_url",
     "json_payload",
     "ADAPTERS",

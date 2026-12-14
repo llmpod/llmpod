@@ -29,6 +29,18 @@ if config.config_file_name is not None:
 target_metadata = Base.metadata
 
 
+def include_object(obj, name, type_, reflected, compare_to) -> bool:
+    # 0029 后只有存量库保留这四列供对账。避免下一次自动生成迁移时误删历史数据。
+    if type_ == "column" and reflected and compare_to is None:
+        return (obj.table.name, name) not in {
+            ("route", "audio_input_price_per_second"),
+            ("route", "audio_output_price_per_second"),
+            ("request_log", "audio_input_seconds"),
+            ("request_log", "audio_output_seconds"),
+        }
+    return True
+
+
 def run_migrations_offline() -> None:
     """离线模式：不连库，只生成 SQL 脚本（本仓库暂不使用，保留标准能力）。"""
     context.configure(
@@ -43,7 +55,7 @@ def run_migrations_offline() -> None:
 
 
 def do_run_migrations(connection: Connection) -> None:
-    context.configure(connection=connection, target_metadata=target_metadata)
+    context.configure(connection=connection, target_metadata=target_metadata, include_object=include_object)
 
     with context.begin_transaction():
         context.run_migrations()

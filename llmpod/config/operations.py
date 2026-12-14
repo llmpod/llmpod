@@ -8,8 +8,12 @@ permission 包先例）。
 命名规约：
 - 家族段 = wire 方言（openai / anthropic / 未来 jina 等）；
 - 面段 = 受控词表（chat / responses / messages / count_tokens / embeddings /
-  rerank，未来 images / stt / tts 照加）；点号只表达「家族.面」一种语义，
+  rerank / audio_speech / audio_transcriptions / audio_translations /
+  images_generations / images_edits）；点号只表达「家族.面」一种语义，
   不再兼作 URL 路径分隔符（历史值 chat.completions 的点曾混过两种语义）。
+  多模态面段用下划线复合（count_tokens 先例）：audio_speech 对应
+  /v1/audio/speech，images_edits 对应 /v1/images/edits，URL 子路径以
+  下划线接入面段，恒两段。
 """
 
 from __future__ import annotations
@@ -19,6 +23,11 @@ OPENAI_CHAT = "openai.chat"
 OPENAI_RESPONSES = "openai.responses"
 OPENAI_EMBEDDINGS = "openai.embeddings"
 OPENAI_RERANK = "openai.rerank"
+OPENAI_AUDIO_SPEECH = "openai.audio_speech"
+OPENAI_AUDIO_TRANSCRIPTIONS = "openai.audio_transcriptions"
+OPENAI_AUDIO_TRANSLATIONS = "openai.audio_translations"
+OPENAI_IMAGES_GENERATIONS = "openai.images_generations"
+OPENAI_IMAGES_EDITS = "openai.images_edits"
 ANTHROPIC_MESSAGES = "anthropic.messages"
 ANTHROPIC_COUNT_TOKENS = "anthropic.count_tokens"
 # 列出面（GET /v1/models）：只作拒绝指标标签用，无适配器、不落 request_log，
@@ -27,10 +36,13 @@ OPENAI_MODELS = "openai.models"
 
 # ── 语义分组（成员逐个列出，不用推导式拼装） ────────────────────────────
 # 生成式操作：计费按 prompt + completion 双段估算与结算（pricing 的 LLM 档）。
+# TTS（audio_speech）也在内：输入=待合成文本 token、输出=生成音频 token，
+# 复用 per_mtok 两列计价。
 GENERATIVE_OPERATIONS: tuple[str, ...] = (
     OPENAI_CHAT,
     OPENAI_RESPONSES,
     ANTHROPIC_MESSAGES,
+    OPENAI_AUDIO_SPEECH,
 )
 
 # 输入单段计费操作：全部 token 按输入价计（无 completion 段）。
@@ -39,11 +51,28 @@ INPUT_ONLY_OPERATIONS: tuple[str, ...] = (
     OPENAI_RERANK,
 )
 
+# 音频转写/翻译按秒结算。上游未报时长时解析音频文件，无法确定时免扣。
+TRANSCRIPTION_OPERATIONS: tuple[str, ...] = (
+    OPENAI_AUDIO_TRANSCRIPTIONS,
+    OPENAI_AUDIO_TRANSLATIONS,
+)
+
+# 生图和编辑按张及请求尺寸档计费。按 n 预扣，按有效成品数结算，最多 n 张。
+IMAGE_OPERATIONS: tuple[str, ...] = (
+    OPENAI_IMAGES_GENERATIONS,
+    OPENAI_IMAGES_EDITS,
+)
+
 # 无会话语义操作：不参与前缀 hash 亲和（无消息序列可锚定）。
 NO_SESSION_OPERATIONS: frozenset[str] = frozenset(
     {
         OPENAI_EMBEDDINGS,
         OPENAI_RERANK,
+        OPENAI_AUDIO_SPEECH,
+        OPENAI_AUDIO_TRANSCRIPTIONS,
+        OPENAI_AUDIO_TRANSLATIONS,
+        OPENAI_IMAGES_GENERATIONS,
+        OPENAI_IMAGES_EDITS,
         ANTHROPIC_COUNT_TOKENS,
     }
 )
@@ -54,6 +83,11 @@ ALL_OPERATIONS: tuple[str, ...] = (
     OPENAI_EMBEDDINGS,
     OPENAI_RERANK,
     OPENAI_RESPONSES,
+    OPENAI_AUDIO_SPEECH,
+    OPENAI_AUDIO_TRANSCRIPTIONS,
+    OPENAI_AUDIO_TRANSLATIONS,
+    OPENAI_IMAGES_GENERATIONS,
+    OPENAI_IMAGES_EDITS,
     ANTHROPIC_MESSAGES,
     ANTHROPIC_COUNT_TOKENS,
 )

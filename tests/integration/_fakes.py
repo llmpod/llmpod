@@ -30,6 +30,8 @@ CLEARABLE_ROUTE_FIELDS = (
     "input_price_per_mtok",
     "output_price_per_mtok",
     "cached_input_price_per_mtok",
+    "stt_price_per_second",
+    "image_tiers",
 )
 
 #: route 的三态字段全集（不传=传哨兵「不改」）；显式 null 的结果各列不同——可空列落 NULL，

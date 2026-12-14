@@ -194,6 +194,8 @@ _INITIAL_TRI_STATE_FIELDS = {
     "input_price_per_mtok": Decimal("1.5"),
     "output_price_per_mtok": Decimal("6"),
     "cached_input_price_per_mtok": Decimal("0.15"),
+    "stt_price_per_second": Decimal("0.02"),
+    "image_tiers": [{"until_edge": 1024, "price": "0.05"}, {"price": "0.1"}],
     "failover_max_retries": 5,
 }
 

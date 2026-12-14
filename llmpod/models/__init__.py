@@ -39,6 +39,9 @@ from llmpod.models.tenant_model_block import TenantModelBlock
 # API 网关运行态（调用计量）
 from llmpod.models.request_log import RequestLog
 
+# API 网关运行态（TTS 音色归属映射，数据面读写）
+from llmpod.models.voice_mapping import VoiceMapping
+
 # 指标 5 分钟桶物化（scraper 写入）
 from llmpod.models.metric_rollup import MetricRollup
 from llmpod.models.metric_engine_rollup import MetricEngineRollup
@@ -83,6 +86,7 @@ __all__ = [
     "TenantModelBlock",
     # API 网关运行态
     "RequestLog",
+    "VoiceMapping",
     # 指标 5 分钟桶物化
     "MetricRollup",
     "MetricEngineRollup",

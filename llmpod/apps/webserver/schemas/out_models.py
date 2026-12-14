@@ -194,6 +194,7 @@ RequestLogOut: type[BaseModel] = orm_schema(
         "served_model",
         "engine",
         "upstream_type",
+        "upstream_usage",
         "route_reason",
         "error_detail",
     ],

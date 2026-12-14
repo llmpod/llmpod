@@ -62,6 +62,19 @@ class Settings(BaseSettings):
     # 推理请求体大小上限（字节）：读 body 前先按 Content-Length 拒绝、流式读取时
     # 累计超限中断。防匿名大 body 打满内存（鉴权在读 body 之后才发生）。
     proxy_max_body_bytes: int = 10485760  # 10 MB
+    # STT 流式镜像事件开关（transcriptions 面）：上游 chat 式 ``transcription.chunk``
+    # 事件原样透传后，追加同内容的 OpenAI 官方形状 ``transcript.text.delta/done``
+    # 镜像事件，让按官方词汇消费的 SDK 流式可读。默认关（带宽优先：镜像只复制
+    # 文本事件、量级很小，但保守起步；需要 SDK 流式时打开）。
+    stt_stream_mirror_enabled: bool = False
+    # 图片编辑 JSON 形态的远程 URL 引用透传（images[].image_url 为 https 地址时，
+    # 转成引擎表单的 url/url[] 字段、由引擎侧取图——网关不代下载）。默认关：
+    # 引擎的取图实现不挑地址（vLLM-Omni v0.34.0 实测裸 httpx 拉任意 http* URL），
+    # 开启即接受引擎从内网位置外访的风险，由部署方自担
+    images_url_reference_enabled: bool = False
+    # 上面的域名字单（逗号分隔的后缀匹配，如 example.com 收 www.example.com；
+    # 空串 = 不限）。给出名单位时仅名单位内主机的 URL 放行
+    images_url_allowlist: str = ""
     # 调用日志 body 块目录：API 网关写、管理端读，compose 同卷
     body_dir: str = "data/request_logs"
     # body 块轮转扫描周期（秒）。默认一天一轮：单轮只是目录清点（stat 全部块），

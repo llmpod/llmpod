@@ -19,7 +19,17 @@ from typing import Any, Callable
 
 from llmpod.apps.proxyserver.bodystore import BodyStore
 from llmpod.apps.proxyserver.routing import compute_conv_prefix_hash
-from llmpod.apps.proxyserver.usage_cache import extract_cached_tokens, extract_reasoning_tokens, usage_totals
+from llmpod.apps.proxyserver.usage_cache import (
+    extract_cached_tokens,
+    extract_reasoning_tokens,
+    upstream_metrics,
+    usage_totals,
+)
+from llmpod.config.operations import (
+    IMAGE_OPERATIONS,
+    OPENAI_AUDIO_SPEECH,
+    TRANSCRIPTION_OPERATIONS,
+)
 from llmpod.core.encoding import canonical_json, lenient_utf8
 from llmpod.models import RequestLog
 from llmpod.models.request_log import PROVIDER_NAME_MAX_CHARS
@@ -96,6 +106,12 @@ class RequestLogRecord:
     response_payload: dict | None = None
     error_message: str | None = None
     error_detail: str | None = None
+    # 多模态计量（build_record 从 usage 抽取填入）：STT 秒数 / 文生图张数与
+    # 计费档上界 / 请求原始 size 串——列注释见 RequestLog ORM
+    stt_seconds: Decimal | None = None
+    image_count: int | None = None
+    image_size_tier: int | None = None
+    image_size: str | None = None
 
 
 def _truncate_strings(obj: Any, max_bytes: int) -> tuple[Any, bool]:
@@ -122,6 +138,20 @@ def _truncate_strings(obj: Any, max_bytes: int) -> tuple[Any, bool]:
         return node
 
     return walk(obj), truncated
+
+
+def _multimodal_metering(record: RequestLogRecord) -> tuple[str | None, dict | None]:
+    """只记上游实际报告的数值，不把本地媒体时长、成品数或估算值混入对账用量。"""
+    usage = record.usage or {}
+    if record.operation in TRANSCRIPTION_OPERATIONS:
+        source = usage.get("usage_source")
+    elif record.operation in IMAGE_OPERATIONS and "images" in usage:
+        source = "delivered"
+    elif record.operation == OPENAI_AUDIO_SPEECH and usage:
+        source = "estimated" if record.usage_estimated else "upstream"
+    else:
+        return None, None
+    return source, upstream_metrics(usage.get("upstream_usage")) or None
 
 
 class RequestLogger:
@@ -161,6 +191,7 @@ class RequestLogger:
                 log.exception("snapshot switch read failed (request_id=%s)", record.request_id)
         prepared = await asyncio.to_thread(self._prepare, record, snapshot_on)
 
+        source, upstream = _multimodal_metering(record)
         row = RequestLog(
             request_id=record.request_id,
             tenant_id=record.tenant_id,
@@ -179,8 +210,14 @@ class RequestLogger:
             completion_tokens=prepared.completion_tokens,
             total_tokens=prepared.total_tokens,
             usage_estimated=record.usage_estimated,
+            usage_source=source,
+            upstream_usage=upstream,
             cached_tokens=prepared.cached_tokens,
             reasoning_tokens=prepared.reasoning_tokens,
+            stt_seconds=record.stt_seconds,
+            image_count=record.image_count,
+            image_size_tier=record.image_size_tier,
+            image_size=record.image_size,
             cost=record.cost,
             latency_ms=record.latency_ms,
             ttft_ms=record.ttft_ms,

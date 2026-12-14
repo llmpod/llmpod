@@ -1,11 +1,17 @@
 """计费纯函数：真实费用（compute_cost）与预扣估算（estimate_cost）。
 
-单位：元（Decimal）。定价口径 = 每百万 token（per_mtok）。Route = 单模型别名，
-input 价是唯一输入 token 单价（chat 的 prompt、responses 的 input_tokens、
-embeddings/rerank 的全部 token）。responses 的 output_tokens 已含推理 token，
-按输出价整量计（推理不加价档）。估算用启发式：ASCII/4 + 非 ASCII×1（CJK 取 1 为
-安全高估），completion 兜底 max_tokens 或 4096（o1 等模型不支持 max_tokens，
-无值时给大兜底防欠扣）。
+单位：元（Decimal）。定价口径 = 每百万 token（per_mtok）——生成类（chat /
+responses / messages / TTS speech）按输入输出双段；embeddings/rerank 全量
+token 按输入价（input 是唯一输入 token 单价列）。多模态两族另立口径：
+STT（transcriptions/translations）按秒（Route.stt_price_per_second）；文生图
+（generations/edits）按张 × 尺寸区间档（Route.image_tiers，按最长边归档，
+预扣按请求 n，结算按有效成品数且不超过 n）。估算用启发式：ASCII/4 +
+非 ASCII×1（CJK 取 1 为安全高估），completion 兜底 max_tokens 或 4096
+（o1 等模型不支持 max_tokens，无值时给大兜底防欠扣）。STT 预扣优先按文件
+解析时长，未知时按 16 KB/s 暂估。字节估算不参与最终结算。
+
+计量列推导（``metering_columns``）：多模态计量列的落账口径也收在本模块——
+管道零图档/秒数知识，计费与计量同源不漂移。
 """
 
 from __future__ import annotations
@@ -15,13 +21,17 @@ from decimal import Decimal
 
 from llmpod.apps.proxyserver.snapshot import RouteEntry
 from llmpod.apps.proxyserver.usage_cache import extract_cached_tokens, normalize_anthropic_usage, usage_totals
+from llmpod.models.request_log import IMAGE_SIZE_MAX_CHARS
 from llmpod.config.operations import (
     ANTHROPIC_MESSAGES,
     GENERATIVE_OPERATIONS,
+    IMAGE_OPERATIONS,
     INPUT_ONLY_OPERATIONS,
+    OPENAI_AUDIO_SPEECH,
     OPENAI_EMBEDDINGS,
     OPENAI_RESPONSES,
     OPENAI_RERANK,
+    TRANSCRIPTION_OPERATIONS,
 )
 
 
@@ -30,11 +40,23 @@ _DEFAULT_COMPLETION_EST = 4096
 
 
 def compute_cost(entry: RouteEntry, operation: str, usage: dict | None) -> Decimal | None:
-    """按真实 usage 计算费用（元）。未配置定价或 usage 为空 → None（不计费）。"""
+    """按真实 usage 计算费用（元）。未配置定价或 usage 为空 → None（不计费）。
+
+    多模态三个族的新增分支：
+    - 转写/翻译：按秒（usage 的 ``seconds`` 键，× ``stt_price_per_second``）；
+    - speech：token 双段（input=文本+参考音频条件帧，output=生成音频 token），
+      复用 per_mtok 两列——TTS 已归 GENERATIVE_OPERATIONS，走 LLM 档；
+    - images：按张 × 尺寸档（usage 的 ``images``/``image_size`` 键由适配器按
+      成品张数（最多 n）和请求 size 填入；档表列 ``image_tiers``）。
+    """
     if not usage:
         return None
     if operation == ANTHROPIC_MESSAGES:
         usage = normalize_anthropic_usage(usage)
+    if operation in TRANSCRIPTION_OPERATIONS:
+        return _seconds_cost(entry.stt_price_per_second, usage)
+    if operation in IMAGE_OPERATIONS:
+        return _images_cost(entry.image_tiers, usage)
     if operation in GENERATIVE_OPERATIONS:
         return _compute_llm_cost(entry, usage)
     # embeddings / rerank：input-only 操作，全量 token 按输入价计
@@ -74,6 +96,169 @@ def _input_only_cost(price: Decimal | None, usage: dict) -> Decimal | None:
     return Decimal(tokens) / _MT * price
 
 
+def stt_usage_seconds(usage: dict | None) -> int | float | None:
+    """有效的秒数信号含 0，排除布尔值、非有限值和超出 stt_seconds 列精度的值。"""
+    seconds = usage.get("seconds") if usage else None
+    if isinstance(seconds, (int, float)) and not isinstance(seconds, bool) and 0 <= seconds <= 9_999_999.999:
+        return seconds
+    return None
+
+
+def _seconds_cost(price: Decimal | None, usage: dict) -> Decimal | None:
+    """STT 按秒计费（usage 的 ``seconds`` 键，适配器从上游 usage / verbose duration 归一）。"""
+    seconds = stt_usage_seconds(usage)
+    if price is None or not seconds:
+        return None
+    return Decimal(str(seconds)) * price
+
+
+def stt_settle_seconds(operation: str, entry: RouteEntry, usage: dict | None, payload: dict | None) -> float | None:
+    """上游未报秒数时，取 STT 主文件解析的时长。未知时不按字节估价结算。
+
+    已报秒数（含 0）、未按秒定价或缺乏可靠文件时长时，均无需回填。
+    两个 STT 端点只接收一个 file，参考音频等附件不计入转写时长。
+    """
+    if operation not in TRANSCRIPTION_OPERATIONS or entry.stt_price_per_second is None:
+        return None
+    if stt_usage_seconds(usage) is not None or not payload:
+        return None
+    files = [m for m in payload.get("__files") or [] if isinstance(m, dict) and m.get("field") == "file"]
+    return stt_usage_seconds(files[0]) if len(files) == 1 else None
+
+
+# 尺寸缺失时的最长边假定：官方 images API 的缺省尺寸是 1024x1024（调用方不传
+# size 时上游按模型默认走，网关无从得知——按官方缺省所在档计价，配置侧可用
+# 档表把 1024 归入想要的档）
+_DEFAULT_LONGEST_EDGE = 1024
+
+
+def _longest_edge(size) -> int:
+    """尺寸串 → 最长边像素（``"1024x768"`` → 1024）；缺失/不可解析按官方缺省 1024。"""
+    if isinstance(size, str) and size:
+        parts = size.replace("X", "x").split("x")
+        if len(parts) == 2:
+            try:
+                return max(int(parts[0]), int(parts[1]))
+            except ValueError:
+                pass
+    return _DEFAULT_LONGEST_EDGE
+
+
+def match_image_tier(tiers, size) -> tuple[dict | None, int | None]:
+    """尺寸 →（命中的档, 档的最长边上界）。
+
+    命中规则：最长边落进**最小可容纳**的有界档（``until_edge`` ≥ 最长边中取
+    最小的）；全部有界档都容纳不下时落无上界末档（无 ``until_edge`` 上界的档）。无档表
+    / 超界且没有无上界末档 → (None, None)（不计费——档表是定价配置，覆盖不全属配置
+    责任，计费侧不猜测）。返回的上界供 request_log 回写对账（无上界末档的上界为
+    None）。
+    """
+    if not isinstance(tiers, list) or not tiers:
+        return None, None
+    edge = _longest_edge(size)
+    best: dict | None = None
+    top: dict | None = None
+    for tier in tiers:
+        if not isinstance(tier, dict):
+            continue
+        until = tier.get("until_edge")
+        if until is None:
+            top = tier
+        elif isinstance(until, int) and edge <= until:
+            if best is None or until < best["until_edge"]:
+                best = tier
+    if best is not None:
+        return best, best["until_edge"]
+    return top, None
+
+
+def _tier_price(tier: dict | None) -> Decimal | None:
+    """档的每张单价（元）→ Decimal；档缺 price 或不可解析 → None（该档不计费）。"""
+    if tier is None:
+        return None
+    try:
+        price = Decimal(str(tier.get("price")))
+    except Exception:
+        return None
+    return price if price >= 0 else None
+
+
+def _images_cost(tiers, usage: dict) -> Decimal | None:
+    """按有效成品张数和请求尺寸档计费。"""
+    count = usage.get("images")
+    if not isinstance(count, int) or count <= 0:
+        return None
+    tier, _ = match_image_tier(tiers, usage.get("image_size"))
+    price = _tier_price(tier)
+    if price is None:
+        return None
+    return Decimal(count) * price
+
+
+def metering_columns(entry: RouteEntry | None, usage: dict | None):
+    """多模态计量四元组 (stt_seconds, image_count, image_size_tier, image_size)。
+
+    request_log 多模态计量列的落账口径唯一定义处，与 :func:`compute_cost`
+    同源：图档命中只 match 一次（计费与计量同一档、同一上界），管道零图档/
+    秒数知识。非多模态操作的 usage 没有这些键，四值全 None。
+
+    image_size 落**请求侧原始 size 串**（如 ``1024x768``；缺省/非字符串记
+    None）——对账据此区分「没传尺寸（计费按官方缺省 1024x1024 折档）」与
+    「显式传了尺寸」；畸形串原样保留（折档归一是计费侧的事，落账留原值）。
+    """
+    seconds = stt_usage_seconds(usage)
+    stt_seconds = Decimal(str(seconds)) if seconds else None
+    image_count = usage.get("images") if usage and isinstance(usage.get("images"), int) else None
+    image_size_tier = None
+    if image_count is not None and entry is not None:
+        _, image_size_tier = match_image_tier(entry.image_tiers, usage.get("image_size") if usage else None)
+    raw_size = usage.get("image_size") if usage else None
+    # 客户端可控的原始 size 串按 request_log 列宽截断：落账 fire-and-forget，
+    # 超宽 INSERT 被拒会丢整行计量（钱包已扣）——宁可串截断，不可丢计量
+    image_size = raw_size[:IMAGE_SIZE_MAX_CHARS] if isinstance(raw_size, str) and raw_size else None
+    return stt_seconds, image_count, image_size_tier, image_size
+
+
+def image_request_count(payload: dict) -> int:
+    """文生图预扣张数及结算上限（请求侧 ``n``）：int（JSON 入站）或数字串（multipart 字段
+    恒 str）都认；缺省/非法按 1（OpenAI 官方默认张数）。
+    """
+    n = payload.get("n")
+    if isinstance(n, float) and n.is_integer() and n > 0:
+        # JSON 整数可落成 float（如 2.0）：body 原样转发，上游 pydantic 宽松解析
+        # 按 int 收、按 n 张生成——计数须与实际生成量对齐，传 10.0 不能按 1 张计费
+        return int(n)
+    if isinstance(n, int) and not isinstance(n, bool) and n > 0:
+        return n
+    if isinstance(n, str) and n.strip().isdecimal():
+        # isdecimal 而非 isdigit：isdigit 收上标/全角等 int() 拒收的字符，随后
+        # int() 抛 ValueError 打穿成 500（估算在预扣前，TPM 占位来不及归还）
+        parsed = int(n.strip())
+        if parsed > 0:
+            return parsed
+    return 1
+
+
+# 仅供未知格式预扣估算，约为 128 kbps 文件每秒的字节数。
+_EST_BYTES_PER_SECOND = 16_000
+
+
+def estimate_stt_seconds(payload: dict | None) -> float:
+    """multipart 预扣优先按文件解析时长，缺少时长时才用字节数暂估。"""
+    if not payload:
+        return 0.0
+    total = 0.0
+    for meta in payload.get("__files") or []:
+        if not isinstance(meta, dict):
+            continue
+        seconds = stt_usage_seconds(meta)
+        if seconds is not None:
+            total += seconds
+        elif isinstance(meta.get("size"), int):
+            total += meta["size"] / _EST_BYTES_PER_SECOND
+    return total
+
+
 def estimate_cost(entry: RouteEntry, operation: str, payload: dict | None, est_prompt: int | None = None) -> Decimal:
     """请求前估算费用（预扣用）：粗估 prompt + 预估 completion，偏大防透支。
 
@@ -92,6 +277,14 @@ def estimate_cost(entry: RouteEntry, operation: str, payload: dict | None, est_p
         return cost
     if operation in INPUT_ONLY_OPERATIONS and entry.input_price_per_mtok is not None:
         return Decimal(est_prompt) / _MT * entry.input_price_per_mtok
+    if operation in TRANSCRIPTION_OPERATIONS and entry.stt_price_per_second is not None:
+        return Decimal(str(estimate_stt_seconds(payload))) * entry.stt_price_per_second
+    if operation in IMAGE_OPERATIONS:
+        tier, _ = match_image_tier(entry.image_tiers, payload.get("size"))
+        price = _tier_price(tier)
+        if price is None:
+            return Decimal(0)
+        return Decimal(image_request_count(payload)) * price
     return Decimal(0)
 
 
@@ -130,16 +323,31 @@ def _extract_input_text(payload: dict, operation: str) -> str:
     if operation == OPENAI_EMBEDDINGS:
         return _input_field_to_text(payload.get("input"))
     if operation == OPENAI_RERANK:
-        parts = [payload.get("query") or ""]
+        # query 非字符串按空计（同族口径，防 truthy 的 list/dict 进 join 炸 500）
+        query = payload.get("query")
+        parts = [query if isinstance(query, str) else ""]
         docs = payload.get("documents")
         if isinstance(docs, list):
             parts.extend(str(d) for d in docs)
         return "".join(parts)
     if operation == OPENAI_RESPONSES:
-        # Responses：instructions（system 语义，顶层）+ input 项列表/字符串
-        parts = [payload.get("instructions") or ""]
+        # Responses：instructions（system 语义，顶层）+ input 项列表/字符串；
+        # instructions 非字符串按空计（同族口径）
+        instructions = payload.get("instructions")
+        parts = [instructions if isinstance(instructions, str) else ""]
         parts.append(_responses_input_text(payload.get("input")))
         return "".join(parts)
+    if operation == OPENAI_AUDIO_SPEECH:
+        # TTS 的输入是待合成文本（token 口径计费的输入段；参考音频走扩展字段，
+        # 无文本可估——预扣偏小由结算补）；非字符串形态按空计（同族分支口径，
+        # 防 truthy 的 int/list 进 isascii 炸 500）
+        text = payload.get("input")
+        return text if isinstance(text, str) else ""
+    if operation in IMAGE_OPERATIONS or operation in TRANSCRIPTION_OPERATIONS:
+        # 文生图的提示词 / 转写的引导 prompt（TPM 与配额的 token 占位信号，
+        # 计费本身走图档表 / 按秒）；非字符串形态按空计（同上）
+        prompt = payload.get("prompt")
+        return prompt if isinstance(prompt, str) else ""
     # openai.chat / anthropic.messages：system + messages content。
     # anthropic 的 system 允许字符串或内容块数组两种形态，统一走 _content_to_text。
     parts = [_content_to_text(payload.get("system"))]

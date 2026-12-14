@@ -78,6 +78,25 @@ class Route(Base, IntIdMixin, TimestampMixin):
         nullable=True,
         comment="缓存命中输入 token 定价（每百万；NULL=未配置，按全价计）",
     )
+    # STT 按秒计价（元/秒）：transcriptions/translations 的计量秒数 × 本价。
+    # TTS 不用它（token 口径复用上面 per_mtok 两列：输入=文本+参考音频条件帧，
+    # 输出=生成音频 token）。NULL = 不计费。
+    stt_price_per_second: Mapped[Decimal | None] = mapped_column(
+        Numeric(12, 6),
+        nullable=True,
+        comment="STT 按秒定价（元/秒；transcriptions/translations 用，空=不计费）",
+    )
+    # 文生图档表（按请求 n 和尺寸档预扣，按有效成品数结算，最多 n 张）：JSONB 数组
+    # [{"until_edge": 512, "price": "0.02"}, ..., {"price": "0.1"}]。until_edge 按
+    # 最长边（像素）划区间上界，尺寸落进「最小可容纳的有界档」；末档不写
+    # until_edge（null）即无上界末档，超过全部有界档的尺寸都落它（没有无上界末档
+    # 则不计费，属配置责任）。price 为元/张（字符串或数字）。边界与单价是定价
+    # 配置：改价改配置不改代码。NULL/空 = 不计费。
+    image_tiers: Mapped[list | None] = mapped_column(
+        JSONB,
+        nullable=True,
+        comment="文生图按张×尺寸区间档定价表（JSONB 数组，元素 {until_edge: 最长边上界像素, price: 元/张}，末档 until_edge 省略=无上界末档；空=不计费）",
+    )
     failover_enabled: Mapped[bool] = mapped_column(
         Boolean,
         nullable=False,

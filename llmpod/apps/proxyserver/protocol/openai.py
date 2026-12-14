@@ -19,6 +19,7 @@ from llmpod.apps.proxyserver.protocol.base import (
     ForwardResult,
     ProtocolAdapter,
     StreamEvent,
+    UploadPart,
     bearer_headers,
     eager_stream,
     json_payload,
@@ -66,6 +67,7 @@ class OpenAIChatAdapter(OpenAIAdapterBase):
         alias_name: str,
         payload: dict,
         passthrough_headers: dict[str, str] | None = None,
+        files: list[UploadPart] | None = None,
     ) -> ForwardResult:
         body = dict(payload)
         body["model"] = target.served_model
@@ -142,6 +144,7 @@ class OpenAIEmbeddingsAdapter(OpenAIAdapterBase):
         alias_name: str,
         payload: dict,
         passthrough_headers: dict[str, str] | None = None,
+        files: list[UploadPart] | None = None,
     ) -> ForwardResult:
         body = dict(payload)
         body["model"] = target.served_model

@@ -28,19 +28,29 @@ from llmpod.config.enums import ModelType
 from llmpod.config.operations import (
     ANTHROPIC_COUNT_TOKENS,
     ANTHROPIC_MESSAGES,
+    OPENAI_AUDIO_SPEECH,
+    OPENAI_AUDIO_TRANSCRIPTIONS,
+    OPENAI_AUDIO_TRANSLATIONS,
     OPENAI_CHAT,
     OPENAI_EMBEDDINGS,
+    OPENAI_IMAGES_EDITS,
+    OPENAI_IMAGES_GENERATIONS,
     OPENAI_RESPONSES,
     OPENAI_RERANK,
 )
 from llmpod.core.exceptions import LLMPodValidationError
 
 # 模型类别 → openai 族的非生成面（faces_for 的类别候选来源；生成类的 openai.chat
-# 是代码分支不进表）。无操作常量的类别（image/stt/tts）不收录——投影行 operations
-# 留空，纯登记展示无流量。
-_CATEGORY_OPENAI_FACES: dict[str, str] = {
-    ModelType.EMBEDDING: OPENAI_EMBEDDINGS,
-    ModelType.RERANK: OPENAI_RERANK,
+# 是代码分支不进表）。多模态类别给出该模态的**全部面**（image = generations +
+# edits、stt = transcriptions + translations、tts = speech）——引擎侧由
+# supported_operations 收口（普通 vllm/sglang 不声明多模态面，投影自然为空；
+# omni 系引擎声明后才有承接）。
+_CATEGORY_OPENAI_FACES: dict[str, tuple[str, ...]] = {
+    ModelType.EMBEDDING: (OPENAI_EMBEDDINGS,),
+    ModelType.RERANK: (OPENAI_RERANK,),
+    ModelType.IMAGE: (OPENAI_IMAGES_GENERATIONS, OPENAI_IMAGES_EDITS),
+    ModelType.STT: (OPENAI_AUDIO_TRANSCRIPTIONS, OPENAI_AUDIO_TRANSLATIONS),
+    ModelType.TTS: (OPENAI_AUDIO_SPEECH,),
 }
 
 # —— 所需显存估算（feasibility + estimate_vram_gb 同源，保证 inspect/预检/部署口径一致）——
@@ -307,9 +317,9 @@ class EngineAdapter(ABC):
             out.append(OPENAI_CHAT)
             out.append(OPENAI_RESPONSES)
         else:
-            category_face = _CATEGORY_OPENAI_FACES.get(model_type)
-            if category_face is not None:
-                out.append(category_face)
+            category_faces = _CATEGORY_OPENAI_FACES.get(model_type)
+            if category_faces:
+                out.extend(category_faces)
         out = [op for op in out if op in cls.supported_operations]
         result: list[str] = []
         for operation in out:

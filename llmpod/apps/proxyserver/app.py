@@ -10,11 +10,13 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from llmpod.apps.proxyserver.billing import BillingService, reset_frozen_state
@@ -152,6 +154,66 @@ class ProxyRuntime:
     billing = None
 
 
+class UnhandledErrorMiddleware:
+    """未捕获异常兜底（纯 ASGI 中间件）。
+
+    正常出口（含所有领域拒绝）都在各 handler 内盖了请求 ID，只有打穿到这里的
+    意外异常原先由服务器默认行为回一行纯文本 500、无任何可报障的号。这里回
+    结构化错误体 + 新生成的请求 ID（该号不对应计量行——意外异常的请求没有
+    走到落账，只能配合本中间件的 traceback 日志排查），并吞掉异常（traceback
+    由这里记，不再向服务器重抛）。
+
+    响应已开始（流式中途崩溃）时无法再回错误体：记日志后原样重抛交服务器断连。
+    头名按路径判协议族：/v1/messages 族带 anthropic 惯例的 request-id，
+    其余只带 openai 惯例的 x-request-id。
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        response_started = False
+
+        async def _send(message):
+            nonlocal response_started
+            if message["type"] == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self.app(scope, receive, _send)
+        except Exception as exc:
+            path = scope.get("path", "")
+            log.exception("unhandled exception in proxyserver (path=%s): %r", path, exc)
+            if response_started:
+                raise
+            request_id = uuid.uuid4().hex
+            response = JSONResponse(
+                status_code=500,
+                content={
+                    "error": {
+                        "message": "gateway internal error (quote this request id when reporting)",
+                        "type": "server_error",
+                        "code": "internal_error",
+                        "request_id": request_id,
+                    }
+                },
+            )
+            response.headers["x-request-id"] = request_id
+            if path.startswith("/v1/messages"):
+                response.headers["request-id"] = request_id
+            try:
+                await response(scope, receive, send)
+            except Exception:
+                # 发送失败 = 响应实际已开始（流式中途崩溃的竞态窗口：start 标志
+                # 在任务组交错下可能未及置位）。回落为重抛原异常——响应无法回收，
+                # 交服务器断连，与未装本中间件时的行为一致
+                raise exc
+
+
 def create_proxy_app(cfg: Settings | None = None) -> FastAPI:
     cfg = cfg or settings
     runtime = ProxyRuntime()
@@ -234,9 +296,14 @@ def create_proxy_app(cfg: Settings | None = None) -> FastAPI:
         redoc_url="/redoc" if cfg.docs_enabled else None,
         openapi_url="/openapi.json" if cfg.docs_enabled else None,
     )
+    app.state.proxy = runtime
+    app.include_router(inference_router)
+    # 兜底中间件先 add = 内层（贴路由），CORS 后 add = 外层——未捕获异常的
+    # 兜底 500 也要经过 CORS 加跨源头，浏览器端才能读到错误体。
     # CORS 与 webserver 共用配置（LLMPOD_CORS_ORIGINS，默认 ["*"]）：SDK 服务端
     # 调用不依赖 CORS；租户端在线调试由浏览器直连网关端口（与管理端不同端口
     # 即跨源），默认放行保证该功能可用。
+    app.add_middleware(UnhandledErrorMiddleware)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=cfg.cors_origins,
@@ -244,8 +311,6 @@ def create_proxy_app(cfg: Settings | None = None) -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
-    app.state.proxy = runtime
-    app.include_router(inference_router)
 
     return app
 

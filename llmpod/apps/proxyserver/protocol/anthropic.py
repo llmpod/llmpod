@@ -21,6 +21,7 @@ from llmpod.apps.proxyserver.protocol.base import (
     ForwardResult,
     ProtocolAdapter,
     StreamEvent,
+    UploadPart,
     eager_stream,
     json_payload,
 )
@@ -52,6 +53,8 @@ class AnthropicMessagesAdapter(ProtocolAdapter):
     """
 
     protocol = "anthropic"
+    # 无 [DONE] 尾哨兵：终态信号是带 stop_reason 的 message_delta，未见即按中断计
+    requires_terminal_event = True
 
     async def forward(
         self,
@@ -61,6 +64,7 @@ class AnthropicMessagesAdapter(ProtocolAdapter):
         alias_name: str,
         payload: dict,
         passthrough_headers: dict[str, str] | None = None,
+        files: list[UploadPart] | None = None,
     ) -> ForwardResult:
         body = dict(payload)
         body["model"] = target.served_model
@@ -162,6 +166,7 @@ class AnthropicCountTokensAdapter(ProtocolAdapter):
         alias_name: str,
         payload: dict,
         passthrough_headers: dict[str, str] | None = None,
+        files: list[UploadPart] | None = None,
     ) -> ForwardResult:
         body = dict(payload)
         body["model"] = target.served_model

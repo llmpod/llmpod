@@ -322,3 +322,45 @@ class TestSnapshotSwitch:
         row = db.all(RequestLog)[0]
         assert row.snapshot_disabled is True
         assert store.list_blocks() == []
+
+
+def test_http_audio_prices_and_usage_in_public_schemas():
+    from llmpod.apps.webserver.schemas.out_models import RequestLogAdminOut, RequestLogOut, RouteOut
+
+    assert "stt_price_per_second" in RouteOut.model_fields
+    assert {"audio_input_price_per_second", "audio_output_price_per_second"}.isdisjoint(RouteOut.model_fields)
+    for schema in (RequestLogOut, RequestLogAdminOut):
+        assert "stt_seconds" in schema.model_fields
+        assert {"audio_input_seconds", "audio_output_seconds"}.isdisjoint(schema.model_fields)
+
+
+async def test_upstream_usage_is_bounded_and_private_without_body_snapshots(tmp_path):
+    from llmpod.apps.webserver.schemas.out_models import RequestLogAdminOut, RequestLogOut
+
+    db = FakeSession()
+    logger = RequestLogger(db_factory=None, store=LocalFileBodyStore(root=tmp_path))
+    details = {
+        "text_tokens": 60,
+        "audio_tokens": 40,
+        "cached_tokens": 30,
+        "cached_tokens_details": {"text_tokens": 20, "audio_tokens": 10},
+    }
+    raw = {"input_tokens": 100, "output_tokens": 20, "input_token_details": details}
+    usage = {
+        **raw,
+        "upstream_usage": {
+            **raw,
+            "prompt": "private",
+            "cost": 20,
+            "duration": float("nan"),
+            "input_token_details": {**details, "metadata": {"value": "private"}},
+        },
+    }
+    await logger.log(_record(operation="openai.audio_speech", usage=usage), db=db)
+    (row,) = db.all(RequestLog)
+    assert row.request_ref is row.response_ref is None
+    assert (row.prompt_tokens, row.completion_tokens, row.total_tokens, row.cached_tokens) == (100, 20, 120, 30)
+    assert row.usage_source == "upstream"
+    assert row.upstream_usage == raw
+    assert "upstream_usage" not in RequestLogOut.model_fields
+    assert "upstream_usage" in RequestLogAdminOut.model_fields

@@ -248,7 +248,7 @@ async def _write_audit(entry: AuditLog) -> None:
         )
 
 
-def _build_audit_entry(
+def build_audit_row(
     *,
     actor_type: str = "user",
     actor_id: int,
@@ -264,8 +264,10 @@ def _build_audit_entry(
     """构建一条审计行，统一字段归一化（空串→None、``detail`` 兜底空 dict、
     ``resource_id`` 超列宽收短）。
 
-    唯一定义处：``write_audit`` / 装饰器 ``_record`` 两条路径共用，
-    避免字段约定（空串 vs None、``result`` 默认值）在多处漂移。
+    唯一定义处：``write_audit`` / 装饰器 ``_record`` / 数据面音色审计
+    （voices_api，事务内落行）三条路径共用，避免字段约定（空串 vs None、
+    ``result`` 默认值）在多处漂移。需要独立 session 落库用 ``write_audit``，
+    要在调用方事务内落行时用本函数 + ``session.add``。
     """
     return AuditLog(
         actor_type=actor_type,
@@ -296,7 +298,7 @@ async def write_audit(
 ) -> None:
     """独立 session 落一条审计（登录/登出/权限拒绝等不走装饰器的特例场景）。"""
     await _write_audit(
-        _build_audit_entry(
+        build_audit_row(
             actor_type=actor_type,
             actor_id=actor_id,
             action=action,
@@ -418,7 +420,7 @@ def audit_action(
             if failed and exc is not None:
                 detail["error"] = f"{type(exc).__name__}: {exc}"[:_MAX_ERROR_CHARS]
             await _write_audit(
-                _build_audit_entry(
+                build_audit_row(
                     actor_id=user.user_id,
                     actor_name=user.username,
                     tenant_id=_resolve_tenant_id(

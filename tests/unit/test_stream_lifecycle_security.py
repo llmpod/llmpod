@@ -199,7 +199,8 @@ async def test_disconnect_finishes_settlement_and_logs_once(monkeypatch, asgi_ve
         held,
         reserved,
         SimpleNamespace(endpoint_id=10, served_model="internal"),
-        SimpleNamespace(protocol="openai", records_logs=True),
+        # 桩适配器按 OPENAI_CHAT 真实语义声明：有 [DONE] 哨兵，不需要终态事件
+        SimpleNamespace(protocol="openai", records_logs=True, requires_terminal_event=False),
         ForwardResult(stream=Upstream()),
         {"model": "m1"},
         OPENAI_CHAT,

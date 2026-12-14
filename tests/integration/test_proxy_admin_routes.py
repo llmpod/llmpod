@@ -1,6 +1,6 @@
 """API 网关配置态 admin 路由契约测试（stub 驱动，遵循项目 HTTP 层测试原则）。
 
-覆盖：api-keys 签发/列表/禁用/启用/删除、publishes 列表/创建/上下架/路由调整。
+覆盖：api-keys 签发/列表/禁用/启用/删除、端点能力校验、publishes 列表/创建/上下架/路由调整。
 只验路由注册、依赖链（鉴权 401 / require_permission）、
 统一 Result 契约、领域异常→HTTP 映射；业务逻辑由 service 测试覆盖。
 全部端点仅 GET/POST。
@@ -24,6 +24,7 @@ from _fakes import (
 
 from llmpod.app import app
 from llmpod.apps.webserver.auth.deps import get_current_user
+from llmpod.config.operations import OPENAI_AUDIO_TRANSCRIPTIONS
 from llmpod.core.exceptions import NotFound
 from llmpod.core.secrets import encrypt
 from llmpod.db import get_redis
@@ -315,6 +316,39 @@ class TestApiKeysRoutes:
         assert seen == [(42, False), (None, True), (0, True)]
 
 
+@pytest.mark.parametrize("removed", ["openai.realtime", "openai.realtime_transcription"])
+async def test_endpoint_rejects_removed_operations(admin_client: AsyncClient, removed):
+    """登记和编辑端点均不能再声明已下线的实时能力，混入有效操作也不例外。"""
+    from _endpoint_probe_helpers import endpoint_row
+    from _op_session import OpSession
+
+    from llmpod.db import get_db
+    from llmpod.models import ModelEndpoint
+
+    db = OpSession()
+    stored = db.preload(endpoint_row(operations=[OPENAI_AUDIO_TRANSCRIPTIONS]))
+    app.dependency_overrides[get_db] = lambda: db
+    base = "/api/v1/admin/endpoints"
+    create = await admin_client.post(
+        base,
+        json={
+            "protocol": "openai",
+            "api_base": "https://api.example.com/v1",
+            "models": [{"served_model": "new", "operations": [removed]}],
+            "skip_probe": True,
+        },
+    )
+    update = await admin_client.post(
+        f"{base}/{stored.id}/update",
+        json={"operations": [OPENAI_AUDIO_TRANSCRIPTIONS, removed], "skip_probe": True},
+    )
+    for response in (create, update):
+        assert response.status_code == 422
+        assert removed in response.json()["message"]
+    assert db.all(ModelEndpoint) == [stored]
+    assert stored.operations == [OPENAI_AUDIO_TRANSCRIPTIONS]
+
+
 #: 路由数值列的物理上界（PG integer / Numeric(12,6)），update 与 create 两条路径共用。
 #: 故意写字面量而非引用 schemas/request.py 的 `INT32_MAX`：这里锁的是「上界 = 列能真正存下的
 #: 最大值」，引用常量会退化成同义反复，列被拓宽后也照样绿。
@@ -391,6 +425,8 @@ class TestPublishesRoutes:
             input_price_per_mtok=None,
             output_price_per_mtok=None,
             cached_input_price_per_mtok=None,
+            stt_price_per_second=None,
+            image_tiers=None,
             failover_enabled=None,
             failover_max_retries=None,
         ):
@@ -524,6 +560,48 @@ class TestPublishesRoutes:
 
         assert resp.status_code == 200
         assert seen[field] == (Decimal(value) if isinstance(value, str) else value)
+
+    @pytest.mark.parametrize(
+        "tiers",
+        [
+            [{"price": "-1"}],  # 负价
+            [{"until_edge": 512}],  # 缺 price（无价档=静默免费）
+            [{"until_edge": 512.0, "price": "0.1"}],  # float 上界（计费侧只认 int）
+            [{"until_edge": True, "price": "0.1"}],  # bool 上界
+            [{"price": 10**28}],  # 超 request_log.cost 列宽（结算溢出丢计量行）
+            [{"unitl_edge": 512, "price": "0.1"}],  # 键名笔误会被当无上界末档
+            [{"until_edge": 0, "price": "0.1"}],  # 非正上界
+        ],
+    )
+    async def test_update_rejects_malformed_image_tiers(self, client: AsyncClient, tiers):
+        """畸形档表拦在请求模型（422 未触达 service）：入库后计费侧会防御性跳过，
+        表现为整条路由静默免费、管理员零反馈；超界价还会打爆 request_log.cost
+        落账（钱包已扣、计量行丢弃）。"""
+        app.dependency_overrides[get_current_user] = lambda: admin_session()
+
+        resp = await client.post("/api/v1/admin/publishes/1/update", json={"image_tiers": tiers})
+
+        assert resp.status_code == 422
+        assert resp.json()["error_code"] == "VALIDATION_ERROR"
+
+    async def test_update_accepts_wellformed_image_tiers(self, client: AsyncClient, monkeypatch):
+        """合法档表（有界档 + 无上界末档）原样抵达 service，校验不改写值。"""
+        app.dependency_overrides[get_current_user] = lambda: admin_session()
+        seen: dict = {}
+
+        async def _fake_update(db, *, route_id, **kw):
+            seen.update(kw)
+            return _stub_route(id=route_id)
+
+        import llmpod.apps.webserver.routes.admin.publishes as route_mod
+
+        monkeypatch.setattr(route_mod, "update_route", _fake_update)
+
+        tiers = [{"until_edge": 512, "price": "0.02"}, {"price": 0.1}]
+        resp = await client.post("/api/v1/admin/publishes/1/update", json={"image_tiers": tiers})
+
+        assert resp.status_code == 200
+        assert seen["image_tiers"] == tiers
 
     async def test_create_route_conflict_maps_409(self, client: AsyncClient, monkeypatch):
         app.dependency_overrides[get_current_user] = lambda: admin_session()

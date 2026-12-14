@@ -99,6 +99,8 @@ class TestModelRegistration:
             "tenant_model_block",
             # API 网关运行态（调用计量）
             "request_log",
+            # API 网关运行态（TTS 音色归属映射）
+            "voice_mapping",
             # 指标 5 分钟桶物化（scraper 写入）
             "metric_rollup",
             "metric_engine_rollup",

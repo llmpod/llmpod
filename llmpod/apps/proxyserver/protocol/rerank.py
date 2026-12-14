@@ -12,6 +12,7 @@ import httpx
 from llmpod.apps.proxyserver.protocol.base import (
     ForwardResult,
     ProtocolAdapter,
+    UploadPart,
     bearer_headers,
     json_payload,
 )
@@ -33,6 +34,7 @@ class RerankAdapter(ProtocolAdapter):
         alias_name: str,
         payload: dict,
         passthrough_headers: dict[str, str] | None = None,
+        files: list[UploadPart] | None = None,
     ) -> ForwardResult:
         body = dict(payload)
         body["model"] = target.served_model

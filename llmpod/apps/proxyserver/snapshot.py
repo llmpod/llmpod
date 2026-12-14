@@ -67,6 +67,10 @@ class RouteEntry:
     input_price_per_mtok: Decimal | None
     output_price_per_mtok: Decimal | None
     cached_input_price_per_mtok: Decimal | None = None
+    # STT 按秒价（transcriptions/translations 计费用；None=不计费）
+    stt_price_per_second: Decimal | None = None
+    # 文生图档表（generations/edits 按张 × 尺寸档计费用；None/空=不计费）
+    image_tiers: list | None = None
     # 与 Route 列默认同源（列非空，快照装配恒显式传值；缺省仅兜底 wire 构造）
     failover_enabled: bool = FAILOVER_ENABLED_DEFAULT
     failover_max_retries: int = FAILOVER_MAX_RETRIES_DEFAULT
@@ -142,6 +146,8 @@ def build_route_entry(
         input_price_per_mtok=route.input_price_per_mtok,
         output_price_per_mtok=route.output_price_per_mtok,
         cached_input_price_per_mtok=route.cached_input_price_per_mtok,
+        stt_price_per_second=route.stt_price_per_second,
+        image_tiers=route.image_tiers,
         failover_enabled=route.failover_enabled,
         failover_max_retries=route.failover_max_retries,
         targets=tuple(targets),

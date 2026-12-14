@@ -11,6 +11,7 @@ from datetime import datetime
 from decimal import Decimal
 
 from sqlalchemy import BigInteger, CheckConstraint, DateTime, Index, Integer, Numeric, String, Text, func, Boolean
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from llmpod.db.base import Base, IntIdMixin
@@ -19,6 +20,9 @@ from llmpod.db.base import Base, IntIdMixin
 # 本常量：该列装的是「上游展示名」（端点 name，上限 255），超出列宽会被 PG 拒绝，而落账是
 # fire-and-forget —— 列宽是两处共同依赖的事实，各写各的就会出现「改了一处、另一处仍截在旧宽」。
 PROVIDER_NAME_MAX_CHARS = 100
+# 文生图请求原始 size 串列宽（畸形长串按此截断——落账是 fire-and-forget，
+# 超宽 INSERT 会被 PG 拒、整行计量被丢）
+IMAGE_SIZE_MAX_CHARS = 32
 
 
 class RequestLog(Base, IntIdMixin):
@@ -79,6 +83,12 @@ class RequestLog(Base, IntIdMixin):
     usage_estimated: Mapped[bool] = mapped_column(
         Boolean, nullable=False, server_default="false", comment="用量含断流/缺报估算值"
     )
+    usage_source: Mapped[str | None] = mapped_column(
+        String(16), nullable=True, comment="多模态用量来源，missing 表示缺失时长免扣"
+    )
+    upstream_usage: Mapped[dict | None] = mapped_column(
+        JSONB(none_as_null=True), nullable=True, comment="多模态上游用量明细，仅用于对账"
+    )
     cached_tokens: Mapped[int | None] = mapped_column(
         Integer, nullable=True, comment="缓存命中 token（prompt 子集）；NULL=引擎未上报，0=明确无命中"
     )
@@ -86,6 +96,22 @@ class RequestLog(Base, IntIdMixin):
         Integer,
         nullable=True,
         comment="推理 token（responses 的 output 子集，output_tokens 已含）；NULL=协议无此口径或未上报",
+    )
+    stt_seconds: Mapped[Decimal | None] = mapped_column(
+        Numeric(10, 3), nullable=True, comment="STT 转写/翻译音频秒数，取上游报告或媒体时长"
+    )
+    image_count: Mapped[int | None] = mapped_column(
+        Integer, nullable=True, comment="文生图结算张数（按成品数，最多请求 n 张）"
+    )
+    image_size_tier: Mapped[int | None] = mapped_column(
+        Integer,
+        nullable=True,
+        comment="文生图计费档最长边上界（像素；NULL 与 image_count 联读：image_count 有值时 NULL=命中无上界末档，image_count 亦空=非图片操作）",
+    )
+    image_size: Mapped[str | None] = mapped_column(
+        String(IMAGE_SIZE_MAX_CHARS),
+        nullable=True,
+        comment="文生图请求原始 size 串（如 1024x768，畸形原样保留、超列宽截断；NULL=未传 size（计费按官方缺省 1024x1024 折档）或非图片操作，与 image_count 联读区分）",
     )
     cost: Mapped[Decimal | None] = mapped_column(Numeric(12, 6), nullable=True, comment="费用（usage × 定价）")
     latency_ms: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="端到端延迟（毫秒）")

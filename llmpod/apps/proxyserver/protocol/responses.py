@@ -27,6 +27,7 @@ from llmpod.apps.proxyserver.protocol.base import (
     ForwardResult,
     ProtocolAdapter,
     StreamEvent,
+    UploadPart,
     bearer_headers,
     eager_stream,
     face_url,
@@ -113,6 +114,9 @@ class OpenAIResponsesAdapter(ProtocolAdapter):
     """
 
     protocol = "openai"
+    # 无 [DONE] 尾哨兵：终态信号是 completed/failed 等终态事件（映射 finish_reason），
+    # 干净 EOF 不足以证明正常完成，未见终态事件按中断计
+    requires_terminal_event = True
 
     async def forward(
         self,
@@ -122,6 +126,7 @@ class OpenAIResponsesAdapter(ProtocolAdapter):
         alias_name: str,
         payload: dict,
         passthrough_headers: dict[str, str] | None = None,
+        files: list[UploadPart] | None = None,
     ) -> ForwardResult:
         body = dict(payload)
         body["model"] = target.served_model

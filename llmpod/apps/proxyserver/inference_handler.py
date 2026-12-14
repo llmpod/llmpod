@@ -10,15 +10,17 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import time
 import uuid
+from urllib.parse import urlsplit
 
 import anyio
 import httpx
 from fastapi import Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from llmpod.apps.proxyserver.authn import ApiKeyContext, authenticate
 from llmpod.apps.proxyserver.authz import AuthorizationError, authorize
@@ -30,21 +32,36 @@ from llmpod.apps.proxyserver.limits import (
     RateLimiter,
     ReservedUsage,
 )
+from llmpod.apps.proxyserver.multipart_in import FormReadError, form_loggable, form_reject_parts, read_multipart
 from llmpod.apps.proxyserver.usage_cache import normalize_anthropic_usage
+from llmpod.apps.proxyserver.voice import VoiceError, resolve_voice, speech_voice_argument
 from llmpod.apps.proxyserver.pricing import (
     _extract_max_tokens,
     compute_cost,
     estimate_cost,
     estimate_prompt_tokens,
     estimate_text_tokens,
+    metering_columns,
+    stt_settle_seconds,
+    stt_usage_seconds,
 )
-from llmpod.apps.proxyserver.protocol import ADAPTERS, ProtocolAdapter, collect_passthrough_headers
+from llmpod.apps.proxyserver.protocol import (
+    ADAPTERS,
+    ProtocolAdapter,
+    UploadPart,
+    collect_passthrough_headers,
+)
 from llmpod.apps.proxyserver import metrics as proxy_metrics
 from llmpod.apps.proxyserver.request_logger import RequestLogRecord
 from llmpod.apps.proxyserver.routing import compute_boundary_hashes, route_reason
 from llmpod.apps.proxyserver.snapshot import MaintenanceState, RouteEntry, RouteTarget
 from llmpod.config.enums import AffinityFailoverPolicy
-from llmpod.config.operations import ANTHROPIC_MESSAGES, OPENAI_RESPONSES
+from llmpod.config.operations import (
+    ANTHROPIC_MESSAGES,
+    IMAGE_OPERATIONS,
+    OPENAI_AUDIO_SPEECH,
+    TRANSCRIPTION_OPERATIONS,
+)
 from llmpod.config.settings import settings
 
 log = logging.getLogger("llmpod.proxyserver")
@@ -631,6 +648,8 @@ def build_record(
     此时 api_key_id/tenant_id/model_alias 走显式入参（拒绝时刻已知的部分值）。
     """
     cost = compute_cost(entry, operation, usage) if entry is not None else None
+    # 多模态计量列的推导收在 pricing（计费与计量同源），管道不持图档/秒数知识
+    stt_seconds, image_count, image_size_tier, image_size = metering_columns(entry, usage)
     return RequestLogRecord(
         request_id=request_id or uuid.uuid4().hex,
         api_key_id=(ctx.key_id if ctx is not None else api_key_id),
@@ -657,6 +676,10 @@ def build_record(
         response_payload=response_payload,
         error_message=error_message,
         error_detail=error_detail,
+        stt_seconds=stt_seconds,
+        image_count=image_count,
+        image_size_tier=image_size_tier,
+        image_size=image_size,
     )
 
 
@@ -731,7 +754,7 @@ def meta_to_labels(meta: dict) -> dict:
 
 
 async def handle_inference_request(runtime, request: Request, db, redis, *, operation: str, get_client):
-    """推理请求对外入口：生成请求编号，出口统一盖请求 ID 响应头。
+    """推理请求对外入口（JSON 入站）：生成请求编号，出口统一盖请求 ID 响应头。
 
     所有 /v1/* 推理路由的成功 / 流式 / 错误信封 / 准入拒绝 / 请求体非法即拒
     响应都从这里返回，编号在进入管道前生成，人人有份。终端用户报障时贴这个
@@ -746,6 +769,337 @@ async def handle_inference_request(runtime, request: Request, db, redis, *, oper
     response = await _handle_inference_request(
         runtime, request, db, redis, operation=operation, get_client=get_client, request_id=request_id
     )
+    _stamp_request_id(response, operation, request_id)
+    return response
+
+
+async def handle_multipart_inference_request(runtime, request: Request, db, redis, *, operation: str, get_client):
+    """推理请求对外入口（multipart 入站：transcriptions / translations / images edits）。
+
+    与 JSON 入口同管道，只有入站读取一步不同：表单解析出「字段集 + 文件件」，
+    字段集顶替 JSON body 的位置（鉴权用的 model 名、计费用的 stream/n/size
+    都在字段里），文件件随转发一路传到适配器。multipart 请求体的落账快照由
+    ``multipart_in.form_loggable`` 生成（文件只记元信息，原件不进 BodyStore）。
+    """
+    return await _multipart_entry(runtime, request, db, redis, operation=operation, get_client=get_client)
+
+
+async def handle_images_edits_request(runtime, request: Request, db, redis, *, operation: str, get_client):
+    """图片编辑对外入口：按 Content-Type 收 multipart 或 JSON 两种入站形态。
+
+    multipart（``image`` / ``image[]`` + prompt + mask）与官方 SDK 默认路径，
+    走 ``_multipart_entry`` 原路。JSON（官方 ``EditImageBodyJsonParam``）：
+    ``images`` 数组每项是图片引用对象或裸字符串——data URL 物化成文件件、
+    远程 http(s) URL 在部署开关（``images_url_reference_enabled``，配
+    ``images_url_allowlist`` 域名白名单）打开时转引擎表单 ``url``/``url[]``
+    字段由引擎侧取图（vLLM-Omni 原生支持，网关不代下载——引擎的取图实现
+    不挑地址，开关默认关由部署方自担外访风险）。file_id 恒不支持（Files API
+    拍板不建）。
+    """
+    content_type = (request.headers.get("content-type") or "").split(";")[0].strip().lower()
+    if content_type == "application/json":
+        return await _images_edits_json_entry(runtime, request, db, redis, operation=operation, get_client=get_client)
+    return await _multipart_entry(runtime, request, db, redis, operation=operation, get_client=get_client)
+
+
+async def _images_edits_json_entry(runtime, request: Request, db, redis, *, operation: str, get_client):
+    """JSON 形态的图片编辑入口：物化 data URL → (字段集, 文件件) 后进 multipart 管道。"""
+    request_id = uuid.uuid4().hex
+    adapter: ProtocolAdapter = ADAPTERS[operation]
+    try:
+        body = await _read_json_bounded(request)
+    except (_BodyTooLargeError, ValueError):
+        return _stamp_request_id(
+            reject_response(
+                None,
+                operation,
+                error_response(adapter.protocol, 400, "invalid json body", "invalid_request_error", "invalid_json"),
+                "invalid_json",
+            ),
+            operation,
+            request_id,
+        )
+    if not isinstance(body, dict):
+        return _stamp_request_id(
+            reject_response(
+                None,
+                operation,
+                error_response(
+                    adapter.protocol, 400, "request body must be a json object", "invalid_request_error", "invalid_body"
+                ),
+                "invalid_body",
+            ),
+            operation,
+            request_id,
+        )
+    fields: dict[str, object] = {}
+    files: list[UploadPart] = []
+    # 远程 URL 引用（images[].image_url 为 http(s) 地址）：开部署开关时转成
+    # 引擎表单的 url/url[] 字段由引擎侧取图（vLLM-Omni 编辑端点原生支持，
+    # 网关不代下载）；关着时与 file_id 一样 400。mask 无引擎侧 URL 形态
+    # （只收文件件），URL 引用恒拒
+    url_refs: list[str] = []
+    url_field_is_array = False
+    for key, value in body.items():
+        # 官方 JSON 的图片数组叫 images（EditImageBodyJsonParam）；官方 SDK
+        # 示例与老客户端也用 image 裸字符串——两种键名都收。数组物化成
+        # image[] 文件件（上游靠方括号区分文件数组），单值物化成 image。
+        # mask 同为图片引用（官方单值形态），物化成 mask 文件件
+        if key in ("images", "image"):
+            refs = value if isinstance(value, list) else [value]
+            field_name = "image[]" if isinstance(value, list) else "image"
+            url_field_is_array = url_field_is_array or isinstance(value, list)
+            for ref in refs:
+                if _image_ref_kind(ref) == "url":
+                    url_refs.append(ref["image_url"] if isinstance(ref, dict) else ref)
+                    continue
+                try:
+                    files.append(_image_ref_to_part(ref, field_name))
+                except _ImageRefError as e:
+                    return _reject_json_edits(operation, e, request_id)
+        elif key == "mask":
+            if _image_ref_kind(value) == "url":
+                return _reject_json_edits(
+                    operation,
+                    _ImageRefError("mask 仅支持 base64 data URL（引擎 mask 只收文件件）", "unsupported_image_ref"),
+                    request_id,
+                )
+            try:
+                files.append(_image_ref_to_part(value, "mask"))
+            except _ImageRefError as e:
+                return _reject_json_edits(operation, e, request_id)
+        elif value is None:
+            continue
+        elif isinstance(value, (str, int, float, bool)):
+            # 标量字段降级为表单字段（bool 出 true/false、数字出十进制串，
+            # 由 multipart_args 交给 httpx 按表单惯例渲染）
+            fields[key] = value
+        else:
+            return _stamp_request_id(
+                reject_response(
+                    None,
+                    operation,
+                    error_response(
+                        adapter.protocol,
+                        400,
+                        f"unsupported json field type for {key!r}",
+                        "invalid_request_error",
+                        "invalid_field",
+                    ),
+                    "invalid_field",
+                ),
+                operation,
+                request_id,
+            )
+    if url_refs:
+        # 远程 URL 引用批：开部署开关且（配置了名单位时）主机全在名单位内才放行。
+        # 取图发生在引擎侧，失败由引擎 400 回来——网关只管「允不允许发出」
+        if not settings.images_url_reference_enabled:
+            return _reject_json_edits(
+                operation,
+                _ImageRefError(
+                    "远程 URL 图片引用未启用（本部署 images_url_reference_enabled 关闭，可用 base64 data URL）",
+                    "unsupported_image_ref",
+                ),
+                request_id,
+            )
+        allow = settings.images_url_allowlist
+        if allow:
+            entries = [entry.strip().lower() for entry in allow.split(",") if entry.strip()]
+            for ref in url_refs:
+                host = _url_host(ref)
+                # 整词或点分后缀匹配：evil-example.com 不得借 example.com 过闸
+                if host is None or not any(host == e or host.endswith("." + e) for e in entries):
+                    return _reject_json_edits(
+                        operation,
+                        _ImageRefError(
+                            f"远程 URL 主机不在名单位内（{host}；可用 base64 data URL）",
+                            "unsupported_image_ref",
+                        ),
+                        request_id,
+                    )
+        # 引擎表单字段：vLLM-Omni 编辑端点 url / url[] 都收（Form(None) 双键）；
+        # 引用来自数组时按数组语义给 url[]，单值给 url
+        if url_field_is_array:
+            fields.setdefault("url[]", url_refs)
+        else:
+            fields.setdefault("url", url_refs[0])
+    if not files and not url_refs:
+        return _stamp_request_id(
+            reject_response(
+                None,
+                operation,
+                error_response(
+                    adapter.protocol, 400, "missing images to edit", "invalid_request_error", "missing_images"
+                ),
+                "missing_images",
+            ),
+            operation,
+            request_id,
+        )
+    return await _multipart_entry(
+        runtime,
+        request,
+        db,
+        redis,
+        operation=operation,
+        get_client=get_client,
+        request_id=request_id,
+        payload=fields,
+        files=files,
+    )
+
+
+class _ImageRefError(Exception):
+    """图片引用形态不受支持（携带对外 message 与错误码）。"""
+
+    def __init__(self, message: str, code: str):
+        super().__init__(message)
+        self.message = message
+        self.code = code
+
+
+def _reject_json_edits(operation: str, e: _ImageRefError, request_id: str):
+    """JSON 形态图片编辑的引用拒绝出口（指标口径与 multipart 入口一致）。"""
+    return _stamp_request_id(
+        reject_response(
+            None,
+            operation,
+            error_response("openai", 400, e.message, "invalid_request_error", e.code),
+            e.code,
+        ),
+        operation,
+        request_id,
+    )
+
+
+# data URL 的 mime → 文件扩展名（物化文件件取名用；上游普遍按魔数识别，
+# 文件名只是元信息）
+_DATA_URL_IMAGE_EXTS = {
+    "image/png": "png",
+    "image/jpeg": "jpg",
+    "image/webp": "webp",
+    "image/gif": "gif",
+    "image/bmp": "bmp",
+    "image/tiff": "tiff",
+}
+
+
+def _image_ref_kind(ref) -> str:
+    """官方图片引用形态判定：``data``（data URL）/ ``url``（远程 http(s)）/
+    ``other``（file_id、畸形）。``{"image_url": ...}`` 对象与裸字符串同判。"""
+    value = ref.get("image_url") if isinstance(ref, dict) else ref
+    if not isinstance(value, str):
+        return "other"
+    if value.startswith("data:"):
+        return "data"
+    if value.startswith("http://") or value.startswith("https://"):
+        return "url"
+    return "other"
+
+
+def _url_host(ref: str) -> str | None:
+    """http(s) URL 的主机名（小写）；非该形态或无主机返回 None。"""
+    parts = urlsplit(ref)
+    if parts.scheme not in ("http", "https"):
+        return None
+    return (parts.hostname or "").lower() or None
+
+
+def _image_ref_to_part(item, field_name: str) -> UploadPart:
+    """官方图片引用形态 → 文件件（data URL 物化）；不支持的形态抛 _ImageRefError。
+
+    只认 data URL（``data:<mime>;base64,<payload>`` 裸字符串或 ``{"image_url": ...}``
+    对象包着）；远程 URL 在入口按开关分流（见 _images_edits_json_entry），
+    到这里的非 data 形态即 file_id / 畸形——拒。
+    """
+    ref = item.get("image_url") if isinstance(item, dict) else item
+    if not isinstance(ref, str) or not ref.startswith("data:"):
+        raise _ImageRefError(
+            "图片引用只支持 base64 data URL 内嵌形态（file_id 不支持；远程 URL 需部署开启）",
+            "unsupported_image_ref",
+        )
+    # data URL: data:[<mime>][;base64],<payload>——官方图片接口只用 base64 形态
+    header, _, payload = ref[5:].partition(",")
+    if ";base64" not in header:
+        raise _ImageRefError("data URL 须为 base64 形态（data:<类型>;base64,<数据>）", "unsupported_image_ref")
+    try:
+        data = base64.b64decode(payload, validate=True)
+    except (ValueError, TypeError):
+        raise _ImageRefError("base64 数据解码失败", "invalid_base64") from None
+    if not data:
+        raise _ImageRefError("base64 数据为空", "invalid_base64")
+    mime = header.split(";")[0] or "application/octet-stream"
+    ext = _DATA_URL_IMAGE_EXTS.get(mime, "bin")
+    return UploadPart(field_name=field_name, filename=f"{field_name.rstrip('[]')}.{ext}", content_type=mime, data=data)
+
+
+async def _multipart_entry(
+    runtime,
+    request: Request,
+    db,
+    redis,
+    *,
+    operation: str,
+    get_client,
+    request_id: str | None = None,
+    payload: dict | None = None,
+    files: list[UploadPart] | None = None,
+):
+    """multipart 管道入口（表单解析可由调用方代劳：JSON 形态的图片编辑
+    物化出字段集与文件件后从本函数进入，与表单入站同一条路）。"""
+    if request_id is None:
+        request_id = uuid.uuid4().hex
+    adapter: ProtocolAdapter = ADAPTERS[operation]
+    if payload is not None:
+        # 调用方已物化好（JSON 形态的图片编辑）：跳过表单解析，直接进管道
+        fields = payload
+        files = files or []
+    else:
+        # 大小上限的预判与流式累计都在 read_multipart 内（Content-Length 预判 +
+        # 累计撞限都抛 too_large 的 FormReadError），这里只按出参映射出 413/400
+        try:
+            fields, files = await read_multipart(request)
+        except FormReadError as e:
+            status, code = form_reject_parts(e)
+            return _stamp_request_id(
+                reject_response(
+                    None,
+                    operation,
+                    error_response(adapter.protocol, status, str(e), "invalid_request_error", code),
+                    code,
+                ),
+                operation,
+                request_id,
+            )
+    if not fields.get("model"):
+        return _stamp_request_id(
+            reject_response(
+                None,
+                operation,
+                error_response(adapter.protocol, 400, "missing model", "invalid_request_error", "missing_model"),
+                "missing_model",
+            ),
+            operation,
+            request_id,
+        )
+    response = await _handle_inference_request(
+        runtime,
+        request,
+        db,
+        redis,
+        operation=operation,
+        get_client=get_client,
+        request_id=request_id,
+        payload=fields,
+        files=files,
+    )
+    _stamp_request_id(response, operation, request_id)
+    return response
+
+
+def _stamp_request_id(response, operation: str, request_id: str):
+    """出口统一盖请求 ID 响应头（头名按协议跟随官方惯例）。"""
     response.headers["x-request-id"] = request_id
     if operation.startswith("anthropic."):
         # 值与内部 request_id 严格同值（不加官方样式的 req_ 前缀）：报障贴来的号
@@ -755,62 +1109,85 @@ async def handle_inference_request(runtime, request: Request, db, redis, *, oper
 
 
 async def _handle_inference_request(
-    runtime, request: Request, db, redis, *, operation: str, get_client, request_id: str
+    runtime,
+    request: Request,
+    db,
+    redis,
+    *,
+    operation: str,
+    get_client,
+    request_id: str,
+    payload: dict | None = None,
+    files: list[UploadPart] | None = None,
 ):
     """处理一次推理请求：准入 → 协议过滤 → 选择器 → failover 转发 → 整形 → 结算/记账。
+
+    ``payload`` / ``files`` 由 multipart 入口预解析后传入；JSON 入口不传（本
+    函数自行读取解析，见下方 body 读取分支）。
 
     资金不变量由 hold guard 承担：admit 之后的一切异常路径（含 forward 抛出
     upstream_errors 之外的意外异常）统一走 finally 释放未结算的预扣——不依赖
     各出口各自记得调退款。正常产出响应（含流式）由结算多退少补闭环。
     """
     adapter: ProtocolAdapter = ADAPTERS[operation]
-    # 请求体上限先于解析与鉴权：无上限时匿名请求即可让服务全量缓冲超大 body
-    # （内存放大 + 事件循环阻塞）。Content-Length 头缺失/异常按无上限走流式累计。
-    content_length = request.headers.get("content-length")
-    if content_length is not None:
+    if payload is None:
+        # JSON 入站路径：请求体上限先于解析与鉴权（无上限时匿名请求即可让服务
+        # 全量缓冲超大 body——内存放大 + 事件循环阻塞）。Content-Length 头缺失/
+        # 异常按无上限走流式累计。
+        content_length = request.headers.get("content-length")
+        if content_length is not None:
+            try:
+                declared_len = int(content_length)
+            except ValueError:
+                declared_len = -1
+            if declared_len > settings.proxy_max_body_bytes:
+                return reject_response(
+                    None,
+                    operation,
+                    error_response(
+                        adapter.protocol,
+                        413,
+                        f"request body too large (max {settings.proxy_max_body_bytes} bytes)",
+                        "invalid_request_error",
+                        "body_too_large",
+                    ),
+                    "body_too_large",
+                )
         try:
-            declared_len = int(content_length)
-        except ValueError:
-            declared_len = -1
-        if declared_len > settings.proxy_max_body_bytes:
+            body = await _read_json_bounded(request)
+        except (_BodyTooLargeError, ValueError) as e:
+            detail = "request body too large" if isinstance(e, _BodyTooLargeError) else "invalid json body"
+            code = "body_too_large" if isinstance(e, _BodyTooLargeError) else "invalid_json"
             return reject_response(
                 None,
                 operation,
                 error_response(
                     adapter.protocol,
-                    413,
-                    f"request body too large (max {settings.proxy_max_body_bytes} bytes)",
+                    413 if isinstance(e, _BodyTooLargeError) else 400,
+                    detail,
                     "invalid_request_error",
-                    "body_too_large",
+                    code,
                 ),
-                "body_too_large",
-            )
-    try:
-        body = await _read_json_bounded(request)
-    except (_BodyTooLargeError, ValueError) as e:
-        detail = "request body too large" if isinstance(e, _BodyTooLargeError) else "invalid json body"
-        code = "body_too_large" if isinstance(e, _BodyTooLargeError) else "invalid_json"
-        return reject_response(
-            None,
-            operation,
-            error_response(
-                adapter.protocol,
-                413 if isinstance(e, _BodyTooLargeError) else 400,
-                detail,
-                "invalid_request_error",
                 code,
-            ),
-            code,
-        )
-    if not isinstance(body, dict):
-        return reject_response(
-            None,
-            operation,
-            error_response(
-                adapter.protocol, 400, "request body must be a json object", "invalid_request_error", "invalid_body"
-            ),
-            "invalid_body",
-        )
+            )
+        if not isinstance(body, dict):
+            return reject_response(
+                None,
+                operation,
+                error_response(
+                    adapter.protocol, 400, "request body must be a json object", "invalid_request_error", "invalid_body"
+                ),
+                "invalid_body",
+            )
+    else:
+        # multipart 入站：字段集当管道 body 用（model/stream/n/size 都在字段里），
+        # 文件元信息挂 ``__files`` 键供落账展示（原件不进 BodyStore；适配器重建
+        # 上游表单时跳过 ``__`` 前缀键，见 protocol.base.multipart_args）
+        # 大文件解析可能需要逐帧扫描，避免阻塞并发请求。
+        if operation in TRANSCRIPTION_OPERATIONS and any(len(f.data) > 512 * 1024 for f in files or []):
+            body = await asyncio.to_thread(form_loggable, payload, files or [])
+        else:
+            body = form_loggable(payload, files or [], parse_audio=operation in TRANSCRIPTION_OPERATIONS)
     start = time.monotonic()
     proxy_metrics.enter_request()
     _forward_result = None
@@ -827,6 +1204,31 @@ async def _handle_inference_request(
                 return e.response
             return reject_response(e.meta, operation, e.response, e.reject_reason)
         try:
+            # 落账体先按客户端原值：若 speech 换音色名，转发体改副本、log_body
+            # 保持原样（引擎唯一名「永不示出」，不能进 BodyStore 请求块——
+            # 租户侧日志详情可读请求体）
+            log_body = body
+            if operation == OPENAI_AUDIO_SPEECH:
+                # TTS 音色三级解析（本 Key 展示名 → 平台 id → 预置音色透传）：
+                # ``voice`` 主键 / ``speaker`` 别名 / dict 形态三条路都要过解析
+                # （只认 str 的 voice 会留下携带引擎真名直通上游的绕过口），命中
+                # 映射换引擎唯一名；归属不符/形状拒收走拒绝出口（未触达上游不落
+                # 账；预扣已建，拒绝随 return 走本层 finally 的 release 退款）
+                voice_arg = None
+                try:
+                    voice_arg = speech_voice_argument(body)
+                    if voice_arg is not None:
+                        resolved = await resolve_voice(db, ctx.key_id, voice_arg)
+                        forward_body = {**body, "voice": resolved}
+                        forward_body.pop("speaker", None)
+                        body = forward_body
+                except VoiceError as e:
+                    return reject_response(
+                        {"key_id": ctx.key_id, "tenant_id": ctx.tenant_id, "model_alias": entry.name},
+                        operation,
+                        error_response(adapter.protocol, 404, str(e), "invalid_request_error", "voice_not_found"),
+                        "voice_not_found",
+                    )
             _forward_result = await _forward_with_failover(
                 runtime,
                 redis,
@@ -841,10 +1243,12 @@ async def _handle_inference_request(
                 start,
                 get_client,
                 collect_passthrough_headers(request.headers),
+                files=files,
+                log_body=log_body,
             )
             return _forward_result
         finally:
-            # 未结算（转发抛意外异常 / respond 抛错）→ 兜底退款 + 归还占位；流式已
+            # 未结算（音色解析拒绝 / 转发抛意外异常 / respond 抛错）→ 兜底退款 + 归还占位；流式已
             # mark_streaming，release 为 no-op（结算由生成器 finally 闭环）
             await _release_if_unsettled(
                 held,
@@ -880,7 +1284,7 @@ async def _handle_inference_request(
             )
 
 
-def _upstream_deadline_seconds(payload: dict) -> float:
+def _upstream_deadline_seconds(adapter: ProtocolAdapter, payload: dict) -> float:
     """本次转发的上游墙钟上限（秒）。
 
     流式：``forward()`` 经 ``eager_stream`` 在**首个事件**返回，故等待它 = 等首字节，
@@ -888,8 +1292,12 @@ def _upstream_deadline_seconds(payload: dict) -> float:
     而不是挂到 read 空闲上限；首字之后的长间隔由 read_timeout 兜。
     非流式：响应只在生成完毕才回包，首字节与整体不可区分，只能整体限时
     （``upstream_nonstream_timeout``）。
+
+    流式判定经适配器的 ``is_streaming`` 钩子：speech 面的 ``stream_format``
+    扩展字段也触发流式分档（omni 语义），multipart 字段集的 ``stream`` 已在
+    入站解析时归一为 bool。
     """
-    return settings.upstream_ttfb_timeout if payload.get("stream") else settings.upstream_nonstream_timeout
+    return settings.upstream_ttfb_timeout if adapter.is_streaming(payload) else settings.upstream_nonstream_timeout
 
 
 class UpstreamDeadlineExceeded(httpx.ReadTimeout):
@@ -900,7 +1308,15 @@ class UpstreamDeadlineExceeded(httpx.ReadTimeout):
 
 
 async def _forward_bounded(
-    adapter, client, target, *, alias_name: str, payload: dict, timeout: float, passthrough_headers: dict | None = None
+    adapter,
+    client,
+    target,
+    *,
+    alias_name: str,
+    payload: dict,
+    timeout: float,
+    passthrough_headers: dict | None = None,
+    files: list[UploadPart] | None = None,
 ):
     """带墙钟上限的转发（见 :func:`_upstream_deadline_seconds`）。
 
@@ -911,13 +1327,18 @@ async def _forward_bounded(
     try:
         return await asyncio.wait_for(
             adapter.forward(
-                client, target, alias_name=alias_name, payload=payload, passthrough_headers=passthrough_headers
+                client,
+                target,
+                alias_name=alias_name,
+                payload=payload,
+                passthrough_headers=passthrough_headers,
+                files=files,
             ),
             timeout=timeout,
         )
     except asyncio.TimeoutError as e:
         raise UpstreamDeadlineExceeded(
-            f"upstream no response within {timeout:.0f}s (stream={bool(payload.get('stream'))})"
+            f"upstream no response within {timeout:.0f}s (stream={adapter.is_streaming(payload)})"
         ) from e
 
 
@@ -935,8 +1356,16 @@ async def _forward_with_failover(
     start,
     get_client,
     passthrough_headers,
+    files: list[UploadPart] | None = None,
+    log_body: dict | None = None,
 ):
-    """协议过滤 → 选择器 → failover 循环 → 整形 → 结算/记账（guard 由调用方兜底）。"""
+    """协议过滤 → 选择器 → failover 循环 → 整形 → 结算/记账（guard 由调用方兜底）。
+
+    ``body`` 是转发体（speech 已换引擎唯一名）；``log_body`` 是落账体（客户端
+    原值，None 时回落 ``body``）——见 ``_handle_inference_request`` 音色解析处。
+    """
+    if log_body is None:
+        log_body = body
     # 面级过滤（不做协议转换）：/v1/chat/completions 只选声明承接 openai.chat 的端点
     candidates = _face_candidates(entry, operation)
     if not candidates:
@@ -959,7 +1388,7 @@ async def _forward_with_failover(
     hashes = compute_boundary_hashes(operation, body) if runtime.selector.affinity_enabled else None
     scope = f"{entry.name}:{operation}"
 
-    deadline = _upstream_deadline_seconds(body)
+    deadline = _upstream_deadline_seconds(adapter, body)
     max_retries = entry.failover_max_retries if entry.failover_enabled else 0
     # strict（缓存优先）：亲和没有给出可用目标时选择器直接返回 None（快速失败），
     # 不甩到别的端点；亲和命中的请求失败后也不再换端（见循环内 break）
@@ -988,6 +1417,7 @@ async def _forward_with_failover(
                 payload=body,
                 timeout=deadline,
                 passthrough_headers=passthrough_headers,
+                files=files,
             )
         except adapter.upstream_errors as e:
             runtime.selector.report_failure(
@@ -1029,6 +1459,7 @@ async def _forward_with_failover(
             route_reason=reason,
             hashes=hashes,
             scope=scope,
+            log_body=log_body,
         )
 
     if last_error is None:
@@ -1060,7 +1491,7 @@ async def _forward_with_failover(
                 adapter.protocol,
                 status="error",
                 http_status=_upstream_status(last_error),
-                request_payload=body,
+                request_payload=log_body,
                 error_message=_upstream_error_message(last_error),
                 error_detail=_upstream_error_detail(last_error),
                 latency_ms=_elapsed_ms(start),
@@ -1098,13 +1529,17 @@ async def respond(
     route_reason: str,
     hashes: list[str] | None = None,
     scope: str = "",
+    log_body: dict | None = None,
 ):
     """收尾：流式逐帧转发 + 结束后落账，非流式整形返回 + 落账。
 
     ``hashes`` / ``scope`` 只为流式路径传递：成功记账（report_success + 亲和改绑）
     延迟到生成器收尾（_stream_body 的 finally）——成功判定标准是「流走完了」，
     不是「响应头拿到了」。
+    ``log_body`` 落账体（客户端原值；None 回落 ``body``），见 _forward_with_failover。
     """
+    if log_body is None:
+        log_body = body
     if result.stream is not None:
         # 结算责任移交流式生成器（其 finally 必结算）：外层 finally 不再兜底退款，
         # 否则生成器被消费前 release 全额退、消费后 settle 再调账 = 双重调账
@@ -1134,14 +1569,29 @@ async def respond(
                 hashes=hashes,
                 scope=scope,
                 stream_exited=stream_exited,
+                log_body=log_body,
             ),
-            media_type="text/event-stream",
+            # SSE 面走事件流惯例；裸音频流（speech 的 stream_format=audio）按上游
+            # Content-Type 透传（音频协商值不归一，见 SpeechAdapter._stream_raw_audio）
+            media_type=result.stream_media_type or "text/event-stream",
         )
         response.stream_exited = stream_exited
         return response
+    usage = result.usage
+    usage_estimated = False
+    if operation == OPENAI_AUDIO_SPEECH and not usage:
+        # 二进制 speech 响应缺 omni 计量头（SGLang-Omni 等不发 vLLM 私有头）：
+        # 按请求侧输入文本估 token 兜底（输出段无信号记 0）——透传原则里
+        # 「扩展头缺失不使网关失效」的落地；预扣的估算口径与此一致
+        usage = {"prompt_tokens": estimate_prompt_tokens(body, operation), "completion_tokens": 0}
+        usage_estimated = True
+        result.usage = usage
+    if operation in TRANSCRIPTION_OPERATIONS:
+        usage, usage_estimated = _complete_transcription_usage(usage, body, operation, entry)
+        result.usage = usage
     await asyncio.gather(
-        settle_usage(redis, ctx, entry.name, result.usage, reserved),
-        _settle_billing(held, entry, target, adapter, result.usage, operation, request_id),
+        settle_usage(redis, ctx, entry.name, usage, reserved),
+        _settle_billing(held, entry, target, adapter, usage, operation, request_id),
     )
     labels = proxy_metrics.outcome_labels(ctx, entry, target, operation)
     if adapter.records_logs:
@@ -1153,9 +1603,10 @@ async def respond(
                 target,
                 operation,
                 adapter.protocol,
-                usage=result.usage,
-                request_payload=body,
-                response_payload=result.body,
+                usage=usage,
+                usage_estimated=usage_estimated,
+                request_payload=log_body,
+                response_payload=_response_log_payload(result),
                 finish_reason=result.finish_reason,
                 latency_ms=_elapsed_ms(start),
                 request_id=request_id,
@@ -1166,17 +1617,54 @@ async def respond(
     proxy_metrics.record_outcome(
         labels,
         status="success",
-        usage=result.usage,
+        usage=usage,
         latency_ms=_elapsed_ms(start),
         retry_count=retry_count,
     )
+    if result.raw is not None:
+        # 二进制/纯文本响应（TTS 音频、images file 模式、STT 纯文本格式）：
+        # 字节原样透传，Content-Type / Content-Disposition 随体透传；无 model
+        # 字段可回写（响应体与头都没有）
+        return Response(content=result.raw, media_type=result.raw_content_type, headers=result.raw_headers)
     return JSONResponse(result.body)
 
 
+def _response_log_payload(result) -> dict | None:
+    """响应体落账形态：JSON 照 body；二进制响应只记元信息（类型 + 字节数）。"""
+    if result.raw is not None:
+        return {"binary_response": {"content_type": result.raw_content_type, "size": len(result.raw)}}
+    return result.body
+
+
+def _complete_transcription_usage(usage: dict | None, body: dict, operation: str, entry) -> tuple[dict, bool]:
+    """流式和非流式同一口径。缺少时长时不将字节预估当成实际用量。"""
+    result = dict(usage or {})
+    if stt_usage_seconds(result) is not None:
+        result["usage_source"] = "upstream"
+        return result, False
+    result.pop("seconds", None)
+    if entry is None or entry.stt_price_per_second is None:
+        return result, False
+    seconds = stt_settle_seconds(operation, entry, result, body)
+    if seconds is None:
+        result["usage_source"] = "missing"
+        return result, False
+    result.update(seconds=seconds, usage_source="media")
+    return result, True
+
+
 def _complete_stream_usage(
-    usage: dict | None, billable_parts: list[str], body: dict, operation: str, status: str
+    usage: dict | None, billable_parts: list[str], body: dict, operation: str, status: str, entry=None
 ) -> tuple[dict, bool]:
-    """补全流式用量，返回 (usage, 是否使用估算)；中断时部分上报值仅是下界。"""
+    """补全流式用量，返回 (usage, 是否使用估算)；中断时部分上报值仅是下界。
+
+    转写/翻译按上游时长或已解析的媒体时长计量。
+    """
+    if operation in TRANSCRIPTION_OPERATIONS:
+        return _complete_transcription_usage(usage, body, operation, entry)
+    if operation in IMAGE_OPERATIONS:
+        # 只有适配器确认交付的终图可以结算。预览后断流不得用预扣张数补齐。
+        return dict(usage or {}), False
     reported = (usage or {}).get("completion_tokens")
     if reported is None:
         reported = (usage or {}).get("output_tokens")
@@ -1220,6 +1708,7 @@ async def _stream_body(
     hashes: list[str] | None = None,
     scope: str = "",
     stream_exited: dict,
+    log_body: dict | None = None,
 ):
     """流式：逐帧转发，累加 usage/文本；结束或中断（客户端断连/上游断流）都落账结算。
 
@@ -1232,7 +1721,10 @@ async def _stream_body(
     与非流式「forward 返回即成功」不同，forward 在这里只证明响应头 + 首事件）；
     上游断流在 except 分支即按失败计（分类口径同 failover 循环）——半死端点
     （吐完首帧即死）若被记成功，失败计数会反复清零、永不熔断，亲和还把它固定给会话。
+    ``log_body`` 落账体（客户端原值；None 回落 ``body``），见 _forward_with_failover。
     """
+    if log_body is None:
+        log_body = body
     usage: dict | None = None
     parts: list[str] = []
     billable_parts: list[str] = []
@@ -1257,17 +1749,21 @@ async def _stream_body(
                 billable_parts.append(ev.text)
             if ev.billable_text:
                 billable_parts.append(ev.billable_text)
-            yield ev.wire
+            if ev.wire:  # 空 wire 是纯控制帧（裸音频流的收尾标记），不产生输出字节
+                yield ev.wire
             if ev.upstream_error:
                 status = "error"
                 error_message = ev.upstream_error
-                runtime.selector.report_failure(target.endpoint_id, cooldown=True)
+                # 图片拒绝、坏终图与整包解析失败同口径。不能因内容拒绝摘除唯一的图片端点。
+                cooldown = operation not in IMAGE_OPERATIONS or len(_face_candidates(entry, operation)) > 1
+                runtime.selector.report_failure(target.endpoint_id, cooldown=cooldown)
                 break
-        # Anthropic 的 message_start 已带占位 output_tokens=1；若没有带 stop_reason
-        # 的 message_delta，正常迭代结束也可能只是上游提前 EOF，仍须按已收到内容估算。
-        # Responses 无 [DONE] 尾哨兵：终态事件（completed/incomplete/failed/done，
-        # 适配器映射为 finish_reason）即正常收尾的标志——EOF 未见到终态事件同判 interrupted。
-        if status == "success" and operation in (ANTHROPIC_MESSAGES, OPENAI_RESPONSES) and finish_reason is None:
+        # 正常收尾的必要条件按协议分两类（适配器 requires_terminal_event 声明，
+        # 管道不枚举操作）：无 [DONE] 尾哨兵的协议（anthropic / responses /
+        # speech）须见过终态事件（finish_reason 帧）才算正常——干净 EOF 可能只是
+        # 上游提前断流，未见终态事件判 interrupted。Anthropic 的 message_start 已带
+        # 占位 output_tokens=1，提前 EOF 时仍须按已收到内容估算 usage。
+        if status == "success" and adapter.requires_terminal_event and finish_reason is None:
             status = "interrupted"
     except (GeneratorExit, asyncio.CancelledError):
         status = "interrupted"
@@ -1305,7 +1801,7 @@ async def _stream_body(
             # 任何已交付内容）时保持 usage=None——没有可归属的生成用量。
             usage_estimated = False
             if status != "error" or usage is not None or billable_parts:
-                usage, usage_estimated = _complete_stream_usage(usage, billable_parts, body, operation, status)
+                usage, usage_estimated = _complete_stream_usage(usage, billable_parts, body, operation, status, entry)
             await asyncio.gather(
                 settle_usage(redis, ctx, entry.name, usage, reserved),
                 _settle_billing(held, entry, target, adapter, usage, operation, request_id),
@@ -1324,7 +1820,7 @@ async def _stream_body(
                         http_status=200 if status == "success" else None,
                         usage=usage,
                         usage_estimated=usage_estimated,
-                        request_payload=body,
+                        request_payload=log_body,
                         response_payload={"model": entry.name, "role": "assistant", "content": "".join(parts)},
                         error_message=error_message,
                         latency_ms=_elapsed_ms(start),
