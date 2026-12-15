@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 
+import pytest
+
 from llmpod.apps.manager.deployment import image_catalog
 from llmpod.apps.manager.deployment.engine.base import merge_start_args
 from llmpod.apps.manager.deployment.image_catalog import ImageEntry, resolve_images, list_entries
@@ -821,7 +823,6 @@ class TestCategoryDimension:
         return [e.id for e in image_catalog.resolve_images(engine="eax", arch="nvidia", **kw)]
 
     def test_no_model_type_hits_only_generic(self, monkeypatch):
-        # 既有 145 处调用不传 model_type → 行为逐字不变，只拿通用条目
         assert self._resolve(self._entries(), monkeypatch, driver_version="595.84") == ["chat"]
 
     def test_chat_category_hits_generic(self, monkeypatch):
@@ -836,45 +837,40 @@ class TestCategoryDimension:
         assert self._resolve(self._entries(), monkeypatch, driver_version="550", model_type="image") == []
 
     def test_engine_without_specialized_serves_all_generic(self, monkeypatch):
-        # 无专属条目的引擎（SGLang 等）：任何类别都走通用条目
+        # 未注册引擎没有专属条目时保留通用镜像
         entries = [ImageEntry(id="only", engine="eax", arch="nvidia", engine_version="1", image="x")]
         assert self._resolve(entries, monkeypatch, model_type="image") == ["only"]
 
 
-class TestExclusiveCategories:
-    """引擎声明的独占类别（vLLM 的 image/tts）：只能命中专属镜像，通用条目一律不参与。
+class TestEngineCategorySupport:
+    @pytest.mark.parametrize(
+        ("engine", "model_type"),
+        [("vllm", "image"), ("vllm", "tts"), ("sglang", "tts"), ("mindie", "image"), ("mindie", "stt")],
+    )
+    def test_unsupported_category_excluded_everywhere(self, monkeypatch, engine, model_type):
+        entries = (
+            ImageEntry(id="generic", engine=engine, arch="nvidia", image="generic-img"),
+            ImageEntry(id="stale", engine=engine, arch="nvidia", image="stale-img", categories=[model_type]),
+        )
+        monkeypatch.setattr(image_catalog, "_load", lambda: entries)
+        query = dict(engine=engine, arch="nvidia", model_type=model_type)
+        assert not list_entries(**query)
+        assert not list_entries(model_type=model_type)
+        assert not resolve_images(**query)
+        assert "未找到" in image_catalog.explain_unresolved(**query)
+        assert len(list_entries(engine=engine)) == 2
 
-    不看架构——某架构下没有该类别专属条目时结果为空，绝不回落到通用镜像
-    （如 cann 的 image、rocm 的 image/tts 不应列出 vllm-ascend / vllm-openai-rocm）。
-    """
-
-    def _resolve(self, entries, monkeypatch, **kw):
-        monkeypatch.setattr(image_catalog, "_load", lambda: tuple(entries))
-        return [e.id for e in image_catalog.resolve_images(engine="vllm", **kw)]
-
-    def test_generic_excluded_even_without_same_arch_specialized(self, monkeypatch):
-        # rocm 无 image 专属条目：通用条目也不得入选 → 空
-        entries = [ImageEntry(id="rocm-chat", engine="vllm", arch="rocm", engine_version="0.34.0", image="r")]
-        assert self._resolve(entries, monkeypatch, arch="rocm", model_type="image") == []
-
-    def test_specialized_still_wins(self, monkeypatch):
-        entries = [
-            ImageEntry(id="chat", engine="vllm", arch="nvidia", engine_version="0.34.0", image="c"),
-            ImageEntry(
-                id="omni", engine="vllm", arch="nvidia", engine_version="0.34.0", image="o", categories=["image", "tts"]
-            ),
-        ]
-        assert self._resolve(entries, monkeypatch, arch="nvidia", model_type="image") == ["omni"]
-
-    def test_non_exclusive_category_keeps_generic(self, monkeypatch):
-        # stt 不是独占类别：nvidia 无同架构专属条目时通用条目可用（vLLM 主线原生转写）
-        entries = [ImageEntry(id="chat", engine="vllm", arch="nvidia", engine_version="0.34.0", image="c")]
-        assert self._resolve(entries, monkeypatch, arch="nvidia", model_type="stt") == ["chat"]
-
-    def test_list_entries_same_rule(self, monkeypatch):
-        entries = [ImageEntry(id="rocm-chat", engine="vllm", arch="rocm", engine_version="0.34.0", image="r")]
-        monkeypatch.setattr(image_catalog, "_load", lambda: tuple(entries))
-        assert image_catalog.list_entries(engine="vllm", arch="rocm", model_type="tts") == []
+    def test_list_across_engines_respects_each_category_and_version(self, monkeypatch):
+        entries = (
+            ImageEntry(id="old", engine="sglang", arch="nvidia", image="old-img", engine_version="0.5.9"),
+            ImageEntry(id="new", engine="sglang", arch="nvidia", image="new-img", engine_version="0.5.10"),
+            ImageEntry(id="v", engine="vllm", arch="nvidia", image="v-img", engine_version="0.7.3"),
+            ImageEntry(id="m", engine="mindie", arch="cann", image="m-img"),
+        )
+        monkeypatch.setattr(image_catalog, "_load", lambda: entries)
+        assert {entry.id for entry in list_entries(model_type="stt")} == {"new", "v"}
+        detail = image_catalog.explain_unresolved(engine="sglang", arch="nvidia", model_type="stt")
+        assert "new-img" in detail and "old-img" not in detail
 
 
 class TestCategoryEngineFloor:
@@ -905,9 +901,9 @@ class TestCategoryEngineFloor:
     def test_specialized_entry_not_bound_by_floor(self, monkeypatch):
         # 专属条目（categories 命中）即使版本低于通用下限也保留：以 catalog 为准
         entries = [
-            ImageEntry(id="omni", engine="vllm", arch="nvidia", engine_version="0.32.0", image="i", categories=["tts"])
+            ImageEntry(id="asr", engine="vllm", arch="nvidia", engine_version="0.6.6", image="i", categories=["stt"])
         ]
-        assert self._resolve(entries, monkeypatch, model_type="tts") == ["omni"]
+        assert self._resolve(entries, monkeypatch, model_type="stt") == ["asr"]
 
     def test_version_unknown_not_filtered(self, monkeypatch):
         # 版本未知的通用条目不过滤（缺数据不卡）
@@ -993,7 +989,7 @@ class TestRealCatalogCategoryResolution:
         ]
         assert "0.6.6" not in versions
         assert all(image_catalog.version_key(v) >= image_catalog.version_key("0.7.3") for v in versions if v)
-        # 通用条目：≤0.7.3 的解析被拒
+        # 通用条目：<0.7.3 的解析被拒
         assert (
             image_catalog.pick_entry(
                 engine="vllm", arch="nvidia", driver_version="550.16", engine_version="0.6.6", model_type="stt"
@@ -1283,19 +1279,16 @@ class TestSglangLatestVersions:
 
 
 class TestSglangListedVersions:
-    """管理端镜像下拉只按引擎查询（无卡型号/驱动），可见版本由条目的必需声明决定。
-
-    前端 Step1 的真实调用是 ``list_inference_images(engine="sglang")``。曾整条 0.5.x 线
-    都带 ``gpu_model_required``/``driver_required``，于是下拉只出现 0.3.0～0.4.10。
-    这里锁住「只放开有代表性的版本，不是整条线」这件事。
-    """
+    """部署向导按引擎和模型类别查询，不指定卡型号或驱动。"""
 
     def test_lists_exactly_two_sglang_05x_versions(self):
         """放开的两条是 0.5.23 与 0.5.19，其余 0.5.x 一律不出现。"""
         from llmpod.apps.webserver.routes.admin.inference_image import list_inference_images
 
         payload = asyncio.run(
-            list_inference_images(engine="sglang", arch=None, engine_version=None, gpu_model=None, driver_version=None)
+            list_inference_images(
+                engine="sglang", arch=None, engine_version=None, gpu_model=None, driver_version=None, model_type="llm"
+            )
         )
         visible_05x = [e.engine_version for e in payload["data"] if (e.engine_version or "").startswith("0.5")]
         assert visible_05x == ["0.5.23", "0.5.19"]

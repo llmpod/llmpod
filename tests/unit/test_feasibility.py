@@ -422,7 +422,6 @@ class TestAssessFeasibility:
 
         monkeypatch.setattr(feas, "_collect_gpu_resources", _fake_collect)
         # 不存在的类别：无任何已注册引擎声明支持 → 不可部署
-        # （stt 与 tts 现均已被 vLLM 支持，只能用编造值当哨兵）
         report = await feas.assess_feasibility(
             db=None, model_size_gb=10.0, model_type="unsupported_type", model_format=None
         )

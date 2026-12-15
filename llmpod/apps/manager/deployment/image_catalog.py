@@ -1,6 +1,6 @@
 """推理镜像映射 catalog（纯函数，零 DB）。
 
-按 (engine, arch, gpu_model, driver_version, engine_version) 五维匹配，返回可用镜像**列表** +
+按引擎、模型类别、架构、GPU 型号、驱动和镜像版本匹配，返回可用镜像**列表** +
 额外参数（params）。数据在 ``llmpod/config/inference_images.json``（配置文件，零依赖）。
 
 id 唯一标识一条镜像变体（同 engine_version 可多条——这正是返回 list 的原因）。
@@ -24,7 +24,7 @@ log = logging.getLogger("llmpod.apps.manager.deployment.image_catalog")
 
 
 class ImageEntry(BaseModel):
-    """一条镜像变体：五维键 → image + 额外参数。"""
+    """一条镜像变体及其默认参数。"""
 
     id: str
     engine: str
@@ -41,7 +41,6 @@ class ImageEntry(BaseModel):
     default: bool = False
     params: dict = Field(default_factory=dict, description="额外参数 floor：{args:[...], env:{...}}")
     # 模型类别专属（None=通用条目，按类别无关解析；列表=仅该类别的模型可选）。
-    # 通用与专属镜像的选择规则见 :func:`_category_ok`。
     categories: list[str] | None = Field(None, description="模型类别白名单；None=通用（不限类别），非空=仅这些类别可选")
     # 解压后镜像体积（GB，可选）：PULL_IMAGE 看门狗按此分桶（无标注回落保守默认），
     # 小镜像断供时更快失败而非空等长超时。运维按 registry 实际大小标注即可。
@@ -222,71 +221,40 @@ def _specificity(entry: ImageEntry, gpu_specific: bool, driver_known: bool) -> t
     return (1 if gpu_specific else 0, driver_boost, 1 if entry.default else 0)
 
 
-def _specialized_categories(entries: tuple[ImageEntry, ...] | list[ImageEntry], engine: str) -> set[str]:
-    """某引擎声明了专属镜像的类别集（扫该引擎所有条目的 ``categories``）。
-
-    用于裁决通用条目：当该引擎对某类别有专属镜像时，通用条目退出该类别的候选，
-    否则图像请求会同时拿到 chat 通用镜像与 omni 专属镜像，按 specificity 可能误选 chat。
-    """
-    out: set[str] = set()
-    for e in entries:
-        if e.engine == engine and e.categories:
-            out.update(e.categories)
-    return out
-
-
-@lru_cache(maxsize=None)
-def _engine_category_policy(engine: str | None) -> tuple[dict[str, str], frozenset[str]]:
-    """该引擎的类别规则：(类别 → 最低引擎版本, 只能走专属镜像的类别集)。
-
-    规则是适配器上的类常量，按引擎缓存。函数内延迟 import：engine 子包在模块级 import
-    本模块，反向只能延迟，避免循环导入。引擎未注册 → 空规则（缺数据不卡，维持旧行为）。
-    """
-    if not engine:
-        return {}, frozenset()
-    from llmpod.apps.manager.deployment.engine import get_adapter
-
-    try:
-        adapter = get_adapter(engine)
-    except LLMPodValidationError:
-        # 引擎未注册（get_adapter 的唯一拒绝形态）：缺数据不卡
-        return {}, frozenset()
-    return dict(adapter.category_engine_floors), adapter.exclusive_categories
-
-
-def _floor_ok(entry: ImageEntry, model_type: str | None, floors: dict[str, str]) -> bool:
-    """通用条目是否满足该类别的最低引擎版本。
-
-    专属条目（categories 非空）不受约束——以 catalog 存在性为准；版本未知/无下限放行。
-    """
-    if model_type is None or entry.categories is not None:
-        return True
-    floor = floors.get(model_type)
-    if floor is None or not entry.engine_version:
-        return True
-    return version_key(entry.engine_version) >= version_key(floor)
-
-
-def _category_ok(
-    entry: ImageEntry,
-    model_type: str | None,
-    specialized: set[str],
-    exclusive: frozenset[str],
-) -> bool:
-    """条目是否可用于该模型类别。
-
-    - 未传类别（展示/旧调用）：只放行通用条目——与「五维无类别维」的旧行为逐字一致；
-    - 传了类别：专属条目要求类别命中；通用条目在以下任一情形退出候选：
-      ① 该类别是引擎声明的独占类别（必须专属镜像，不看架构）；
-      ② 该引擎对该类别有专属镜像（专属不满足条件即 miss，绝不回落通用）。
-    """
+def _category_entries(engine: str | None, model_type: str | None, *, include_all: bool = False) -> list[ImageEntry]:
+    """按引擎能力筛选候选。未指定类别时，管理列表展示全部，部署只选通用镜像。"""
+    entries = [e for e in _load() if engine is None or e.engine == engine]
     if model_type is None:
-        return entry.categories is None
-    if entry.categories is not None:
-        return model_type in entry.categories
-    if model_type in exclusive:
-        return False
-    return model_type not in specialized
+        return entries if include_all else [e for e in entries if e.categories is None]
+
+    # 延迟导入，避免引擎注册时循环导入镜像目录。未注册引擎沿用目录自身的限制。
+    from llmpod.apps.manager.deployment.engine import get_adapter, registered_engines
+
+    engines = {e.engine for e in entries}
+    floors = {}
+    for name in engines.intersection(registered_engines()):
+        adapter = get_adapter(name)
+        if model_type not in adapter.supported_categories:
+            engines.remove(name)
+            continue
+        floor = adapter.category_engine_floors.get(model_type)
+        if floor:
+            floors[name] = version_key(floor)
+
+    # 专属条目按引擎优先。即使设备或驱动不匹配，也不能回落到同引擎的通用镜像。
+    specialized = {e.engine for e in entries if e.categories and model_type in e.categories}
+    out = []
+    for entry in entries:
+        if entry.engine not in engines:
+            continue
+        if entry.categories is not None:
+            if model_type in entry.categories:
+                out.append(entry)
+        elif entry.engine not in specialized:
+            floor = floors.get(entry.engine)
+            if not floor or not entry.engine_version or version_key(entry.engine_version) >= floor:
+                out.append(entry)
+    return out
 
 
 def resolve_images(
@@ -298,17 +266,10 @@ def resolve_images(
     engine_version: str | None = None,
     model_type: str | None = None,
 ) -> list[ImageEntry]:
-    """五维过滤 + 类别维 + specificity 排序，返回可用镜像列表（top 为首选）。"""
-    entries = _load()
-    specialized = _specialized_categories(entries, engine)
-    floors, exclusive = _engine_category_policy(engine)
+    """按模型类别和硬件条件匹配镜像，优先返回最具体的条目。"""
     matched: list[tuple[tuple[int, int, int], ImageEntry]] = []
-    for e in entries:
-        if e.engine != engine or e.arch != arch:
-            continue
-        if not _category_ok(e, model_type, specialized, exclusive):
-            continue
-        if not _floor_ok(e, model_type, floors):
+    for e in _category_entries(engine, model_type):
+        if e.arch != arch:
             continue
         if e.gpu_model_required and not gpu_model:
             continue
@@ -405,24 +366,10 @@ def list_entries(
     driver_version: str | None = None,
     model_type: str | None = None,
 ) -> list[ImageEntry]:
-    """列举（端点用）：按给定维度过滤，组内引擎版本从新到旧（无版本条目置组尾）。
-
-    ``model_type``：``None`` = 不按类别过滤（镜像管理屏展示全部）；给定则与解析同判据
-    （专属条目命中类别、通用条目在该引擎对该类别有专属镜像时退出）——向导下拉据此避免
-    chat 与 omni 镜像混排。
-    """
-    entries = _load()
-    specialized = _specialized_categories(entries, engine) if engine is not None else set()
-    floors, exclusive = _engine_category_policy(engine)
+    """按查询条件列举镜像，组内按引擎版本降序排列。"""
     out: list[ImageEntry] = []
-    for e in entries:
-        if engine is not None and e.engine != engine:
-            continue
+    for e in _category_entries(engine, model_type, include_all=True):
         if arch is not None and e.arch != arch:
-            continue
-        if model_type is not None and not _category_ok(e, model_type, specialized, exclusive):
-            continue
-        if not _floor_ok(e, model_type, floors):
             continue
         if e.gpu_model_required and not gpu_model:
             continue
@@ -456,8 +403,7 @@ def resolve_image_ref(
     返回 ``(image_ref, entry)``——``entry`` 供 ``assemble_args/assemble_env`` 的 image 层
     参数用；显式 image 覆盖时 catalog 仍尽力取 params（miss 则 entry=None，不 raise）。
 
-    ``model_type`` 透传给 :func:`pick_entry`：图像模型据类别解析到该引擎的 omni 镜像，
-    专属镜像不满足驱动/版本即 miss（不回落 chat 镜像）。
+    目录候选受引擎能力和模型类别约束，显式指定的镜像仍优先。
     """
     entry = pick_entry(
         engine=engine,
@@ -486,19 +432,11 @@ def explain_unresolved(
 
     放宽 driver/gpu 过滤，按 engine+arch+engine_version 找候选条目，列出**真实镜像**及其驱动/型号
     要求并标注当前卡是否满足——让用户知道「该升到什么驱动」或「该换什么 image_tag」。
-    ``model_type`` 传给候选过滤：图像模型只列该引擎的图像专属镜像（不列 chat 镜像，免得
-    用户以为换个 chat 镜像就能跑图像）。
     """
-    entries = _load()
-    specialized = _specialized_categories(entries, engine)
-    _, exclusive = _engine_category_policy(engine)
     cands = [
         e
-        for e in entries
-        if e.engine == engine
-        and e.arch == arch
-        and (engine_version is None or e.engine_version == engine_version)
-        and (model_type is None or _category_ok(e, model_type, specialized, exclusive))
+        for e in _category_entries(engine, model_type)
+        if e.arch == arch and (engine_version is None or e.engine_version == engine_version)
     ]
     tag = f"@{engine_version}" if engine_version else ""
     if not cands:

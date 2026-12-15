@@ -297,16 +297,11 @@ class EngineAdapter(ABC):
     # 收录即历史事实，修改/新增须带一手核验证据（tag 源码逐版 + 本地镜像工件复核，
     # 方法见各引擎注释）。缺省空 = 声明的协议全版本可用。
     protocol_floors: dict[str, str] = {}
-    # 各模型类别的最低引擎版本（类别 → 引入版本，如 {ModelType.STT: "0.7.3"}）：
-    # **只约束通用镜像条目**（categories 为空的条目）——该引擎对该类别没有专属镜像、
-    # 靠通用镜像兜底时，低于此版本不列也不解析。专属条目（categories 非空）以 catalog
-    # 存在性为准，不受本表约束（如 vLLM-Omni 的 0.32.0 条目真实存在即可部署）。
-    # 收录即历史事实，修改/新增须带一手核验证据。缺省空 = 该类别不限版本。
+    # 专属镜像由目录明确声明，最低版本只限制通用镜像。
     category_engine_floors: dict[str, str] = {}
-    # 只能走专属镜像的类别（如某引擎的媒体类别必须用专属镜像）：这些类别下
-    # 通用条目一律不参与候选（不看架构）——某架构没有该类别专属条目时结果为空，绝不
-    # 回落到通用镜像（否则会列出 chat 镜像）。
-    exclusive_categories: frozenset[str] = frozenset()
+    # 未单独声明的类别沿用引擎的并行能力。
+    category_parallel: dict[str, list[str]] = {}
+    single_node_categories: frozenset[str] = frozenset()
 
     @classmethod
     def protocols_for(cls, model_type: str, engine_version: str | None = None) -> list[str]:
@@ -534,23 +529,10 @@ class EngineAdapter(ABC):
 
     @classmethod
     def supports_multinode_for(cls, model_type: str | None) -> bool:
-        """该模型类别是否允许平台多机部署（无版本维）：默认取类级声明。
-
-        结构校验（``validate_topology``）手里只有适配器**类**，拿不到实例与镜像版本，
-        故类别级的多机门控走这个 classmethod；SGLang 之类「同引擎不同类别多机能力不同」
-        的覆写它。带版本的最终判定见 :meth:`supports_multinode_at`。
-        """
-        return cls.supports_multinode
+        """拓扑展开时先按类别判断多机能力，镜像版本由 supports_multinode_at 再检查。"""
+        return cls.supports_multinode and model_type not in cls.single_node_categories
 
     def supports_multinode_at(self, engine_version: str | None, *, model_type: str | None = None) -> bool:
-        """引擎声明 ∧ 所固定镜像版本的多机词表（版本未收录 = 按最新词表，不降档）。
-
-        inspect 回显（前端 nnodes 门控）与 vLLM 旧镜像组装期硬拒共用同一判据——
-        两处各写一份迟早漂成「显示放行、组装才拒」。实例方法（``engine_name`` 由
-        注册表注入到实例，classmethod 拿不到）。
-
-        ``model_type``：按类别禁多机的引擎覆写（如 SGLang 文生图未验证多机）。默认忽略。
-        """
         from llmpod.apps.manager.deployment.image_catalog import engine_vocab
 
         if not self.supports_multinode_for(model_type):
@@ -558,19 +540,30 @@ class EngineAdapter(ABC):
         vocab = engine_vocab(self.engine_name, engine_version)
         return vocab is None or vocab.multinode
 
-    def supported_parallel_at(self, engine_version: str | None, *, model_type: str | None = None) -> list[str]:
-        """该引擎版本的有效并行词表：镜像词表判为不存在的项剔除（如 SGLang 0.4.2/0.4.6
-        无 --pp-size）。inspect 的 pp 门控与 SGLang 组装期硬拒同源——否则前端绿灯、
-        提交后烧完下载和卡租约才在组装期炸。版本未收录 = 按最新全保留。
+    @classmethod
+    def supported_parallel_for(cls, model_type: str | None) -> list[str]:
+        if model_type and model_type in cls.category_parallel:
+            return list(cls.category_parallel[model_type])
+        return list(cls.supported_parallel)
 
-        ``model_type``：按类别收窄并行词的引擎覆写（如 SGLang 文生图只支持 tp）。默认忽略。
-        """
+    def supported_parallel_at(self, engine_version: str | None, *, model_type: str | None = None) -> list[str]:
+        """按模型类别和镜像版本收窄并行能力，预检和启动共用。"""
         from llmpod.apps.manager.deployment.image_catalog import engine_vocab
 
+        modes = self.supported_parallel_for(model_type)
         vocab = engine_vocab(self.engine_name, engine_version)
-        if vocab is None or vocab.pp:
-            return list(self.supported_parallel)
-        return [p for p in self.supported_parallel if p != "pp"]
+        if vocab is not None and not vocab.pp:
+            return [mode for mode in modes if mode != "pp"]
+        return modes
+
+    def validate_instance_parallel(
+        self, instance: InstanceSpec, model_type: str | None, engine_version: str | None, *, label: str
+    ) -> None:
+        """用预检的判据核对实际分片，避免启动时忽略已分配的流水线或多机资源。"""
+        if instance.pp > 1 and "pp" not in self.supported_parallel_at(engine_version, model_type=model_type):
+            raise LLMPodValidationError(f"{label} 不支持流水线并行（pp={instance.pp}），请设 pp=1")
+        if instance.nnodes > 1 and not self.supports_multinode_at(engine_version, model_type=model_type):
+            raise LLMPodValidationError(f"{label} 不支持平台的多机部署参数（nnodes={instance.nnodes}），请设 nnodes=1")
 
     @classmethod
     def validate_parallel(
@@ -594,10 +587,11 @@ class EngineAdapter(ABC):
             reason = parallel.pp_reject_reason(pp, architecture=architecture, model_type=model_type)
             if reason:
                 raise LLMPodValidationError(f"{tag}{reason}；确要尝试请 force=true（由引擎裁决）")
-            if "pp" not in cls.supported_parallel:
+            modes = cls.supported_parallel_for(model_type)
+            if "pp" not in modes:
                 raise LLMPodValidationError(
                     f"引擎 {cls.__name__} 未声明支持流水线并行{tag}：pp={pp}，"
-                    f"声明的能力为 {cls.supported_parallel or ['(无)']}；确要尝试请 force=true（由引擎裁决）"
+                    f"声明的能力为 {modes or ['(无)']}；确要尝试请 force=true（由引擎裁决）"
                 )
 
     @classmethod
@@ -896,8 +890,7 @@ class EngineAdapter(ABC):
             except ValueError as e:
                 raise LLMPodValidationError(
                     f"完整启动命令中 {flag} 的值不是合法 JSON（{e}）。"
-                    "JSON 需整体用引号包成一个参数，"
-                    f'如 --compilation-config \'{{"cudagraph_mode": "FULL_DECODE_ONLY"}}\''
+                    "请用单引号包裹完整的 JSON 值，并用双引号包裹其中的键名。"
                 ) from e
 
     def split_command(

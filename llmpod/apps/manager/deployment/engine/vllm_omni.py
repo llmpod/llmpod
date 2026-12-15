@@ -7,8 +7,8 @@ tp 并行。能力声明按类别由本适配器承载，``vllm`` 不再声明�
 
 from __future__ import annotations
 
-from llmpod.apps.manager.deployment.engine.base import fill_absent_args
-from llmpod.apps.manager.deployment.engine.vllm import VLLMAdapter
+from llmpod.apps.manager.deployment.engine.base import ParamSuggestion, fill_absent_args
+from llmpod.apps.manager.deployment.engine.vllm_base import VLLMBaseAdapter
 from llmpod.apps.manager.deployment.schemas import InstanceSpec, Topology
 from llmpod.config.enums import ModelType
 from llmpod.config.operations import (
@@ -24,9 +24,12 @@ _CATEGORY_LABELS = {
 }
 
 
-class VLLMOmniAdapter(VLLMAdapter):
+class VLLMOmniAdapter(VLLMBaseAdapter):
     """vLLM-Omni 适配器（文生图 / 文生音）。"""
 
+    supported_formats = ["safetensors"]
+    supported_protocols = ["openai"]
+    default_protocol = "openai"
     supported_gpu_archs = ["nvidia"]
     supported_categories = [ModelType.IMAGE, ModelType.TTS]
     supported_operations = [
@@ -43,12 +46,23 @@ class VLLMOmniAdapter(VLLMAdapter):
     }
 
     # omni 镜像无默认 ENTRYPOINT，必须显式 vllm serve
-    entrypoint = VLLMAdapter.command_prefix
-    # 不补 chat 的 --max-num-seqs / --compilation-config
-    _injects_chat_defaults = False
-
-    # 系统必控 flag：用户 extra_args 同名不覆盖（防把 omni 部署改成 chat 语义）
-    protected_flags = VLLMAdapter.protected_flags + ["--omni"]
+    entrypoint = list(VLLMBaseAdapter.command_prefix)
+    trust_remote_code_flag = "--trust-remote-code"
+    memory_utilization_flag = "--gpu-memory-utilization"
+    protected_flags = [
+        "--model",
+        "--served-model-name",
+        "--host",
+        "--port",
+        "--tensor-parallel-size",
+        "--omni",
+    ]
+    command_json_value_flags = {"--stage-overrides"}
+    param_suggestions = [
+        ParamSuggestion(name="--deploy-config", hint="镜像内的多阶段部署 YAML 路径"),
+        ParamSuggestion(name="--stage-overrides", hint="按阶段覆盖配置，值为 JSON 对象"),
+        ParamSuggestion(name="--task-type", hint="模型支持的启动任务类型，如 VoiceDesign"),
+    ]
 
     # 支持图生图（TI2I）的 vLLM-Omni pipeline 架构，按 diffusers ``_class_name`` 的 casefold
     # 形态存放（与 ``Model.architecture`` 存的值同形态，见
@@ -83,9 +97,7 @@ class VLLMOmniAdapter(VLLMAdapter):
         按最保守的「仅生成」处理。
         """
         faces = super().faces_for(family, model_type, engine_version, architecture)
-        if model_type == ModelType.IMAGE and not (
-            architecture and architecture.casefold() in cls._TI2I_ARCHITECTURES
-        ):
+        if model_type == ModelType.IMAGE and not (architecture and architecture.casefold() in cls._TI2I_ARCHITECTURES):
             faces = [face for face in faces if face != OPENAI_IMAGES_EDITS]
         return faces
 
@@ -97,33 +109,16 @@ class VLLMOmniAdapter(VLLMAdapter):
         *,
         engine_version: str | None = None,
     ) -> list[str]:
-        """omni 类类别共用的启动参数：``vllm serve <path> --omni``。
-
-        **不注入任何 chat 侧 flag**——``--omni`` 走的是 omni 特有的推理管线（DiT /
-        talker+code2wav），解析器、context-length、prompt-tokens-details、tool-calling
-        都不适用，传给 omni 会 argparse 崩或语义错。
-
-        **模型专属参数不由网关注入**：文生图的 ``--deploy-config`` 与文生音的
-        ``--deploy-config`` / ``--stage-overrides`` / ``--task-type`` 按模型而变
-        （Qwen3-TTS 要 stage-overrides，Fish Speech 不用），网关没有可靠的模型→参数映射表，
-        由用户在 extra_args 里显式给，传错由上游启动报错暴露。同理不注入 ``--max-model-len``：
-        omni 的 context 预算含 prompt + codec token，硬传会压缩可生成的音频时长。
-
-        版本可用性不在此层判定——由 catalog 的类别专属条目决定（有该版本的 omni 条目
-        即可部署，如 0.32.0/0.34.0）。首期只验证单机 nvidia CUDA13（驱动 ≥580）链路，
-        非 nvidia、pp>1、nnodes>1 在组装期硬拒。
-        """
-        label = _CATEGORY_LABELS.get(self.category_for_task(instance.task), "媒体推理")
+        """单机 NVIDIA 部署。模型专属的多阶段参数由用户和镜像提供。"""
+        category = self.category_for_task(instance.task)
+        label = _CATEGORY_LABELS.get(category, "媒体推理")
         if (instance.gpu_arch or "nvidia") not in self.supported_gpu_archs:
             raise LLMPodValidationError(
-                f"vLLM-Omni {label}首期仅支持 nvidia 架构（当前 {instance.gpu_arch}）；"
-                "cann/rocm 的 omni 构建未验证"
+                f"vLLM-Omni {label}首期仅支持 nvidia 架构（当前 {instance.gpu_arch}）；cann/rocm 的 omni 构建未验证"
             )
-        if max(1, int(instance.pp)) > 1:
-            raise LLMPodValidationError(f"vLLM-Omni {label}不支持流水线并行（pp={instance.pp}）；请设 pp=1")
-        if instance.nnodes and instance.nnodes > 1:
-            raise LLMPodValidationError(
-                f"vLLM-Omni {label}不支持平台的多机部署参数（nnodes={instance.nnodes}）；请设 nnodes=1"
-            )
-        args = self._serve_base_args(instance) + ["--omni"]
+        self.validate_instance_parallel(instance, category, engine_version, label=f"vLLM-Omni {label}")
+        args = self._serve_base_args(instance)
+        if instance.tp > 1:
+            args += ["--tensor-parallel-size", str(instance.tp)]
+        args.append("--omni")
         return fill_absent_args(args, list(engine_params.get("extra_args") or []))

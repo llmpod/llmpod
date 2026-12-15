@@ -198,3 +198,24 @@ def test_every_registered_engine_has_display_name():
     """新增引擎必须同步配展示名，防漏配回退成小写机器值。"""
     missing = [e for e in registered_engines() if display_name(e) == e]
     assert missing == []
+
+
+@pytest.mark.parametrize("engine", ["vllm", "sglang"])
+@pytest.mark.parametrize("shape", [{"pp": 2}, {"nnodes": 2}])
+def test_transcription_parallel_limits_match_launch(engine, shape):
+    from llmpod.apps.manager.deployment.schemas import InstanceSpec, Topology
+    from llmpod.core.exceptions import LLMPodValidationError
+
+    adapter = get_adapter(engine)
+    inst = InstanceSpec(task=adapter.task_for("stt"), tp=2, **shape)
+    assert adapter.supported_parallel_at(None, model_type="stt") == ["tp"]
+    assert not adapter.supports_multinode_at(None, model_type="stt")
+    with pytest.raises(LLMPodValidationError, match="不支持"):
+        adapter.generate_start_args(inst, Topology(tp=2, **shape), {})
+
+
+def test_category_cannot_enable_pp_missing_from_image():
+    adapter = get_adapter("sglang")
+    assert adapter.supported_parallel_at("0.4.2", model_type="llm") == ["tp"]
+    assert adapter.supported_parallel_at("0.5.23", model_type="image") == ["tp"]
+    assert adapter.supported_parallel_at("0.5.23", model_type="llm") == ["tp", "pp"]

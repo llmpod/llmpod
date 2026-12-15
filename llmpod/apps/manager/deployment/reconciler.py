@@ -116,7 +116,7 @@ def resolve_image(
     有 ``inst`` 时按实例目标卡（arch/gpu_model/driver）精确匹配 catalog，保证 PULL 阶段拉到
     的**就是** START 阶段会用的真实镜像（driver 感知，不拉默认镜像——拉下来起不了纯浪费）。
     无 inst（调用方无具体卡上下文）时按 ``adapter.default_arch`` 粗匹配。
-    ``model_type`` 与 build_run_spec 同源传类别（图像模型解析到 omni 镜像），两阶段镜像不漂移。
+    ``model_type`` 与 build_run_spec 同源传类别，两阶段镜像不漂移。
     """
     image_ref, _ = image_catalog.resolve_image_ref(
         engine=engine,
@@ -309,9 +309,7 @@ async def clear_pull_failure_history(
     PENDING/RUNNING 在途行不动。逐行记 deploy_log 时间线（运维能区分重拉与首拉）。
     ``pull_keys`` 全部由 ``pull_resource_key`` 产出（单一键族），无需再按任务类型过滤。
     """
-    for t in (
-        await db.execute(select(Task).where(Task.resource_key.in_(pull_keys)))
-    ).scalars():
+    for t in (await db.execute(select(Task).where(Task.resource_key.in_(pull_keys)))).scalars():
         if t.status not in (TaskStatus.FAILED, TaskStatus.CANCELLED):
             continue
         await db.delete(t)

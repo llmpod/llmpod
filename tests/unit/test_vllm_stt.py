@@ -102,3 +102,13 @@ class TestSttStartArgs:
         inst = _stt_instance()
         args = get_adapter("vllm").assemble_args(inst, Topology(tp=1), None, {"extra_args": ["--enforce-eager"]})
         assert "--enforce-eager" in args
+
+
+def test_ascend_stt_keeps_bootstrap_command_without_chat_defaults():
+    inst = _stt_instance()
+    inst.gpu_arch = "cann"
+    args = get_adapter("vllm").assemble_args(inst, Topology(tp=1, max_model_len=8192), None, {})
+    assert args[:3] == ["vllm", "serve", "/models/whisper"]
+    assert "--dtype" in args
+    assert "--max-model-len" not in args and "--enable-prompt-tokens-details" not in args
+    assert "--max-num-seqs" not in args

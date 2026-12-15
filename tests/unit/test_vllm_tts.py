@@ -146,3 +146,74 @@ class TestOmniGate:
     def test_unknown_version_not_gated(self):
         """版本未知不门控（缺数据不卡，与既有姿态一致）。"""
         assert "--omni" in _tts_args(engine_version=None)
+
+
+class TestOmniIsolation:
+    def test_registry_selects_sibling_adapters(self):
+        from llmpod.apps.manager.deployment.engine import registered_engines
+        from llmpod.apps.manager.deployment.engine.vllm import VLLMAdapter
+        from llmpod.apps.manager.deployment.engine.vllm_base import VLLMBaseAdapter
+        from llmpod.apps.manager.deployment.engine.vllm_omni import VLLMOmniAdapter
+
+        assert type(get_adapter("vllm")) is VLLMAdapter
+        assert type(get_adapter("vllm-omni")) is VLLMOmniAdapter
+        assert VLLMBaseAdapter in VLLMOmniAdapter.__bases__
+        assert VLLMBaseAdapter in VLLMAdapter.__bases__
+        assert not issubclass(VLLMOmniAdapter, VLLMAdapter)
+        assert all(type(get_adapter(name)) is not VLLMBaseAdapter for name in registered_engines())
+
+    def test_wizard_suggestions_and_protected_flags(self):
+        import llmpod.services  # noqa: F401 - 先初始化服务，避免 schemas 与 node_service 循环导入
+        from llmpod.apps.manager.deployment.topology import _engine_summary
+
+        omni = _engine_summary("vllm-omni")
+        standard = _engine_summary("vllm")
+        assert omni.deployable and "vllm-omni" in omni.image
+        assert not omni.kv_cache_dtype_options and standard.kv_cache_dtype_options
+        names = {p["name"] for p in omni.param_suggestions}
+        assert {"--deploy-config", "--stage-overrides", "--task-type"} <= names
+        assert names.isdisjoint({"--tool-call-parser", "--reasoning-parser", "--speculative-config"})
+        assert "--stage-overrides" not in {p["name"] for p in standard.param_suggestions}
+        assert names.isdisjoint(omni.protected_flags)
+        assert "--omni" in omni.protected_flags and "--omni" not in standard.protected_flags
+        assert "--max-model-len" not in omni.protected_flags and "--max-model-len" in standard.protected_flags
+
+    def test_omni_uses_own_command_json_flags(self):
+        omni = get_adapter("vllm-omni")
+        assert "--stage-overrides" not in get_adapter("vllm").command_json_value_flags
+        assert "--speculative-config" not in omni.command_json_value_flags
+        omni.validate_command_json_values("""vllm serve --omni --stage-overrides '{"0":{"devices":"0"}}'""")
+        with pytest.raises(LLMPodValidationError, match="--stage-overrides"):
+            omni.validate_command_json_values("vllm serve --omni --stage-overrides '{bad}'")
+
+    def test_omni_merge_and_command_round_trip(self):
+        from types import SimpleNamespace
+        from llmpod.apps.manager.deployment.command import render_command_template, validate_command_for_topology
+
+        omni = get_adapter("vllm-omni")
+        inst = _tts_instance(tp=2, port=9123)
+        topology = Topology(tp=2)
+        image = SimpleNamespace(engine_version="0.34.0", params={"args": ["--max-model-len", "2048"]})
+        stages = '{"0":{"devices":"0,1"}}'
+        extra = ["--stage-overrides", stages, "--port", "1", "--max-model-len", "4096", "--omni"]
+        args = omni.assemble_args(inst, topology, image, {"extra_args": extra})
+        assert args.count("--omni") == 1 and args[args.index("--port") + 1] == "9123"
+        assert args[args.index("--max-model-len") + 1] == "4096"
+        assert "--max-num-seqs" not in args and "--compilation-config" not in args
+        template = omni.command_template([*omni.command_prefix, *args], inst)
+        validate_command_for_topology(template, topology, omni)
+        rendered = render_command_template(template, inst, omni)
+        assert omni.command_run_argv(rendered, "nvidia") == (["vllm", "serve"], args)
+
+    def test_omni_device_and_environment(self):
+        from llmpod.apps.manager.deployment.schemas import EngineConfig
+
+        omni = get_adapter("vllm-omni")
+        inst = _tts_instance()
+        inst.assigned_gpus = [1]
+        assert omni.build_device_config(inst, "nvidia").gpus == [1]
+        with pytest.raises(ValueError):
+            omni.build_device_config(inst, "cann")
+        env = omni.build_env(inst, Topology(tp=1), EngineConfig(), health_timeout_s=4500)
+        assert env["VLLM_ENGINE_READY_TIMEOUT_S"] == "4500"
+        assert "ASCEND_VISIBLE_DEVICES" not in env

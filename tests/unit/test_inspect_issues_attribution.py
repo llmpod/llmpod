@@ -221,8 +221,7 @@ class TestEngineCapabilityGates:
     「force 可绕」指给用户，硬拒在 create 第一遍。"""
 
     async def test_category_mismatch_blocks(self):
-        """无引擎服务某编造类别 → 预检直接不可部署（create 同 payload 422；
-        stt 与 tts 现均已被 vLLM 支持，只能用编造值当哨兵）。"""
+        """未注册的模型类别在预检时直接阻断，创建部署时返回 422。"""
         s = _seed(
             Model(id=1, name="m", model_type="unsupported_type", size_gb=1.0, format="safetensors"),
             _gpu(1, "g1"),

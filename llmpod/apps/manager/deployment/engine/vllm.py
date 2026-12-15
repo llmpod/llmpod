@@ -8,15 +8,14 @@ from __future__ import annotations
 import json
 
 from llmpod.apps.manager.deployment.engine.base import (
-    EngineAdapter,
     KVCacheDtypeOption,
     ParamSuggestion,
     fill_absent_args,
-    hf_nccl_env,
-    nvidia_device_config,
+    has_flag,
     rocm_device_config,
 )
 from llmpod.apps.manager.deployment.command import command_needs_shell
+from llmpod.apps.manager.deployment.engine.vllm_base import VLLMBaseAdapter
 from llmpod.apps.manager.deployment.image_catalog import engine_vocab, version_key
 from llmpod.apps.manager.deployment.schemas import DeviceConfig, EngineConfig, InstanceSpec, Topology
 from llmpod.config.enums import ModelType
@@ -36,11 +35,6 @@ DEFAULT_MAX_NUM_SEQS = 32
 # use_cudagraph/full_cuda_graph 那一套，收到未知键会被拒启）。
 _CUDAGRAPH_MODE_MIN_VERSION = (0, 11, 0)
 
-# 引擎自身等待 worker/engine 就绪的上限（VLLM_ENGINE_READY_TIMEOUT_S）。平台侧
-# readiness 已改成「容器活着就一直等」，引擎内部不该更早放弃，故给个保底小时数；
-# 用户把健康检查超时调得更大时随之放大。
-_ENGINE_READY_TIMEOUT_FLOOR_S = 3600
-
 # 合并结果里已有任一 CUDA graph / 编译档位开关时，平台不再补 --compilation-config：
 # 同时给 --enforce-eager 会让 vLLM 语义冲突拒启；用户给了 --optimization-level 时再补
 # 这条等于用显式值盖掉所选档位的 cudagraph_mode（vLLM 只给未显式设置的字段套档位默认值）。
@@ -49,13 +43,13 @@ _ENGINE_READY_TIMEOUT_FLOOR_S = 3600
 _CUDAGRAPH_FLAGS = {"--compilation-config", "-cc", "-O", "--optimization-level", "--enforce-eager"}
 
 
-class VLLMAdapter(EngineAdapter):
+class VLLMAdapter(VLLMBaseAdapter):
     """vLLM 适配器。"""
 
     supported_formats = ["safetensors"]
     # cann = Ascend NPU（vllm-ascend；按所选 cann 卡启用）；rocm = AMD GPU
     supported_gpu_archs = ["nvidia", "cann", "rocm"]
-    supported_categories = [  # vLLM 实际能 serve 的（generate/embed/classify 三类任务）
+    supported_categories = [
         ModelType.LLM,
         ModelType.MULTIMODAL,
         ModelType.EMBEDDING,
@@ -88,30 +82,9 @@ class VLLMAdapter(EngineAdapter):
         ModelType.STT: "transcription",
     }
 
-    # 语音识别走通用镜像，按 ``category_engine_floors`` 的下限 0.7.3 过滤：``--task
-    # transcription`` 在 0.7.3–0.12 存在、0.13 删除（0.13 起按架构自动判定），0.7.3 为
-    # catalog 内最早的非流式可用版本。
     category_engine_floors = {ModelType.STT: "0.7.3"}
-    # 媒体类别已由独立 ``vllm-omni`` 引擎承接；这里保留 fail-closed 保护：存量未迁移的
-    # ``engine='vllm'`` 媒体部署不会回落解析到通用 chat 镜像。
-    exclusive_categories = frozenset({ModelType.IMAGE, ModelType.TTS})
-
-    @staticmethod
-    def _is_stt(instance: InstanceSpec) -> bool:
-        return VLLMAdapter.category_for_task(instance.task) == ModelType.STT
-
-    @classmethod
-    def supports_multinode_for(cls, model_type: str | None) -> bool:
-        """语音识别（Whisper 等 encoder-decoder）多机未验证：fail-closed（无论版本词表）。"""
-        if model_type == ModelType.STT:
-            return False
-        return super().supports_multinode_for(model_type)
-
-    def supported_parallel_at(self, engine_version: str | None, *, model_type: str | None = None) -> list[str]:
-        """语音识别只声明白名单可在部署侧收窄为 tp（pp 对 encoder-decoder 无意义）。"""
-        if model_type == ModelType.STT:
-            return ["tp"]
-        return super().supported_parallel_at(engine_version, model_type=model_type)
+    category_parallel = {ModelType.STT: ["tp"]}
+    single_node_categories = frozenset({ModelType.STT})
 
     # 系统必控 flag（与 generate_start_args 硬编码集一致；用户 extra_args 同名被忽略并告警）
     protected_flags = [
@@ -137,17 +110,13 @@ class VLLMAdapter(EngineAdapter):
 
     # 完整启动命令回显时换成占位符的参数（部署期逐实例回填）
     command_placeholder_flags = {
-        "--model": "{model_path}",
-        "--served-model-name": "{served_model_name}",
-        "--port": "{port}",
-        "--tensor-parallel-size": "{tp}",
+        **VLLMBaseAdapter.command_placeholder_flags,
         "--pipeline-parallel-size": "{pp}",
         "--nnodes": "{nnodes}",
         "--node-rank": "{node_rank}",
         "--master-addr": "{master_addr}",
         "--master-port": "{master_port}",
     }
-    command_prefix = ["vllm", "serve"]
     multinode_command_placeholders = ["headless"]
     # 吃 JSON 值的引擎 flag：完整命令模式下值丢了引号会在引擎启动期崩，预检期先拦
     # （--compilation-config 的短写 -O 允许纯数字档位，由用户自行保证）
@@ -335,16 +304,7 @@ class VLLMAdapter(EngineAdapter):
 
     entrypoint = None  # nvidia 镜像自带 ["vllm","serve"]；cann 镜像自带 bash-source 入口（exec "$@"）
 
-    # 是否在合并层补 chat 的 --max-num-seqs / --compilation-config（非 chat 子类可关闭）
-    _injects_chat_defaults = True
-
-    # ---- 容器/服务默认值（vLLM；从 orchestrator 提到此处，避免泄漏给其它引擎）----
-    default_port = 8000
     default_master_port = 29501  # rendezvous（非 29500）
-    default_network_mode = "host"  # 多机 NCCL 标准
-    default_ipc = "host"
-    default_shm_size = "16g"
-    default_restart_policy = "no"
     # vLLM serve 自带 anthropic 兼容层（/v1/messages 与 openai 面同进程同端口，无需启动 flag）；
     # /v1/responses 同理。responses 地板 0.15.0（0.14.2 无——GitHub tag 逐版核验
     # responses/api_router.py 且 0.15.1 起无条件挂载；0.23.0/0.26.0/0.27.1/0.30.0/0.34.0
@@ -411,8 +371,6 @@ class VLLMAdapter(EngineAdapter):
 
     @classmethod
     def build_device_config(cls, instance: InstanceSpec, gpu_arch: str) -> DeviceConfig:
-        if gpu_arch == "nvidia":
-            return nvidia_device_config(instance)
         if gpu_arch == "rocm":
             return rocm_device_config(instance)
         if gpu_arch == "cann":
@@ -440,7 +398,7 @@ class VLLMAdapter(EngineAdapter):
                 privileged=False,
                 cap_add=[],
             )
-        raise ValueError(f"vLLM 适配器不支持该 GPU 架构: {gpu_arch}")
+        return super().build_device_config(instance, gpu_arch)
 
     @classmethod
     def build_env(
@@ -450,9 +408,6 @@ class VLLMAdapter(EngineAdapter):
         engine_config: EngineConfig,
         health_timeout_s: int = 600,
     ) -> dict:
-        # 引擎内部等待就绪的上限：与 health_check 联动但保底一小时（平台侧已改成
-        # 容器活着就一直等，引擎不该比平台先放弃）
-        ready_timeout = str(max(int(health_timeout_s), _ENGINE_READY_TIMEOUT_FLOOR_S))
         if (instance.gpu_arch or "nvidia") == "cann":
             # Ascend：只设适配器能定的那部分。显存分配策略（PYTORCH_NPU_ALLOC_CONF）留给
             # 镜像 catalog 声明——本层是 system 层，会盖掉 image 层，在这里写死等于让 catalog
@@ -463,38 +418,16 @@ class VLLMAdapter(EngineAdapter):
                 # 全部分配到的 NPU 逗号串——与 build_device_config 的 /dev/davinci* 挂载
                 # 同一口径：只曝第一张会让 vllm-ascend 可见设备数 < tp，多卡部署初始化必败
                 "ASCEND_VISIBLE_DEVICES": ",".join(str(i) for i in (instance.assigned_gpus or [0])),
-                "VLLM_ENGINE_READY_TIMEOUT_S": ready_timeout,
+                "VLLM_ENGINE_READY_TIMEOUT_S": cls._ready_timeout(health_timeout_s),
             }
             return env
-        env = hf_nccl_env(engine_config, instance, cls.default_nccl_ifname)
-        # rocm 不注入任何可见性变量——理由与多卡已知限制见 rocm_device_config docstring
-        env["VLLM_ENGINE_READY_TIMEOUT_S"] = ready_timeout
-        return env
+        return super().build_env(instance, topology, engine_config, health_timeout_s)
 
     # ---- 启动参数----
 
-    def _ascend_args(
-        self,
-        instance: InstanceSpec,
-        topology: Topology,
-        engine_params: dict,
-        engine_version: str | None = None,
-    ) -> list[str]:
-        """Ascend（vllm-ascend）启动参数。
-
-        cann 镜像入口是 bash-source（source CANN env; exec "$@"），故参数须带 ``vllm serve`` 前缀。
-        310P3 必须 ``--dtype half``（不支持 bf16）；generate 任务显式 ``--max-model-len``
-        （默认 4096 防 OOM），embedding/rerank 不传（理由见 :meth:`_pooling_args`，词表
-        同样按 ``engine_version`` 分档——vllm-ascend 版本号跟随上游 vLLM）。
-        pp>1 / 多机直接拒：vllm-ascend 的 PP 支持不成熟且无多卡环境可验证，多机
-        rendezvous 参数在本分支也未组装——静默丢 flag 会让
-        调度/账本/引擎三方口径分裂（调度按 tp×pp 分卡、引擎只按 tp 跑），拒绝比跑错强。
-        判**本实例**自己的形状而非整拓扑：异构副本里兄弟份用 pp>1 不该把 pp=1 的 cann 份
-        连带拒掉（架构闸门 ``schedulable_archs`` 仍按整拓扑剔除 cann——那是「副本可能落到
-        哪」的保守收窄，与本处的逐实例硬拒不冲突）。判据仍走 :meth:`topology_conflict`
-        同一来源（拿本实例形状合成单份拓扑判）。
-        tp>1 注入 ``--tensor-parallel-size``（多 NPU 单机，vllm-ascend 支持；单卡不注入）。
-        """
+    def _ascend_args(self, instance: InstanceSpec) -> list[str]:
+        """Ascend 镜像保留引导入口，命令使用位置参数指定模型，310P3 需要 half。"""
+        # 逐实例校验，异构副本的其他分片可以使用不同的并行形状。
         own = Topology(
             tp=max(1, int(instance.tp or 1)),
             pp=max(1, int(instance.pp or 1)),
@@ -503,38 +436,18 @@ class VLLMAdapter(EngineAdapter):
         conflict = self.topology_conflict("cann", own)
         if conflict is not None:
             raise LLMPodValidationError(f"{conflict}；请单机 pp=1 或换 nvidia 部署")
-        port = int(instance.port or self.default_port)
-        model_path = instance.model_path
-        served = instance.served_model_name or model_path
-        task = instance.task
-        category = self.category_for_task(task)
-        args: list[str] = [
-            "vllm",
-            "serve",
-            str(model_path),
+        return [
+            *self.command_prefix,
+            str(instance.model_path),
             "--served-model-name",
-            str(served),
+            str(instance.served_model_name or instance.model_path),
             "--host",
             "0.0.0.0",
             "--port",
-            str(port),
+            str(int(instance.port or self.default_port)),
             "--dtype",
             "half",
         ]
-        tp = max(1, int(instance.tp))
-        if tp > 1:
-            args += ["--tensor-parallel-size", str(tp)]
-        if category in (ModelType.EMBEDDING, ModelType.RERANK):
-            args += self._pooling_args(task, engine_version)
-        else:
-            # 与 nvidia 路径同一理由：让 usage 带 cached_tokens（见 generate_start_args）
-            args.append("--enable-prompt-tokens-details")
-            ctx = int(topology.max_model_len) if topology.max_model_len else 4096
-            args += ["--max-model-len", str(ctx)]
-        args += self._vram_percent_args(instance)
-        # 用户额外参数补缺式追加（系统 flag 已在 args 中，同名被跳过防覆盖）
-        extra = list(engine_params.get("extra_args") or [])
-        return fill_absent_args(args, extra)
 
     def _pooling_args(self, task: str, engine_version: str | None = None) -> list[str]:
         """embedding/rerank 任务的启动参数：vLLM 新版本弃用 --task，改用
@@ -602,10 +515,8 @@ class VLLMAdapter(EngineAdapter):
           优化。已有任一 CUDA graph / 编译档位开关（用户或镜像声明）时也不补。
         """
         args = super().assemble_args(instance, topology, image_entry, engine_params)
-        if not self._injects_chat_defaults or self._is_stt(instance):
-            # 转写（encoder-decoder）不认 chat 的 CUDA graph 捕获，--max-num-seqs 亦无声明的
-            # 安全默认（Whisper 编码器单条需 1500 token，max_num_seqs≤3 会撞 batched-tokens
-            # 限制拒启），故与图像/omni 一致不补 chat 专属优化项。
+        # 只给已适配的生成和池化任务补并发与编译默认值。
+        if instance.task not in ("generate", "embed", "classify"):
             return args
         flags: set[str] = set()
         for token in args:
@@ -661,83 +572,37 @@ class VLLMAdapter(EngineAdapter):
         *,
         engine_version: str | None = None,
     ) -> list[str]:
-        if self._is_stt(instance):
-            return self._stt_start_args(instance, engine_params, engine_version)
-        if (instance.gpu_arch or "nvidia") == "cann":
-            return self._ascend_args(instance, topology, engine_params, engine_version)
-        # 并行度取实例自带值（异构副本各份形状不同，部署级 topology 只等于首份模板）——
-        # 用 topology 拼 flag 会让第二份按首份卡数启动（空占卡 / world size 与卡数不符）。
-        # 实例值由展开/盖章保证 ≥1，不再回退 topology
+        # 并行度按实例取值，异构副本可以有不同的形状。
+        category = self.category_for_task(instance.task)
+        ascend = instance.gpu_arch == "cann"
+        args = self._ascend_args(instance) if ascend else self._serve_base_args(instance)
         tp = max(1, int(instance.tp))
         pp = max(1, int(instance.pp))
-        port = int(instance.port or 8000)
-        model_path = instance.model_path
-        # served-model-name 是 OpenAI API client 看到的模型名，≠ --model 路径
-        served = instance.served_model_name or model_path
-
-        args: list[str] = [
-            "--model",
-            str(model_path),
-            "--served-model-name",
-            str(served),
-            "--host",
-            "0.0.0.0",
-            "--port",
-            str(port),
-            "--tensor-parallel-size",
-            str(tp),
-        ]
+        extra = list(engine_params.get("extra_args") or [])
+        transcription = category == ModelType.STT
+        if tp > 1 or not (ascend or transcription):
+            args += ["--tensor-parallel-size", str(tp)]
+        if transcription:
+            self.validate_instance_parallel(instance, category, engine_version, label="vLLM 语音识别")
+            # Whisper 自行确定上下文上限，只需设备入口、监听参数和 TP。
+            return fill_absent_args(args, extra)
         if pp > 1:
             args += ["--pipeline-parallel-size", str(pp)]
 
-        # 引擎 task（由 _plan 经 adapter.task_for(model_type) 填到 instance.task）：
-        # embedding/rerank 走 --runner pooling + --convert（见 _pooling_args）；
-        # generate 走默认 auto 即可。
-        task = instance.task
-        category = self.category_for_task(task)
-
-        # max_model_len（上下文长度）：影响 KV cache 占用 + vLLM --max-model-len。
-        # embedding/rerank 不传（config 自带 max_position，硬传超限拒启，见 _pooling_args）。
-        if topology.max_model_len and ModelType.has_kv_cache(category):
-            args += ["--max-model-len", str(int(topology.max_model_len))]
-
         if category in (ModelType.EMBEDDING, ModelType.RERANK):
-            args += self._pooling_args(task, engine_version)
-        else:
-            # usage 里带 prompt_tokens_details.cached_tokens：vLLM 默认不带，而平台的缓存
-            # 命中计价 / 调用日志 / 指标都读这个字段——不给就一直按「未上报」记成空。
-            # flag 自 0.6.6 起就有；V1 引擎 0.9.1 起才真往外报（更早版本带了也只是
-            # 多个不生效的开关，无害），所以不分版本恒注入。
-            args.append("--enable-prompt-tokens-details")
-            # 默认启用 tool calling（仅 generate 任务；embed/classify 无 chat 工具端点）。
-            # --enable-auto-tool-choice 仅在请求带 tools 时才注入 schema，普通 chat 不受影响。
-            # 解析器默认按模型家族给（Qwen3 系走自己的 XML 与思考格式，见 _FAMILY_PARSERS，
-            # 并按 engine_version 逐项判引入门槛——旧镜像没有的名字会被 vLLM 拒启）。
-            # 家族默认只是兜底——同一个架构名下 JSON/XML 两种工具调用协议都存在，协议对不对
-            # 只有用户知道自己的模型。用户覆盖由合并层保证：assemble_args 的 merge 对同名
-            # flag 是**替换**语义（用户 extra_args 在最后一层），系统默认只会被换掉不会被
-            # 顶成重复。本函数的 engine_params 直读分支仅供直接调用方（不经合并层）使用；
-            # 成对补齐（--enable-auto-tool-choice）两条路径各自保证。
-            extra_flags = {str(a) for a in (engine_params.get("extra_args") or [])}
-            tool_parser, reasoning_parser = self.parsers_for(instance.model_architecture, engine_version)
-            if "--tool-call-parser" in extra_flags:
-                # 用户自带解析器：vLLM 要求 --enable-auto-tool-choice 与解析器成对
-                if "--enable-auto-tool-choice" not in extra_flags:
-                    args += ["--enable-auto-tool-choice"]
+            args += self._pooling_args(instance.task, engine_version)
+        elif ModelType.is_generative(category):
+            if ascend:
+                args += ["--enable-prompt-tokens-details", "--max-model-len", str(topology.max_model_len or 4096)]
             else:
-                args += ["--enable-auto-tool-choice", "--tool-call-parser", tool_parser]
-            if reasoning_parser and "--reasoning-parser" not in extra_flags:
-                args += ["--reasoning-parser", reasoning_parser]
+                if topology.max_model_len:
+                    args += ["--max-model-len", str(topology.max_model_len)]
+                args += self._chat_args(instance, extra, engine_version)
 
-        # 多机：rank-0 非 headless；worker(rank>0) 加 --headless。
-        # elastic 五件套（--nnodes/--node-rank/--master-addr/--master-port/--headless 的 torch-elastic
-        # 语义）0.12 才进 vLLM——0.9.0 上的 --headless 是 **DP 语义**（配 --data-parallel-start-rank），
-        # 0.7.3 连 flag 都没有，旧镜像多机只有 Ray 路径（平台未实现）。判据与 inspect 回显
-        # 同源（supports_multinode_at：引擎声明 ∧ 版本词表），组装期硬拒，不静默拼一堆
-        # 旧镜像不认的 flag。
+        # elastic 由 rank 0 提供 API，其他节点只启动 worker。
         nnodes = instance.nnodes
         if nnodes > 1:
-            if not self.supports_multinode_at(engine_version):
+            if not self.supports_multinode_at(engine_version, model_type=category):
                 raise LLMPodValidationError(
                     f"vLLM {engine_version} 不支持平台的多机部署（elastic 参数 0.12 起可用；旧版多机仅 Ray 路径，未实现）"
                 )
@@ -759,40 +624,16 @@ class VLLMAdapter(EngineAdapter):
 
         args += self._vram_percent_args(instance)
 
-        # 用户引擎参数（最高覆盖）：仅追加用户显式声明的额外 flag（不覆盖系统必控项）
-        extra = list(engine_params.get("extra_args") or [])
         return fill_absent_args(args, extra)
 
-    def _stt_start_args(self, instance: InstanceSpec, engine_params: dict, engine_version: str | None) -> list[str]:
-        """语音识别（vLLM 主线）启动参数：与 chat 同镜像、同入口，只带最小必要 flag。
-
-        Whisper 等模型由 vLLM 按架构自动识别为转写任务：自 0.13 起 ``--task`` 已被移除
-        （传了会 argparse 拒启），更早版本也不需要显式给——故此处**不注入 --task**。
-
-        **不注入 chat 侧 flag**：``--max-model-len``（Whisper 推导上限 448，硬传更大值直接
-        拒启）、``--enable-prompt-tokens-details``、tool-calling 解析器、``--compilation-config``
-        （encoder-decoder 上兼容性未验证）对转写均无意义或有害。用户显式 extra_args 仍由
-        ``fill_absent_args`` 合并。
-        """
-        return fill_absent_args(self._serve_base_args(instance), list(engine_params.get("extra_args") or []))
-
-    def _serve_base_args(self, instance: InstanceSpec) -> list[str]:
-        """``vllm serve`` 的公共骨架：model / served-name / host / port（+ 单机 tp）。
-
-        chat/stt（及 omni 子类）分支都先铺这一段再追加类别专属 flag；tp>1 才补并行参数，
-        单卡不注入。
-        """
-        args: list[str] = [
-            "--model",
-            str(instance.model_path),
-            "--served-model-name",
-            str(instance.served_model_name or instance.model_path),
-            "--host",
-            "0.0.0.0",
-            "--port",
-            str(int(instance.port or self.default_port)),
-        ]
-        tp = max(1, int(instance.tp))
-        if tp > 1:
-            args += ["--tensor-parallel-size", str(tp)]
+    def _chat_args(self, instance: InstanceSpec, extra: list[str], engine_version: str | None) -> list[str]:
+        """上报缓存命中量，并按模型家族和镜像版本补全用户未指定的解析器。"""
+        args = ["--enable-prompt-tokens-details"]
+        tool_parser, reasoning_parser = self.parsers_for(instance.model_architecture, engine_version)
+        if not has_flag(extra, "--enable-auto-tool-choice"):
+            args.append("--enable-auto-tool-choice")
+        if not has_flag(extra, "--tool-call-parser"):
+            args += ["--tool-call-parser", tool_parser]
+        if reasoning_parser and not has_flag(extra, "--reasoning-parser"):
+            args += ["--reasoning-parser", reasoning_parser]
         return args
