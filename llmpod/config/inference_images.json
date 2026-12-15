@@ -530,6 +530,12 @@
     "sglang:0.5.21": {
       "parser_auto": true
     },
+    "sglang:0.5.22": {
+      "parser_auto": true
+    },
+    "sglang:0.5.23": {
+      "parser_auto": true
+    },
     "llamacpp:b10991": {},
     "llamacpp:b11243": {},
     "sglang:0.4.8": {
@@ -795,7 +801,12 @@
       "metrics_flag": false,
       "multinode": false,
       "pp": false
-    }
+    },
+    "vllm-omni:0.26.0": {},
+    "vllm-omni:0.28.0": {},
+    "vllm-omni:0.30.0": {},
+    "vllm-omni:0.32.0": {},
+    "vllm-omni:0.34.0": {}
   },
   "images": [
     {
@@ -866,6 +877,111 @@
         }
       },
       "notes": "驱动 ≥580；上游只发 CUDA 13.0 一个构建，无 cu129 变体；--engram-config 的 disk_offload 自该版本起才有"
+    },
+    {
+      "id": "vllm-omni-0340-nvidia-cu130",
+      "engine": "vllm-omni",
+      "arch": "nvidia",
+      "gpu_model": [
+        "*"
+      ],
+      "driver": ">=580",
+      "engine_version": "0.34.0",
+      "image": "vllm/vllm-omni:v0.34.0",
+      "categories": [
+        "image",
+        "tts"
+      ],
+      "params": {
+        "env": {
+          "HF_HUB_OFFLINE": "1"
+        }
+      },
+      "notes": "文生图/文生音（vLLM-Omni，alpha）；仅 CUDA13 构建（驱动 ≥580）；镜像无默认 entrypoint，须显式 vllm serve --omni"
+    },
+    {
+      "id": "vllm-omni-0320-nvidia-cu130",
+      "engine": "vllm-omni",
+      "arch": "nvidia",
+      "gpu_model": [
+        "*"
+      ],
+      "driver": ">=580",
+      "engine_version": "0.32.0",
+      "image": "vllm/vllm-omni:v0.32.0",
+      "categories": [
+        "image",
+        "tts"
+      ],
+      "params": {
+        "env": {
+          "HF_HUB_OFFLINE": "1"
+        }
+      },
+      "notes": "文生图/文生音（vLLM-Omni）；仅 CUDA13 构建（驱动 ≥580）；镜像无默认 entrypoint，须显式 vllm serve --omni；体积比 0.34.0 小约 18%"
+    },
+    {
+      "id": "vllm-omni-0300-nvidia-cu130",
+      "engine": "vllm-omni",
+      "arch": "nvidia",
+      "gpu_model": [
+        "*"
+      ],
+      "driver": ">=580",
+      "engine_version": "0.30.0",
+      "image": "vllm/vllm-omni:v0.30.0",
+      "categories": [
+        "image",
+        "tts"
+      ],
+      "params": {
+        "env": {
+          "HF_HUB_OFFLINE": "1"
+        }
+      },
+      "notes": "文生图/文生音（vLLM-Omni）；仅 CUDA13 构建（驱动 ≥580）；镜像无默认 entrypoint，须显式 vllm serve --omni"
+    },
+    {
+      "id": "vllm-omni-0280-nvidia-cu130",
+      "engine": "vllm-omni",
+      "arch": "nvidia",
+      "gpu_model": [
+        "*"
+      ],
+      "driver": ">=580",
+      "engine_version": "0.28.0",
+      "image": "vllm/vllm-omni:v0.28.0",
+      "categories": [
+        "image",
+        "tts"
+      ],
+      "params": {
+        "env": {
+          "HF_HUB_OFFLINE": "1"
+        }
+      },
+      "notes": "文生图/文生音（vLLM-Omni）；仅 CUDA13 构建（驱动 ≥580）；镜像无默认 entrypoint，须显式 vllm serve --omni"
+    },
+    {
+      "id": "vllm-omni-0260-nvidia-cu130",
+      "engine": "vllm-omni",
+      "arch": "nvidia",
+      "gpu_model": [
+        "*"
+      ],
+      "driver": ">=580",
+      "engine_version": "0.26.0",
+      "image": "vllm/vllm-omni:v0.26.0",
+      "categories": [
+        "image",
+        "tts"
+      ],
+      "params": {
+        "env": {
+          "HF_HUB_OFFLINE": "1"
+        }
+      },
+      "notes": "文生图/文生音（vLLM-Omni）；仅 CUDA13 构建（驱动 ≥580）；镜像无默认 entrypoint，须显式 vllm serve --omni"
     },
     {
       "id": "vllm-0271-nvidia-cu130",
@@ -1331,7 +1447,7 @@
       "driver": ">=580",
       "engine_version": "0.5.17",
       "image": "lmsysorg/sglang:v0.5.17",
-      "default": true,
+      "default": false,
       "params": {
         "env": {
           "HF_HUB_OFFLINE": "1"
@@ -3834,7 +3950,7 @@
         "*k40*",
         "*turing*"
       ],
-      "default": true,
+      "default": false,
       "notes": "驱动 ≥580",
       "gpu_model_required": true,
       "driver_required": true
@@ -3924,7 +4040,7 @@
         "*k40*",
         "*turing*"
       ],
-      "default": true,
+      "default": false,
       "notes": "驱动 ≥580",
       "gpu_model_required": true,
       "driver_required": true
@@ -3984,7 +4100,7 @@
         "*k40*",
         "*turing*"
       ],
-      "default": true,
+      "default": false,
       "notes": "驱动 ≥580",
       "gpu_model_required": true,
       "driver_required": true
@@ -4044,7 +4160,7 @@
         "*k40*",
         "*turing*"
       ],
-      "default": true,
+      "default": false,
       "notes": "驱动 ≥580",
       "gpu_model_required": true,
       "driver_required": true
@@ -4104,7 +4220,7 @@
         "*k40*",
         "*turing*"
       ],
-      "default": true,
+      "default": false,
       "notes": "驱动 ≥580",
       "gpu_model_required": true,
       "driver_required": true
@@ -4164,7 +4280,7 @@
         "*k40*",
         "*turing*"
       ],
-      "default": true,
+      "default": false,
       "notes": "驱动 ≥580",
       "gpu_model_required": true,
       "driver_required": true
@@ -4224,7 +4340,7 @@
         "*k40*",
         "*turing*"
       ],
-      "default": true,
+      "default": false,
       "notes": "驱动 ≥580",
       "gpu_model_required": true,
       "driver_required": true
@@ -4284,7 +4400,7 @@
         "*k40*",
         "*turing*"
       ],
-      "default": true,
+      "default": false,
       "notes": "驱动 ≥580",
       "gpu_model_required": true,
       "driver_required": true
@@ -4344,7 +4460,7 @@
         "*k40*",
         "*turing*"
       ],
-      "default": true,
+      "default": false,
       "notes": "驱动 ≥580",
       "gpu_model_required": true,
       "driver_required": true
@@ -4404,7 +4520,7 @@
         "*k40*",
         "*turing*"
       ],
-      "default": true,
+      "default": false,
       "notes": "驱动 ≥580",
       "gpu_model_required": true,
       "driver_required": true
@@ -4464,7 +4580,7 @@
         "*k40*",
         "*turing*"
       ],
-      "default": true,
+      "default": false,
       "notes": "驱动 ≥580",
       "gpu_model_required": true,
       "driver_required": true
@@ -4524,18 +4640,18 @@
         "*k40*",
         "*turing*"
       ],
-      "default": true,
+      "default": false,
       "notes": "驱动 ≥580",
       "gpu_model_required": true,
       "driver_required": true
     },
     {
-      "id": "sglang-0519-nvidia-cu129",
+      "id": "sglang-0523-nvidia-cu130",
       "engine": "sglang",
       "arch": "nvidia",
-      "engine_version": "0.5.19",
-      "image": "lmsysorg/sglang:v0.5.19-cu129",
-      "driver": ">=575",
+      "engine_version": "0.5.23",
+      "image": "lmsysorg/sglang:v0.5.23",
+      "driver": ">=580",
       "gpu_model_exclude": [
         "*2080*",
         "*2070*",
@@ -4554,10 +4670,36 @@
         "*k40*",
         "*turing*"
       ],
-      "default": false,
-      "notes": "驱动 ≥575",
-      "gpu_model_required": true,
-      "driver_required": true
+      "default": true,
+      "notes": "驱动 ≥580；未实测"
+    },
+    {
+      "id": "sglang-0519-nvidia-cu129",
+      "engine": "sglang",
+      "arch": "nvidia",
+      "engine_version": "0.5.19",
+      "image": "lmsysorg/sglang:v0.5.19-cu129",
+      "driver": ">=575,<580",
+      "gpu_model_exclude": [
+        "*2080*",
+        "*2070*",
+        "*2060*",
+        "*gtx*",
+        "*titan*",
+        "*quadro*",
+        "*tesla*",
+        "*t4*",
+        "*v100*",
+        "*p100*",
+        "*p40*",
+        "*p4*",
+        "*m40*",
+        "*k80*",
+        "*k40*",
+        "*turing*"
+      ],
+      "default": true,
+      "notes": "驱动 575-579；cu129 线最高版本"
     },
     {
       "id": "sglang-0520-nvidia-cu130",
@@ -4584,8 +4726,68 @@
         "*k40*",
         "*turing*"
       ],
-      "default": true,
+      "default": false,
       "notes": "驱动 ≥580",
+      "gpu_model_required": true,
+      "driver_required": true
+    },
+    {
+      "id": "sglang-0521-nvidia-cu130",
+      "engine": "sglang",
+      "arch": "nvidia",
+      "engine_version": "0.5.21",
+      "image": "lmsysorg/sglang:v0.5.21",
+      "driver": ">=580",
+      "gpu_model_exclude": [
+        "*2080*",
+        "*2070*",
+        "*2060*",
+        "*gtx*",
+        "*titan*",
+        "*quadro*",
+        "*tesla*",
+        "*t4*",
+        "*v100*",
+        "*p100*",
+        "*p40*",
+        "*p4*",
+        "*m40*",
+        "*k80*",
+        "*k40*",
+        "*turing*"
+      ],
+      "default": false,
+      "notes": "驱动 ≥580；未实测；cu129 线止于 0.5.19",
+      "gpu_model_required": true,
+      "driver_required": true
+    },
+    {
+      "id": "sglang-0522-nvidia-cu130",
+      "engine": "sglang",
+      "arch": "nvidia",
+      "engine_version": "0.5.22",
+      "image": "lmsysorg/sglang:v0.5.22",
+      "driver": ">=580",
+      "gpu_model_exclude": [
+        "*2080*",
+        "*2070*",
+        "*2060*",
+        "*gtx*",
+        "*titan*",
+        "*quadro*",
+        "*tesla*",
+        "*t4*",
+        "*v100*",
+        "*p100*",
+        "*p40*",
+        "*p4*",
+        "*m40*",
+        "*k80*",
+        "*k40*",
+        "*turing*"
+      ],
+      "default": false,
+      "notes": "驱动 ≥580；未实测",
       "gpu_model_required": true,
       "driver_required": true
     },

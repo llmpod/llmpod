@@ -129,10 +129,11 @@ class TestAssessEngines:
         assert e["sglang"].supported is True
         assert e["llamacpp"].supported is False  # 格式 gguf only
 
-    def test_unknown_type_unsupported(self):
+    def test_image_supported_by_both_engines(self):
+        """image 类别：vllm-omni（vLLM-Omni 镜像）与 sglang（diffusion）都声明支持。"""
         e = {x.engine: x for x in assess_engine_support("image", "safetensors")}
-        assert e["vllm"].supported is False
-        assert any("类别" in r for r in e["vllm"].reasons)
+        assert e["vllm-omni"].supported is True
+        assert e["sglang"].supported is True
 
     def test_indeterminate_when_none(self):
         for x in assess_engine_support(None, None):
@@ -140,8 +141,15 @@ class TestAssessEngines:
             assert x.reasons
 
     def test_partial_indeterminate(self):
+        """类别已知、格式未知：只支持该类别的引擎 indeterminate；未声明该类别的引擎直接 False。
+
+        llamacpp 声明 llm 但格式 gguf-only；格式未知时它对 llm 是 indeterminate。
+        """
         for x in assess_engine_support("llm", None):
-            assert x.supported is None
+            if x.engine == "vllm-omni":
+                assert x.supported is False  # 媒体专用引擎不声明 llm
+            else:
+                assert x.supported is None
 
 
 # ============ _deployable_clusters ============
@@ -413,8 +421,10 @@ class TestAssessFeasibility:
             return [_g(1, "nvidia", 80.0, 0.0)]
 
         monkeypatch.setattr(feas, "_collect_gpu_resources", _fake_collect)
+        # 不存在的类别：无任何已注册引擎声明支持 → 不可部署
+        # （stt 与 tts 现均已被 vLLM 支持，只能用编造值当哨兵）
         report = await feas.assess_feasibility(
-            db=None, model_size_gb=10.0, model_type="image", model_format="safetensors"
+            db=None, model_size_gb=10.0, model_type="unsupported_type", model_format=None
         )
         assert report.deployable is False
         assert report.deployable_clusters == []

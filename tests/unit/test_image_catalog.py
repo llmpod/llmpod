@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 from llmpod.apps.manager.deployment import image_catalog
 from llmpod.apps.manager.deployment.engine.base import merge_start_args
 from llmpod.apps.manager.deployment.image_catalog import ImageEntry, resolve_images, list_entries
@@ -42,13 +44,13 @@ class TestResolve:
             image_catalog.pick_image(
                 engine="sglang", arch="nvidia", gpu_model="NVIDIA A100-80G", driver_version="595.84"
             )
-            == "lmsysorg/sglang:v0.5.17"
+            == "lmsysorg/sglang:v0.5.23"
         )
         assert (
             image_catalog.pick_image(
                 engine="sglang", arch="nvidia", gpu_model="NVIDIA A100-80G", driver_version="575.51"
             )
-            == "lmsysorg/sglang:v0.5.17-cu129"
+            == "lmsysorg/sglang:v0.5.19-cu129"
         )
         assert (
             image_catalog.pick_image(engine="sglang", arch="nvidia", driver_version="565.77")
@@ -84,7 +86,7 @@ class TestResolve:
             image_catalog.pick_image(
                 engine="sglang", arch="nvidia", driver_version="595.84", gpu_model="NVIDIA A100-80G"
             )
-            == "lmsysorg/sglang:v0.5.17"
+            == "lmsysorg/sglang:v0.5.23"
         )
 
     def test_llamacpp_copper_ladder(self):
@@ -496,6 +498,9 @@ class TestResolve:
             "0.5.18": ("580.173", "lmsysorg/sglang:v0.5.18"),
             "0.5.19": ("580.173", "lmsysorg/sglang:v0.5.19"),
             "0.5.20": ("580.173", "lmsysorg/sglang:v0.5.20"),
+            "0.5.21": ("580.173", "lmsysorg/sglang:v0.5.21"),
+            "0.5.22": ("580.173", "lmsysorg/sglang:v0.5.22"),
+            "0.5.23": ("580.173", "lmsysorg/sglang:v0.5.23"),
         }
         for version, (driver, image) in expected.items():
             assert (
@@ -788,6 +793,296 @@ class TestAssembleEnv:
         assert "USER_VAR" in env and env["USER_VAR"] == "u"  # user 最高
 
 
+class TestCategoryDimension:
+    """同一 engine 下按模型类别解析不同镜像（如 vllm-omni 各版本 categories 白名单）。
+
+    语义（见 image_catalog.resolve_images）：不传 model_type = 只命中通用条目（现状）；
+    传了 model_type，则专属条目的 categories 必须含它，通用条目在该引擎对该类别有专属
+    镜像时退出候选——图像专属镜像不满足（如驱动不符）即 miss，绝不回落 chat 镜像。
+    """
+
+    def _entries(self) -> list[ImageEntry]:
+        # 用内存桩直接构造：不依赖真实 JSON，锁定过滤语义本身
+        return [
+            ImageEntry(id="chat", engine="eax", arch="nvidia", driver=">=580", image="chat-img"),
+            ImageEntry(
+                id="img",
+                engine="eax",
+                arch="nvidia",
+                driver=">=580",
+                engine_version="9.9",
+                image="img-img",
+                categories=["image"],
+            ),
+        ]
+
+    def _resolve(self, entries, monkeypatch, **kw):
+        monkeypatch.setattr(image_catalog, "_load", lambda: tuple(entries))
+        return [e.id for e in image_catalog.resolve_images(engine="eax", arch="nvidia", **kw)]
+
+    def test_no_model_type_hits_only_generic(self, monkeypatch):
+        # 既有 145 处调用不传 model_type → 行为逐字不变，只拿通用条目
+        assert self._resolve(self._entries(), monkeypatch, driver_version="595.84") == ["chat"]
+
+    def test_chat_category_hits_generic(self, monkeypatch):
+        # chat 类别：eax 对它没有专属镜像 → 通用条目仍是候选
+        assert self._resolve(self._entries(), monkeypatch, driver_version="595.84", model_type="llm") == ["chat"]
+
+    def test_image_category_hits_specialized(self, monkeypatch):
+        assert self._resolve(self._entries(), monkeypatch, driver_version="595.84", model_type="image") == ["img"]
+
+    def test_image_miss_never_falls_back_to_chat(self, monkeypatch):
+        # 图像专属镜像驱动不符（>=580 vs 550）：通用 chat 条目必须被排除 → 无命中
+        assert self._resolve(self._entries(), monkeypatch, driver_version="550", model_type="image") == []
+
+    def test_engine_without_specialized_serves_all_generic(self, monkeypatch):
+        # 无专属条目的引擎（SGLang 等）：任何类别都走通用条目
+        entries = [ImageEntry(id="only", engine="eax", arch="nvidia", engine_version="1", image="x")]
+        assert self._resolve(entries, monkeypatch, model_type="image") == ["only"]
+
+
+class TestExclusiveCategories:
+    """引擎声明的独占类别（vLLM 的 image/tts）：只能命中专属镜像，通用条目一律不参与。
+
+    不看架构——某架构下没有该类别专属条目时结果为空，绝不回落到通用镜像
+    （如 cann 的 image、rocm 的 image/tts 不应列出 vllm-ascend / vllm-openai-rocm）。
+    """
+
+    def _resolve(self, entries, monkeypatch, **kw):
+        monkeypatch.setattr(image_catalog, "_load", lambda: tuple(entries))
+        return [e.id for e in image_catalog.resolve_images(engine="vllm", **kw)]
+
+    def test_generic_excluded_even_without_same_arch_specialized(self, monkeypatch):
+        # rocm 无 image 专属条目：通用条目也不得入选 → 空
+        entries = [ImageEntry(id="rocm-chat", engine="vllm", arch="rocm", engine_version="0.34.0", image="r")]
+        assert self._resolve(entries, monkeypatch, arch="rocm", model_type="image") == []
+
+    def test_specialized_still_wins(self, monkeypatch):
+        entries = [
+            ImageEntry(id="chat", engine="vllm", arch="nvidia", engine_version="0.34.0", image="c"),
+            ImageEntry(
+                id="omni", engine="vllm", arch="nvidia", engine_version="0.34.0", image="o", categories=["image", "tts"]
+            ),
+        ]
+        assert self._resolve(entries, monkeypatch, arch="nvidia", model_type="image") == ["omni"]
+
+    def test_non_exclusive_category_keeps_generic(self, monkeypatch):
+        # stt 不是独占类别：nvidia 无同架构专属条目时通用条目可用（vLLM 主线原生转写）
+        entries = [ImageEntry(id="chat", engine="vllm", arch="nvidia", engine_version="0.34.0", image="c")]
+        assert self._resolve(entries, monkeypatch, arch="nvidia", model_type="stt") == ["chat"]
+
+    def test_list_entries_same_rule(self, monkeypatch):
+        entries = [ImageEntry(id="rocm-chat", engine="vllm", arch="rocm", engine_version="0.34.0", image="r")]
+        monkeypatch.setattr(image_catalog, "_load", lambda: tuple(entries))
+        assert image_catalog.list_entries(engine="vllm", arch="rocm", model_type="tts") == []
+
+
+class TestCategoryEngineFloor:
+    """通用条目按「类别最低引擎版本」过滤：专属条目不受约束（以 catalog 存在性为准）。
+
+    语义：某类别存在专属镜像条目时看条目；无专属条目时通用条目按该引擎对该类别的最低
+    版本过滤（如 vLLM 的 stt ≥0.7.3、SGLang 的 image ≥0.5.18 / stt ≥0.5.10）。版本未知
+    或引擎未注册不过滤（缺数据不卡）。
+    """
+
+    def _resolve(self, entries, monkeypatch, **kw):
+        monkeypatch.setattr(image_catalog, "_load", lambda: tuple(entries))
+        return [e.id for e in image_catalog.resolve_images(engine="vllm", arch="nvidia", **kw)]
+
+    def _entries(self) -> list[ImageEntry]:
+        return [
+            ImageEntry(id="old", engine="vllm", arch="nvidia", engine_version="0.6.6", image="old-img"),
+            ImageEntry(id="new", engine="vllm", arch="nvidia", engine_version="0.7.3", image="new-img"),
+        ]
+
+    def test_generic_stt_below_floor_excluded(self, monkeypatch):
+        assert self._resolve(self._entries(), monkeypatch, model_type="stt") == ["new"]
+
+    def test_no_model_type_not_filtered(self, monkeypatch):
+        # 不传类别：与旧行为逐字一致，不过滤
+        assert self._resolve(self._entries(), monkeypatch) == ["old", "new"]
+
+    def test_specialized_entry_not_bound_by_floor(self, monkeypatch):
+        # 专属条目（categories 命中）即使版本低于通用下限也保留：以 catalog 为准
+        entries = [
+            ImageEntry(id="omni", engine="vllm", arch="nvidia", engine_version="0.32.0", image="i", categories=["tts"])
+        ]
+        assert self._resolve(entries, monkeypatch, model_type="tts") == ["omni"]
+
+    def test_version_unknown_not_filtered(self, monkeypatch):
+        # 版本未知的通用条目不过滤（缺数据不卡）
+        entries = [ImageEntry(id="v", engine="vllm", arch="nvidia", image="v-img")]
+        assert self._resolve(entries, monkeypatch, model_type="stt") == ["v"]
+
+    def test_unregistered_engine_not_filtered(self, monkeypatch):
+        # 引擎未注册（get_adapter 拒绝）时下限表为空，不过滤；用桩引擎名验证不抛
+        entries = [ImageEntry(id="x", engine="eax", arch="nvidia", engine_version="0.1", image="x-img")]
+        monkeypatch.setattr(image_catalog, "_load", lambda: tuple(entries))
+        assert [e.id for e in image_catalog.resolve_images(engine="eax", arch="nvidia", model_type="stt")] == ["x"]
+
+
+class TestRealCatalogCategoryResolution:
+    """真实 catalog 的类别解析：TTS 必须落到 omni 镜像，而不是 chat 通用镜像。
+
+    TTS 端点（/v1/audio/speech）只存在于 vLLM-Omni，通用 vllm-openai 镜像没有它。
+    若 tts 解析出通用镜像，部署会带着 --omni 起一个没有 omni 的容器，必然启动失败。
+    """
+
+    def test_tts_resolves_to_omni_image(self):
+        entry = image_catalog.pick_entry(
+            engine="vllm-omni",
+            arch="nvidia",
+            gpu_model="NVIDIA H100-SXM-80GB",
+            driver_version="595.84",
+            engine_version="0.34.0",
+            model_type="tts",
+        )
+        assert entry is not None
+        assert entry.image == "vllm/vllm-omni:v0.34.0"
+
+    def test_image_still_resolves_to_omni_image(self):
+        entry = image_catalog.pick_entry(
+            engine="vllm-omni",
+            arch="nvidia",
+            gpu_model="NVIDIA H100-SXM-80GB",
+            driver_version="595.84",
+            engine_version="0.34.0",
+            model_type="image",
+        )
+        assert entry is not None and entry.image == "vllm/vllm-omni:v0.34.0"
+
+    def test_previous_omni_versions_resolve(self):
+        """catalog 收录的其它稳定 omni 构建（0.32.0/0.30.0/0.28.0/0.26.0）同样按类别解析到对应镜像。"""
+        for version in ("0.32.0", "0.30.0", "0.28.0", "0.26.0"):
+            for model_type in ("image", "tts"):
+                entry = image_catalog.pick_entry(
+                    engine="vllm-omni",
+                    arch="nvidia",
+                    gpu_model="NVIDIA H100-SXM-80GB",
+                    driver_version="595.84",
+                    engine_version=version,
+                    model_type=model_type,
+                )
+                assert entry is not None and entry.image == f"vllm/vllm-omni:v{version}", (version, model_type)
+
+    def test_omni_image_versions_listed_desc(self):
+        """image 类别只列 omni 专属条目，版本按从新到旧排列（0.34.0 为首选）。"""
+        versions = [
+            e.engine_version
+            for e in image_catalog.list_entries(
+                engine="vllm-omni",
+                arch="nvidia",
+                gpu_model="NVIDIA H100-SXM-80GB",
+                driver_version="595.84",
+                model_type="image",
+            )
+        ]
+        assert versions == ["0.34.0", "0.32.0", "0.30.0", "0.28.0", "0.26.0"]
+
+    def test_vllm_stt_versions_respect_floor(self):
+        """vLLM 语音识别走通用镜像，低于 0.7.3 的版本不再列出/解析。"""
+        versions = [
+            e.engine_version
+            for e in image_catalog.list_entries(
+                engine="vllm",
+                arch="nvidia",
+                gpu_model="NVIDIA H100-SXM-80GB",
+                driver_version="595.84",
+                model_type="stt",
+            )
+        ]
+        assert "0.6.6" not in versions
+        assert all(image_catalog.version_key(v) >= image_catalog.version_key("0.7.3") for v in versions if v)
+        # 通用条目：≤0.7.3 的解析被拒
+        assert (
+            image_catalog.pick_entry(
+                engine="vllm", arch="nvidia", driver_version="550.16", engine_version="0.6.6", model_type="stt"
+            )
+            is None
+        )
+
+    def test_sglang_image_versions_respect_floor(self):
+        """SGLang 文生图走通用镜像，低于 0.5.18 的版本不再列出/解析。"""
+        versions = [
+            e.engine_version
+            for e in image_catalog.list_entries(
+                engine="sglang",
+                arch="nvidia",
+                gpu_model="NVIDIA H100-SXM-80GB",
+                driver_version="595.84",
+                model_type="image",
+            )
+        ]
+        assert versions
+        assert all(image_catalog.version_key(v) >= image_catalog.version_key("0.5.18") for v in versions if v)
+
+    def test_sglang_stt_uses_generic_entries(self):
+        """SGLang 语音识别不再依赖专属条目：通用镜像从 0.5.10 起全档可选。
+
+        删除 stt 专属条目后，低驱动（575）与高驱动（580）都能命中，且不再把 0.5.10~0.5.18
+        等通用版本排除。
+        """
+        versions = {
+            e.engine_version
+            for e in image_catalog.list_entries(
+                engine="sglang",
+                arch="nvidia",
+                gpu_model="NVIDIA H100-SXM-80GB",
+                driver_version="595.84",
+                model_type="stt",
+            )
+        }
+        assert "0.5.10" in versions  # 通用条目承接（删专属条目之前会被排除）
+        assert "0.5.19" in versions
+        assert "0.5.23" in versions
+        # 低驱动也能命中（不再只有 >=575,<580 那条专属条目）
+        entry = image_catalog.pick_entry(
+            engine="sglang", arch="nvidia", gpu_model="NVIDIA H100-SXM-80GB", driver_version="575.51", model_type="stt"
+        )
+        assert entry is not None and entry.categories is None and entry.engine_version == "0.5.19"
+
+    def test_tts_never_falls_back_to_chat_image(self):
+        """omni 专属镜像不满足驱动（<580）时，tts 必须 miss 而不是回落 chat 镜像。"""
+        entry = image_catalog.pick_entry(
+            engine="vllm-omni",
+            arch="nvidia",
+            gpu_model="NVIDIA H100-SXM-80GB",
+            driver_version="550.54",
+            engine_version="0.34.0",
+            model_type="tts",
+        )
+        assert entry is None
+
+    def test_sglang_stt_resolves_to_generic_entry_per_driver_lane(self):
+        """STT 走通用镜像：≥580 落 cu130 线，575-579 落 cu129 线（不再有 stt 专属条目）。"""
+        cases = {
+            "595.84": "sglang-0523-nvidia-cu130",
+            "580.173": "sglang-0523-nvidia-cu130",
+            "579.90": "sglang-0519-nvidia-cu129",
+            "575.51": "sglang-0519-nvidia-cu129",
+        }
+        for driver, entry_id in cases.items():
+            entry = image_catalog.pick_entry(
+                engine="sglang",
+                arch="nvidia",
+                gpu_model="NVIDIA H100-SXM-80GB",
+                driver_version=driver,
+                model_type="stt",
+            )
+            assert entry is not None and entry.id == entry_id, driver
+
+    def test_sglang_stt_below_floor_misses(self):
+        """语音识别自 0.5.10 起：低于下限的镜像不解析（驱动过老时无可用镜像）。"""
+        entry = image_catalog.pick_entry(
+            engine="sglang",
+            arch="nvidia",
+            gpu_model="NVIDIA H100-SXM-80GB",
+            driver_version="550.54",
+            model_type="stt",
+        )
+        assert entry is None
+
+
 class TestExplainUnresolved:
     """resolve_image_ref 未命中时的人读诊断（inspect 降级提示用）。"""
 
@@ -913,3 +1208,129 @@ class TestRocmEntries:
         ]
         assert missing == []
 
+
+class TestSglangLatestVersions:
+    """SGLang 0.5.21～0.5.23 进入可选范围。
+
+    上游自 0.5.20 起删除了整条 cu129 车道，这三个版本只有 cu130 构建
+    （``vX-cu130`` 是 ``vX`` 的别名，同一镜像）。
+    """
+
+    def test_new_versions_are_selectable_by_version(self):
+        """三条新版本各自能被精确选中。"""
+        for version in ("0.5.21", "0.5.22", "0.5.23"):
+            entry = image_catalog.pick_entry(
+                engine="sglang",
+                arch="nvidia",
+                gpu_model="NVIDIA A100-80G",
+                driver_version="580.173",
+                engine_version=version,
+            )
+            assert entry is not None, version
+            assert entry.image == f"lmsysorg/sglang:v{version}", version
+
+    def test_new_versions_are_not_selectable_on_turing(self):
+        """Turing（SM75）上 SGLang 0.5.x 起服务即崩，三条新版本必须被型号排除表挡住。"""
+        for version in ("0.5.21", "0.5.22", "0.5.23"):
+            entry = image_catalog.pick_entry(
+                engine="sglang",
+                arch="nvidia",
+                gpu_model="NVIDIA GeForce RTX 2080 Ti",
+                driver_version="580.173",
+                engine_version=version,
+            )
+            assert entry is None, version
+
+    def test_default_converges_to_latest_per_driver_lane(self):
+        """默认条目按驱动带各一条：≥580 归 0.5.23，575-579 归 0.5.19-cu129。
+
+        此前有 14 条条目都标着 default，排序打平后只有声明最前的 0.5.17 生效，
+        其余全是死配置。这条用例锁住「每驱动带恰好一条默认」这件事。
+        """
+
+        def defaults_at(driver: str) -> list:
+            return [
+                e
+                for e in list_entries(
+                    engine="sglang", arch="nvidia", gpu_model="NVIDIA A100-80G", driver_version=driver
+                )
+                if e.default
+            ]
+
+        cu130 = defaults_at("580.173")
+        assert [e.id for e in cu130] == ["sglang-0523-nvidia-cu130"]
+        assert cu130[0].driver == ">=580"
+
+        cu129 = defaults_at("575.51")
+        assert [e.id for e in cu129] == ["sglang-0519-nvidia-cu129"]
+        # cu129 条目必须带 <580 上界：否则 ≥575 在 595 驱动上同样放行，
+        # 又因声明在前而抢走 0.5.23 的默认。
+        assert cu129[0].driver == ">=575,<580"
+
+    def test_default_lands_on_latest_lane_for_each_driver(self):
+        """不手动选版本时的落点：≥580 拿最新 0.5.23，575-579 拿该线最高的 0.5.19。"""
+
+        def pick(driver: str):
+            return image_catalog.pick_entry(
+                engine="sglang", arch="nvidia", gpu_model="NVIDIA A100-80G", driver_version=driver
+            )
+
+        assert pick("595.84").image == "lmsysorg/sglang:v0.5.23"
+        assert pick("580.173").image == "lmsysorg/sglang:v0.5.23"
+        # 上界下沿：579 与 575 都必须落在 cu129 线
+        assert pick("579.90").image == "lmsysorg/sglang:v0.5.19-cu129"
+        assert pick("575.51").image == "lmsysorg/sglang:v0.5.19-cu129"
+
+
+class TestSglangListedVersions:
+    """管理端镜像下拉只按引擎查询（无卡型号/驱动），可见版本由条目的必需声明决定。
+
+    前端 Step1 的真实调用是 ``list_inference_images(engine="sglang")``。曾整条 0.5.x 线
+    都带 ``gpu_model_required``/``driver_required``，于是下拉只出现 0.3.0～0.4.10。
+    这里锁住「只放开有代表性的版本，不是整条线」这件事。
+    """
+
+    def test_lists_exactly_two_sglang_05x_versions(self):
+        """放开的两条是 0.5.23 与 0.5.19，其余 0.5.x 一律不出现。"""
+        from llmpod.apps.webserver.routes.admin.inference_image import list_inference_images
+
+        payload = asyncio.run(
+            list_inference_images(engine="sglang", arch=None, engine_version=None, gpu_model=None, driver_version=None)
+        )
+        visible_05x = [e.engine_version for e in payload["data"] if (e.engine_version or "").startswith("0.5")]
+        assert visible_05x == ["0.5.23", "0.5.19"]
+
+    def test_listed_default_matches_real_deployment(self):
+        """前端预填用的无上下文解析结果，与带真实卡型号/驱动的解析结果是同一个版本。
+
+        两者分叉时，管理员会看到「下拉显示一个、部署实际用另一个」，这正是本次要修的问题。
+        """
+        no_context = image_catalog.pick_image(engine="sglang", arch="nvidia")
+        with_card = image_catalog.pick_image(
+            engine="sglang", arch="nvidia", gpu_model="NVIDIA A100-80G", driver_version="580.173"
+        )
+        assert no_context == with_card == "lmsysorg/sglang:v0.5.23"
+
+    def test_pinned_version_does_not_fall_back_when_driver_lacks_support(self):
+        """手选 0.5.23 但驱动只有 575：精确匹配，无命中而不是悄悄换成 0.5.19。"""
+        assert (
+            image_catalog.pick_entry(
+                engine="sglang",
+                arch="nvidia",
+                gpu_model="NVIDIA A100-80G",
+                driver_version="575.51",
+                engine_version="0.5.23",
+            )
+            is None
+        )
+
+    def test_listed_versions_respect_turing_exclusion_on_both_lanes(self):
+        """放开列举不绕过型号排除表：Turing 卡在两条驱动带上都拿不到 0.5.x。
+
+        列举只看引擎名，但部署按真实卡型号解析——这两条必须同时成立，
+        否则「下拉能选」会变成「选了必然跑不起来」。
+        """
+        for model in ("NVIDIA GeForce RTX 2080 Ti", "Tesla T4"):
+            for driver in ("580.173", "575.51"):
+                entry = image_catalog.pick_entry(engine="sglang", arch="nvidia", gpu_model=model, driver_version=driver)
+                assert entry is not None and entry.engine_version.startswith("0.4"), (model, driver)

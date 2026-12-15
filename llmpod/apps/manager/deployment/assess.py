@@ -140,6 +140,7 @@ def assess_per_gpu(
                 gpu_model=gpu_model,
                 driver_version=driver_version,
                 engine_version=engine_version,
+                model_type=model_type,
             )
             if entry is None:
                 out.append(
@@ -152,6 +153,7 @@ def assess_per_gpu(
                             gpu_model=gpu_model,
                             driver_version=driver_version,
                             engine_version=engine_version,
+                            model_type=model_type,
                         ),
                         fit=False,
                         group_key=group_key,
@@ -179,6 +181,7 @@ def archs_with_image(
     engine: str | None,
     engine_version: str | None = None,
     explicit_image: str | None = None,
+    model_type: str | None = None,
 ) -> set[str]:
     """池内「有可用卡」的架构集合：在线 + 架构被引擎支持 + 有匹配镜像。
 
@@ -199,6 +202,7 @@ def archs_with_image(
             context_size=None,
             engine_version=engine_version,
             explicit_image=explicit_image,
+            model_type=model_type,
         )
         if any(a.grey_reason is None for a in assessments):
             out.add(arch)

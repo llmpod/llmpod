@@ -210,6 +210,7 @@ async def create_deployment(
         # 不再叠加能力判定——上方能力闸已把「不支持 CPU 的引擎 + cpu 请求」422，这里
         # supports_cpu_lane() 恒真（inspect 侧无先拦闸，那边要保留该合取）
         cpu_lane=request.spec.offload_preference == resource.SCENARIO_CPU_ONLY,
+        model_type=model.model_type,
     )
 
     # 完整启动命令占位符校验（多机/节点数约束按拓扑推导）。命令模式下 extra_args
@@ -324,7 +325,9 @@ async def create_deployment(
                     continue
                 total = totals.get(uuid, 0.0)
                 need = clamp_vram_utilization(util, names.get(uuid)) * total
-                remaining = e.remaining_gb(total, vram_utilization_for(names.get(uuid), adapter.default_gpu_memory_utilization))
+                remaining = e.remaining_gb(
+                    total, vram_utilization_for(names.get(uuid), adapter.default_gpu_memory_utilization)
+                )
                 if remaining + 1e-6 < need:
                     conflicts.append(
                         {

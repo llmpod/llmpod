@@ -48,7 +48,12 @@ from llmpod.apps.manager.deployment.orchestrator import (
 )
 from llmpod.apps.manager.deployment.schemas import DeploymentConfig, InstanceSpec, Topology, set_topology_copies
 from llmpod.apps.manager.deployment.scheduler import validate_same_cpu_arch, validate_same_subnet
-from llmpod.apps.manager.deployment.scheduler.gpu import GpuScheduler, group_engines, infer_selection_arch, plan_placement
+from llmpod.apps.manager.deployment.scheduler.gpu import (
+    GpuScheduler,
+    group_engines,
+    infer_selection_arch,
+    plan_placement,
+)
 from llmpod.apps.manager.deployment.scheduler.pipeline import default_filters, run_filters
 from llmpod.apps.manager.deployment.scheduler.rank import RankResolver
 from llmpod.apps.manager.deployment.scheduler.topology import expand_standard
@@ -218,6 +223,7 @@ async def preview_scale(db, deployment_id: str) -> dict:
         engine_version=config.image_tag,
         explicit_image=config.image,
         must_include=_shards_arch(existing),
+        model_type=model.model_type,
     )
     prefs = await deployment_service.placement_prefs(db, model_id=model.id, pool=gpu_pool, arch_order=arch_candidates)
 
@@ -570,6 +576,7 @@ async def _scale_up(deployment_id: str, target: int, trigger: str) -> None:
                 engine_version=config.image_tag,
                 explicit_image=config.image,
                 must_include=_shards_arch(existing_shards),
+                model_type=model.model_type,
             )
             prefs = await deployment_service.placement_prefs(
                 db, model_id=model.id, pool=gpu_pool, arch_order=arch_candidates
@@ -782,15 +789,21 @@ async def _drive_new_replicas(deployment_id: str, trigger: str) -> None:
             if not r.assigned_node or r.assigned_node in node_image:
                 continue
             inst = InstanceSpec.model_validate(r.spec or {})
-            node_image[r.assigned_node] = resolve_image(dep.engine, adapter, config, inst)
-            node_image_size[r.assigned_node] = resolve_image_size_gb(dep.engine, adapter, config, inst)
+            model_type = getattr(model, "model_type", None)
+            node_image[r.assigned_node] = resolve_image(dep.engine, adapter, config, inst, model_type=model_type)
+            node_image_size[r.assigned_node] = resolve_image_size_gb(
+                dep.engine, adapter, config, inst, model_type=model_type
+            )
         keys = [pull_resource_key(deployment_id, n, img) for n, img in node_image.items()]
         if keys:
             # 扩容入口清本部署镜像的拉取失败历史，重开满额预算——RUNNING 部署没有
             # restart 入口，不清会把「上一次扩容的拉取三连败」变成本次扩容的立即失败
             # （与手动启动清历史同一入口语义；边界见 helper docstring）
             await clear_pull_failure_history(
-                db, deployment_id=deployment_id, pull_keys=set(keys), trigger=trigger,
+                db,
+                deployment_id=deployment_id,
+                pull_keys=set(keys),
+                trigger=trigger,
             )
     if node_image:
         image_sizes = {node_image[n]: node_image_size.get(n) for n in node_image}

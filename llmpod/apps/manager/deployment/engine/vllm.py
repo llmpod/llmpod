@@ -20,7 +20,13 @@ from llmpod.apps.manager.deployment.command import command_needs_shell
 from llmpod.apps.manager.deployment.image_catalog import engine_vocab, version_key
 from llmpod.apps.manager.deployment.schemas import DeviceConfig, EngineConfig, InstanceSpec, Topology
 from llmpod.config.enums import ModelType
-from llmpod.config.operations import OPENAI_CHAT, OPENAI_EMBEDDINGS, OPENAI_RESPONSES, OPENAI_RERANK
+from llmpod.config.operations import (
+    OPENAI_CHAT,
+    OPENAI_EMBEDDINGS,
+    OPENAI_RERANK,
+    OPENAI_RESPONSES,
+    OPENAI_AUDIO_TRANSCRIPTIONS,
+)
 from llmpod.core.exceptions import LLMPodValidationError
 
 # 并发序列上限的平台默认值：它决定 CUDA graph 要捕获多少个 batch 尺寸（见 assemble_args）。
@@ -44,7 +50,7 @@ _CUDAGRAPH_FLAGS = {"--compilation-config", "-cc", "-O", "--optimization-level",
 
 
 class VLLMAdapter(EngineAdapter):
-    """vLLM 适配器。。"""
+    """vLLM 适配器。"""
 
     supported_formats = ["safetensors"]
     # cann = Ascend NPU（vllm-ascend；按所选 cann 卡启用）；rocm = AMD GPU
@@ -54,8 +60,15 @@ class VLLMAdapter(EngineAdapter):
         ModelType.MULTIMODAL,
         ModelType.EMBEDDING,
         ModelType.RERANK,
+        ModelType.STT,  # 语音识别（主仓库原生 /v1/audio/transcriptions；Whisper 等）
     ]
-    supported_operations = [OPENAI_CHAT, OPENAI_RESPONSES, OPENAI_EMBEDDINGS, OPENAI_RERANK]
+    supported_operations = [
+        OPENAI_CHAT,
+        OPENAI_RESPONSES,
+        OPENAI_EMBEDDINGS,
+        OPENAI_RERANK,
+        OPENAI_AUDIO_TRANSCRIPTIONS,
+    ]
     supported_parallel = ["tp", "pp"]  # ep 未测不声明；cann 的 pp 硬拒见 single_node_arch_labels
     supports_multinode = True  # nvidia 走 torch-elastic；cann 的多机硬拒见 single_node_arch_labels
     # 只支持单机的软件栈：cann 分支从未组装多机 rendezvous 五件套，放行只会拉起互不相识的
@@ -65,17 +78,40 @@ class VLLMAdapter(EngineAdapter):
     trust_remote_code_flag = "--trust-remote-code"
     supported_features = []
     # vLLM task 词汇（引擎自己的词，value 不用全局枚举）：generate→/v1/chat/completions；
-    # embed→/v1/embeddings；classify(cross-encoder)→/v1/rerank+/v1/score。
-    # transcription/render 需 vLLM-Omni 扩展（未来独立 adapter）。
+    # embed→/v1/embeddings；classify(cross-encoder)→/v1/rerank+/v1/score；
+    # transcribe→/v1/audio/transcriptions（主仓库）。
     type_to_task = {
         ModelType.LLM: "generate",
         ModelType.MULTIMODAL: "generate",
         ModelType.EMBEDDING: "embed",
         ModelType.RERANK: "classify",
         ModelType.STT: "transcription",
-        ModelType.TTS: "speech",
-        ModelType.IMAGE: "render",
     }
+
+    # 语音识别走通用镜像，按 ``category_engine_floors`` 的下限 0.7.3 过滤：``--task
+    # transcription`` 在 0.7.3–0.12 存在、0.13 删除（0.13 起按架构自动判定），0.7.3 为
+    # catalog 内最早的非流式可用版本。
+    category_engine_floors = {ModelType.STT: "0.7.3"}
+    # 媒体类别已由独立 ``vllm-omni`` 引擎承接；这里保留 fail-closed 保护：存量未迁移的
+    # ``engine='vllm'`` 媒体部署不会回落解析到通用 chat 镜像。
+    exclusive_categories = frozenset({ModelType.IMAGE, ModelType.TTS})
+
+    @staticmethod
+    def _is_stt(instance: InstanceSpec) -> bool:
+        return VLLMAdapter.category_for_task(instance.task) == ModelType.STT
+
+    @classmethod
+    def supports_multinode_for(cls, model_type: str | None) -> bool:
+        """语音识别（Whisper 等 encoder-decoder）多机未验证：fail-closed（无论版本词表）。"""
+        if model_type == ModelType.STT:
+            return False
+        return super().supports_multinode_for(model_type)
+
+    def supported_parallel_at(self, engine_version: str | None, *, model_type: str | None = None) -> list[str]:
+        """语音识别只声明白名单可在部署侧收窄为 tp（pp 对 encoder-decoder 无意义）。"""
+        if model_type == ModelType.STT:
+            return ["tp"]
+        return super().supported_parallel_at(engine_version, model_type=model_type)
 
     # 系统必控 flag（与 generate_start_args 硬编码集一致；用户 extra_args 同名被忽略并告警）
     protected_flags = [
@@ -298,6 +334,9 @@ class VLLMAdapter(EngineAdapter):
     ]
 
     entrypoint = None  # nvidia 镜像自带 ["vllm","serve"]；cann 镜像自带 bash-source 入口（exec "$@"）
+
+    # 是否在合并层补 chat 的 --max-num-seqs / --compilation-config（非 chat 子类可关闭）
+    _injects_chat_defaults = True
 
     # ---- 容器/服务默认值（vLLM；从 orchestrator 提到此处，避免泄漏给其它引擎）----
     default_port = 8000
@@ -563,6 +602,11 @@ class VLLMAdapter(EngineAdapter):
           优化。已有任一 CUDA graph / 编译档位开关（用户或镜像声明）时也不补。
         """
         args = super().assemble_args(instance, topology, image_entry, engine_params)
+        if not self._injects_chat_defaults or self._is_stt(instance):
+            # 转写（encoder-decoder）不认 chat 的 CUDA graph 捕获，--max-num-seqs 亦无声明的
+            # 安全默认（Whisper 编码器单条需 1500 token，max_num_seqs≤3 会撞 batched-tokens
+            # 限制拒启），故与图像/omni 一致不补 chat 专属优化项。
+            return args
         flags: set[str] = set()
         for token in args:
             if token.startswith("-"):
@@ -617,6 +661,8 @@ class VLLMAdapter(EngineAdapter):
         *,
         engine_version: str | None = None,
     ) -> list[str]:
+        if self._is_stt(instance):
+            return self._stt_start_args(instance, engine_params, engine_version)
         if (instance.gpu_arch or "nvidia") == "cann":
             return self._ascend_args(instance, topology, engine_params, engine_version)
         # 并行度取实例自带值（异构副本各份形状不同，部署级 topology 只等于首份模板）——
@@ -716,3 +762,37 @@ class VLLMAdapter(EngineAdapter):
         # 用户引擎参数（最高覆盖）：仅追加用户显式声明的额外 flag（不覆盖系统必控项）
         extra = list(engine_params.get("extra_args") or [])
         return fill_absent_args(args, extra)
+
+    def _stt_start_args(self, instance: InstanceSpec, engine_params: dict, engine_version: str | None) -> list[str]:
+        """语音识别（vLLM 主线）启动参数：与 chat 同镜像、同入口，只带最小必要 flag。
+
+        Whisper 等模型由 vLLM 按架构自动识别为转写任务：自 0.13 起 ``--task`` 已被移除
+        （传了会 argparse 拒启），更早版本也不需要显式给——故此处**不注入 --task**。
+
+        **不注入 chat 侧 flag**：``--max-model-len``（Whisper 推导上限 448，硬传更大值直接
+        拒启）、``--enable-prompt-tokens-details``、tool-calling 解析器、``--compilation-config``
+        （encoder-decoder 上兼容性未验证）对转写均无意义或有害。用户显式 extra_args 仍由
+        ``fill_absent_args`` 合并。
+        """
+        return fill_absent_args(self._serve_base_args(instance), list(engine_params.get("extra_args") or []))
+
+    def _serve_base_args(self, instance: InstanceSpec) -> list[str]:
+        """``vllm serve`` 的公共骨架：model / served-name / host / port（+ 单机 tp）。
+
+        chat/stt（及 omni 子类）分支都先铺这一段再追加类别专属 flag；tp>1 才补并行参数，
+        单卡不注入。
+        """
+        args: list[str] = [
+            "--model",
+            str(instance.model_path),
+            "--served-model-name",
+            str(instance.served_model_name or instance.model_path),
+            "--host",
+            "0.0.0.0",
+            "--port",
+            str(int(instance.port or self.default_port)),
+        ]
+        tp = max(1, int(instance.tp))
+        if tp > 1:
+            args += ["--tensor-parallel-size", str(tp)]
+        return args

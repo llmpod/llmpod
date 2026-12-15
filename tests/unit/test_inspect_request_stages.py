@@ -95,7 +95,7 @@ class TestStageProgression:
         result = await _inspect(s)
         resolved = result["data"]["resolved"]
         assert resolved is not None
-        assert resolved["image"] == "vllm/vllm-openai:v0.23.0"
+        assert resolved["image"] == "vllm/vllm-openai:v0.27.1"
         assert resolved["args"] == [
             "--model",
             "<model-1>",
@@ -109,11 +109,16 @@ class TestStageProgression:
             "1",
             "--max-model-len",
             "8192",
+            "--enable-prompt-tokens-details",
             "--enable-auto-tool-choice",
             "--tool-call-parser",
             "hermes",
             "--gpu-memory-utilization",
             "0.9",
+            "--max-num-seqs",
+            "32",
+            "--compilation-config",
+            '{"cudagraph_mode": "FULL_DECODE_ONLY"}',
         ]
         assert resolved["env"] == {}  # 系统注入键不回显，env 只透传用户自定义项
         assert resolved["protected_overlap"] == []

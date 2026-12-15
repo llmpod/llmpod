@@ -112,6 +112,7 @@ def resolve_node_scoped_arch(
     *,
     engine_version: str | None = None,
     explicit_image: str | None = None,
+    model_type: str | None = None,
 ) -> tuple[str, list]:
     """自动路径（自动调度 / 指定节点）的部署 arch + 回落序：_plan 与 inspect 预检
     共用的唯一定义处，含 auto 分支——此前两处各自手写「序非空则对齐首候选」。
@@ -132,6 +133,7 @@ def resolve_node_scoped_arch(
         engine_version=engine_version,
         explicit_image=explicit_image,
         must_include=arch if node_ids else None,
+        model_type=model_type,
     )
     if node_ids:
         node_archs = selection_node_archs(gpu_pool, node_ids)

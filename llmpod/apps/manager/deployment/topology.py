@@ -13,7 +13,7 @@ from collections import defaultdict
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from llmpod.apps.manager.deployment.engine import get_adapter
+from llmpod.apps.manager.deployment.engine import display_name, get_adapter
 from llmpod.apps.manager.deployment.constants import DeploymentPhase, DeploymentStatus
 from llmpod.apps.manager.buffers import SystemStatus
 from llmpod.config.constants import ClusterStatus, GpuStatus
@@ -78,10 +78,15 @@ def _engine_summary(engine: str) -> EngineSummary:
     try:
         adapter = get_adapter(engine)
         arch = adapter.default_arch
-        image = image_catalog.pick_image(engine=engine, arch=arch) or ""
+        # 纯类别条目引擎（如 vllm-omni）不带 model_type 解析会 miss，按声明类别兜底
+        image = ""
+        for category in (None, *adapter.supported_categories):
+            image = image_catalog.pick_image(engine=engine, arch=arch, model_type=category) or ""
+            if image:
+                break
         return EngineSummary(
             engine=engine,
-            display_name=engine.capitalize(),
+            display_name=display_name(engine),
             image=image,
             supported_categories=list(adapter.supported_categories),
             supported_gpu_archs=list(adapter.supported_gpu_archs),
@@ -96,7 +101,7 @@ def _engine_summary(engine: str) -> EngineSummary:
     except Exception:
         return EngineSummary(
             engine=engine,
-            display_name=engine.capitalize(),
+            display_name=display_name(engine),
             image="",
             supported_categories=[],
             supported_gpu_archs=[],

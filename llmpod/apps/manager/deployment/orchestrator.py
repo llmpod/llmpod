@@ -579,7 +579,9 @@ class DeploymentOrchestrator:
                 if not inst.assigned_node:
                     continue
                 try:
-                    ref = resolve_image(dep.engine, adapter, config, inst)
+                    ref = resolve_image(
+                        dep.engine, adapter, config, inst, model_type=getattr(model, "model_type", None)
+                    )
                 except LLMPodValidationError:
                     # catalog miss（驱动/型号/版本对不上）是永久错误，重试无意义——
                     # 无对应拉取会发生，交给 PULL 阶段原样报解析失败
@@ -822,7 +824,7 @@ class DeploymentOrchestrator:
             await _backfill_legacy_topology_rows(db, dep, instances, existing, adapter)
             return instances
 
-        instances = adapter.expand_topology(config.topology)
+        instances = adapter.expand_topology(config.topology, model_type=model.model_type)
         for idx, inst in enumerate(instances):
             inst.instance_id = generate_uuid()
             inst.rank = idx  # 全局序号：task resource_key 与 head/worker 区分用（非 rendezvous 语义）
@@ -920,6 +922,7 @@ class DeploymentOrchestrator:
                     node_scope,
                     engine_version=config.image_tag,
                     explicit_image=config.image,
+                    model_type=model.model_type,
                 )
                 # 调度软偏好（本地性 + 卡痕迹）与扩缩容/预检同源装配（placement_prefs）
                 prefs = await deployment_service.placement_prefs(
@@ -1344,8 +1347,11 @@ class DeploymentOrchestrator:
                     served_model=model.name,
                     name=name,
                     # 承接面按族×类别×版本地板裁剪（responses 地板低即整个面不进清单，
-                    # 网关对该面早拒）；operations 是运行时候选过滤判据，不再是词表直抄
-                    operations=adapter.faces_for(protocol, model.model_type, config.image_tag),
+                    # 网关对该面早拒）；operations 是运行时候选过滤判据，不再是词表直抄。
+                    # architecture 供文生图按 pipeline 任务类型细分是否支持编辑面。
+                    operations=adapter.faces_for(
+                        protocol, model.model_type, config.image_tag, getattr(model, "architecture", None)
+                    ),
                     capabilities=list(adapter.supported_features),
                     health_status="healthy",
                 )
@@ -1482,6 +1488,7 @@ def build_run_spec(
         driver_version=getattr(inst, "target_driver_version", None),
         engine_version=config.image_tag,
         explicit_image=config.image,
+        model_type=getattr(model, "model_type", None),
     )
     # engine_config 默认值兜底（hf_endpoint/nccl_ifname）在 adapter.build_env 内做（唯一定义处），
     # 此处只透传 config.engine_config 原始值；health_timeout_s 由 health_check 合成传入。

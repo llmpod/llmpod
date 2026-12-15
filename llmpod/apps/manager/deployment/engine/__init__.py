@@ -4,18 +4,34 @@ from __future__ import annotations
 
 from llmpod.apps.manager.deployment.engine.base import EngineAdapter
 from llmpod.apps.manager.deployment.engine.vllm import VLLMAdapter
+from llmpod.apps.manager.deployment.engine.vllm_omni import VLLMOmniAdapter
 from llmpod.apps.manager.deployment.engine.sglang import SGLangAdapter
 from llmpod.apps.manager.deployment.engine.llamacpp import LlamaCppAdapter
 from llmpod.apps.manager.deployment.engine.mindie import MindIEAdapter
 from llmpod.core.exceptions import LLMPodValidationError
 
-# engine 名 → 适配器类（sglang/llamacpp 为能力声明就绪的占位，参数生成 v1 未实现）
+# engine 名 → 适配器类
 _REGISTRY: dict[str, type[EngineAdapter]] = {
     "vllm": VLLMAdapter,
+    "vllm-omni": VLLMOmniAdapter,
     "sglang": SGLangAdapter,
     "llamacpp": LlamaCppAdapter,
     "mindie": MindIEAdapter,
 }
+
+# engine 名 → 品牌展示名（仅前端展示；机器值/落库值仍用注册键）
+_DISPLAY_NAMES: dict[str, str] = {
+    "vllm": "vLLM",
+    "vllm-omni": "vLLM-Omni",
+    "sglang": "SGLang",
+    "llamacpp": "llama.cpp",
+    "mindie": "MindIE",
+}
+
+
+def display_name(engine: str) -> str:
+    """引擎展示名；未注册/历史值原样返回。"""
+    return _DISPLAY_NAMES.get(engine, engine)
 
 
 def get_adapter(engine: str) -> EngineAdapter:
@@ -39,9 +55,11 @@ def registered_engines() -> list[str]:
 __all__ = [
     "EngineAdapter",
     "VLLMAdapter",
+    "VLLMOmniAdapter",
     "SGLangAdapter",
     "LlamaCppAdapter",
     "MindIEAdapter",
     "get_adapter",
     "registered_engines",
+    "display_name",
 ]

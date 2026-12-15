@@ -460,6 +460,7 @@ async def _validate_config(db: AsyncSession, c: InspectState) -> None:
                 # 显式 cpu_only 且引擎声明 CPU 能力：node_ids 语义=逐副本指定（长度=
                 # 副本数），GPU 侧限制不适用；不支持 CPU 的引擎保持 GPU 规则
                 cpu_lane=request.offload_preference == resource.SCENARIO_CPU_ONLY and adapter.supports_cpu_lane(),
+                model_type=model.model_type,
             )
         except LLMPodValidationError as e:
             c.fail(str(e))
@@ -1038,6 +1039,7 @@ def _resolve_target_arch(c: InspectState) -> None:
             c.node_scope,
             engine_version=c.request.image_tag,
             explicit_image=c.request.image,
+            model_type=c.model.model_type,
         )
         c.target_gpu_model = None
         c.target_driver = None
@@ -1053,7 +1055,9 @@ def _resolve_target_arch(c: InspectState) -> None:
     # 版本——前端据此反查镜像版本会预设错，随后预检解析失败。只换 arch，不带
     # image_tag / 卡型号 / 驱动：推荐层保持「不看用户输入」的口径，与 resolved 各司其职。
     # 无命中时保留原值（如 SGLang 的 rocm 只匹配 MI 系列型号），不让推荐层成为新的阻断源。
-    recommended_image = image_catalog.pick_image(engine=c.engine, arch=c.arch)
+    recommended_image = image_catalog.pick_image(
+        engine=c.engine, arch=c.arch, model_type=getattr(c.model, "model_type", None)
+    )
     if recommended_image:
         c.recommendation.image = recommended_image
 
@@ -1121,6 +1125,7 @@ def _dry_run_resolve(c: InspectState) -> None:
             driver_version=c.target_driver,
             engine_version=request.image_tag,
             explicit_image=request.image,
+            model_type=getattr(c.model, "model_type", None),
         )
     except LLMPodValidationError:
         # 镜像解析失败（驱动/版本不兼容）不阻断 inspect 预览：降级 resolved.image=None + 明确提示
@@ -1132,6 +1137,7 @@ def _dry_run_resolve(c: InspectState) -> None:
                 gpu_model=c.target_gpu_model,
                 driver_version=c.target_driver,
                 engine_version=request.image_tag,
+                model_type=getattr(c.model, "model_type", None),
             )
         )
     # 适配器在参数组装期也会给结构级硬拒（如 Ascend 不支持 pp>1）——转成 issue
@@ -1159,7 +1165,7 @@ def _dry_run_resolve(c: InspectState) -> None:
         trust_flag = trust_remote_code_arg(adapter, c.model, final_args)
         if trust_flag:
             final_args = final_args + [trust_flag]
-        command_prefix = adapter.command_prefix
+        command_prefix = adapter.command_prefix_at(c.model.model_type)
         if command_prefix and final_args[: len(command_prefix)] == command_prefix:
             # cann 镜像把 ``vllm serve`` 放在 args 里，模板不再重复加前缀
             prefix: list[str] = []
@@ -1238,10 +1244,10 @@ def _build_response(c: InspectState) -> InspectDeploymentResponse:
             tp_feasible=not c.tp_no_fit,
             # 版本感知的有效词表（如 SGLang 0.4.2/0.4.6 无 --pp-size → 不含 pp）——
             # pp 门控与 SGLang 组装期硬拒同源，防前端绿灯、提交后才炸
-            supported_parallel=c.adapter.supported_parallel_at(c.request.image_tag),
+            supported_parallel=c.adapter.supported_parallel_at(c.request.image_tag, model_type=c.model.model_type),
             # 版本感知门控（引擎声明 ∧ 固定镜像词表）——旧 vllm 镜像多机词表 false 时
             # 回显 False，前端不放 nnodes 控件；判据与 vLLM 组装期硬拒同源
-            supports_multinode=c.adapter.supports_multinode_at(c.request.image_tag),
+            supports_multinode=c.adapter.supports_multinode_at(c.request.image_tag, model_type=c.model.model_type),
         ),
         cluster_gpus=c.cluster_gpus,
         node_support=c.node_support,

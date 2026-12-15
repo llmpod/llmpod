@@ -65,13 +65,13 @@ class TestEngineDryRunShapes:
     """各引擎 dry-run 的镜像 / 参数 / 环境变量形状（三层合并后的终态）。"""
 
     async def test_sglang_resolved_shape(self):
-        # 不选卡的通用 dry-run 无 GPU 型号/驱动上下文，SGLang 0.5.x 线要求已知
-        # SM80+ 型号不参与，回落 cu118 线（0.4.2 词表：无 auto parser、有 metrics）。
+        # 不选卡的通用 dry-run 无 GPU 型号/驱动上下文，catalog 按无上下文口径解析：
+        # 0.5.23 是不带必需声明且标为默认的那条（0.5.x 词表：auto parser 在册、有 metrics）。
         s = _seed(_M, _node("n1"), _gpu(1, "g1"))
         result = await _inspect(s, engine="sglang")
         resolved = result["data"]["resolved"]
         assert result["data"]["deployable"] is True
-        assert resolved["image"] == "lmsysorg/sglang:v0.4.2-cu118"
+        assert resolved["image"] == "lmsysorg/sglang:v0.5.23"
         assert resolved["args"] == [
             "--model-path",
             "<model-1>",
@@ -85,6 +85,10 @@ class TestEngineDryRunShapes:
             "1",
             "--context-length",
             "8192",
+            "--tool-call-parser",
+            "auto",
+            "--reasoning-parser",
+            "auto",
             "--mem-fraction-static",
             "0.9",
             "--enable-metrics",
@@ -151,7 +155,7 @@ class TestKvParallelScope:
         assert (
             base["data"]["recommendation"]["vram_per_gpu_gb"]
             == scaled["data"]["recommendation"]["vram_per_gpu_gb"]
-            == 14.0
+            == 11.0
         )
 
 

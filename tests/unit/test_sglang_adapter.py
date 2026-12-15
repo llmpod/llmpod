@@ -425,6 +425,7 @@ class TestDeclarations:
             "--host",
             "--port",
             "--tp-size",
+            "--num-gpus",
             "--pp-size",
             "--context-length",
             "--is-embedding",
@@ -458,7 +459,7 @@ class TestCatalogResolution:
             engine="sglang", arch="nvidia", gpu_model="NVIDIA A100-80G", driver_version="595.84"
         )
         assert entry is not None
-        assert entry.image == "lmsysorg/sglang:v0.5.17"
+        assert entry.image == "lmsysorg/sglang:v0.5.23"
 
     def test_no_sglang_ascend_entry(self):
         """SGLang 只声明 nvidia，镜像目录里不该有 sglang+cann 条目。

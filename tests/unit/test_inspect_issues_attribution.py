@@ -221,14 +221,15 @@ class TestEngineCapabilityGates:
     「force 可绕」指给用户，硬拒在 create 第一遍。"""
 
     async def test_category_mismatch_blocks(self):
-        """vLLM 不服务 image 类别 → 预检直接不可部署（create 同 payload 422）。"""
+        """无引擎服务某编造类别 → 预检直接不可部署（create 同 payload 422；
+        stt 与 tts 现均已被 vLLM 支持，只能用编造值当哨兵）。"""
         s = _seed(
-            Model(id=1, name="m", model_type="image", size_gb=1.0, format="safetensors"),
+            Model(id=1, name="m", model_type="unsupported_type", size_gb=1.0, format="safetensors"),
             _gpu(1, "g1"),
         )
         result = await _inspect(s)
         assert result["data"]["deployable"] is False
-        assert any("不支持模型类别" in i and "image" in i for i in result["data"]["issues"])
+        assert any("不支持模型类别" in i for i in result["data"]["issues"])
 
     async def test_parallel_undeclared_warns_without_blocking(self, monkeypatch):
         """pp=2 + 引擎未声明 pp（压掉声明模拟未测引擎）→ 黄灯提醒（deployable 不受

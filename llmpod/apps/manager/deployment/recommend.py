@@ -19,6 +19,13 @@ from llmpod.apps.manager.deployment import resource
 from llmpod.apps.manager.deployment.engine import get_adapter, registered_engines
 from llmpod.apps.manager.deployment.schemas import GpuSelector, Topology
 from llmpod.apps.manager.deployment.scheduler.gpu import card_reserve, reserve_fits
+from llmpod.config.enums import ModelType
+
+# 推荐引擎的类别优先序（仅列需要覆盖注册顺序的类别；未列 = 按注册顺序取首个支持者）。
+# image：vllm-omni（vLLM-Omni，alpha）与 sglang（diffusion，已实测）都支持，但默认给 sglang。
+_CATEGORY_ENGINE_PRIORITY: dict[str, tuple[str, ...]] = {
+    ModelType.IMAGE: ("sglang", "vllm-omni"),
+}
 
 
 @dataclass
@@ -58,13 +65,20 @@ class ClusterPick:
 def recommend_engine(model_type: str | None, model_format: str | None = None) -> str | None:
     """按 model_type（+ format）匹配首个支持的引擎。
 
-    遍历 ``registered_engines()``，返回首个 ``model_type ∈ supported_categories`` 的引擎；
-    ``model_format`` 已知时还需 ``format ∈ supported_formats``——否则会把 gguf 模型错配给只支持
-    safetensors 的 vllm/sglang（注册表顺序里它们排在 llamacpp 前）。model_type 为 None 或无匹配 → None。
+    按 ``_CATEGORY_ENGINE_PRIORITY`` 的类别优先序（未列类别则按 ``registered_engines()``
+    原序），返回首个 ``model_type ∈ supported_categories`` 的引擎；``model_format`` 已知时
+    还需 ``format ∈ supported_formats``——否则会把 gguf 模型错配给只支持 safetensors 的
+    vllm/sglang（注册表顺序里它们排在 llamacpp 前）。model_type 为 None 或无匹配 → None。
+
+    **图像类别特判**：sglang 与 vllm-omni 都支持 image，SGLang diffusion 已有 0.5.23 实测镜像，
+    vLLM-Omni 仍为 alpha——故图像默认优先 sglang，不随注册顺序漂移。用户仍可在向导里手动选
+    vllm-omni。文生音只有 vllm-omni 声明支持，按注册顺序自然落到它。
     """
     if not model_type:
         return None
-    for engine in registered_engines():
+    order = _CATEGORY_ENGINE_PRIORITY.get(model_type, ())
+    candidates = list(order) + [e for e in registered_engines() if e not in order]
+    for engine in candidates:
         adapter = get_adapter(engine)
         if model_type not in adapter.supported_categories:
             continue
@@ -115,7 +129,7 @@ def build_recommendation(
         arch_meta=arch_meta,
         n_parallel=n_parallel,
     )
-    image = image_catalog.pick_image(engine=engine_name, arch=arch) or ""
+    image = image_catalog.pick_image(engine=engine_name, arch=arch, model_type=model_type) or ""
     return Recommendation(
         engine=engine_name,
         image=image,

@@ -32,6 +32,7 @@ def _validate_unit(
     gpu_selector: GpuSelector | None,
     adapter=None,
     shape: parallel.ParallelShape | None = None,
+    model_type: str | None = None,
 ) -> None:
     """单份结构校验；heterogeneous 时错误信息带份序号（同形保持历史消息逐字节不变）。"""
     tag = f"第 {seq + 1} 份：" if heterogeneous else ""
@@ -56,7 +57,7 @@ def _validate_unit(
     if nnodes > 1:
         # 单机引擎的多机硬拒放这里（choke point，覆写钩子也绕不过）：声明
         # supports_multinode=False 即拒，引擎无需再自带一条拒绝路径
-        if adapter is not None and not adapter.supports_multinode:
+        if adapter is not None and not adapter.supports_multinode_for(model_type):
             _reject(f"引擎不支持多机部署（nnodes={nnodes}）；请改用单机多卡或多副本")
         if adapter is not None:
             adapter.validate_cross_node(tp, pp, nnodes)
@@ -73,6 +74,7 @@ def validate_topology(
     adapter=None,
     shape: parallel.ParallelShape | None = None,
     cpu_lane: bool = False,
+    model_type: str | None = None,
 ) -> None:
     """拓扑结构校验（非法即 raise LLMPodValidationError → 路由 422 / _plan 失败）。
 
@@ -94,7 +96,13 @@ def validate_topology(
         raise LLMPodValidationError(f"topology.replicas 必须 ≥1（当前 {topology.replicas}）")
     for seq, unit in enumerate(units):
         _validate_unit(
-            unit, seq=seq, heterogeneous=heterogeneous, gpu_selector=gpu_selector, adapter=adapter, shape=shape
+            unit,
+            seq=seq,
+            heterogeneous=heterogeneous,
+            gpu_selector=gpu_selector,
+            adapter=adapter,
+            shape=shape,
+            model_type=model_type,
         )
 
     if gpu_selector is not None:
@@ -176,13 +184,14 @@ def unit_parallel(topology: Topology) -> int:
     return max(1, int(unit.tp or 1)) * max(1, int(unit.pp or 1))
 
 
-def expand_standard(topology: Topology, adapter=None) -> list[InstanceSpec]:
+def expand_standard(topology: Topology, adapter=None, *, model_type: str | None = None) -> list[InstanceSpec]:
     """标准拓扑展开（结构校验见 :func:`validate_topology`，逐份消费各自 tp/pp/nnodes）。
 
     返回 InstanceSpec 列表（未分配 node/gpu，由 GpuScheduler + RankResolver 填）。
-    ``adapter`` 仅透传给结构校验（跨机整除钩子）。
+    ``adapter`` 仅透传给结构校验（跨机整除钩子）；``model_type`` 供按类别门控的引擎
+    （SGLang 文生图禁多机）在结构期拒。
     """
-    validate_topology(topology, adapter=adapter)
+    validate_topology(topology, adapter=adapter, model_type=model_type)
 
     instances: list[InstanceSpec] = []
     for i, unit in enumerate(topology.per_copy_units()):

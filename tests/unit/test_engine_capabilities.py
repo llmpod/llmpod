@@ -10,7 +10,7 @@ import pytest
 
 from llmpod.apps.manager.deployment.engine.llamacpp import LlamaCppAdapter
 from llmpod.apps.manager.deployment.engine.sglang import SGLangAdapter
-from llmpod.apps.manager.deployment.engine import get_adapter
+from llmpod.apps.manager.deployment.engine import display_name, get_adapter, registered_engines
 from llmpod.apps.manager.deployment.engine.vllm import VLLMAdapter
 
 
@@ -178,3 +178,23 @@ def test_arch_order_drops_rocm_cards_missing_render_node():
         )
     ]
     assert "rocm" in adapter.schedulable_archs(gpu_pool=with_rn)
+
+
+def test_display_name_uses_brand_spelling():
+    """展示名用品牌正字法（vLLM/SGLang/llama.cpp/MindIE），不再走 capitalize。"""
+    assert display_name("vllm") == "vLLM"
+    assert display_name("sglang") == "SGLang"
+    assert display_name("llamacpp") == "llama.cpp"
+    assert display_name("mindie") == "MindIE"
+
+
+def test_display_name_falls_back_to_raw_value():
+    """未注册/历史值原样返回，不凭空造大小写。"""
+    assert display_name("external") == "external"
+    assert display_name("foo") == "foo"
+
+
+def test_every_registered_engine_has_display_name():
+    """新增引擎必须同步配展示名，防漏配回退成小写机器值。"""
+    missing = [e for e in registered_engines() if display_name(e) == e]
+    assert missing == []

@@ -135,6 +135,10 @@ _ENGINE_RATE_COUNTERS: dict[str, tuple[str, str]] = {
     "vllm": ("prefix_cache_queries", "prefix_cache_hits"),
 }
 
+# vLLM-Omni 同源 vLLM 指标族，沿用同一白名单与命中率 counter
+_ENGINE_METRIC_MAP["vllm-omni"] = _ENGINE_METRIC_MAP["vllm"]
+_ENGINE_RATE_COUNTERS["vllm-omni"] = _ENGINE_RATE_COUNTERS["vllm"]
+
 # 引擎 gauge 归一名 → metric_engine_rollup 列名（avg/max 成对）
 _ENGINE_GAUGE_COLUMNS = (
     "kv_cache_util",

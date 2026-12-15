@@ -494,4 +494,4 @@ class TestRecommendationImageArch:
         """
         s = _seed(_M, _node("n1"), _amd_card(1, "a1"))
         result = await _inspect(s, engine="sglang")
-        assert result["data"]["recommendation"]["image"] == "lmsysorg/sglang:v0.4.2-cu118"
+        assert result["data"]["recommendation"]["image"] == "lmsysorg/sglang:v0.5.23"

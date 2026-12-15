@@ -43,8 +43,7 @@ from llmpod.core.exceptions import LLMPodValidationError
 # 模型类别 → openai 族的非生成面（faces_for 的类别候选来源；生成类的 openai.chat
 # 是代码分支不进表）。多模态类别给出该模态的**全部面**（image = generations +
 # edits、stt = transcriptions + translations、tts = speech）——引擎侧由
-# supported_operations 收口（普通 vllm/sglang 不声明多模态面，投影自然为空；
-# omni 系引擎声明后才有承接）。
+# supported_operations 收口（按引擎支持的操作投影）。
 _CATEGORY_OPENAI_FACES: dict[str, tuple[str, ...]] = {
     ModelType.EMBEDDING: (OPENAI_EMBEDDINGS,),
     ModelType.RERANK: (OPENAI_RERANK,),
@@ -298,6 +297,16 @@ class EngineAdapter(ABC):
     # 收录即历史事实，修改/新增须带一手核验证据（tag 源码逐版 + 本地镜像工件复核，
     # 方法见各引擎注释）。缺省空 = 声明的协议全版本可用。
     protocol_floors: dict[str, str] = {}
+    # 各模型类别的最低引擎版本（类别 → 引入版本，如 {ModelType.STT: "0.7.3"}）：
+    # **只约束通用镜像条目**（categories 为空的条目）——该引擎对该类别没有专属镜像、
+    # 靠通用镜像兜底时，低于此版本不列也不解析。专属条目（categories 非空）以 catalog
+    # 存在性为准，不受本表约束（如 vLLM-Omni 的 0.32.0 条目真实存在即可部署）。
+    # 收录即历史事实，修改/新增须带一手核验证据。缺省空 = 该类别不限版本。
+    category_engine_floors: dict[str, str] = {}
+    # 只能走专属镜像的类别（如某引擎的媒体类别必须用专属镜像）：这些类别下
+    # 通用条目一律不参与候选（不看架构）——某架构没有该类别专属条目时结果为空，绝不
+    # 回落到通用镜像（否则会列出 chat 镜像）。
+    exclusive_categories: frozenset[str] = frozenset()
 
     @classmethod
     def protocols_for(cls, model_type: str, engine_version: str | None = None) -> list[str]:
@@ -312,7 +321,13 @@ class EngineAdapter(ABC):
         return list(protocols)
 
     @classmethod
-    def faces_for(cls, family: str, model_type: str, engine_version: str | None = None) -> list[str]:
+    def faces_for(
+        cls,
+        family: str,
+        model_type: str,
+        engine_version: str | None = None,
+        architecture: str | None = None,
+    ) -> list[str]:
         """该族在模型类别与引擎版本下承接的面清单（端点行 operations 的权威来源）。
 
         - anthropic 族：生成类恒 [anthropic.messages, anthropic.count_tokens]（族声明
@@ -322,6 +337,8 @@ class EngineAdapter(ABC):
           词表没声明的面不投影），再按 protocol_floors 做版本地板裁剪（responses
           低于地板不进清单，网关据此对老引擎早拒）。版本未知（None，部署未显式选
           image_tag）不猜测、保守放行，由上游 404 反馈（与镜像解析的保守姿态一致）。
+        ``architecture`` 供按模型架构细分能力的引擎使用（如图生图是否可用取决于
+        pipeline 的任务类型），其余引擎忽略。
         """
         from llmpod.apps.manager.deployment.image_catalog import version_key
 
@@ -334,9 +351,7 @@ class EngineAdapter(ABC):
             out.append(OPENAI_CHAT)
             out.append(OPENAI_RESPONSES)
         else:
-            category_faces = _CATEGORY_OPENAI_FACES.get(model_type)
-            if category_faces:
-                out.extend(category_faces)
+            out.extend(_CATEGORY_OPENAI_FACES.get(model_type, ()))
         out = [op for op in out if op in cls.supported_operations]
         result: list[str] = []
         for operation in out:
@@ -391,6 +406,7 @@ class EngineAdapter(ABC):
         engine_version: str | None = None,
         explicit_image: str | None = None,
         must_include: str | None = None,
+        model_type: str | None = None,
     ) -> list[str]:
         """可调度架构序：``arch_order`` 收窄到「本拓扑服务得了 + 池内确有匹配镜像的卡」。
 
@@ -422,6 +438,7 @@ class EngineAdapter(ABC):
             gpu_pool,
             engine=self.engine_name,
             engine_version=engine_version,
+            model_type=model_type,
         )
         return [a for a in order if a in usable]
 
@@ -474,14 +491,18 @@ class EngineAdapter(ABC):
         return "/health", lambda r: getattr(r, "status_code", 0) == 200
 
     @classmethod
-    def expand_topology(cls, topology: Topology, cluster_view: dict | None = None) -> list[InstanceSpec]:
+    def expand_topology(
+        cls, topology: Topology, cluster_view: dict | None = None, *, model_type: str | None = None
+    ) -> list[InstanceSpec]:
         """拓扑展开（默认 standard：逐份消费各自 tp/pp/nnodes，每 replica 一个 instance）。
 
-        llama.cpp 等非对称异构覆盖此方法。透传 ``cls`` 给结构校验（跨机整除钩子）。
+        llama.cpp 等非对称异构覆盖此方法。透传 ``cls`` 给结构校验（跨机整除钩子）；
+        ``model_type`` 让按类别禁多机/pp 的引擎（SGLang 文生图）在结构校验期就拒，
+        而不是等组装期。
         """
         from llmpod.apps.manager.deployment.scheduler.topology import expand_standard
 
-        return expand_standard(topology, adapter=cls)
+        return expand_standard(topology, adapter=cls, model_type=model_type)
 
     @classmethod
     def build_env(
@@ -511,24 +532,38 @@ class EngineAdapter(ABC):
         if tp % nnodes != 0:
             raise LLMPodValidationError(f"topology.tp({tp}) 必须能被 nnodes({nnodes}) 整除（tp 为唯一跨机分摊维度）")
 
-    def supports_multinode_at(self, engine_version: str | None) -> bool:
+    @classmethod
+    def supports_multinode_for(cls, model_type: str | None) -> bool:
+        """该模型类别是否允许平台多机部署（无版本维）：默认取类级声明。
+
+        结构校验（``validate_topology``）手里只有适配器**类**，拿不到实例与镜像版本，
+        故类别级的多机门控走这个 classmethod；SGLang 之类「同引擎不同类别多机能力不同」
+        的覆写它。带版本的最终判定见 :meth:`supports_multinode_at`。
+        """
+        return cls.supports_multinode
+
+    def supports_multinode_at(self, engine_version: str | None, *, model_type: str | None = None) -> bool:
         """引擎声明 ∧ 所固定镜像版本的多机词表（版本未收录 = 按最新词表，不降档）。
 
         inspect 回显（前端 nnodes 门控）与 vLLM 旧镜像组装期硬拒共用同一判据——
         两处各写一份迟早漂成「显示放行、组装才拒」。实例方法（``engine_name`` 由
         注册表注入到实例，classmethod 拿不到）。
+
+        ``model_type``：按类别禁多机的引擎覆写（如 SGLang 文生图未验证多机）。默认忽略。
         """
         from llmpod.apps.manager.deployment.image_catalog import engine_vocab
 
-        if not self.supports_multinode:
+        if not self.supports_multinode_for(model_type):
             return False
         vocab = engine_vocab(self.engine_name, engine_version)
         return vocab is None or vocab.multinode
 
-    def supported_parallel_at(self, engine_version: str | None) -> list[str]:
+    def supported_parallel_at(self, engine_version: str | None, *, model_type: str | None = None) -> list[str]:
         """该引擎版本的有效并行词表：镜像词表判为不存在的项剔除（如 SGLang 0.4.2/0.4.6
         无 --pp-size）。inspect 的 pp 门控与 SGLang 组装期硬拒同源——否则前端绿灯、
         提交后烧完下载和卡租约才在组装期炸。版本未收录 = 按最新全保留。
+
+        ``model_type``：按类别收窄并行词的引擎覆写（如 SGLang 文生图只支持 tp）。默认忽略。
         """
         from llmpod.apps.manager.deployment.image_catalog import engine_vocab
 

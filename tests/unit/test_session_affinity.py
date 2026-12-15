@@ -20,6 +20,7 @@ from llmpod.config.enums import AffinityFailoverPolicy
 from llmpod.config.operations import (
     OPENAI_CHAT,
     OPENAI_EMBEDDINGS,
+    OPENAI_IMAGES_GENERATIONS,
     OPENAI_RESPONSES,
     OPENAI_RERANK,
 )
@@ -125,9 +126,13 @@ class TestBoundaryHashes:
         b = compute_boundary_hashes(OPENAI_CHAT, {"messages": [_msg("user", blob_b)]})
         assert a == b
 
-    @pytest.mark.parametrize("operation", [OPENAI_EMBEDDINGS, OPENAI_RERANK])
+    @pytest.mark.parametrize("operation", [OPENAI_EMBEDDINGS, OPENAI_RERANK, OPENAI_IMAGES_GENERATIONS])
     def test_no_session_operations_return_none(self, operation):
         assert compute_boundary_hashes(operation, {"input": "x"}) is None
+
+    def test_image_payload_without_messages_has_no_affinity(self):
+        """图像请求没有 messages：不显式登记会算出常量哈希、把所有请求吸到同一端点。"""
+        assert compute_boundary_hashes(OPENAI_IMAGES_GENERATIONS, {"prompt": "a cat", "size": "1024x1024"}) is None
 
     def test_every_operation_declares_session_semantics(self):
         """操作注册与会话语义声明对账：新操作加入 ADAPTERS 时必须显式二选一。

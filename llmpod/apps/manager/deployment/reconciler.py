@@ -103,12 +103,20 @@ READINESS_STABLE_INTERVAL_S = 4  # workers 稳定存活判定的轮询间隔（�
 _WAIT_RUNNING_TIMEOUT_S = 300.0
 
 
-def resolve_image(engine: str, adapter, config: DeploymentConfig, inst: InstanceSpec | None = None) -> str:
+def resolve_image(
+    engine: str,
+    adapter,
+    config: DeploymentConfig,
+    inst: InstanceSpec | None = None,
+    *,
+    model_type: str | None = None,
+) -> str:
     """镜像 ref（与 build_run_spec 同口径：config.image 覆盖 > catalog 命中；miss 即 raise）。
 
     有 ``inst`` 时按实例目标卡（arch/gpu_model/driver）精确匹配 catalog，保证 PULL 阶段拉到
     的**就是** START 阶段会用的真实镜像（driver 感知，不拉默认镜像——拉下来起不了纯浪费）。
     无 inst（调用方无具体卡上下文）时按 ``adapter.default_arch`` 粗匹配。
+    ``model_type`` 与 build_run_spec 同源传类别（图像模型解析到 omni 镜像），两阶段镜像不漂移。
     """
     image_ref, _ = image_catalog.resolve_image_ref(
         engine=engine,
@@ -117,12 +125,18 @@ def resolve_image(engine: str, adapter, config: DeploymentConfig, inst: Instance
         driver_version=getattr(inst, "target_driver_version", None) if inst is not None else None,
         engine_version=config.image_tag,
         explicit_image=config.image,
+        model_type=model_type,
     )
     return image_ref
 
 
 def resolve_image_size_gb(
-    engine: str, adapter, config: DeploymentConfig, inst: InstanceSpec | None = None
+    engine: str,
+    adapter,
+    config: DeploymentConfig,
+    inst: InstanceSpec | None = None,
+    *,
+    model_type: str | None = None,
 ) -> float | None:
     """catalog 条目标注的镜像体积（PULL 看门狗分桶用；未标注/显式覆盖返回 None）。"""
     _, entry = image_catalog.resolve_image_ref(
@@ -132,6 +146,7 @@ def resolve_image_size_gb(
         driver_version=getattr(inst, "target_driver_version", None) if inst is not None else None,
         engine_version=config.image_tag,
         explicit_image=config.image,
+        model_type=model_type,
     )
     if entry is None:
         return None
@@ -419,9 +434,12 @@ async def _step_pull_image(deployment_id: str) -> None:
         if not r.assigned_node or r.assigned_node in node_image:
             continue
         inst = InstanceSpec.model_validate(r.spec or {})
+        model_type = getattr(model, "model_type", None)
         try:
-            node_image[r.assigned_node] = resolve_image(dep.engine, adapter, config, inst)
-            node_image_size[r.assigned_node] = resolve_image_size_gb(dep.engine, adapter, config, inst)
+            node_image[r.assigned_node] = resolve_image(dep.engine, adapter, config, inst, model_type=model_type)
+            node_image_size[r.assigned_node] = resolve_image_size_gb(
+                dep.engine, adapter, config, inst, model_type=model_type
+            )
         except LLMPodValidationError:
             # catalog miss（driver/型号/版本不匹配）是永久错误，重试无意义：直接 fail，
             # 用 explain_unresolved 给可操作原因（真实镜像 + 驱动/版本要求，指导用户升驱动或换 tag）
@@ -431,6 +449,7 @@ async def _step_pull_image(deployment_id: str) -> None:
                 gpu_model=getattr(inst, "target_gpu_model", None),
                 driver_version=getattr(inst, "target_driver_version", None),
                 engine_version=config.image_tag,
+                model_type=model_type,
             )
             await fail_deployment(deployment_id, error=f"镜像解析失败: {reason}")
             return

@@ -1,0 +1,148 @@
+"""vLLM 适配器的文生音（TTS）能力：与文生图共用 vLLM-Omni 独立镜像与 ``--omni`` 入口。
+
+TTS 不在 vLLM 主仓库，只在独立 vLLM-Omni（``vllm serve <model> --omni``）。
+本文件锁定：类别放行、操作声明、启动参数只注入 ``--omni``（模型专属的 deploy-config /
+stage-overrides 由用户 extra_args 给）、与文生图共用一道 omni 版本/架构门。
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from llmpod.apps.manager.deployment.engine import get_adapter
+from llmpod.apps.manager.deployment.schemas import InstanceSpec, Topology
+from llmpod.core.exceptions import LLMPodValidationError
+from llmpod.config.enums import ModelType
+from llmpod.config.operations import OPENAI_AUDIO_SPEECH
+
+
+def _tts_instance(tp: int = 1, port: int = 8000, model_path: str = "/models/qwen3-tts", served: str = "qwen-tts"):
+    return InstanceSpec(
+        instance_id="i1",
+        engine_instance_id="e1",
+        node_rank=0,
+        rank=0,
+        role="full",
+        tp=tp,
+        pp=1,
+        nnodes=1,
+        port=port,
+        model_path=model_path,
+        served_model_name=served,
+        task="speech",  # = VLLMOmniAdapter.task_for("tts")
+    )
+
+
+def _tts_args(*, engine_version: str | None = "0.34.0", extra_args: list[str] | None = None, **kw) -> list[str]:
+    inst = _tts_instance(**kw)
+    params = {"extra_args": extra_args} if extra_args else {}
+    return get_adapter("vllm-omni").generate_start_args(
+        inst, Topology(tp=kw.get("tp", 1), max_model_len=8192), params, engine_version=engine_version
+    )
+
+
+class TestCapabilities:
+    def test_tts_category_declared(self):
+        a = get_adapter("vllm-omni")
+        assert ModelType.TTS in a.supported_categories
+        a.validate_category(ModelType.TTS)  # 不抛
+
+    def test_tts_operations_speech(self):
+        a = get_adapter("vllm-omni")
+        assert a.faces_for("openai", ModelType.TTS) == [OPENAI_AUDIO_SPEECH]
+
+    def test_tts_task_vocabulary(self):
+        a = get_adapter("vllm-omni")
+        assert a.task_for(ModelType.TTS) == "speech"
+        assert a.category_for_task("speech") == ModelType.TTS
+
+    def test_tts_recommends_vllm(self):
+        from llmpod.apps.manager.deployment.recommend import recommend_engine
+
+        assert recommend_engine("tts") == "vllm-omni"
+
+    def test_tts_tp_only_no_pp(self):
+        a = get_adapter("vllm-omni")
+        assert a.supported_parallel_at("0.34.0", model_type=ModelType.TTS) == ["tp"]
+
+    def test_tts_no_multinode(self):
+        a = get_adapter("vllm-omni")
+        assert a.supports_multinode_for(ModelType.TTS) is False
+
+    def test_tts_entrypoint_is_vllm_serve(self):
+        """omni 镜像无默认 ENTRYPOINT，须显式 vllm serve。"""
+        a = get_adapter("vllm-omni")
+        assert a.entrypoint_at("0.34.0", model_type=ModelType.TTS) == a.command_prefix
+
+
+class TestTtsStartArgs:
+    def test_required_flags(self):
+        args = _tts_args()
+        assert args[0] == "--model" and "/models/qwen3-tts" in args
+        assert "--served-model-name" in args and "qwen-tts" in args
+        assert "--host" in args and "0.0.0.0" in args
+        assert "--port" in args and "8000" in args
+
+    def test_injects_omni(self):
+        assert "--omni" in _tts_args()
+
+    def test_never_injects_task(self):
+        """--task 在 vLLM 0.13 起已移除，任何版本都不该注入（TTS 走 --omni）。"""
+        for ver in ("0.34.0", "0.40.0", None):
+            assert "--task" not in _tts_args(engine_version=ver), ver
+
+    def test_never_injects_max_model_len(self):
+        """omni 的 context 含 prompt + codec token，硬传会压缩可生成音频时长。"""
+        assert "--max-model-len" not in _tts_args()
+
+    def test_no_chat_side_flags(self):
+        args = _tts_args()
+        assert "--enable-prompt-tokens-details" not in args
+        assert "--tool-call-parser" not in args
+        assert "--compilation-config" not in args
+        assert "--max-num-seqs" not in args
+
+    def test_model_specific_flags_come_from_extra_args(self):
+        """--deploy-config / --stage-overrides 不由网关注入，原样来自用户 extra_args。"""
+        extra = ["--deploy-config", "vllm_omni/deploy/qwen3_tts.yaml", "--task-type", "CustomVoice"]
+        args = _tts_args(extra_args=extra)
+        assert "--deploy-config" in args
+        assert "vllm_omni/deploy/qwen3_tts.yaml" in args
+        assert "--task-type" in args
+        # 网关自己不注入（不传 extra_args 时不存在）
+        assert "--deploy-config" not in _tts_args()
+
+    def test_tp_passed_when_greater_than_one(self):
+        assert "--tensor-parallel-size" in _tts_args(tp=2)
+        assert "--tensor-parallel-size" not in _tts_args(tp=1)
+
+
+class TestOmniGate:
+    """文生音与文生图共用一道 omni 门：架构、版本、pp、多机。"""
+
+    def test_rejects_non_nvidia(self):
+        inst = _tts_instance()
+        inst.gpu_arch = "cann"
+        with pytest.raises(LLMPodValidationError, match="nvidia"):
+            get_adapter("vllm-omni").generate_start_args(inst, Topology(tp=1), {}, engine_version="0.34.0")
+
+    def test_old_version_not_rejected_by_gate(self):
+        """版本可用性交给 catalog：omni 门不再按版本拒（0.30.0 若有专属条目即可部署）。"""
+        args = _tts_args(engine_version="0.30.0")
+        assert "--omni" in args
+
+    def test_rejects_pp(self):
+        inst = _tts_instance()
+        inst.pp = 2
+        with pytest.raises(LLMPodValidationError, match="流水线并行"):
+            get_adapter("vllm-omni").generate_start_args(inst, Topology(tp=1), {}, engine_version="0.34.0")
+
+    def test_rejects_multinode(self):
+        inst = _tts_instance()
+        inst.nnodes = 2
+        with pytest.raises(LLMPodValidationError, match="多机"):
+            get_adapter("vllm-omni").generate_start_args(inst, Topology(tp=1), {}, engine_version="0.34.0")
+
+    def test_unknown_version_not_gated(self):
+        """版本未知不门控（缺数据不卡，与既有姿态一致）。"""
+        assert "--omni" in _tts_args(engine_version=None)

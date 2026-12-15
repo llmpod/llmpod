@@ -1185,6 +1185,7 @@ class TestTaskFor:
         """has_kv_cache 为类别级判定（ModelType 唯一定义处），各引擎共用。"""
         assert not ModelType.has_kv_cache(ModelType.EMBEDDING)
         assert not ModelType.has_kv_cache(ModelType.RERANK)
+        assert not ModelType.has_kv_cache(ModelType.IMAGE)  # diffusion 无自回归 KV 池
         assert ModelType.has_kv_cache(ModelType.LLM)
         assert ModelType.has_kv_cache(None)  # 未知类别保守按有 KV 估
 

@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from llmpod.apps.manager.deployment import image_catalog
-from llmpod.apps.manager.deployment.engine import get_adapter, registered_engines
+from llmpod.apps.manager.deployment.engine import display_name, get_adapter, registered_engines
 from llmpod.apps.manager.deployment.feasibility import EngineAssessment, assess_engine_support
 from llmpod.apps.webserver.schemas import Result, success
 from llmpod.db import get_db
@@ -40,6 +40,9 @@ class ImageEntryOut(BaseModel):
     image: str = Field(description="镜像地址")
     default: bool = False
     params: dict = Field(default_factory=dict, description="额外启动参数，包含 args 和 env")
+    categories: list[str] | None = Field(
+        None, description="模型类别白名单；None=通用条目（不限类别），非空=仅这些类别可选（如 image 专属的 omni 镜像）"
+    )
     notes: str = ""
 
 
@@ -86,6 +89,9 @@ async def list_inference_images(
     engine_version: str | None = Query(None, description="引擎版本（镜像 tag 维度）"),
     gpu_model: str | None = Query(None, description="目标 GPU 型号（fnmatch 过滤）"),
     driver_version: str | None = Query(None, description="目标驱动版本（区间匹配）"),
+    model_type: str | None = Query(
+        None, description="模型类别（llm/image/...）；给定则只返回该类别可用的镜像"
+    ),
 ):
     """列出可用推理镜像 + 额外参数（catalog 内存，零 DB）。"""
     entries = image_catalog.list_entries(
@@ -94,6 +100,7 @@ async def list_inference_images(
         engine_version=engine_version,
         gpu_model=gpu_model,
         driver_version=driver_version,
+        model_type=model_type,
     )
     return success([ImageEntryOut(**e.model_dump()) for e in entries])
 
@@ -118,6 +125,7 @@ async def list_engines(
     如旧 vLLM 镜像多机 false、SGLang 0.4.2 无 pp）。
     """
     model = await db.get(Model, model_id) if model_id is not None else None
+    model_type = model.model_type if model is not None else None
     verdicts: dict[str, EngineAssessment] = (
         {a.engine: a for a in assess_engine_support(model.model_type, model.format)} if model is not None else {}
     )
@@ -129,12 +137,12 @@ async def list_engines(
             out.append(
                 EngineOut(
                     engine=name,
-                    display_name=name.capitalize(),
+                    display_name=display_name(name),
                     supported_formats=list(a.supported_formats),
                     supported_gpu_archs=list(a.supported_gpu_archs),
                     supported_categories=list(a.supported_categories),
-                    supported_parallel=a.supported_parallel_at(image_tag),
-                    supports_multinode=a.supports_multinode_at(image_tag),
+                    supported_parallel=a.supported_parallel_at(image_tag, model_type=model_type),
+                    supports_multinode=a.supports_multinode_at(image_tag, model_type=model_type),
                     deployable=a.deployable,
                     protected_flags=list(a.protected_flags),
                     memory_utilization_flag=a.memory_utilization_flag,

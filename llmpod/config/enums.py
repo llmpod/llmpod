@@ -40,11 +40,14 @@ class ModelType(StrEnum):
         """该类别模型推理是否产生自回归 KV cache。未知/空 → True（保守按有估）。
 
         embedding（池化向量）/ rerank（交叉编码器打分）是一次前向、非自回归，
-        无 KV cache——显存估算只算权重，context 长度不抬高需求。判定集中在
-        枚举（唯一定义处）：将来若某类别引擎行为分化（如 rerank 出独立参数），
+        无 KV cache——显存估算只算权重，context 长度不抬高需求。image（diffusion）
+        同理：整个采样过程不维护自回归 KV 池，按有 KV 估会白涨约权重 10% 的显存。
+        （image 当前使用 diffusion；若将来接入自回归骨干的图像后端，
+        需把该判定降级到引擎维度，不能继续按类别一刀切。）
+        判定集中在枚举（唯一定义处）：将来若某类别引擎行为分化（如 rerank 出独立参数），
         在此扩展类别级分支即可，引擎侧不感知。
         """
-        return model_type not in (cls.EMBEDDING.value, cls.RERANK.value)
+        return model_type not in (cls.EMBEDDING.value, cls.RERANK.value, cls.IMAGE.value)
 
     @classmethod
     def is_generative(cls, model_type: str | None) -> bool:
