@@ -1681,8 +1681,8 @@ def _complete_stream_usage(
     转写/翻译按上游时长或已解析的媒体时长计量。
     """
     if operation in TRANSCRIPTION_OPERATIONS:
-        if status == "error":
-            # 出错前只有计量帧而无文本时，保留对账明细，不结算。部分输出只认上游秒数。
+        if status != "success":
+            # 断流或报错时，只有计量帧而无文本不结算。部分输出只认上游秒数。
             if not billable_parts:
                 return {"upstream_usage": (usage or {}).get("upstream_usage")}, False
             return _complete_transcription_usage(usage, body, operation, entry=None)

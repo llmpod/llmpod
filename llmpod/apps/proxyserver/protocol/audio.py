@@ -24,6 +24,7 @@ verbose_json 读顶层 duration）；TTS token 归一进 prompt/completion 键�
 
 from __future__ import annotations
 
+import base64
 import json
 from typing import Any, AsyncIterator
 
@@ -115,15 +116,19 @@ def _speech_header_usage(headers) -> dict | None:
     }
 
 
-def _chunk_delta_text(shaped: dict) -> str | None:
-    """chat 式 transcription.chunk → 文本增量（``choices[].delta.content``）。"""
+def _chunk_delta(shaped: dict) -> tuple[str | None, bool]:
+    """区分空文本（静音）与只声明了角色的帧。"""
+    text = None
+    finished = False
     for choice in shaped.get("choices") or []:
         if not isinstance(choice, dict):
             continue
-        text = (choice.get("delta") or {}).get("content")
-        if isinstance(text, str) and text:
-            return text
-    return None
+        delta = choice.get("delta")
+        if isinstance(delta, dict) and isinstance(delta.get("content"), str):
+            text = text or delta["content"]
+        if choice.get("finish_reason") == "stop":
+            finished = True
+    return text, finished
 
 
 # 纯文本响应的 Content-Type 基型集合（STT 的 text/srt/vtt）：无结构可整、无
@@ -141,10 +146,20 @@ class InvalidTranscriptionResponse(ValueError):
     """HTTP 成功但转写服务返回错误或空事件流。"""
 
 
-def _is_transcription_error(body: object) -> bool:
+def _is_audio_error(body: object) -> bool:
     if not isinstance(body, dict):
         return False
     return body.get("error") is not None or body.get("type") == "error" or body.get("object") == "error"
+
+
+def _is_error_json(data: bytes | bytearray) -> bool:
+    """兼容响应类型缺失或错标为二进制的 JSON 错误，不能仅凭首字节拒绝 PCM。"""
+    if not data[:64].lstrip().startswith(b"{") or not data[-64:].rstrip().endswith(b"}"):
+        return False
+    try:
+        return _is_audio_error(json.loads(data))
+    except (ValueError, RecursionError):
+        return False
 
 
 class TranscriptionsAdapter(ProtocolAdapter):
@@ -157,6 +172,7 @@ class TranscriptionsAdapter(ProtocolAdapter):
 
     protocol = "openai"
     upstream_errors = ProtocolAdapter.upstream_errors + (InvalidTranscriptionResponse,)
+    requires_terminal_event = True
 
     def __init__(self, *, face_path: str, mirror_eligible: bool):
         self._face_path = face_path
@@ -185,10 +201,12 @@ class TranscriptionsAdapter(ProtocolAdapter):
         resp.raise_for_status()
         content_type = resp.headers.get("content-type", "")
         if _is_plain_text(content_type):
+            if not resp.content or _is_error_json(resp.content):
+                raise InvalidTranscriptionResponse("no upstream transcription")
             # 纯文本响应没有上游用量，结算时使用解析出的媒体时长。
             return ForwardResult(raw=resp.content, raw_content_type=content_type)
         dumped = resp.json()
-        if _is_transcription_error(dumped):
+        if _is_audio_error(dumped) or not isinstance(dumped, dict) or not isinstance(dumped.get("text"), str):
             raise InvalidTranscriptionResponse("upstream transcription failed")
         return ForwardResult(
             body=rewrite_model_if_present(dumped, alias_name),
@@ -215,12 +233,13 @@ class TranscriptionsAdapter(ProtocolAdapter):
         ``transcript.text.done``（累积全文 + usage 照抄）在流末、[DONE] 哨兵
         之前发出。计费不依赖镜像，照读上游事件的 usage（官方形状事件带的
         usage 同样采集——diarized 流的 done 事件是唯一计费信号）。
-        事件的 usage。
         """
         parts: list[str] = []
         usage: dict | None = None
         saw_chat_style = False
         saw_event = False
+        saw_text = False
+        finished = False
         async with client.stream("POST", url, **multipart_args(body, files), headers=headers) as resp:
             if resp.is_error:
                 # 错误体在流关闭前读入缓存（同 chat 面：raise 后再读会
@@ -229,6 +248,7 @@ class TranscriptionsAdapter(ProtocolAdapter):
             resp.raise_for_status()
             async for event, data in iter_sse_frames(resp):
                 if data.strip() == "[DONE]":
+                    finished = finished or saw_text
                     break
                 saw_event = True
                 prefix = f"event: {event}\n" if event else ""
@@ -239,7 +259,7 @@ class TranscriptionsAdapter(ProtocolAdapter):
                     yield StreamEvent(wire=lenient_utf8(wire), upstream_error=data or "error")
                     return
                 parsed = json.loads(data)
-                if _is_transcription_error(parsed):
+                if _is_audio_error(parsed):
                     yield StreamEvent(
                         wire=lenient_utf8(f"{prefix}data: {json.dumps(parsed, ensure_ascii=False)}\n\n"),
                         upstream_error=str(parsed.get("error") or parsed.get("message") or "error"),
@@ -252,19 +272,30 @@ class TranscriptionsAdapter(ProtocolAdapter):
                 metered = None
                 if isinstance(parsed, dict) and (isinstance(raw, dict) or "duration" in parsed):
                     metered = _transcription_usage({**parsed, "usage": usage}, stream=True)
-                if not isinstance(parsed, dict) or "type" in parsed:
+                if not isinstance(parsed, dict) or "type" in parsed or event.startswith("transcript.text."):
                     text = None
                     if isinstance(parsed, dict):
-                        text = parsed.get("delta") or parsed.get("text")
+                        kind = parsed.get("type") or event
+                        if kind == "transcript.text.delta":
+                            text = parsed.get("delta")
+                        elif kind in ("transcript.text.segment", "transcript.text.done"):
+                            text = parsed.get("text")
+                        if isinstance(text, str):
+                            saw_text = saw_text or bool(text)
+                            if kind == "transcript.text.done":
+                                finished = True
                     yield StreamEvent(
                         billable_text=text if isinstance(text, str) else None,
                         wire=lenient_utf8(f"{prefix}data: {json.dumps(parsed, ensure_ascii=False)}\n\n"),
                         usage=metered,
                     )
                     continue
-                saw_chat_style = True
                 shaped = {**parsed, "model": alias_name}
-                text = _chunk_delta_text(shaped)
+                text, stop = _chunk_delta(shaped)
+                saw_chat_style = saw_chat_style or text is not None
+                saw_text = saw_text or bool(text)
+                if stop and saw_chat_style:
+                    finished = True
                 yield StreamEvent(
                     wire=lenient_utf8(f"{prefix}data: {json.dumps(shaped, ensure_ascii=False)}\n\n"),
                     usage=metered,
@@ -276,6 +307,9 @@ class TranscriptionsAdapter(ProtocolAdapter):
                     yield StreamEvent(wire=lenient_utf8(f"data: {json.dumps(mirror_event, ensure_ascii=False)}\n\n"))
         if not saw_event:
             raise InvalidTranscriptionResponse("empty upstream transcription stream")
+        if not finished:
+            # 元数据或半截文本后直接 EOF，不能补造成功终态并按整段媒体收费。
+            return
         if mirror and saw_chat_style:
             # 镜像终态只在上游确有 chat 式（无 type 字段）事件时补：diarized 流
             # 自己发的已是官方形状 done，再补一个空文本 done 就是重复事件
@@ -283,15 +317,25 @@ class TranscriptionsAdapter(ProtocolAdapter):
             if usage:
                 done["usage"] = usage
             yield StreamEvent(wire=lenient_utf8(f"data: {json.dumps(done, ensure_ascii=False)}\n\n"))
-        # 哨兵恒补一个（与 chat 面同口径）：上游发过 [DONE] 时循环内已消费未转发，
-        # 此处补回；上游 EOF 不发时兜底
-        yield StreamEvent(wire=b"data: [DONE]\n\n")
+        yield StreamEvent(wire=b"data: [DONE]\n\n", finish_reason="stop")
+
+
+class InvalidSpeechResponse(ValueError):
+    """上游 HTTP 成功但未返回音频。"""
+
+
+def _check_speech_content_type(content_type: str) -> None:
+    # 裸 PCM 没有文件标识。允许缺省类型和通用字节流，排除 JSON / 文本错误体。
+    mime = content_type.partition(";")[0].strip().lower()
+    if not mime.startswith("audio/") and mime not in ("", "application/octet-stream", "application/ogg"):
+        raise InvalidSpeechResponse("expected audio from upstream")
 
 
 class SpeechAdapter(ProtocolAdapter):
     """语音合成适配（TTS）：三种出站形态见模块 docstring；计量 token 双段。"""
 
     protocol = "openai"
+    upstream_errors = ProtocolAdapter.upstream_errors + (InvalidSpeechResponse,)
     # SSE 形态无 [DONE] 尾哨兵（终态信号是 speech.audio.done 事件）；裸音频流
     # 无终态事件——适配器在干净 EOF 后补空帧携带 stop。两种形态都靠
     # finish_reason 帧证明正常完成，未见即按中断计
@@ -331,6 +375,9 @@ class SpeechAdapter(ProtocolAdapter):
             return await eager_stream(self._stream_speech_sse(client, url, body, headers))
         resp = await client.post(url, content=json_payload(body), headers=headers)
         resp.raise_for_status()
+        _check_speech_content_type(resp.headers.get("content-type", ""))
+        if not resp.content or _is_error_json(resp.content):
+            raise InvalidSpeechResponse("no upstream audio")
         # 二进制音频无 model 字段（体与头都没有）：原样透传
         return ForwardResult(
             raw=resp.content,
@@ -351,32 +398,47 @@ class SpeechAdapter(ProtocolAdapter):
             if resp.is_error:
                 await resp.aread()
             resp.raise_for_status()
-            async for line in resp.aiter_lines():
-                line = line.strip()
-                if not line.startswith("data:"):
-                    continue
-                data = line[len("data:") :].strip()
-                if data == "[DONE]":
+            saw_audio = False
+            async for event, data in iter_sse_frames(resp):
+                if data.strip() == "[DONE]":
                     break
+                prefix = f"event: {event}\n" if event else ""
+                lines = data.replace("\n", "\ndata: ")
+                wire = lenient_utf8(f"{prefix}data: {lines}\n\n")
+                if event in ("error", "speech.audio.error"):
+                    yield StreamEvent(wire=wire, upstream_error=data or event)
+                    return
                 parsed = json.loads(data)
                 if not isinstance(parsed, dict):
-                    yield StreamEvent(wire=lenient_utf8(f"data: {json.dumps(parsed, ensure_ascii=False)}\n\n"))
-                    continue
-                etype = parsed.get("type")
-                if etype == "speech.audio.done":
+                    raise InvalidSpeechResponse("invalid speech event")
+                etype = parsed.get("type") or event
+                if _is_audio_error(parsed) or etype == "speech.audio.error":
                     yield StreamEvent(
-                        wire=lenient_utf8(f"data: {json.dumps(parsed, ensure_ascii=False)}\n\n"),
+                        wire=wire, upstream_error=str(parsed.get("error") or parsed.get("message") or etype or "error")
+                    )
+                    return
+                if etype == "speech.audio.delta":
+                    audio = parsed.get("audio", parsed.get("delta"))
+                    if isinstance(audio, str) and audio:
+                        try:
+                            base64.b64decode(audio, validate=True)
+                        except ValueError as exc:
+                            raise InvalidSpeechResponse("invalid speech audio delta") from exc
+                        saw_audio = True
+                if etype == "speech.audio.done":
+                    if not saw_audio:
+                        raise InvalidSpeechResponse("no audio in speech stream")
+                    yield StreamEvent(
+                        wire=wire,
                         usage=_speech_usage_of(parsed.get("usage")),
                         finish_reason="stop",
                     )
-                elif etype == "speech.audio.error":
-                    # 流内错误（HTTP 200 但事件流报错）：透传帧 + 打标记，收尾按 error 落账
-                    yield StreamEvent(
-                        wire=lenient_utf8(f"data: {json.dumps(parsed, ensure_ascii=False)}\n\n"),
-                        upstream_error=str(parsed.get("error") or etype),
-                    )
-                else:
-                    yield StreamEvent(wire=lenient_utf8(f"data: {json.dumps(parsed, ensure_ascii=False)}\n\n"))
+                    return
+                # 首个有效音频块前不启动下游响应，避免空流或仅元数据时触发输入估算。
+                if saw_audio:
+                    yield StreamEvent(wire=wire)
+            if not saw_audio:
+                raise InvalidSpeechResponse("empty upstream speech stream")
 
     async def _stream_raw_audio(
         self, client: httpx.AsyncClient, url: str, body: dict, headers: dict, meta: dict
@@ -396,12 +458,30 @@ class SpeechAdapter(ProtocolAdapter):
             if resp.is_error:
                 await resp.aread()
             resp.raise_for_status()
-            content_type = resp.headers.get("content-type")
-            if content_type:
-                meta["content-type"] = content_type
-            async for chunk in resp.aiter_bytes():
-                if chunk:
-                    yield StreamEvent(wire=chunk)
+            content_type = resp.headers.get("content-type", "application/octet-stream")
+            _check_speech_content_type(content_type)
+            meta["content-type"] = content_type
+            chunks = resp.aiter_bytes()
+            first = await anext(chunks, b"")
+            if not first:
+                raise InvalidSpeechResponse("empty upstream audio")
+            # 错标类型的错误体也可能跨多个 HTTP 块。只对疑似 JSON 的前缀做有限缓冲，
+            # 普通音频首块直接透传，PCM 恰巧以花括号开头也不据此拒绝。
+            if first[:64].lstrip().startswith(b"{"):
+                prefix = bytearray(first)
+                while True:
+                    if _is_error_json(prefix):
+                        raise InvalidSpeechResponse("upstream speech failed")
+                    if len(prefix) >= 8192:
+                        break
+                    chunk = await anext(chunks, b"")
+                    if not chunk:
+                        break
+                    prefix.extend(chunk)
+                first = bytes(prefix)
+            yield StreamEvent(wire=first)
+            async for chunk in chunks:
+                yield StreamEvent(wire=chunk)
         yield StreamEvent(wire=b"", finish_reason="stop")
 
 

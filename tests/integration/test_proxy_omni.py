@@ -164,6 +164,192 @@ def _attach_logger(app, db, tmp_path):
     app.state.proxy.log_db = db
 
 
+@pytest.fixture
+async def billed_audio(tmp_path):
+    from unittest.mock import AsyncMock, Mock
+    from llmpod.apps.proxyserver.billing import HeldReservation
+
+    operations = [OPENAI_AUDIO_TRANSCRIPTIONS, OPENAI_AUDIO_TRANSLATIONS, OPENAI_AUDIO_SPEECH]
+    async for c, db, redis, app in _proxy_app_client(operations):
+        _attach_logger(app, db, tmp_path)
+        route = db.all(Route)[0]
+        route.stt_price_per_second = Decimal("0.25")
+        route.input_price_per_mtok = route.output_price_per_mtok = Decimal("1000")
+        held = Mock(spec=HeldReservation)
+        app.state.proxy.billing = AsyncMock()
+        app.state.proxy.billing.hold.return_value = held
+        yield c, db, redis, app, held
+
+
+@pytest.mark.parametrize("face", ["transcriptions", "translations"])
+@pytest.mark.parametrize(
+    ("wire", "expected_status", "seconds"),
+    [
+        ("{}", "error", None),
+        ('{"usage":{"seconds":5}}', "error", None),
+        ('{"text":null}', "error", None),
+        ("", "error", None),
+        ('data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n', "interrupted", None),
+        ('data: {"usage":{"seconds":5}}\n\ndata: [DONE]\n\n', "interrupted", None),
+        ('data: {"type":"transcript.text.delta","delta":"partial"}\n\n', "interrupted", None),
+        ('data: {"type":"transcript.text.delta","delta":"hi","usage":{"seconds":0.5}}\n\n', "interrupted", 0.5),
+        ('{"text":""}', "success", 1),
+        ('data: {"type":"transcript.text.done","text":""}\n\n', "success", 1),
+        ('data: {"choices":[{"delta":{"content":""},"finish_reason":"stop"}]}\n\n', "success", 1),
+        ('data: {"choices":[{"delta":{"content":"hello"}}]}\n\ndata: [DONE]\n\n', "success", 1),
+    ],
+)
+async def test_transcription_result_billing(monkeypatch, billed_audio, face, wire, expected_status, seconds):
+    from llmpod.apps.webserver.services.endpoint_probe import _probe_wav
+    from llmpod.config.settings import settings
+
+    monkeypatch.setattr(settings, "stt_stream_mirror_enabled", True)
+    stream = wire.startswith("data:")
+    mime = "text/event-stream" if stream else ("application/json" if wire else "text/plain")
+
+    def handler(request):
+        return httpx.Response(200, content=wire.encode(), headers={"content-type": mime})
+
+    c, db, _, app, held = billed_audio
+    async with AsyncClient(transport=httpx.MockTransport(handler)) as upstream:
+        monkeypatch.setattr(app_mod, "get_transcriptions_client", lambda *_: upstream)
+        resp = await c.post(
+            f"/v1/audio/{face}",
+            data={"model": "m1", "stream": str(stream).lower()},
+            files={"file": ("a.wav", _probe_wav(), "audio/wav")},
+            headers=AUTH,
+        )
+    await asyncio.gather(*app.state.proxy.log_tasks)
+    (row,) = db.all(RequestLog)
+    assert row.status == expected_status
+    assert app.state.proxy.billing.hold.await_args.args[2] == Decimal("0.25")
+    if expected_status == "error":
+        assert resp.status_code == 502
+        held.release.assert_awaited_once()
+        held.settle.assert_not_awaited()
+    else:
+        assert resp.status_code == 200
+        held.settle.assert_awaited_once()
+        assert held.settle.await_args.args[0] == row.cost
+    assert row.stt_seconds == seconds
+    assert row.cost == (Decimal("0.25") * Decimal(seconds) if seconds is not None else None)
+    if expected_status != "success":
+        assert "transcript.text.done" not in resp.text and "[DONE]" not in resp.text
+
+
+@pytest.mark.parametrize("stream_format", [None, "audio"])
+@pytest.mark.parametrize(
+    ("mime", "content"),
+    [
+        ("audio/wav", b""),
+        ("audio/wav", b'{"error":{"message":"failed"}}'),
+        (None, b'{"error":{"message":"failed"}}'),
+        ("application/json", b'{"error":{"message":"failed"}}'),
+        ("application/problem+json", b'{"detail":"failed"}'),
+        ("text/plain", b"service unavailable"),
+    ],
+)
+async def test_invalid_speech_releases_hold(monkeypatch, billed_audio, stream_format, mime, content):
+    def handler(request):
+        return httpx.Response(200, content=content, headers={"content-type": mime} if mime else {})
+
+    c, db, _, app, held = billed_audio
+    body = {"model": "m1", "input": "hello", "voice": "alloy"}
+    if stream_format:
+        body["stream_format"] = stream_format
+    async with AsyncClient(transport=httpx.MockTransport(handler)) as upstream:
+        monkeypatch.setattr(app_mod, "get_speech_client", lambda *_: upstream)
+        resp = await c.post("/v1/audio/speech", json=body, headers=AUTH)
+    await asyncio.gather(*app.state.proxy.log_tasks)
+    (row,) = db.all(RequestLog)
+    assert resp.status_code == 502
+    assert row.status == "error" and row.cost is None and not row.usage_estimated
+    held.release.assert_awaited_once()
+    held.settle.assert_not_awaited()
+
+
+@pytest.mark.parametrize("error", [False, True])
+async def test_raw_speech_without_content_type(monkeypatch, billed_audio, error):
+    async def chunks():
+        yield b"{"
+        if error:
+            yield b'"error":{"message":"failed"}'
+            yield b"}"
+        else:
+            yield b"\x00\x01"
+
+    def handler(request):
+        return httpx.Response(200, content=chunks())
+
+    c, db, _, app, held = billed_audio
+    async with AsyncClient(transport=httpx.MockTransport(handler)) as upstream:
+        monkeypatch.setattr(app_mod, "get_speech_client", lambda *_: upstream)
+        resp = await c.post(
+            "/v1/audio/speech",
+            json={"model": "m1", "input": "hello", "voice": "alloy", "stream_format": "audio"},
+            headers=AUTH,
+        )
+    await asyncio.gather(*app.state.proxy.log_tasks)
+    (row,) = db.all(RequestLog)
+    if error:
+        assert resp.status_code == 502 and row.cost is None
+        held.release.assert_awaited_once()
+        held.settle.assert_not_awaited()
+    else:
+        assert resp.status_code == 200 and resp.content == b"{\x00\x01"
+        assert resp.headers["content-type"] == "application/octet-stream"
+        assert row.usage_estimated and row.cost > 0
+        assert held.settle.await_args.args[0] == row.cost
+
+
+@pytest.mark.parametrize(
+    ("wire", "expected_cost"),
+    [
+        ('data: {"type":"error","message":"failed"}\n\n', None),
+        ('data: {"error":{"message":"failed"}}\n\n', None),
+        ("event: error\ndata: failed\n\n", None),
+        ("data: [DONE]\n\n", None),
+        ('data: {"type":"speech.audio.delta","audio":"??"}\n\n', None),
+        ('data: {"type":"speech.audio.done","usage":{"input_tokens":5,"output_tokens":7}}\n\n', None),
+        ('data: {"type":"speech.audio.delta","audio":""}\n\n', None),
+        (
+            'data: {"type":"speech.audio.delta","audio":"AQI="}\n\n'
+            'data: {"type":"speech.audio.done","usage":{"input_tokens":5,"output_tokens":7}}\n\n',
+            Decimal("0.012"),
+        ),
+    ],
+)
+async def test_speech_sse_only_bills_audio(monkeypatch, billed_audio, wire, expected_cost):
+    def handler(request):
+        return httpx.Response(200, text=wire, headers={"content-type": "text/event-stream"})
+
+    c, db, redis, app, held = billed_audio
+    async with AsyncClient(transport=httpx.MockTransport(handler)) as upstream:
+        monkeypatch.setattr(app_mod, "get_speech_client", lambda *_: upstream)
+        resp = await c.post(
+            "/v1/audio/speech",
+            json={"model": "m1", "input": "hello", "voice": "alloy", "stream_format": "sse"},
+            headers=AUTH,
+        )
+    await asyncio.gather(*app.state.proxy.log_tasks)
+    (row,) = db.all(RequestLog)
+    assert row.cost == expected_cost
+    if expected_cost is None:
+        assert row.status == "error" and not row.usage_estimated
+        assert not int(redis.store.get("llmpod:quota:key:1", 0))
+    else:
+        assert row.status == "success" and "AQI=" in resp.text
+    if "failed" in wire:
+        assert resp.status_code == 200 and "failed" in resp.text
+    if resp.status_code == 502:
+        held.release.assert_awaited_once()
+        held.settle.assert_not_awaited()
+    else:
+        assert resp.status_code == 200
+        held.settle.assert_awaited_once()
+        assert held.settle.await_args.args[0] == expected_cost
+
+
 # ── transcriptions（multipart 入站 + 镜像开关）──────────────────────────────
 
 
