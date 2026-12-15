@@ -31,7 +31,7 @@ from llmpod.config.operations import (
 from llmpod.config.settings import settings
 from llmpod.core.exceptions import ErrorCode
 from llmpod.db import get_db
-from llmpod.models import ModelEndpoint
+from llmpod.models import ModelEndpoint, VoiceMapping
 
 from _endpoint_probe_helpers import endpoint_row, install_probe_transport, replies, unreachable
 from _fakes import admin_session
@@ -480,6 +480,40 @@ async def test_multimodal_registration_and_stored_probe(client, session, monkeyp
     response = await client.post(f"{BASE}/test", json={"endpoint_id": row.id})
     assert response.json()["data"]["healthy"] is True
     assert row.health_status == "healthy" and len(seen) == 2
+
+
+@pytest.mark.parametrize(
+    ("operation", "mime", "payload"),
+    [
+        (OPENAI_AUDIO_SPEECH, "audio/wav", {"detail": "failed"}),
+        (OPENAI_AUDIO_TRANSCRIPTIONS, "application/json", {"text": "", "success": False}),
+    ],
+)
+async def test_probe_rejects_audio_errors(client, session, monkeypatch, operation, mime, payload):
+    row = endpoint_row(operations=[operation])
+    session.preload(row)
+    install_probe_transport(monkeypatch, lambda _: httpx.Response(200, json=payload, headers={"content-type": mime}))
+    response = await client.post(f"{BASE}/test", json={"endpoint_id": row.id})
+    assert response.status_code == 200
+    assert response.json()["data"]["healthy"] is False
+    assert row.health_status == "down"
+
+
+@pytest.mark.parametrize("action", ["update", "delete"])
+async def test_registered_voice_blocks_address_change_before_probe(client, session, monkeypatch, action):
+    row = endpoint_row(operations=[OPENAI_AUDIO_SPEECH])
+    session.preload(row)
+    session.preload(
+        VoiceMapping(
+            id=1, endpoint_id=row.id, api_key_id=1, platform_id="voice_demo", display_name="demo", engine_name="t0k1abc"
+        )
+    )
+    seen = install_probe_transport(monkeypatch, unreachable)
+    body = {"api_base": "https://other.test"} if action == "update" else {}
+    response = await client.post(f"{BASE}/{row.id}/{action}", json=body)
+    assert response.status_code == 409, response.text
+    assert not seen
+    assert session.all(ModelEndpoint) == [row] and row.api_base != "https://other.test"
 
 
 async def test_trial_operation_cannot_overwrite_stored_health(client, session, monkeypatch):

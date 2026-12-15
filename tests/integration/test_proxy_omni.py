@@ -237,12 +237,38 @@ async def test_transcription_result_billing(monkeypatch, billed_audio, face, wir
         assert "transcript.text.done" not in resp.text and "[DONE]" not in resp.text
 
 
+@pytest.mark.parametrize("face", ["transcriptions", "translations"])
+@pytest.mark.parametrize("response_format", ["json", "text"])
+@pytest.mark.parametrize(
+    "content", [" \n", '{"detail":"service unavailable"}', '{"success":false}', '{"message":"failed"}']
+)
+async def test_invalid_text_response_does_not_bill_media(monkeypatch, billed_audio, face, response_format, content):
+    from llmpod.apps.webserver.services.endpoint_probe import _probe_wav
+
+    c, db, _, app, held = billed_audio
+    async with AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, text=content))) as upstream:
+        monkeypatch.setattr(app_mod, "get_transcriptions_client", lambda *_: upstream)
+        resp = await c.post(
+            f"/v1/audio/{face}",
+            data={"model": "m1", "response_format": response_format},
+            files={"file": ("sample.wav", _probe_wav(), "audio/wav")},
+            headers=AUTH,
+        )
+    await asyncio.gather(*app.state.proxy.log_tasks)
+    assert resp.status_code == 502 and db.all(RequestLog)[0].cost is None
+    held.release.assert_awaited_once()
+    held.settle.assert_not_awaited()
+
+
 @pytest.mark.parametrize("stream_format", [None, "audio"])
 @pytest.mark.parametrize(
     ("mime", "content"),
     [
         ("audio/wav", b""),
         ("audio/wav", b'{"error":{"message":"failed"}}'),
+        ("audio/wav", b'{"detail":"service unavailable"}'),
+        ("application/octet-stream", b'{"success":false}'),
+        (None, b'{"message":"failed"}'),
         (None, b'{"error":{"message":"failed"}}'),
         ("application/json", b'{"error":{"message":"failed"}}'),
         ("application/problem+json", b'{"detail":"failed"}'),
@@ -300,6 +326,98 @@ async def test_raw_speech_without_content_type(monkeypatch, billed_audio, error)
         assert resp.headers["content-type"] == "application/octet-stream"
         assert row.usage_estimated and row.cost > 0
         assert held.settle.await_args.args[0] == row.cost
+
+
+@pytest.mark.parametrize("size", [10, 9000])
+async def test_raw_speech_error_split_after_whitespace(monkeypatch, billed_audio, size):
+    async def chunks():
+        yield b" \n"
+        yield b'{"detail":'
+        yield b'"' + b"x" * size
+        yield b'"}'
+
+    c, db, _, app, held = billed_audio
+    async with AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, content=chunks()))) as upstream:
+        monkeypatch.setattr(app_mod, "get_speech_client", lambda *_: upstream)
+        resp = await c.post(
+            "/v1/audio/speech", json={"model": "m1", "input": "hello", "stream_format": "audio"}, headers=AUTH
+        )
+    await asyncio.gather(*app.state.proxy.log_tasks)
+    assert resp.status_code == 502 and db.all(RequestLog)[0].cost is None
+    held.release.assert_awaited_once()
+    held.settle.assert_not_awaited()
+
+
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("truncated", [True, False])
+async def test_speech_wav_needs_samples(monkeypatch, billed_audio, stream, truncated):
+    from llmpod.apps.webserver.services.endpoint_probe import _probe_wav
+
+    wav = _probe_wav()
+
+    async def chunks():
+        yield wav[:2]
+        yield wav[2:44]
+        if not truncated:
+            yield wav[44:]
+
+    c, db, _, app, held = billed_audio
+    transport = httpx.MockTransport(
+        lambda _: httpx.Response(200, content=chunks(), headers={"content-type": "audio/wav"})
+    )
+    body = {"model": "m1", "input": "hello"}
+    if stream:
+        body["stream_format"] = "audio"
+    async with AsyncClient(transport=transport) as upstream:
+        monkeypatch.setattr(app_mod, "get_speech_client", lambda *_: upstream)
+        resp = await c.post("/v1/audio/speech", json=body, headers=AUTH)
+    await asyncio.gather(*app.state.proxy.log_tasks)
+    if truncated:
+        assert resp.status_code == 502 and db.all(RequestLog)[0].cost is None
+        held.release.assert_awaited_once()
+        held.settle.assert_not_awaited()
+    else:
+        assert resp.status_code == 200 and resp.content == wav
+        held.settle.assert_awaited_once()
+
+
+@pytest.mark.parametrize("voice", ["alloy", "voice_missing"])
+async def test_speech_releases_read_connection_before_billing_and_forward(monkeypatch, billed_audio, voice):
+    c, db, _, app, held = billed_audio
+    reading = False
+    execute, rollback = db.execute, db.rollback
+
+    async def read(stmt):
+        nonlocal reading
+        reading = True
+        return await execute(stmt)
+
+    async def end_reads():
+        nonlocal reading
+        reading = False
+        await rollback()
+
+    monkeypatch.setattr(db, "execute", read)
+    monkeypatch.setattr(db, "rollback", end_reads)
+    observed = []
+    app.state.proxy.billing.hold.side_effect = lambda *_a, **_kw: observed.append(("hold", reading)) or held
+    held.release.side_effect = lambda *_a, **_kw: observed.append(("release", reading))
+    held.settle.side_effect = lambda *_a, **_kw: observed.append(("settle", reading))
+
+    def handler(request):
+        observed.append(("forward", reading))
+        return httpx.Response(200, content=b"audio", headers={"content-type": "audio/pcm"})
+
+    async with AsyncClient(transport=httpx.MockTransport(handler)) as upstream:
+        monkeypatch.setattr(app_mod, "get_speech_client", lambda *_: upstream)
+        resp = await c.post("/v1/audio/speech", json={"model": "m1", "input": "hi", "voice": voice}, headers=AUTH)
+    await asyncio.gather(*app.state.proxy.log_tasks)
+    if voice == "voice_missing":
+        assert resp.status_code == 404
+        assert observed == [("hold", False), ("release", False)]
+    else:
+        assert resp.status_code == 200
+        assert observed[:3] == [("hold", False), ("forward", False), ("settle", False)]
 
 
 @pytest.mark.parametrize(
@@ -1191,6 +1309,111 @@ class TestVoices:
     async def client(self):
         async for value in _proxy_app_client([OPENAI_AUDIO_SPEECH]):
             yield value
+
+    @pytest.mark.parametrize("action", ["move", "remove"])
+    async def test_external_voice_protects_endpoint_until_deleted(self, client, monkeypatch, action):
+        from llmpod.apps.proxyserver import voices_api
+        from llmpod.core.exceptions import Conflict
+        from llmpod.models import VoiceMapping
+        from llmpod.services.endpoint_service import delete_endpoint, update_endpoint
+
+        c, db, *_ = client
+        endpoint = db.all(ModelEndpoint)[0]
+        endpoint.deployment_id = None
+        endpoint.engine_type = "external"
+        calls = []
+
+        def handler(request):
+            calls.append((request.method, request.url.host))
+            if request.method == "DELETE":
+                if action == "move":
+                    return httpx.Response(204)
+                return httpx.Response(404, json={"error": {"code": "voice_not_found"}})
+            return httpx.Response(200, json={"success": True})
+
+        async def change():
+            if action == "move":
+                await update_endpoint(db, endpoint_id=10, api_base="http://other.test")
+            else:
+                await delete_endpoint(db, endpoint_id=10)
+
+        async with AsyncClient(transport=httpx.MockTransport(handler)) as upstream:
+            monkeypatch.setattr(voices_api, "get_shared_client", lambda: upstream)
+            resp = await c.post("/v1/audio/voices", json={"model": "m1", "name": "demo"}, headers=AUTH)
+            assert resp.status_code == 200
+            with pytest.raises(Conflict):
+                await change()
+            assert db.all(RouteBinding) and endpoint.api_base == "http://engine.test"
+            await update_endpoint(db, endpoint_id=10, enabled=False, api_key="rotated")
+            deleted = await c.delete("/v1/audio/voices/" + resp.json()["id"], headers=AUTH)
+            assert deleted.status_code == 200 and not db.all(VoiceMapping)
+            await change()
+        assert calls == [("POST", "engine.test"), ("DELETE", "engine.test")]
+
+    @pytest.mark.parametrize("action", ["missing", "wrong_deployment", "failed", "not_found", "pending", "invalid"])
+    async def test_unconfirmed_voice_delete_keeps_mapping(self, client, monkeypatch, action):
+        from llmpod.apps.proxyserver import voices_api
+        from llmpod.models import AuditLog, VoiceMapping
+
+        c, db, *_ = client
+        db.all(ModelEndpoint)[0].deployment_id = None
+        row = db.preload(
+            VoiceMapping(
+                id=1,
+                api_key_id=1,
+                display_name="demo",
+                engine_name="t0k1abcdef",
+                platform_id="voice_demo",
+                endpoint_id=99 if action == "missing" else 10,
+                deployment_id="dep-1" if action == "wrong_deployment" else None,
+            )
+        )
+        calls = []
+
+        def handler(request):
+            calls.append(request.url.host)
+            if action == "not_found":
+                return httpx.Response(404, json={"detail": "Not Found"})
+            if action == "pending":
+                return httpx.Response(202)
+            if action == "invalid":
+                return httpx.Response(200, text="<html>Not found</html>")
+            return httpx.Response(200, json={"success": False, "error": "failed"})
+
+        async with AsyncClient(transport=httpx.MockTransport(handler)) as upstream:
+            monkeypatch.setattr(voices_api, "get_shared_client", lambda: upstream)
+            resp = await c.delete("/v1/audio/voices/voice_demo", headers=AUTH)
+        if action in ("missing", "wrong_deployment"):
+            assert resp.status_code == 503 and not calls
+        else:
+            assert resp.status_code == 502 and calls == ["engine.test"]
+        assert db.all(VoiceMapping) == [row]
+        assert not db.all(AuditLog)
+
+    async def test_failed_registration_does_not_create_mapping(self, client, monkeypatch):
+        from llmpod.apps.proxyserver import voices_api
+        from llmpod.models import AuditLog, VoiceMapping
+
+        c, db, *_ = client
+        transport = httpx.MockTransport(lambda _: httpx.Response(200, json={"success": False}))
+        async with AsyncClient(transport=transport) as upstream:
+            monkeypatch.setattr(voices_api, "get_shared_client", lambda: upstream)
+            resp = await c.post("/v1/audio/voices", json={"model": "m1", "name": "demo"}, headers=AUTH)
+        assert resp.status_code == 502
+        assert not db.all(VoiceMapping) and not db.all(AuditLog)
+
+    async def test_stale_external_registration_is_not_forwarded(self, client, monkeypatch):
+        from llmpod.apps.proxyserver import voices_api
+        from llmpod.models import VoiceMapping
+
+        c, db, _, app = client
+        endpoint = db.all(ModelEndpoint)[0]
+        endpoint.deployment_id = None
+        await app.state.proxy.rebuild(db)
+        endpoint.api_base = "http://other.test"
+        monkeypatch.setattr(voices_api, "get_shared_client", lambda: pytest.fail("stale endpoint"))
+        resp = await c.post("/v1/audio/voices", json={"model": "m1", "name": "demo"}, headers=AUTH)
+        assert resp.status_code == 503 and not db.all(VoiceMapping)
 
     async def test_voices_reject_without_auth_not_500(self, client):
         """鉴权失败三端点都 401（HandledError 有捕获点），拒绝也盖请求号。"""

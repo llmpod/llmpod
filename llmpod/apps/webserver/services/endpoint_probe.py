@@ -29,6 +29,11 @@ from dataclasses import dataclass, field
 
 import httpx
 
+from llmpod.apps.proxyserver.protocol.audio import (
+    InvalidSpeechResponse,
+    is_transcription_result,
+    validate_speech_response,
+)
 from llmpod.apps.proxyserver.protocol.base import (
     bearer_auth_headers,
     bearer_headers,
@@ -439,18 +444,22 @@ def _probe_request(target: ProbeTarget) -> dict:
 
 def _valid_probe_response(operation: str, mime: str, content: bytes) -> bool:
     if operation == OPENAI_AUDIO_SPEECH:
+        try:
+            validate_speech_response(mime, content)
+        except InvalidSpeechResponse:
+            return False
         if mime == "application/octet-stream" or not mime:
             return content.startswith(b"RIFF") and content[8:12] == b"WAVE"
-        return mime.startswith("audio/") and bool(content)
+        return True
     try:
         body = json.loads(content)
     except (ValueError, RecursionError):
         return False
-    if operation in IMAGE_OPERATIONS or operation in TRANSCRIPTION_OPERATIONS:
+    if operation in TRANSCRIPTION_OPERATIONS:
+        return is_transcription_result(body)
+    if operation in IMAGE_OPERATIONS:
         if not isinstance(body, dict) or body.get("error") is not None:
             return False
-        if operation in TRANSCRIPTION_OPERATIONS:
-            return isinstance(body.get("text"), str)
         data = body.get("data")
         return isinstance(data, list) and any(has_image(item) for item in data)
     return True

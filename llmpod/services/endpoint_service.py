@@ -9,8 +9,8 @@ from __future__ import annotations
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from llmpod.core.exceptions import NotFound
-from llmpod.models import ModelEndpoint, RouteBinding
+from llmpod.core.exceptions import Conflict, NotFound
+from llmpod.models import ModelEndpoint, RouteBinding, VoiceMapping
 
 
 async def create_endpoint(
@@ -82,6 +82,32 @@ async def get_endpoint(db: AsyncSession, endpoint_id: int) -> ModelEndpoint:
     return endpoint
 
 
+async def check_voice_bindings(db: AsyncSession, endpoint: ModelEndpoint, new_base: str | None = None) -> None:
+    """外部音色只能通过原端点清理，换址或删除前必须先清空音色。"""
+    if endpoint.deployment_id is not None or new_base == endpoint.api_base:
+        return
+    linked = select(VoiceMapping.id).where(VoiceMapping.endpoint_id == endpoint.id).limit(1)
+    if (await db.execute(linked)).scalar() is not None:
+        raise Conflict("该外部端点仍有注册音色，请先删除音色再更换地址或删除端点")
+
+
+async def _endpoint_for_address_change(
+    db: AsyncSession, endpoint_id: int, new_base: str | None = None
+) -> ModelEndpoint:
+    """外部音色只能通过原端点清理。换址或删除前与注册的共享锁互斥。"""
+    stmt = (
+        select(ModelEndpoint)
+        .where(ModelEndpoint.id == endpoint_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    endpoint = (await db.execute(stmt)).scalar_one_or_none()
+    if endpoint is None:
+        raise NotFound(f"端点不存在: id={endpoint_id}")
+    await check_voice_bindings(db, endpoint, new_base)
+    return endpoint
+
+
 async def update_endpoint(
     db: AsyncSession,
     *,
@@ -97,9 +123,11 @@ async def update_endpoint(
     health_status: str | None = None,
 ) -> ModelEndpoint:
     """维护端点；None=不改。"""
-    endpoint = await get_endpoint(db, endpoint_id)
     if api_base is not None:
+        endpoint = await _endpoint_for_address_change(db, endpoint_id, api_base)
         endpoint.api_base = api_base
+    else:
+        endpoint = await get_endpoint(db, endpoint_id)
     if api_key is not None:
         endpoint.api_key = api_key
     if served_model is not None:
@@ -126,7 +154,7 @@ async def delete_endpoint(db: AsyncSession, *, endpoint_id: int) -> None:
     端点不存在 → NotFound 404（与 models/clusters 删除同语义；幂等成功会让
     「打错 id 也返回 200」无从与真实删除区分）。
     """
-    endpoint = await get_endpoint(db, endpoint_id)
+    endpoint = await _endpoint_for_address_change(db, endpoint_id)
     bindings = list((await db.execute(select(RouteBinding).where(RouteBinding.endpoint_id == endpoint_id))).scalars())
     for b in bindings:
         await db.delete(b)

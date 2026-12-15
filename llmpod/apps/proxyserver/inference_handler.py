@@ -369,6 +369,10 @@ async def admit_inference_request(
             meta=reject_meta,
         )
 
+    # 鉴权、路由和授权回源只读库，结果都是值对象。预扣另开事务，先归还查询连接，
+    # 否则并发冷启动时所有请求都可能持有一个连接再等第二个。
+    await db.rollback()
+
     # 输入 token 预估计算一次，限流占位 / 配额判定 / 预扣估算共用（CJK 等按 1 token 高估）
     est_prompt = estimate_prompt_tokens(payload, operation)
     # 输出 token 预留：客户端用 max_tokens 限定输出上限时一并预留，与 settle 记全量
@@ -1233,7 +1237,11 @@ async def _handle_inference_request(
                 try:
                     voice_arg = speech_voice_argument(body)
                     if voice_arg is not None:
-                        resolved = await resolve_voice(db, ctx.key_id, voice_arg)
+                        try:
+                            resolved = await resolve_voice(db, ctx.key_id, voice_arg)
+                        finally:
+                            # 缓存未命中会另开读事务。成功转发和拒绝退款都需要先释放连接。
+                            await db.rollback()
                         if resolved is not None:
                             # 只收窄本请求的候选集，首次选择与 failover 共用，快照不变。
                             targets = tuple(t for t in entry.targets if resolved.available_on(t))

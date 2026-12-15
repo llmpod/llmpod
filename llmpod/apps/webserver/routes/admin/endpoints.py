@@ -38,6 +38,7 @@ from llmpod.models import AuditLog, ModelEndpoint
 from llmpod.permission.permissions import ENDPOINT_READ, ENDPOINT_UPDATE
 from llmpod.services.audit_service import audit_action
 from llmpod.services.endpoint_service import (
+    check_voice_bindings,
     create_endpoint,
     delete_endpoint,
     find_external_endpoints_by_models,
@@ -395,6 +396,9 @@ async def update_endpoint_route(
     # 探测在事务外进行（先 commit 结束读事务）：上游往返最长可走满墙钟时限，拿借出的
     # 池连接 idle-in-transaction 等于用一次编辑把连接按住；此处只有读、无待提交写。
     if probe_applies(stored) and body.enabled is not False:
+        if body.api_base is not None:
+            # 已有音色时不要向新地址发起探测。实际写入时加锁复查，覆盖探测期间的注册。
+            await check_voice_bindings(db, stored, body.api_base)
         await db.commit()
         verified = await ensure_reachable(
             merge_target(
@@ -439,7 +443,7 @@ async def remove_endpoint(
     db: AsyncSession = Depends(get_db),
     user: SessionData = Depends(get_current_user),
 ):
-    """删除端点登记；仍被 RouteBinding 引用时拒绝（先解绑再删）。"""
+    """删除端点及其路由绑定。外部端点仍有注册音色时返回 409。"""
     await delete_endpoint(db, endpoint_id=endpoint_id)
     await db.commit()
     return success(None)

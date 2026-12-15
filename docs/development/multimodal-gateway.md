@@ -129,6 +129,7 @@ JSON 使用 `application/json`，multipart 使用带 `boundary` 的 `multipart/f
 - `uploaded_voices` 始终列出当前 Key 的全部自定义音色，**不按模型过滤**。`created_at` 为 ISO 8601 字符串或 `null`。
 - `voices` 为上游预置名称数组。未传 `model`、没有可用合成端点或预置查询失败时为 `[]`。传入的模型仍须存在且已授权。
 - `DELETE /v1/audio/voices/{id}` 使用注册返回的 ID，无请求体。成功返回 `{"success":true}`。记录不存在或不属于当前 Key 均返回 404。
+- 找不到原端点时返回 503。外部端点返回 404 时，只有错误码为 `voice_not_found` 才视为已删除。删除失败或上游仍在处理时，网关会保留映射，方便重试。
 
 ## 端点与发布
 
@@ -141,6 +142,7 @@ JSON 使用 `application/json`，multipart 使用带 `boundary` 的 `multipart/f
 | `POST /endpoints` | `protocol:"openai"`、`api_base`、`models`（1～100 项），可选上游 `api_key`。每项传 `served_model` 和对应 `operations`。返回 `data[]` 端点数组 |
 | `GET /endpoints` | `data[]` 含 `id`、`served_model`、`protocol`、`operations`、`enabled`、`health_status` 等，不返回上游密钥 |
 | `POST /endpoints/{endpoint_id}/update` | 顶层 `operations` 为完整替换数组，省略或传 `null` 表示不改，`[]` 表示不承接任何操作。返回 `data` 端点对象 |
+| `POST /endpoints/{endpoint_id}/delete` | 删除端点及其路由绑定 |
 | `POST /endpoints/test` | 传 `endpoint_id` 复用已存配置，或直接传 `protocol`、`api_base`、`served_model` 及可选 `api_key`。顶层 `operations` 可覆盖本次探测操作，取首项 |
 
 以下示例登记一个同时支持生成和编辑的外部模型。当前内置部署适配器尚未声明本期 5 个推理操作。
@@ -156,6 +158,7 @@ JSON 使用 `application/json`，multipart 使用带 `boundary` 的 `multipart/f
 ```
 
 - 新建时省略 `operations`，OpenAI 端点默认只声明 `openai.chat`。未知操作或协议族不匹配返回 422。多模态请求与探测均按 `api_base` 拼接标准操作路径，忽略主路径字段 `path`。
+- 外部端点仍有自定义音色时，更换 `api_base` 或删除端点会返回 409。请先删除相关音色。停用端点和轮换密钥仍可进行。
 - 启用自动探测时，登记会对第一个模型的首个操作发起真实推理，可能产生上游费用。其余模型只核对上游模型清单。校验失败返回 422。仅修改 `operations` 不触发自动探测。登记和更新可用 `skip_probe:true` 跳过自动探测。
 - `/endpoints/test` 的探测结论以 HTTP 200 返回，`data` 含 `endpoint_id`、`healthy`、`url`、`status_code`、`detail`、`elapsed_ms`。上游不可达时 `status_code` 为 `null`。按已存配置及首个操作探测时，收到上游 HTTP 响应可更新端点健康状态。参数错误或本地部署端点返回 422，端点不存在返回 404。
 
@@ -230,6 +233,7 @@ JSON 使用 `application/json`，multipart 使用带 `boundary` 的 `multipart/f
 | 400 / 413 / 422 | `upstream_rejected` | 上游拒绝请求 |
 | 429 | `rate_limit_exceeded`、`engine_rate_limited` | 网关或上游限流 |
 | 502 / 504 | `bad_gateway` / `upstream_timeout` | 上游异常、无有效结果或上游超时 |
+| 503 | `voice_error` | 注册时端点已变更，或删除时找不到原端点 |
 | 503 | `no_available_endpoint`、`maintenance`、`billing_unavailable` | 无匹配的可用端点、维护中或计费服务不可用 |
 
 **流式响应的 HTTP 200 只表示响应已经开始。** SSE 可能继续返回 `event: error`、带 `error` 的数据或操作对应的失败事件，也可能在完成标志前断开。此时不会再返回新的 HTTP 状态码，已交付部分按[计量规则](#计量与日志)结算。

@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 from typing import Any, AsyncIterator
 
 import httpx
@@ -146,20 +147,31 @@ class InvalidTranscriptionResponse(ValueError):
     """HTTP 成功但转写服务返回错误或空事件流。"""
 
 
-def _is_audio_error(body: object) -> bool:
+def is_audio_error(body: object) -> bool:
     if not isinstance(body, dict):
         return False
-    return body.get("error") is not None or body.get("type") == "error" or body.get("object") == "error"
+    return (
+        body.get("error") is not None
+        or body.get("type") == "error"
+        or body.get("object") == "error"
+        or body.get("success") is False
+        or (body.get("detail") is not None and "text" not in body and body.get("success") is not True)
+    )
 
 
-def _is_error_json(data: bytes | bytearray) -> bool:
-    """兼容响应类型缺失或错标为二进制的 JSON 错误，不能仅凭首字节拒绝 PCM。"""
-    if not data[:64].lstrip().startswith(b"{") or not data[-64:].rstrip().endswith(b"}"):
-        return False
+def is_transcription_result(body: object) -> bool:
+    """允许静音产生的空文本，要求转写 JSON 包含文本字段且没有错误标志。"""
+    return isinstance(body, dict) and isinstance(body.get("text"), str) and not is_audio_error(body)
+
+
+def _json_object(data: bytes | bytearray) -> dict | None:
+    """识别错标为文本或音频的完整 JSON 对象，不能仅凭首字节拒绝 PCM。"""
+    if not data.lstrip().startswith(b"{") or not data.rstrip().endswith(b"}"):
+        return None
     try:
-        return _is_audio_error(json.loads(data))
+        return json.loads(data)
     except (ValueError, RecursionError):
-        return False
+        return None
 
 
 class TranscriptionsAdapter(ProtocolAdapter):
@@ -201,12 +213,13 @@ class TranscriptionsAdapter(ProtocolAdapter):
         resp.raise_for_status()
         content_type = resp.headers.get("content-type", "")
         if _is_plain_text(content_type):
-            if not resp.content or _is_error_json(resp.content):
+            obj = _json_object(resp.content)
+            if not resp.content.strip() or (obj is not None and not is_transcription_result(obj)):
                 raise InvalidTranscriptionResponse("no upstream transcription")
             # 纯文本响应没有上游用量，结算时使用解析出的媒体时长。
             return ForwardResult(raw=resp.content, raw_content_type=content_type)
         dumped = resp.json()
-        if _is_audio_error(dumped) or not isinstance(dumped, dict) or not isinstance(dumped.get("text"), str):
+        if not is_transcription_result(dumped):
             raise InvalidTranscriptionResponse("upstream transcription failed")
         return ForwardResult(
             body=rewrite_model_if_present(dumped, alias_name),
@@ -259,7 +272,7 @@ class TranscriptionsAdapter(ProtocolAdapter):
                     yield StreamEvent(wire=lenient_utf8(wire), upstream_error=data or "error")
                     return
                 parsed = json.loads(data)
-                if _is_audio_error(parsed):
+                if is_audio_error(parsed):
                     yield StreamEvent(
                         wire=lenient_utf8(f"{prefix}data: {json.dumps(parsed, ensure_ascii=False)}\n\n"),
                         upstream_error=str(parsed.get("error") or parsed.get("message") or "error"),
@@ -331,6 +344,25 @@ def _check_speech_content_type(content_type: str) -> None:
         raise InvalidSpeechResponse("expected audio from upstream")
 
 
+def validate_speech_response(content_type: str, data: bytes) -> None:
+    """合成只交付音频，任何完整 JSON 对象都不能按音频计费。"""
+    _check_speech_content_type(content_type)
+    if not data or _json_object(data) is not None:
+        raise InvalidSpeechResponse("no upstream audio")
+    # 标准 PCM WAV 的前 44 字节只有文件头，流式上游可能单独发送这一块。
+    if len(data) <= 44 and data.startswith(b"RIFF") and data[8:12] == b"WAVE":
+        raise InvalidSpeechResponse("no upstream WAV samples")
+
+
+_SPEECH_PREFIX_LIMIT = 8192
+
+
+def _needs_speech_prefix(data: bytes | bytearray) -> bool:
+    if len(data) <= 44 and b"RIFF".startswith(data[:4]):
+        return True
+    return data.isspace() or data.lstrip().startswith(b"{")
+
+
 class SpeechAdapter(ProtocolAdapter):
     """语音合成适配（TTS）：三种出站形态见模块 docstring；计量 token 双段。"""
 
@@ -375,9 +407,7 @@ class SpeechAdapter(ProtocolAdapter):
             return await eager_stream(self._stream_speech_sse(client, url, body, headers))
         resp = await client.post(url, content=json_payload(body), headers=headers)
         resp.raise_for_status()
-        _check_speech_content_type(resp.headers.get("content-type", ""))
-        if not resp.content or _is_error_json(resp.content):
-            raise InvalidSpeechResponse("no upstream audio")
+        validate_speech_response(resp.headers.get("content-type", ""), resp.content)
         # 二进制音频无 model 字段（体与头都没有）：原样透传
         return ForwardResult(
             raw=resp.content,
@@ -412,7 +442,7 @@ class SpeechAdapter(ProtocolAdapter):
                 if not isinstance(parsed, dict):
                     raise InvalidSpeechResponse("invalid speech event")
                 etype = parsed.get("type") or event
-                if _is_audio_error(parsed) or etype == "speech.audio.error":
+                if is_audio_error(parsed) or etype == "speech.audio.error":
                     yield StreamEvent(
                         wire=wire, upstream_error=str(parsed.get("error") or parsed.get("message") or etype or "error")
                     )
@@ -465,20 +495,23 @@ class SpeechAdapter(ProtocolAdapter):
             first = await anext(chunks, b"")
             if not first:
                 raise InvalidSpeechResponse("empty upstream audio")
-            # 错标类型的错误体也可能跨多个 HTTP 块。只对疑似 JSON 的前缀做有限缓冲，
-            # 普通音频首块直接透传，PCM 恰巧以花括号开头也不据此拒绝。
-            if first[:64].lstrip().startswith(b"{"):
+            # 只对疑似 JSON 或单独的 WAV 头做有限缓冲，PCM 首字节也可能是花括号。
+            if _needs_speech_prefix(first):
                 prefix = bytearray(first)
-                while True:
-                    if _is_error_json(prefix):
+                while len(prefix) < _SPEECH_PREFIX_LIMIT and _needs_speech_prefix(prefix):
+                    if _json_object(prefix) is not None:
                         raise InvalidSpeechResponse("upstream speech failed")
-                    if len(prefix) >= 8192:
-                        break
                     chunk = await anext(chunks, b"")
                     if not chunk:
                         break
                     prefix.extend(chunk)
                 first = bytes(prefix)
+                # 错误详情可能长于缓冲区。首个 JSON 字段已明确时不再等待全文。
+                if len(first) >= _SPEECH_PREFIX_LIMIT and re.match(
+                    rb'\s*\{\s*"[^"\x00-\x1f]+"\s*:', first[:_SPEECH_PREFIX_LIMIT]
+                ):
+                    raise InvalidSpeechResponse("upstream speech failed")
+                validate_speech_response(content_type, first)
             yield StreamEvent(wire=first)
             async for chunk in chunks:
                 yield StreamEvent(wire=chunk)

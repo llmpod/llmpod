@@ -300,7 +300,7 @@ async def voices_delete(
     db: AsyncSession = Depends(get_db),
     redis=Depends(get_redis),
 ):
-    """音色删除：校验归属 → 换引擎名删上游 → 删映射行（404 引擎侧视为已删）。"""
+    """校验音色归属并从原端点删除音色。外部端点的普通 404 不会清除映射。"""
     return await _voice_endpoint(
         handle_voice_delete, request.app.state.proxy, request, db, redis, platform_id=platform_id
     )

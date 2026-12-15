@@ -33,6 +33,7 @@ from llmpod.apps.proxyserver.inference_handler import (
     upstream_error_response,
 )
 from llmpod.apps.proxyserver.multipart_in import FormReadError, form_reject_parts, read_multipart
+from llmpod.apps.proxyserver.protocol.audio import is_audio_error
 from llmpod.apps.proxyserver.protocol.base import (
     bearer_auth_headers,
     get_shared_client,
@@ -64,6 +65,32 @@ _VOICES_FACE_PATH = "/audio/voices"
 def _voice_error(status: int, message: str) -> JSONResponse:
     """音色面错误体（OpenAI 信封，英文——数据面协议错误惯例）。"""
     return error_response("openai", status, message, "invalid_request_error", "voice_error")
+
+
+def _check_voice_result(resp: httpx.Response, *, deleting: bool = False, local: bool = False) -> None:
+    """本地引擎按约定用 404 表示已删除。外部服务的路径 404 不能证明音色不存在。"""
+    if deleting and resp.status_code == 404 and local:
+        return
+    if deleting and resp.status_code == 404:
+        try:
+            payload = resp.json()
+        except (ValueError, RecursionError):
+            payload = None
+        if isinstance(payload, dict):
+            error = payload.get("error", payload)
+            if isinstance(error, dict) and error.get("code") == "voice_not_found":
+                return
+    resp.raise_for_status()
+    if resp.status_code == 202:
+        raise httpx.HTTPError("upstream voice operation still pending")
+    if not resp.content:
+        return
+    try:
+        payload = resp.json()
+    except (ValueError, RecursionError) as exc:
+        raise httpx.HTTPError("invalid upstream voice response") from exc
+    if not isinstance(payload, dict) or is_audio_error(payload) or (deleting and payload.get("deleted") is False):
+        raise httpx.HTTPError("upstream voice operation failed")
 
 
 def _voice_reject(e: HandledError) -> JSONResponse:
@@ -276,6 +303,18 @@ async def handle_voice_create(runtime, request: Request, db, redis):
     if any(r.display_name == display_name for r in existed):
         return _voice_error(409, "voice name already exists for this api key")
 
+    if target.deployment_id is None:
+        # 选路快照可能滞后。锁定外部端点至映射提交，避免登记期间被改址或删除。
+        stmt = (
+            select(ModelEndpoint)
+            .where(ModelEndpoint.id == target.endpoint_id)
+            .with_for_update(read=True)
+            .execution_options(populate_existing=True)
+        )
+        current = (await db.execute(stmt)).scalar_one_or_none()
+        if current is None or current.deployment_id is not None or current.api_base != target.api_base:
+            return _voice_error(503, "voice endpoint changed, please retry")
+
     platform_id = generate_platform_id()
     engine_name = generate_engine_name(ctx.tenant_id, ctx.key_id)
 
@@ -294,7 +333,7 @@ async def handle_voice_create(runtime, request: Request, db, redis):
         resp = await client.post(
             url, **multipart_args(upstream_fields, files), headers=bearer_auth_headers(target.api_key)
         )
-        resp.raise_for_status()
+        _check_voice_result(resp)
     except httpx.HTTPError as e:
         log.warning("voice register upstream error (endpoint=%s): %r", target.endpoint_id, e)
         return upstream_error_response(e)
@@ -342,10 +381,7 @@ async def handle_voice_create(runtime, request: Request, db, redis):
 async def handle_voice_delete(runtime, request: Request, db, redis, platform_id: str):
     """DELETE /v1/audio/voices/{平台id}：校验归属 → 换引擎名删上游 → 删映射行。
 
-    归属不符与查无此名同一文案（防枚举）。上游 404（引擎卷已清/音色已不在）
-    视为已删：映射行照删（平台侧映射是权威记录）；其余 4xx（限流/端点 Key
-    配错——音色可能还活着）与 5xx/连接错保留映射行回错误，不能把权威记录
-    删成永久孤儿。维护态与 list/create 同门（租户 Key 拒、平台直发 Key 放行）。
+    归属不符与查无此名同一文案。无法定位原服务或上游未确认删除时保留映射。
     """
     try:
         ctx = await authenticate_http(request, db, redis)
@@ -380,26 +416,24 @@ async def handle_voice_delete(runtime, request: Request, db, redis, platform_id:
 
     endpoint = None
     if row.endpoint_id is not None:
-        by_id = list((await db.execute(select(ModelEndpoint).where(ModelEndpoint.id == row.endpoint_id))).scalars())
-        endpoint = by_id[0] if by_id else None
+        endpoint = await db.get(ModelEndpoint, row.endpoint_id)
+        if endpoint is not None and endpoint.deployment_id != row.deployment_id:
+            endpoint = None
     if endpoint is None and row.deployment_id is not None:
         by_dep = list(
             (await db.execute(select(ModelEndpoint).where(ModelEndpoint.deployment_id == row.deployment_id))).scalars()
         )
         endpoint = by_dep[0] if by_dep else None
-    if endpoint is not None:
-        url = normalize_api_base(endpoint.api_base).rstrip("/") + _VOICES_FACE_PATH + "/" + row.engine_name
-        client = get_shared_client()
-        try:
-            resp = await client.delete(url, headers=bearer_auth_headers(endpoint.api_key))
-            # 仅 404（引擎侧确无此音色）按已删收敛；其余 4xx/5xx 抛
-            # HTTPStatusError 走下方 except 保留映射行——429（引擎限流）、
-            # 401/403（端点 Key 配错）时音色还活着，删权威记录等于造孤儿
-            if resp.status_code != 404:
-                resp.raise_for_status()
-        except httpx.HTTPError as e:
-            log.warning("voice delete upstream error (endpoint=%s): %r", endpoint.id, e)
-            return upstream_error_response(e)
+    if endpoint is None:
+        return _voice_error(503, "original voice endpoint unavailable")
+    url = normalize_api_base(endpoint.api_base).rstrip("/") + _VOICES_FACE_PATH + "/" + row.engine_name
+    client = get_shared_client()
+    try:
+        resp = await client.delete(url, headers=bearer_auth_headers(endpoint.api_key))
+        _check_voice_result(resp, deleting=True, local=row.deployment_id is not None)
+    except httpx.HTTPError as e:
+        log.warning("voice delete upstream error (endpoint=%s): %r", endpoint.id, e)
+        return upstream_error_response(e)
     await db.delete(row)
     _audit_voice(db, action="delete", ctx=ctx, platform_id=platform_id, result="success", detail={})
     await db.flush()
