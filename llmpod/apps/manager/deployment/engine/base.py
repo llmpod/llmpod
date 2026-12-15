@@ -229,6 +229,23 @@ class EngineAdapter(ABC):
     # None=沿用镜像 ENTRYPOINT；SGLang 等无 ENTRYPOINT 的必须显式传
     entrypoint: list[str] | None = None
 
+    def entrypoint_at(self, engine_version: str | None, *, model_type: str | None = None) -> list[str] | None:
+        """按镜像版本选容器入口。默认不随版本变化，镜像入口形态有版本差异的引擎覆写。
+
+        ``model_type``：同一引擎按模型类别换入口的引擎（如 SGLang 文生图用 CLI 子命令
+        ``sglang serve``、LLM 用 ``python3 -m sglang.launch_server``）据此分叉。默认
+        忽略（绝大多数引擎只有一个入口）。
+        """
+        return self.entrypoint
+
+    def command_prefix_at(self, model_type: str | None = None) -> list[str]:
+        """完整命令的默认入口前缀（按类别）：默认取 ``command_prefix``。
+
+        预检回显与 ``split_command`` 必须用同一个前缀，否则认不出命令入口——按类别
+        换入口的引擎覆写本方法即可，不必重写 ``split_command``。
+        """
+        return self.command_prefix
+
     # 完整命令模板回显时，这些 flag 的值替换成占位符（用户可直接编辑；部署期逐实例回填）。
     # 键是 flag 名，值是占位符写法（如 ``--port`` → ``{port}``）。
     command_placeholder_flags: dict[str, str] = {}
@@ -812,6 +829,16 @@ class EngineAdapter(ABC):
 
     # ---- 完整启动命令（DeploymentConfig.command）----
 
+    def is_platform_generated_command(self, command: str | None) -> bool:
+        """命令是否为平台自动生成的模板（而非用户手写）。
+
+        模板经预检回显被前端原样回传时会固化进 ``spec.command``，部署期便绕开
+        ``generate_start_args``——引擎版本相关的参数结构（如 MindIE 的 config 模板）
+        会被旧模板永久冻结。默认 False：纯 argv 引擎（vLLM/SGLang）的平台模板与用户
+        手写结构上无法区分，误判会吃掉用户真实编辑；只有生成物带强指纹的引擎才覆写。
+        """
+        return False
+
     def command_placeholder_values(self, inst: InstanceSpec) -> dict[str, str]:
         """本引擎特有的完整命令占位符取值（可覆盖通用占位符）；其余由 command.render_command_template 给。"""
         return {}
@@ -838,21 +865,33 @@ class EngineAdapter(ABC):
                     f'如 --compilation-config \'{{"cudagraph_mode": "FULL_DECODE_ONLY"}}\''
                 ) from e
 
-    def split_command(self, tokens: list[str], arch: str) -> tuple[list[str] | None, list[str]]:
+    def split_command(
+        self, tokens: list[str], arch: str, *, model_type: str | None = None
+    ) -> tuple[list[str] | None, list[str]]:
         """把用户的完整命令拆成 ``(容器入口, 启动参数)``。
 
         命令仍以本引擎默认入口开头时，入口沿用镜像/适配器缺省（保留镜像自带的环境
         初始化），剩余 token 作为参数；否则整条命令作为入口，参数为空（用户完全接管
         进程，镜像 ENTRYPOINT 与 CMD 都不再执行）。镜像入口只是 bootstrap 脚本的引擎
         覆写本方法，把整条命令继续作为 args。
+
+        ``model_type``：按类别换入口的引擎（SGLang）用 ``command_prefix_at`` 取对应前缀，
+        返回值也必须是该类别对应的入口（否则前缀认得出、入口却配错）。
         """
-        prefix = self.command_prefix
+        prefix = self.command_prefix_at(model_type)
         starts_with_prefix = bool(prefix) and tokens[: len(prefix)] == prefix
         if not starts_with_prefix:
             return list(tokens), []
-        return self.entrypoint, list(tokens[len(prefix) :])
+        return self.entrypoint_at(None, model_type=model_type), list(tokens[len(prefix) :])
 
-    def command_run_argv(self, rendered: str, arch: str) -> tuple[list[str] | None, list[str]]:
+    def command_run_argv(
+        self,
+        rendered: str,
+        arch: str,
+        *,
+        engine_version: str | None = None,
+        model_type: str | None = None,
+    ) -> tuple[list[str] | None, list[str]]:
         """把渲染后的用户命令落到容器 ``(entrypoint, args)``。
 
         默认：含 shell 语法整条交给 ``bash -c``；否则按 argv 拆分入口与参数。
@@ -861,7 +900,7 @@ class EngineAdapter(ABC):
         """
         if command_needs_shell(rendered):
             return ["/bin/bash", "-c", rendered], []
-        return self.split_command(command_argv(rendered), arch)
+        return self.split_command(command_argv(rendered), arch, model_type=model_type)
 
     def command_template(self, tokens: list[str], inst: InstanceSpec) -> str:
         """把按占位实例生成的 argv 反推成可编辑模板（实例相关值换成占位符）。

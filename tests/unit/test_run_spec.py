@@ -13,6 +13,7 @@ import pytest
 from llmpod.apps.manager.deployment.engine.base import EngineAdapter
 from llmpod.apps.manager.deployment import orchestrator as orch_mod
 from llmpod.apps.manager.deployment.schemas import InstanceSpec
+from tests.unit.test_mindie_adapter import _conf_from_script
 
 
 class _FakeAdapter(EngineAdapter):
@@ -183,6 +184,85 @@ class TestCommandOverride:
         spec = orch_mod.build_run_spec(dep, SimpleNamespace(), self._inst())
         assert spec.entrypoint == ["fake-serve"]
         assert spec.args == ["--serve"]
+
+
+class TestPlatformGeneratedCommandIgnored:
+    """固化进 spec.command 的平台模板必须被忽略——否则版本感知生成被绕开。
+
+    真实事故：MindIE 2.3.1 部署里冻结了一份旧代码按 3.x 结构生成的 config 模板
+    （``truncation: 0``），走命令分支后 daemon 报「truncation should be bool」起不来。
+    """
+
+    def _dep(self, command: str, **spec_extra):
+        spec = {
+            "topology": {"tp": 1},
+            "image": "quay.io/ascend/mindie:2.3.1-300I-Duo-py311-openeuler24.03-lts",
+            "image_tag": "2.3.1",
+            "command": command,
+        }
+        spec.update(spec_extra)
+        return SimpleNamespace(deployment_id="dep-x", engine="mindie", spec=spec)
+
+    def _inst(self) -> InstanceSpec:
+        return InstanceSpec(
+            instance_id="i1",
+            assigned_node="n1",
+            assigned_gpus=[0],
+            model_path="/data/m",
+            port=1025,
+            tp=1,
+            gpu_arch="cann",
+        )
+
+    def _stale_3x_template(self) -> str:
+        """上一轮平台为 3.x 生成的模板形态（旧代码产物，config 用 3.x 结构）。"""
+        return (
+            "set -e\n"
+            "mkdir -p /tmp/llmpod-mindie\n"
+            "cat > /tmp/llmpod-mindie/config.json <<'LLMPOD_CONF_EOF'\n"
+            '{"BackendConfig": {"ModelDeployConfig": {"truncation": 0}}}\n'
+            "LLMPOD_CONF_EOF\n"
+            "/usr/local/Ascend/mindie/latest/mindie-service/bin/mindieservice_daemon "
+            "--config-file /tmp/llmpod-mindie/config.json"
+        )
+
+    def test_stale_platform_template_is_regenerated(self):
+        """2.3.1：冻结的 3.x 模板被忽略 → 按当前代码生成 2.x 结构（truncation 为 bool）。"""
+        dep = self._dep(self._stale_3x_template())
+        spec = orch_mod.build_run_spec(dep, SimpleNamespace(), self._inst())
+        script = spec.args[0]
+        conf = _conf_from_script(script)
+        model_deploy = conf["BackendConfig"]["ModelDeployConfig"]
+        assert model_deploy["truncation"] is False
+        assert "layerwiseDisaggregated" not in conf["ServerConfig"]
+
+    def test_31x_keeps_numeric_truncation(self):
+        """3.1.0：同样走自动生成，结构仍为 3.x（truncation 为数字 0）。"""
+        dep = self._dep(
+            self._stale_3x_template(),
+            image="swr.cn-south-1.myhuaweicloud.com/ascendhub/mindie:3.1.0-cann9.0.1-torch_npu2.9.0.post4-310p-openeuler24.03_lts-py3.11",
+            image_tag="3.1.0",
+        )
+        spec = orch_mod.build_run_spec(dep, SimpleNamespace(), self._inst())
+        conf = _conf_from_script(spec.args[0])
+        assert conf["BackendConfig"]["ModelDeployConfig"]["truncation"] == 0
+        assert not isinstance(conf["BackendConfig"]["ModelDeployConfig"]["truncation"], bool)
+
+    def test_handwritten_command_still_wins(self, monkeypatch):
+        """用户手写的 daemon 命令（无平台脚本指纹）照旧原样执行。"""
+        monkeypatch.setattr(orch_mod, "get_adapter", lambda engine: _FakeAdapter())
+        dep = SimpleNamespace(
+            deployment_id="dep-x",
+            engine="fake",
+            spec={
+                "topology": {"tp": 1},
+                "image": "fake/engine:latest",
+                "command": "fake-serve --port {port}",
+            },
+        )
+        spec = orch_mod.build_run_spec(dep, SimpleNamespace(), self._inst())
+        assert spec.entrypoint == ["fake-serve"]
+        assert spec.args == ["--port", "1025"]
 
 
 class TestModelVolumes:

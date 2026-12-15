@@ -578,17 +578,26 @@ class VLLMAdapter(EngineAdapter):
             args += ["--compilation-config", json.dumps({"cudagraph_mode": "FULL_DECODE_ONLY"})]
         return args
 
-    def split_command(self, tokens: list[str], arch: str) -> tuple[list[str] | None, list[str]]:
+    def split_command(
+        self, tokens: list[str], arch: str, *, model_type: str | None = None
+    ) -> tuple[list[str] | None, list[str]]:
         """cann 镜像入口是 bash-source 脚本，``vllm serve`` 须留在 args 里，不剥离前缀。"""
         if arch == "cann" and tokens[: len(self.command_prefix)] == self.command_prefix:
             return self.entrypoint, list(tokens)
-        return super().split_command(tokens, arch)
+        return super().split_command(tokens, arch, model_type=model_type)
 
-    def command_run_argv(self, rendered: str, arch: str) -> tuple[list[str] | None, list[str]]:
+    def command_run_argv(
+        self,
+        rendered: str,
+        arch: str,
+        *,
+        engine_version: str | None = None,
+        model_type: str | None = None,
+    ) -> tuple[list[str] | None, list[str]]:
         """cann 镜像入口是 bash-source 脚本，含 shell 语法的命令也走 args，保住入口。"""
         if arch == "cann" and command_needs_shell(rendered):
             return None, ["bash", "-c", rendered]
-        return super().command_run_argv(rendered, arch)
+        return super().command_run_argv(rendered, arch, engine_version=engine_version, model_type=model_type)
 
     def command_placeholder_values(self, inst: InstanceSpec) -> dict[str, str]:
         return {"headless": "--headless" if inst.node_rank > 0 else ""}

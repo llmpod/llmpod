@@ -43,11 +43,185 @@ from llmpod.core.exceptions import LLMPodValidationError
 # 容器内路径/入口常量（MindIE Service 3.1.0 镜像实测：310P3 x86_64 / 驱动 25.2.3 / CANN 9.0.1）
 _DAEMON_PATH = "/usr/local/Ascend/mindie/latest/mindie-service/bin/mindieservice_daemon"
 _CONF_PATH = "/tmp/llmpod-mindie/config.json"
+# heredoc 定界符：生成脚本与识别指纹共用同一常量，避免改一处让检测静默失效
+_HEREDOC_TAG = "LLMPOD_CONF_EOF"
+# 引导脚本指纹：heredoc 标记 + 固定落盘路径。平台生成的命令必含二者，用户手写的
+# daemon 命令不会同时命中（真复制一整套模板等价于用平台模板，忽略它同样能跑）。
+_PLATFORM_SCRIPT_MARKERS = (f"<<'{_HEREDOC_TAG}'", _CONF_PATH)
 _SERVICE_HOME = "/usr/local/Ascend/mindie/latest/mindie-service"
-# best-effort source 清单：CANN toolkit + ATB + MindIE 三层各自带 set_env.sh，
+# best-effort source 清单：CANN toolkit + ascendnpu-ir + ATB + MindIE 各层 set_env.sh，
 # 镜像内路径差异由 `|| true` 吸收（缺哪层跳哪层）
-_ENV_SOURCES = (
-    "source /usr/local/Ascend/ascend-toolkit/set_env.sh 2>/dev/null || true",
+_TOOLKIT_ENV = "source /usr/local/Ascend/ascend-toolkit/set_env.sh 2>/dev/null || true"
+# ascendnpu-ir 层是 aie_ops / torch 库路径的来源，3.1.0 镜像由自带的 docker-entrypoint.sh
+# 提供；无该入口的镜像（3.0.0/2.3.1）只能由引导脚本自己补。对已 source 过的镜像幂等
+_ASCENDNPU_IR_ENV = (
+    "shopt -s nullglob; "
+    "for f in /usr/local/Ascend/cann-*/share/info/ascendnpu-ir/bin/set_env.sh; do "
+    'source "$f"; break; done'
+)
+_MINDIE_ENV = "source /usr/local/Ascend/mindie/set_env.sh 2>/dev/null || true"
+# 镜像的 ATB 只装 cxx_abi_0（2.3.1）。不传 --cxx_abi 时 set_env.sh 沿用镜像自带的
+# ATB_HOME_PATH=cxx_abi_0；强传 1 会指向不存在的目录
+_ATB_ENV_ABI0_VERSIONS = frozenset({"2.3.1"})
+
+
+# 2.x 的 config 结构自 2.3.1 镜像出厂模板核验：``truncation`` 是 bool（3.x 是 int）、
+# 无 ``layerwiseDisaggregated*`` 与 ``HealthCheckConfig``，但多出 ``*PkPwd`` 与
+# ``interNodeKmcKsf*`` 键。两版键集差异过大，条件裁剪单一模板极易漏键（ConfigManager
+# 逐键取值，缺键合并成 null 后读到布尔键直接崩），故各以自己的出厂模板为基线。
+_CONF_2XX_VERSIONS = frozenset({"2.3.1"})
+
+
+def _conf_2xx_base() -> dict:
+    """2.3.1 镜像出厂 config.json 的静态骨架（实例相关值在生成处覆写）。"""
+    return {
+        "Version": "1.0.0",
+        "ServerConfig": {
+            "ipAddress": "127.0.0.1",
+            "managementIpAddress": "127.0.0.2",
+            "port": 1025,
+            "managementPort": 1026,
+            "metricsPort": 1027,
+            "allowAllZeroIpListening": False,
+            "maxLinkNum": 1000,
+            "httpsEnabled": True,
+            "fullTextEnabled": False,
+            "tlsCaPath": "security/ca/",
+            "tlsCaFile": ["ca.pem"],
+            "tlsCert": "security/certs/server.pem",
+            "tlsPk": "security/keys/server.key.pem",
+            "tlsPkPwd": "security/pass/key_pwd.txt",
+            "tlsCrlPath": "security/certs/",
+            "tlsCrlFiles": ["server_crl.pem"],
+            "managementTlsCaFile": ["management_ca.pem"],
+            "managementTlsCert": "security/certs/management/server.pem",
+            "managementTlsPk": "security/keys/management/server.key.pem",
+            "managementTlsPkPwd": "security/pass/management/key_pwd.txt",
+            "managementTlsCrlPath": "security/management/certs/",
+            "managementTlsCrlFiles": ["server_crl.pem"],
+            "metricsTlsCaFile": ["metrics_ca.pem"],
+            "metricsTlsCert": "security/certs/metrics/server.pem",
+            "metricsTlsPk": "security/keys/metrics/server.key.pem",
+            "metricsTlsPkPwd": "security/pass/metrics/key_pwd.txt",
+            "metricsTlsCrlPath": "security/metrics/certs/",
+            "metricsTlsCrlFiles": ["server_crl.pem"],
+            "kmcKsfMaster": "tools/pmt/master/ksfa",
+            "kmcKsfStandby": "tools/pmt/standby/ksfb",
+            "inferMode": "standard",
+            "interCommTLSEnabled": True,
+            "interCommPort": 1121,
+            "interCommTlsCaPath": "security/grpc/ca/",
+            "interCommTlsCaFiles": ["ca.pem"],
+            "interCommTlsCert": "security/grpc/certs/server.pem",
+            "interCommPk": "security/grpc/keys/server.key.pem",
+            "interCommPkPwd": "security/grpc/pass/key_pwd.txt",
+            "interCommTlsCrlPath": "security/grpc/certs/",
+            "interCommTlsCrlFiles": ["server_crl.pem"],
+            "openAiSupport": "vllm",
+            "tokenTimeout": 600,
+            "e2eTimeout": 600,
+            "distDPServerEnabled": False,
+        },
+        "BackendConfig": {
+            "backendName": "mindieservice_llm_engine",
+            "modelInstanceNumber": 1,
+            "npuDeviceIds": [[0]],
+            "tokenizerProcessNumber": 8,
+            "multiNodesInferEnabled": False,
+            "multiNodesInferPort": 1120,
+            "interNodeTLSEnabled": True,
+            "interNodeTlsCaPath": "security/grpc/ca/",
+            "interNodeTlsCaFiles": ["ca.pem"],
+            "interNodeTlsCert": "security/grpc/certs/server.pem",
+            "interNodeTlsPk": "security/grpc/keys/server.key.pem",
+            "interNodeTlsPkPwd": "security/grpc/pass/mindie_server_key_pwd.txt",
+            "interNodeTlsCrlPath": "security/grpc/certs/",
+            "interNodeTlsCrlFiles": ["server_crl.pem"],
+            "interNodeKmcKsfMaster": "tools/pmt/master/ksfa",
+            "interNodeKmcKsfStandby": "tools/pmt/standby/ksfb",
+            "kvPoolConfig": {"backend": "", "configPath": ""},
+            "ModelDeployConfig": {
+                "maxSeqLen": 2560,
+                "maxInputTokenLen": 2048,
+                "truncation": False,
+                "ModelConfig": [
+                    {
+                        "modelInstanceType": "Standard",
+                        "modelName": "",
+                        "modelWeightPath": "",
+                        "worldSize": 1,
+                        "cpuMemSize": 0,
+                        "npuMemSize": -1,
+                        "backendType": "atb",
+                        "trustRemoteCode": False,
+                        "async_scheduler_wait_time": 120,
+                        "kv_trans_timeout": 10,
+                        "kv_link_timeout": 1080,
+                    }
+                ],
+            },
+            "ScheduleConfig": {
+                "templateType": "Standard",
+                "templateName": "Standard_LLM",
+                "cacheBlockSize": 128,
+                "maxPrefillBatchSize": 50,
+                "maxPrefillTokens": 8192,
+                "prefillTimeMsPerReq": 150,
+                "prefillPolicyType": 0,
+                "decodeTimeMsPerReq": 50,
+                "decodePolicyType": 0,
+                "maxBatchSize": 200,
+                "maxIterTimes": 512,
+                "maxPreemptCount": 0,
+                "supportSelectBatch": False,
+                "maxQueueDelayMicroseconds": 5000,
+                "maxFirstTokenWaitTime": 2500,
+            },
+        },
+        "LogConfig": {
+            "dynamicLogLevel": "",
+            "dynamicLogLevelValidHours": 2,
+            "dynamicLogLevelValidTime": "",
+        },
+        "EnableDynamicAdjustTimeoutConfig": False,
+    }
+
+
+def _conf_2xx(instance, port: int, world: int, served: str) -> dict:
+    """以 2.x 出厂模板为基线，套用与 3.x 相同的平台管控覆写。"""
+    conf = _conf_2xx_base()
+    server = conf["ServerConfig"]
+    server.update(
+        {
+            "ipAddress": "0.0.0.0",
+            "port": port,
+            "managementPort": port + 1,
+            "metricsPort": port + 2,
+            "allowAllZeroIpListening": True,
+            "httpsEnabled": False,
+            "interCommTLSEnabled": False,
+        }
+    )
+    backend = conf["BackendConfig"]
+    backend["npuDeviceIds"] = [list(range(world))]
+    backend["interNodeTLSEnabled"] = False
+    deploy = backend["ModelDeployConfig"]
+    deploy["maxSeqLen"] = 8192
+    deploy["maxInputTokenLen"] = 7680
+    model = deploy["ModelConfig"][0]
+    model.update(
+        {
+            "modelName": str(served),
+            "modelWeightPath": str(instance.model_path),
+            "worldSize": world,
+            "trustRemoteCode": True,
+        }
+    )
+    return conf
+
+
+def _env_sources(engine_version: str | None) -> tuple[str, ...]:
+    """按版本渲染 source 清单（ATB 的 ABI 档随镜像内实际安装的 ABI 变化）。"""
     # ATB 层显式钉 cxx_abi=1：set_env.sh 的 get_cxx_abi_option() 用
     # `$(python3 -c 'import torch; print(...)') == "True"` 判 ABI，任何 stdout 污染都会
     # 击穿它——ASCEND_SLOG_PRINT_TO_STDOUT=1 时 libascend_hal.so 往 stdout 追加驱动
@@ -55,9 +229,12 @@ _ENV_SOURCES = (
     # 全部 ABI1 编译的消费者混用，daemon 在 warmup 建图（GraphOperation 构造）内按 ABI0
     # 字符串布局解析 ABI1 的 SSO 字符串 SIGSEGV（容器 134，NPU 节点 A/B 实验实锤）。
     # --cxx_abi=1 让脚本跳过 torch 探测
-    "source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=1 2>/dev/null || true",
-    "source /usr/local/Ascend/mindie/set_env.sh 2>/dev/null || true",
-)
+    atb = "source /usr/local/Ascend/nnal/atb/set_env.sh"
+    if engine_version not in _ATB_ENV_ABI0_VERSIONS:
+        atb += " --cxx_abi=1"
+    return (_TOOLKIT_ENV, _ASCENDNPU_IR_ENV, atb + " 2>/dev/null || true", _MINDIE_ENV)
+
+
 # torch 安装路径（镜像实测）：mindie-llm set_env.sh 用 python3 -c 'import torch' 探测
 # 此路径，设备被节点代理占用（DCMI -8020）时探测仍会打印正确路径，但 CANN/driver 把
 # 错误日志写进 **stdout**（2>/dev/null 挡不住），$(...) 连日志一起捕获成多行脏值 →
@@ -66,20 +243,20 @@ _ENV_SOURCES = (
 _TORCH_INSTALL_PATH = "/usr/local/lib64/python3.11/site-packages/torch"
 
 
-def _bootstrap_script(conf: dict, model_path: str) -> str:
+def _bootstrap_script(conf: dict, model_path: str, engine_version: str | None = None) -> str:
     """渲染落盘 config.json 并拉起 daemon 的 bash 脚本（``bash -c`` 的脚本体）。"""
     payload = json.dumps(conf, indent=2, ensure_ascii=False)
     script = (
         "set -e\n"
         "mkdir -p /tmp/llmpod-mindie\n"
-        f"cat > {_CONF_PATH} <<'LLMPOD_CONF_EOF'\n{payload}\nLLMPOD_CONF_EOF\n"
+        f"cat > {_CONF_PATH} <<'{_HEREDOC_TAG}'\n{payload}\n{_HEREDOC_TAG}\n"
         f"chmod 640 {_CONF_PATH}\n"
         # 310P 不支持 bfloat16（真机实测：daemon 在模型加载期 NotImplementedError 崩溃），
         # Qwen 系官方权重 bf16 落盘——幂等改写模型 config.json 为 fp16（已是 fp16 则无操作）。
         # 模型卷 rw 挂载可写；意外只读时 || true 吸收，daemon 会以原始报错暴露
         f'sed -i \'s/"torch_dtype": *"bfloat16"/"torch_dtype": "float16"/\' '
         f"{shlex.quote(model_path + '/config.json')} 2>/dev/null || true\n"
-        + "".join(f"{s}\n" for s in _ENV_SOURCES)
+        + "".join(f"{s}\n" for s in _env_sources(engine_version))
         # source 链会把 PYTORCH_INSTALL_PATH 覆盖成多行脏值（见 _TORCH_INSTALL_PATH
         # 注释），空值兜底拦不住非空的脏值——不信任探测结果，直接覆写并把 torch/lib
         # 注入链接路径（ld.so 会跳过脏目录）。设备真被占时 daemon 会在设备初始化处
@@ -126,10 +303,33 @@ class MindIEAdapter(EngineAdapter):
     protected_flags = ["--config-file"]
     param_suggestions = []  # MindIE 调参项是 config 字段非 CLI flag，不诱导用户塞 flag
 
-    # 复用镜像官方入口（ascendhub mindie 镜像均带）：其 source 的 ascendnpu-ir
-    # set_env.sh 是 aie_ops / torch 库路径的唯一来源，覆盖掉会让 daemon 启动即崩
-    # （ExitCode 127）。入口最后 `exec "$@"`，对 bash -c 透明。
+    # 复用镜像官方入口（3.1.0 镜像自带）：其 source 的 ascendnpu-ir set_env.sh 是
+    # aie_ops / torch 库路径的来源，覆盖掉会让 daemon 启动即崩（ExitCode 127）。
+    # 入口最后 `exec "$@"`，对 bash -c 透明。3.0.0/2.3.1 镜像没有该文件，走
+    # ``entrypoint_at`` 的 bash -c 分支，环境初始化由引导脚本自己补（见 _env_sources）。
     entrypoint = ["/usr/local/bin/docker-entrypoint.sh", "/bin/bash", "-c"]
+    # 镜像自带上面这个入口的版本；其余版本（含未知）直接 bash -c 跑引导脚本
+    _IMAGE_ENTRYPOINT_VERSIONS = frozenset({"3.1.0"})
+
+    def entrypoint_at(self, engine_version: str | None, *, model_type: str | None = None) -> list[str] | None:
+        """按镜像实际提供的入口选容器入口（3.0.0/2.3.1 无 docker-entrypoint.sh）。"""
+        if engine_version in self._IMAGE_ENTRYPOINT_VERSIONS:
+            return self.entrypoint
+        return ["/bin/bash", "-c"]
+
+    def is_platform_generated_command(self, command: str | None) -> bool:
+        """平台引导脚本指纹 → 认作自动生成模板（部署期忽略，按当前代码重新生成）。
+
+        config 模板随镜像版本变化（2.x ``truncation`` 为 bool、无 ``layerwiseDisaggregated*``），
+        固化在 spec 里的旧模板会让版本感知生成逻辑失效——2.3.1 吃 3.x 模板即起不来。
+
+        代价：用户在预填模板里**就地改一个值**但保留 heredoc 与落盘路径时，编辑会随
+        整条命令一起被丢弃（要自定义只能整条改写、不留平台指纹）。这是为了能无迁移
+        自愈存量 spec 的取舍；根治法（在 spec 里记命令来源）待版本矩阵扩张时再做。
+        """
+        if not command:
+            return False
+        return all(marker in command for marker in _PLATFORM_SCRIPT_MARKERS)
 
     # 用户 flag 靠引导脚本的 "$@" 透传给 daemon；命令模式整条命令替换掉脚本，flag 无处
     # 落地（拼在 exit 之后永远不执行），静默丢弃比拒绝更糟。
@@ -206,7 +406,7 @@ class MindIEAdapter(EngineAdapter):
         # 用逻辑重编号（0..world-1），物理选卡由设备直通 + 本变量承担
         ids = ",".join(str(i) for i in (instance.assigned_gpus or [0]))
         # 只曝设备可见性。绝不能注入 ASCEND_SLOG_PRINT_TO_STDOUT=1：它让 libascend_hal.so
-        # 往 stdout 写驱动日志，污染 ATB set_env.sh 的 ABI 探测命令替换（见 _ENV_SOURCES
+        # 往 stdout 写驱动日志，污染 ATB set_env.sh 的 ABI 探测命令替换（见 _env_sources
         # 注释），误加载 cxx_abi_0 版 libatb.so 导致 warmup 建图 SIGSEGV（容器 134，
         # NPU 节点 A/B 实验实锤）——当初为「容器日志可见性」加的这行正是容器退出码
         # 134 的根因。
@@ -247,6 +447,10 @@ class MindIEAdapter(EngineAdapter):
         port = int(instance.port or self.default_port)
         world = len(instance.assigned_gpus or [0])
         served = instance.served_model_name or instance.model_path
+        # 2.x 与 3.x 出厂模板键集差异过大，各以自己的模板为基线（见 _CONF_2XX_VERSIONS）
+        if engine_version in _CONF_2XX_VERSIONS:
+            conf = _conf_2xx(instance, port, world, served)
+            return [_bootstrap_script(conf, str(instance.model_path), engine_version), "bash"]
         # 出厂模板**全量键集**，只覆写平台管控项（真机核验教训：ConfigManager 按
         # 模板逐键取值，省略的键内部合并成 null，读到布尔键直接 type_error.302 崩溃，
         # 故 TLS 证书路径等惰性键也原样保留——TLS 三开关关闭时它们不被使用）。
@@ -371,11 +575,18 @@ class MindIEAdapter(EngineAdapter):
             },
             "EnableDynamicAdjustTimeoutConfig": False,
         }
-        return [_bootstrap_script(conf, str(instance.model_path)), "bash"]
+        return [_bootstrap_script(conf, str(instance.model_path), engine_version), "bash"]
 
-    def command_run_argv(self, rendered: str, arch: str) -> tuple[list[str] | None, list[str]]:
+    def command_run_argv(
+        self,
+        rendered: str,
+        arch: str,
+        *,
+        engine_version: str | None = None,
+        model_type: str | None = None,
+    ) -> tuple[list[str] | None, list[str]]:
         """用户命令经镜像入口执行（覆盖它会让 CANN 环境初始化丢失）；``"bash"`` 是 $0 占位。"""
-        return self.entrypoint, [rendered, "bash"]
+        return self.entrypoint_at(engine_version), [rendered, "bash"]
 
     def command_template(self, tokens: list[str], inst: InstanceSpec) -> str:
         """把 ``[引导脚本, "bash"]`` 反推成模板：脚本里的实例值换成占位符。

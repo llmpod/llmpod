@@ -213,6 +213,14 @@
       "multinode": false,
       "pp": false
     },
+    "mindie:3.0.0": {
+      "multinode": false,
+      "pp": false
+    },
+    "mindie:2.3.1": {
+      "multinode": false,
+      "pp": false
+    },
     "sglang:0.4.2": {
       "parser_auto": false,
       "pp": false
@@ -6767,6 +6775,32 @@
       "default": true,
       "params": {},
       "notes": "驱动 ≥25.2"
+    },
+    {
+      "id": "mindie-ascend-310p-0300",
+      "engine": "mindie",
+      "arch": "cann",
+      "gpu_model": [
+        "*310P*"
+      ],
+      "driver": ">=25.2",
+      "engine_version": "3.0.0",
+      "image": "quay.io/ascend/mindie:3.0.0-300I-Duo-py311-openeuler24.03-lts",
+      "params": {},
+      "notes": "驱动 ≥25.2（CANN 9.0.0 配套）"
+    },
+    {
+      "id": "mindie-ascend-310p-0231",
+      "engine": "mindie",
+      "arch": "cann",
+      "gpu_model": [
+        "*310P*"
+      ],
+      "driver": ">=25.0",
+      "engine_version": "2.3.1",
+      "image": "quay.io/ascend/mindie:2.3.1-300I-Duo-py311-openeuler24.03-lts",
+      "params": {},
+      "notes": "驱动 ≥25.0（CANN 8.5.0 配套）"
     }
   ]
 }

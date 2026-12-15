@@ -1486,14 +1486,23 @@ def build_run_spec(
     # engine_config 默认值兜底（hf_endpoint/nccl_ifname）在 adapter.build_env 内做（唯一定义处），
     # 此处只透传 config.engine_config 原始值；health_timeout_s 由 health_check 合成传入。
     device = adapter.build_device_config(inst, arch)
+    # 平台自动生成的模板不算「用户命令」：预检回显被原样回传时会固化进 spec.command，
+    # 走下面的命令分支便绕开 generate_start_args，引擎版本相关的参数结构被旧模板永久冻结
+    # （MindIE 2.3.1 吃 3.x 版 config 模板 → truncation 类型错，daemon 起不来）。
+    if adapter.is_platform_generated_command(config.command):
+        config = config.model_copy(update={"command": None})
     # 完整命令：用户给了就按实例回填占位符后原样执行（平台不再拼参数）。落到容器的
     # 形态交给适配器定：镜像入口是 bootstrap 脚本的引擎（CANN 镜像 / MindIE）要保住
     # 入口，其余引擎按 argv 拆或整条交给 bash -c。
+    engine_version = entry.engine_version if entry else None
+    model_type = getattr(model, "model_type", None)
     if config.command:
         rendered = render_command_template(config.command, inst, adapter)
-        entrypoint, args = adapter.command_run_argv(rendered, arch)
+        entrypoint, args = adapter.command_run_argv(
+            rendered, arch, engine_version=engine_version, model_type=model_type
+        )
     else:
-        entrypoint = adapter.entrypoint
+        entrypoint = adapter.entrypoint_at(engine_version, model_type=model_type)
         args = adapter.assemble_args(inst, config.topology, entry, config.engine_params)
     return DeploySpec(
         image=image_ref,

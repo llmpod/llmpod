@@ -273,10 +273,24 @@ class TestCommandMode:
             assert (server["port"], server["managementPort"], server["metricsPort"]) == (18234, 18235, 18236)
             assert replayed_bc["ModelDeployConfig"]["ModelConfig"][0]["modelWeightPath"] == inst.model_path
 
+    def test_entrypoint_at_follows_image(self, adapter):
+        """3.1.0 镜像自带 docker-entrypoint.sh；3.0.0/2.3.1 没有该文件，只能用 bash -c。"""
+        assert adapter.entrypoint_at("3.1.0") == [
+            "/usr/local/bin/docker-entrypoint.sh",
+            "/bin/bash",
+            "-c",
+        ]
+        for version in ("3.0.0", "2.3.1", None):
+            assert adapter.entrypoint_at(version) == ["/bin/bash", "-c"]
+
     def test_run_argv_keeps_image_entrypoint(self, adapter):
         """命令模式保住镜像入口：覆盖它会让 CANN 环境初始化丢失（Exit127）。"""
-        entrypoint, args = adapter.command_run_argv("echo hi | tee /tmp/x", "cann")
+        entrypoint, args = adapter.command_run_argv("echo hi | tee /tmp/x", "cann", engine_version="3.1.0")
         assert entrypoint == adapter.entrypoint
+        assert args == ["echo hi | tee /tmp/x", "bash"]
+        # 无镜像入口的版本退回 bash -c，脚本与 $0 占位形态不变
+        entrypoint, args = adapter.command_run_argv("echo hi | tee /tmp/x", "cann", engine_version="2.3.1")
+        assert entrypoint == ["/bin/bash", "-c"]
         assert args == ["echo hi | tee /tmp/x", "bash"]
 
     def test_template_detects_script_shape_drift(self, adapter):
@@ -292,6 +306,52 @@ class TestCommandMode:
         rendered = render_command_template(tpl, inst, adapter)
         conf = _conf_from_script(rendered)["BackendConfig"]
         assert conf["ModelDeployConfig"]["ModelConfig"][0]["modelName"] == inst.model_path
+
+
+class TestPlatformCommandDetection:
+    """平台生成的引导脚本模板被固化进 spec.command 时须能识别，否则版本感知生成被绕开。"""
+
+    def _inst(self) -> InstanceSpec:
+        return InstanceSpec(
+            model_path="/data/models/qwen2-5-1-5b",
+            served_model_name="qwen",
+            gpu_arch="cann",
+            port=18234,
+            tp=1,
+            pp=1,
+            nnodes=1,
+            assigned_gpus=[0],
+        )
+
+    def _entry(self):
+        return image_catalog.ImageEntry(id="t", engine="mindie", arch="cann", image="x")
+
+    def test_generated_script_is_recognized(self, adapter):
+        for version in ("3.1.0", "3.0.0", "2.3.1"):
+            script = adapter.generate_start_args(self._inst(), Topology(tp=1), {}, engine_version=version)[0]
+            assert adapter.is_platform_generated_command(script) is True
+
+    def test_roundtripped_template_is_recognized(self, adapter):
+        """前端回传的是模板（含占位符）而非渲染后的脚本，同样要认得。"""
+        inst = self._inst()
+        args = adapter.assemble_args(inst, Topology(tp=1), self._entry(), {})
+        tpl = adapter.command_template(args, inst)
+        assert adapter.is_platform_generated_command(tpl) is True
+
+    def test_handwritten_command_is_not_recognized(self, adapter):
+        for command in (
+            "/usr/local/Ascend/mindie/latest/mindie-service/bin/mindieservice_daemon --config-file /tmp/my.json",
+            "bash -c 'mkdir -p /tmp/llmpod-mindie && echo hi'",  # 只有路径没有 heredoc
+            "set -e\ncat > /tmp/other.json <<'EOF'\n{}\nEOF\n",  # 有 heredoc 但路径不同
+            None,
+            "",
+        ):
+            assert adapter.is_platform_generated_command(command) is False
+
+    def test_other_engines_never_recognize(self):
+        """纯 argv 引擎模板与手写无法区分，基类必须恒 False（不误吃用户编辑）。"""
+        for engine in ("vllm", "sglang", "llamacpp"):
+            assert get_adapter(engine).is_platform_generated_command("anything --port {port}") is False
 
 
 class TestTopologyConflict:
@@ -405,6 +465,66 @@ class TestBuildEnv:
         script = args[0]
         assert "source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=1 2>/dev/null || true" in script
 
+    def test_bootstrap_atb_abi_follows_image(self, adapter):
+        """ATB 的 ABI 档随镜像内实际安装的 ABI 走：2.3.1 镜像只装 cxx_abi_0，不能强传 1；
+        3.0.0 与 3.1.0 一样是 cxx_abi_1。"""
+        inst = InstanceSpec(model_path="/m", served_model_name="m", port=1025, nnodes=1)
+        script_231 = adapter.generate_start_args(inst, Topology(tp=1), {}, engine_version="2.3.1")[0]
+        assert "--cxx_abi" not in script_231
+        assert "source /usr/local/Ascend/nnal/atb/set_env.sh 2>/dev/null || true" in script_231
+        script_300 = adapter.generate_start_args(inst, Topology(tp=1), {}, engine_version="3.0.0")[0]
+        assert "source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=1 2>/dev/null || true" in script_300
+
+    def test_bootstrap_sources_ascendnpu_ir(self, adapter):
+        """ascendnpu-ir 层是 aie_ops / torch 库路径来源：3.1.0 靠镜像入口提供，无入口的
+        版本必须由引导脚本自己补，否则 daemon 启动即崩。"""
+        inst = InstanceSpec(model_path="/m", served_model_name="m", port=1025, nnodes=1)
+        for version in ("3.1.0", "3.0.0", "2.3.1"):
+            script = adapter.generate_start_args(inst, Topology(tp=1), {}, engine_version=version)[0]
+            assert "share/info/ascendnpu-ir/bin/set_env.sh" in script
+
+    def test_conf_2xx_uses_own_factory_template(self, adapter):
+        """2.3.1 的 ConfigManager 要求 truncation 是 bool（3.x 是 int），且键集与 3.x 不同：
+        以出厂模板为基线渲染，平台只管覆写端口/模型/TLS 开关。"""
+        inst = InstanceSpec(model_path="/m", served_model_name="m", port=8000, nnodes=1)
+        conf = _conf_from_script(adapter.generate_start_args(inst, Topology(tp=1), {}, engine_version="2.3.1")[0])
+        deploy = conf["BackendConfig"]["ModelDeployConfig"]
+        assert deploy["truncation"] is False
+        assert "models" not in deploy["ModelConfig"][0]
+        assert "layerwiseDisaggregated" not in conf["ServerConfig"]
+        assert "HealthCheckConfig" not in conf["ServerConfig"]
+        assert conf["BackendConfig"]["interNodeKmcKsfMaster"] == "tools/pmt/master/ksfa"
+        # 平台管控项照常覆写
+        assert (conf["ServerConfig"]["port"], conf["ServerConfig"]["managementPort"]) == (8000, 8001)
+        assert conf["ServerConfig"]["ipAddress"] == "0.0.0.0"
+        assert conf["ServerConfig"]["httpsEnabled"] is False
+        assert deploy["ModelConfig"][0]["modelWeightPath"] == "/m"
+
+    def test_conf_3xx_keeps_numeric_truncation(self, adapter):
+        """3.x 模板未受影响：truncation 仍是数字，且带 layerwiseDisaggregated 与 models 块。"""
+        inst = InstanceSpec(model_path="/m", served_model_name="m", port=1025, nnodes=1)
+        for version in ("3.1.0", "3.0.0"):
+            conf = _conf_from_script(adapter.generate_start_args(inst, Topology(tp=1), {}, engine_version=version)[0])
+            deploy = conf["BackendConfig"]["ModelDeployConfig"]
+            assert deploy["truncation"] == 0 and not isinstance(deploy["truncation"], bool)
+            assert "models" in deploy["ModelConfig"][0]
+            assert "layerwiseDisaggregated" in conf["ServerConfig"]
+            assert "interNodeKmcKsfMaster" not in conf["BackendConfig"]
+
+    def test_conf_2xx_command_template_roundtrip(self, adapter):
+        """2.x 基线上命令模板反推仍可完整回放（端口/模型/worldSize 不被形态变化打断）。"""
+        inst = InstanceSpec(model_path="/m", served_model_name="m", port=18234, nnodes=1, assigned_gpus=[0, 1])
+        auto = adapter.generate_start_args(inst, Topology(tp=2), {}, engine_version="2.3.1")
+        replayed = _conf_from_script(
+            render_command_template(adapter.command_template(auto, inst), inst, adapter)
+        )
+        server = replayed["ServerConfig"]
+        assert (server["port"], server["managementPort"], server["metricsPort"]) == (18234, 18235, 18236)
+        model = replayed["BackendConfig"]["ModelDeployConfig"]["ModelConfig"][0]
+        assert model["worldSize"] == 2
+        assert model["modelWeightPath"] == "/m"
+        assert replayed["BackendConfig"]["ModelDeployConfig"]["truncation"] is False
+
 
 class TestHealthCheck:
     def test_ready_path_and_predicate(self, adapter):
@@ -443,6 +563,24 @@ class TestImageCatalog:
         # 条目 params.args 必须为空列表：image 层 positional 会渲染进 "$@" 传给 daemon
         for e in entries:
             assert (e.params.get("args") or []) == []
+
+    def test_catalog_310p_version_list(self):
+        """310P 目录给出 3.1.0 / 3.0.0 / 2.3.1 三档，默认仍是已真机验证的 3.1.0。"""
+        image_catalog.reload()
+        entries = image_catalog.list_entries(engine="mindie", arch="cann", gpu_model="310P3", driver_version="25.2.3")
+        assert {e.engine_version for e in entries} == {"3.1.0", "3.0.0", "2.3.1"}
+        # 新增条目走 quay（可追溯，裸名一眼可见）；3.1.0 沿用现网已验证的 SWR 地址
+        for e in entries:
+            if e.engine_version != "3.1.0":
+                assert e.image.startswith("quay.io/ascend/mindie:")
+
+    def test_catalog_pick_respects_default_and_driver_floor(self):
+        """驱动满足时默认项仍是 3.1.0；驱动降到 25.0 时高驱动下限的两档被滤掉，落到 2.3.1。"""
+        image_catalog.reload()
+        picked = image_catalog.pick_image(engine="mindie", arch="cann", gpu_model="310P3", driver_version="25.2.3")
+        assert picked is not None and picked.startswith("swr.cn-south-1.myhuaweicloud.com/ascendhub/mindie:3.1.0")
+        picked = image_catalog.pick_image(engine="mindie", arch="cann", gpu_model="310P3", driver_version="25.0.0")
+        assert picked is not None and picked.startswith("quay.io/ascend/mindie:2.3.1")
 
     def test_schedulable_archs_keeps_cann(self, adapter):
         """镜像目录命中时 cann 留在可调度架构（混布回落序的入口判据）。"""
