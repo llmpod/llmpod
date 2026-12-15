@@ -1,17 +1,19 @@
 <script setup lang="ts">
+import DashClock from './DashClock.vue'
+import TrendLineChart from './TrendLineChart.vue'
 import { useController } from './useController'
 
 const {
   loading,
-  timeText,
-  dateText,
   banner,
   bannerTitleText,
   bannerDetailText,
   kpiCards,
-  trendEl,
+  trendView,
   trendTotalsText,
   upstreamCards,
+  upstreamSummaryList,
+  upstreamCardContentStyle,
   upstreamAttentionCount,
   serviceInfo,
   nodesInfo,
@@ -47,10 +49,7 @@ const {
             <span class="text-base font-semibold">{{ bannerTitleText }}</span>
             <span v-if="bannerDetailText" class="dash-subtitle truncate">{{ bannerDetailText }}</span>
           </div>
-          <div class="text-right shrink-0">
-            <div class="dash-time">{{ timeText }}</div>
-            <div class="dash-subtitle">{{ dateText }}</div>
-          </div>
+          <DashClock />
         </div>
       </template>
     </LmCard>
@@ -247,10 +246,15 @@ const {
           <span class="dash-subtitle">{{ trendTotalsText }}</span>
         </div>
         <n-skeleton v-if="loading" :sharp="false" style="width: 100%; height: 300px" />
-        <div v-show="!loading" ref="trendEl" class="dash-chart" />
+        <TrendLineChart
+          v-else
+          :labels="trendView.labels"
+          :today="trendView.today"
+          :yesterday="trendView.yesterday"
+        />
       </LmCard>
 
-      <LmCard :content-style="{ display: 'flex', flexDirection: 'column' }">
+      <LmCard :content-style="upstreamCardContentStyle">
         <div class="dash-card-header">
           <span class="dash-card-title">上游依赖 · 今日</span>
           <span v-if="upstreamAttentionCount > 0" class="dash-text--warning text-small">
@@ -266,7 +270,7 @@ const {
         </template>
         <template v-else-if="upstreamCards">
           <div
-            v-for="item in [upstreamCards.local, upstreamCards.external]"
+            v-for="item in upstreamSummaryList"
             :key="item.name"
             class="dash-upstream-row"
           >

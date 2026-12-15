@@ -7,7 +7,7 @@ import {
   type VNode,
 } from 'vue'
 import { NSpin } from 'naive-ui'
-import { LmDialog } from '@repo/naive-ui'
+import { LmDialog } from '@repo/naive-ui/components/dialog'
 import { pushDialog, removeDialog } from './imperative'
 import type {
   DialogArea,

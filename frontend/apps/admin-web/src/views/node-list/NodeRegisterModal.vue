@@ -652,54 +652,51 @@ onBeforeUnmount(() => {
   </div>
 </template>
 
-<style scoped lang="scss">
+<style scoped>
 /* 引导命令终端风格面板(与 quick-setup StepNodes 共用 --c-terminal-* token) */
 .cmd {
   position: relative;
   background-color: var(--c-terminal-bg);
   border-radius: 0.6rem;
   padding: 1.2rem 1.4rem;
-
-  &__text {
-    font-family: monospace;
-    font-size: 1.2rem;
-    line-height: 1.8;
-    color: var(--c-terminal-text);
-    white-space: pre-wrap;
-    word-break: break-all;
-    margin: 0;
-    padding-right: 2.4rem;
-  }
-
+}
+.cmd__text {
+  font-family: monospace;
+  font-size: 1.2rem;
+  line-height: 1.8;
+  color: var(--c-terminal-text);
+  white-space: pre-wrap;
+  word-break: break-all;
+  margin: 0;
+  padding-right: 2.4rem;
+}
+.cmd {
   /* shell 注释行:承载凭据警示等轻提醒,替代弹窗内的告警条 */
-  &__note {
-    margin-top: 0.6rem;
-    font-family: monospace;
-    font-size: 1.2rem;
-    line-height: 1.6;
-    color: var(--c-terminal-muted);
-    white-space: pre-wrap;
-    word-break: break-all;
-    padding-right: 2.4rem;
-  }
-
-  &__copy {
-    position: absolute;
-    top: 0.8rem;
-    right: 0.8rem;
-    display: flex;
-    padding: 0.4rem;
-    border-radius: 0.4rem;
-    color: var(--c-terminal-icon);
-    cursor: pointer;
-
-    &:hover {
-      color: var(--c-primary);
-    }
-
-    &--copied {
-      color: var(--c-primary);
-    }
-  }
+}
+.cmd__note {
+  margin-top: 0.6rem;
+  font-family: monospace;
+  font-size: 1.2rem;
+  line-height: 1.6;
+  color: var(--c-terminal-muted);
+  white-space: pre-wrap;
+  word-break: break-all;
+  padding-right: 2.4rem;
+}
+.cmd__copy {
+  position: absolute;
+  top: 0.8rem;
+  right: 0.8rem;
+  display: flex;
+  padding: 0.4rem;
+  border-radius: 0.4rem;
+  color: var(--c-terminal-icon);
+  cursor: pointer;
+}
+.cmd__copy:hover {
+  color: var(--c-primary);
+}
+.cmd__copy--copied {
+  color: var(--c-primary);
 }
 </style>

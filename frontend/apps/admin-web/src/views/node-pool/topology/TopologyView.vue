@@ -122,7 +122,7 @@ const {
 @import '@vue-flow/minimap/dist/style.css';
 </style>
 
-<style lang="scss">
+<style>
 /* 画布配色:全部走主题变量,明暗自适应;scoped 无法命中 Vue Flow 内部 DOM,故用全局块 + 前缀限定 */
 .workflow-flow {
   .vue-flow__edge {

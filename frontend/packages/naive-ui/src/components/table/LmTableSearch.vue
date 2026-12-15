@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { onBeforeUnmount, ref, watch } from 'vue'
 import { NInput, NIcon } from 'naive-ui'
 import { SearchOutline } from '@vicons/ionicons5'
 
@@ -56,7 +56,9 @@ function onInput(value: string) {
   timer = setTimeout(() => commit(value), props.debounce)
 }
 
-function onEnter() {
+function onEnter(event?: KeyboardEvent) {
+  // 中文输入法组词期间按回车确认候选词,不应误触发搜索
+  if (event && (event.isComposing || event.keyCode === 229)) return
   commit(inner.value)
 }
 
@@ -64,6 +66,13 @@ function onClear() {
   inner.value = ''
   commit('')
 }
+
+onBeforeUnmount(() => {
+  if (timer) {
+    clearTimeout(timer)
+    timer = null
+  }
+})
 </script>
 
 <template>
@@ -78,7 +87,7 @@ function onClear() {
   >
     <template #suffix>
       <div class="search-warpper">
-        <n-icon class="cursor-pointer" @click="onEnter">
+        <n-icon class="cursor-pointer" @click="() => onEnter()">
           <SearchOutline />
         </n-icon>
       </div>

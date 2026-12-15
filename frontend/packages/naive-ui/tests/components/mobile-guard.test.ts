@@ -15,8 +15,8 @@ describe('窄屏(≤767px)全局保护样式', () => {
     expect(source).toContain('calc(100vw - 2rem)')
   })
 
-  it('global.scss 含抽屉钳宽(92vw)与描述列表标签退化(width auto)', () => {
-    const css = readSrc('../../src/styles/global.scss')
+  it('global.css 含抽屉钳宽(92vw)与描述列表标签退化(width auto)', () => {
+    const css = readSrc('../../src/styles/global.css')
     expect(css).toContain('@media (max-width: 767px)')
     expect(css).toContain('.n-drawer')
     expect(css).toContain('92vw')

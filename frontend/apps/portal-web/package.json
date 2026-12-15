@@ -15,7 +15,6 @@
     "@repo/hooks": "workspace:*",
     "@repo/http-client": "workspace:*",
     "@repo/naive-ui": "workspace:*",
-    "naive-ui": "catalog:",
     "vue": "catalog:",
     "vue-router": "catalog:"
   },
@@ -25,7 +24,6 @@
     "@vue/test-utils": "catalog:",
     "eslint": "catalog:",
     "happy-dom": "catalog:",
-    "sass": "catalog:",
     "typescript": "catalog:",
     "unocss": "catalog:",
     "unplugin-auto-import": "catalog:",

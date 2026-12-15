@@ -43,13 +43,19 @@ export function useAutoMaxHeight(
   let resizeObserver: ResizeObserver | null = null
   let rafId = 0
   let observedPathEl: Element | null = null
+  let cachedScroller: HTMLElement | null = null
 
-  /** 从表格元素向上找最近的纵向滚动祖先(n-layout 的 scroll-container 等) */
+  /** 从表格元素向上找最近的纵向滚动祖先(n-layout 的 scroll-container 等),结果按挂载周期缓存 */
   function findScrollAncestor(el: HTMLElement): HTMLElement | null {
+    if (cachedScroller && cachedScroller.isConnected && cachedScroller.contains(el)) {
+      return cachedScroller
+    }
+    cachedScroller = null
     for (let node = el.parentElement; node; node = node.parentElement) {
       const { overflowY } = window.getComputedStyle(node)
       if (overflowY === 'auto' || overflowY === 'scroll' || overflowY === 'overlay') {
-        return node as HTMLElement
+        cachedScroller = node as HTMLElement
+        return cachedScroller
       }
     }
     return null
@@ -148,6 +154,7 @@ export function useAutoMaxHeight(
 
     const bodyHeight = Math.max(available - headerHeight(el), MIN_BODY_HEIGHT)
     const nextValue = `calc(100vh - ${Math.ceil(window.innerHeight + 20 - bodyHeight)}px)`
+    if (nextValue === maxHeight.value) return
     maxHeight.value = nextValue
     options?.onChange?.(nextValue)
   }
@@ -158,12 +165,27 @@ export function useAutoMaxHeight(
     rafId = window.requestAnimationFrame(compute)
   }
 
+  /**
+   * 仅响应可能改变表格几何位置的祖先容器过渡(路由 lm-page/lm-page-fly 的 transform、
+   * n-tabs animated 的 height/max-height),忽略页面内按钮/行/tooltip 等颜色/透明度 hover 过渡,
+   * 避免日常交互高频触发全祖先链 getComputedStyle + getBoundingClientRect 强制同步回流。
+   */
+  const LAYOUT_TRANSITION_PROPS = new Set(['transform', 'height', 'max-height', 'width'])
+  function handleTransitionEnd(event: TransitionEvent): void {
+    if (event.propertyName && !LAYOUT_TRANSITION_PROPS.has(event.propertyName)) return
+    const el = rootRef.value
+    const target = event.target
+    if (!el || !(target instanceof Node)) return
+    if (target !== el && !target.contains(el)) return
+    schedule()
+  }
+
   onMounted(() => {
     // 静态显式关闭时跳过全部全局监听与测量，避免无意义的强制回流
     if (options?.enabled === false) return
     window.addEventListener('resize', schedule)
     // 路由过渡(lm-page/lm-page-fly 含 transform)进行中 rect 被扭曲,过渡结束后须重测
-    document.addEventListener('transitionend', schedule, true)
+    document.addEventListener('transitionend', handleTransitionEnd, true)
     if (typeof ResizeObserver !== 'undefined') {
       resizeObserver = new ResizeObserver(schedule)
       // 自身宽高变化(侧栏折叠换行、tab 显隐);文档高度兜底;
@@ -177,10 +199,11 @@ export function useAutoMaxHeight(
 
   onUnmounted(() => {
     window.removeEventListener('resize', schedule)
-    document.removeEventListener('transitionend', schedule, true)
+    document.removeEventListener('transitionend', handleTransitionEnd, true)
     resizeObserver?.disconnect()
     resizeObserver = null
     observedPathEl = null
+    cachedScroller = null
     cancelAnimationFrame(rafId)
     rafId = 0
   })

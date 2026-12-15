@@ -4,7 +4,6 @@ import { NEllipsis, NRadio, NTag } from 'naive-ui'
 import type { UploadFileInfo } from 'naive-ui'
 import { message, useDialog, useTable } from '@repo/hooks'
 import { isSetupMock } from '@/api/quick-setup'
-import AddModelDialog from '@/views/model-management/add-model/AddModelDialog.vue'
 import {
   formatDateTime,
   SOURCE_LABEL,
@@ -22,7 +21,7 @@ const modelStore = useModelStore()
 function openAddModel() {
   useDialog({
     title: '添加模型',
-    component: AddModelDialog,
+    component: () => import('@/views/model-management/add-model/AddModelDialog.vue'),
     area: 60,
     btn: false,
     props: { onCreated: applyModel },
@@ -271,7 +270,7 @@ defineExpose({ canNext, nextDisabledTip, nextText, validate, prevAction })
   </div>
 </template>
 
-<style scoped lang="scss">
+<style scoped>
 /* 选中行高亮(主题色 8% 底,跟随明暗/主题联动) */
 :deep(.model-row--selected td) {
   background-color: rgba(var(--n-primary-color), 0.08);

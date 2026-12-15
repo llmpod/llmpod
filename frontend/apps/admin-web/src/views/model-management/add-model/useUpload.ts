@@ -57,18 +57,33 @@ function toHex(bytes: Uint8Array): string {
   return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('')
 }
 
-/** 软件哈希 worker(仅非安全上下文的降级路径使用,ensureUploaded 结束即销毁) */
-let hashWorker: Worker | null = null
+/** 传单个分片的可选时序配置(默认保持生产常量,单元测试可注入 0 消除无意义空睡) */
+export interface UseChunkedUploadOptions {
+  /** finalize 异步合并轮询间隔(ms),默认 2500 */
+  pollIntervalMs?: number
+  /** 分片重试线性退避基准(ms),默认 1000 */
+  retryDelayBaseMs?: number
+}
+
+/** 软件哈希 worker 池(仅非安全上下文的降级路径使用,ensureUploaded 结束即销毁;并行消除 4 路分片单核排队) */
+let hashWorkers: Worker[] = []
+let hashWorkerCursor = 0
 let hashRequestId = 0
 const hashPending = new Map<
   number,
   { resolve: (hex: string) => void; reject: (error: Error) => void }
 >()
 
-function ensureHashWorker(): Worker {
-  if (!hashWorker) {
-    hashWorker = new Worker(new URL('./hash.worker.ts', import.meta.url), { type: 'module' })
-    hashWorker.onmessage = (event: MessageEvent<{ id: number; hex?: string; error?: string }>) => {
+function getHashPoolSize(): number {
+  const cores = typeof navigator !== 'undefined' ? navigator.hardwareConcurrency || 2 : 2
+  return Math.max(1, Math.min(PART_CONCURRENCY, cores))
+}
+
+function pickHashWorker(): Worker {
+  const poolSize = getHashPoolSize()
+  if (hashWorkers.length < poolSize) {
+    const worker = new Worker(new URL('./hash.worker.ts', import.meta.url), { type: 'module' })
+    worker.onmessage = (event: MessageEvent<{ id: number; hex?: string; error?: string }>) => {
       const { id, hex, error } = event.data
       const entry = hashPending.get(id)
       if (!entry) return
@@ -76,35 +91,39 @@ function ensureHashWorker(): Worker {
       if (error !== undefined) entry.reject(new Error(error))
       else entry.resolve(hex!)
     }
-    hashWorker.onerror = (event) => {
+    worker.onerror = (event) => {
       hashPending.forEach(({ reject }) => reject(new Error(event.message)))
       hashPending.clear()
     }
+    hashWorkers.push(worker)
   }
-  return hashWorker
+  const selected = hashWorkers[hashWorkerCursor % hashWorkers.length]!
+  hashWorkerCursor += 1
+  return selected
 }
 
 function terminateHashWorker(): void {
-  hashWorker?.terminate()
-  hashWorker = null
+  for (const worker of hashWorkers) worker.terminate()
+  hashWorkers = []
+  hashWorkerCursor = 0
   hashPending.clear()
 }
 
 /**
  * 计算 Blob 的 sha256(十六进制)。
- * 优先走原生 crypto.subtle(快);非安全上下文(http 内网部署)没有 subtle,
- * 降级为 @noble/hashes 纯 JS 实现并挪到 Web Worker,避免大文件哈希卡住 UI。
+ * 优先走原生 crypto.subtle(硬件加速);非安全上下文(http 内网部署)没有 subtle,
+ * 降级为多 Worker 池流式计算(每片按 4MB 增量喂入 sha256,零主线程 64MB 缓冲复制)。
  */
 async function sha256Hex(blob: Blob): Promise<string> {
-  const buffer = await blob.arrayBuffer()
   if (crypto.subtle) {
+    const buffer = await blob.arrayBuffer()
     return toHex(new Uint8Array(await crypto.subtle.digest('SHA-256', buffer)))
   }
   return new Promise<string>((resolve, reject) => {
     hashRequestId += 1
     hashPending.set(hashRequestId, { resolve, reject })
-    // buffer 以 transfer 移交 worker,零拷贝
-    ensureHashWorker().postMessage({ id: hashRequestId, buffer }, [buffer])
+    // 直接移交 Blob 句柄给 Worker 按 4MB 流式读取,避免 4 路并发在主线程同时分配 256MB ArrayBuffer
+    pickHashWorker().postMessage({ id: hashRequestId, blob })
   })
 }
 
@@ -123,13 +142,17 @@ function partSizeAt(file: File, partNo: number): number {
  * 会话失效(session_not_found/session_expired/finalize_failed)自动重建一次;
  * 其余 API 失败抛错(提示由 http 中间件统一给出),调用方 catch 后中断即可。
  */
-export function useChunkedUpload() {
+export function useChunkedUpload(options: UseChunkedUploadOptions = {}) {
+  const pollIntervalMs = options.pollIntervalMs ?? FINALIZE_POLL_INTERVAL
+  const retryDelayBaseMs = options.retryDelayBaseMs ?? 1000
   const state = reactive<UploadState>({ phase: 'idle', percentage: 0, filePercentages: {} })
   let session: UploadSession | null = null
-  /** 各分片已传字节(key: fileIndex:partNo),驱动上传进度,重试不清零 */
+  /** 各分片已传字节(key: fileIndex:partNo),驱动增量聚合,重试不清零 */
   const uploadedByPart = new Map<string, number>()
-  /** 各文件已传字节(key: fileIndex),由分片进度增量聚合,驱动行级进度 */
-  const uploadedByFile = new Map<number, number>()
+  /** 各文件已传字节(定长标量数组,O(1) 更新),驱动行级进度 */
+  let uploadedByFile = new Float64Array(0)
+  /** 总已传字节增量标量:替代每次进度的 O(P) [...uploadedByPart.values()].reduce 全量求和 */
+  let totalUploadedBytes = 0
   /** 当前文件组元信息(fileIndex → name/size),行级进度按 name 暴露 */
   let fileMeta: { name: string; size: number }[] = []
   let totalBytes = 0
@@ -141,30 +164,56 @@ export function useChunkedUpload() {
     if (abortController?.signal.aborted) throw new DOMException('上传已取消', 'AbortError')
   }
 
-  function updatePercentage(): void {
-    const uploaded = [...uploadedByPart.values()].reduce((sum, loaded) => sum + loaded, 0)
-    state.percentage = totalBytes ? Math.min(100, Math.round((uploaded / totalBytes) * 100)) : 100
-    fileMeta.forEach((meta, fileIndex) => {
-      const fileUploaded = uploadedByFile.get(fileIndex) ?? 0
-      state.filePercentages[meta.name] = meta.size
-        ? Math.min(100, Math.round((fileUploaded / meta.size) * 100))
-        : 100
-    })
+  function updatePercentage(changedFileIndex?: number): void {
+    const nextTotal = totalBytes
+      ? Math.min(100, Math.round((totalUploadedBytes / totalBytes) * 100))
+      : 100
+    if (state.percentage !== nextTotal) state.percentage = nextTotal
+
+    if (changedFileIndex !== undefined) {
+      const meta = fileMeta[changedFileIndex]
+      if (!meta) return
+      const fileUploaded = uploadedByFile[changedFileIndex] ?? 0
+      const nextFilePct = meta.size ? Math.min(100, Math.round((fileUploaded / meta.size) * 100)) : 100
+      if (state.filePercentages[meta.name] !== nextFilePct) {
+        state.filePercentages[meta.name] = nextFilePct
+      }
+      return
+    }
+    for (let fileIndex = 0; fileIndex < fileMeta.length; fileIndex += 1) {
+      const meta = fileMeta[fileIndex]!
+      const fileUploaded = uploadedByFile[fileIndex] ?? 0
+      const nextFilePct = meta.size ? Math.min(100, Math.round((fileUploaded / meta.size) * 100)) : 100
+      if (state.filePercentages[meta.name] !== nextFilePct) {
+        state.filePercentages[meta.name] = nextFilePct
+      }
+    }
   }
 
-  /** 更新单个分片进度并同步聚合到文件级/总进度 */
-  function setPartProgress(fileIndex: number, partNo: number, bytes: number): void {
+  /** 更新单个分片进度并 O(1) 增量聚合到文件级/总进度;批量恢复时可 deferFlush 推迟至循环结束后一次刷新 */
+  function setPartProgress(
+    fileIndex: number,
+    partNo: number,
+    bytes: number,
+    deferFlush = false,
+  ): void {
     const partKey = `${fileIndex}:${partNo}`
     const prev = uploadedByPart.get(partKey) ?? 0
+    if (bytes === prev) return
+    const delta = bytes - prev
     uploadedByPart.set(partKey, bytes)
-    uploadedByFile.set(fileIndex, (uploadedByFile.get(fileIndex) ?? 0) + bytes - prev)
-    updatePercentage()
+    totalUploadedBytes += delta
+    if (fileIndex < uploadedByFile.length) {
+      uploadedByFile[fileIndex] = (uploadedByFile[fileIndex] ?? 0) + delta
+    }
+    if (!deferFlush) updatePercentage(fileIndex)
   }
 
   /** 清空进度记录(新会话/会话重建时调用) */
   function resetProgress(): void {
     uploadedByPart.clear()
-    uploadedByFile.clear()
+    uploadedByFile = new Float64Array(fileMeta.length)
+    totalUploadedBytes = 0
     state.filePercentages = {}
     state.percentage = 0
   }
@@ -225,7 +274,9 @@ export function useChunkedUpload() {
         if (noRetry) throw error
         // 重试前清零本片已传进度,退避后串行重传(part_sha_mismatch/网络抖动可恢复)
         setPartProgress(fileIndex, partNo, 0)
-        await new Promise((resolve) => setTimeout(resolve, 1000 * (attempt + 1)))
+        if (retryDelayBaseMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, retryDelayBaseMs * (attempt + 1)))
+        }
       }
     }
   }
@@ -244,9 +295,9 @@ export function useChunkedUpload() {
     }
     const tasks: { fileIndex: number; partNo: number }[] = []
     status.files.forEach((fileStatus, fileIndex) => {
-      // 已收片字节计入进度,续传不从 0 起跳
+      // 已收片字节批量增量计入进度(deferFlush=true 消除循环内 O(P²) 重复刷新)
       fileStatus.received_parts.forEach((partNo) => {
-        setPartProgress(fileIndex, partNo, partSizeAt(files[fileIndex], partNo))
+        setPartProgress(fileIndex, partNo, partSizeAt(files[fileIndex], partNo), true)
       })
       fileStatus.missing_parts.forEach((partNo) => tasks.push({ fileIndex, partNo }))
     })
@@ -271,7 +322,9 @@ export function useChunkedUpload() {
   async function waitForFinalized(sid: string): Promise<void> {
     for (;;) {
       throwIfAborted()
-      await new Promise((resolve) => setTimeout(resolve, FINALIZE_POLL_INTERVAL))
+      if (pollIntervalMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, pollIntervalMs))
+      }
       throwIfAborted()
       const status = await getUploadStatus(sid)
       if (status.status === 'completed') return
@@ -287,9 +340,9 @@ export function useChunkedUpload() {
       // 替换未完成的旧会话:尽力取消(已 finalize 的由后端清理),不阻塞新会话
       if (session && !session.finalized) abortUpload(session.sid).catch(() => {})
       session = null
-      resetProgress()
       fileMeta = files.map((file) => ({ name: file.name, size: file.size }))
       totalBytes = files.reduce((sum, file) => sum + file.size, 0)
+      resetProgress()
       session = await createSession(files, key, folderName)
     }
     if (!session.finalized) {

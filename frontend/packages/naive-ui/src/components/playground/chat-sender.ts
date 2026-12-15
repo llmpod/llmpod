@@ -1,6 +1,10 @@
-import OpenAI from 'openai'
-import type { ChatCompletionMessageParam } from 'openai/resources/chat/completions'
-import type { PlaygroundChatSender, PlaygroundMessage, PlaygroundParams } from './types'
+import type {
+  ChatCompletionMessageParam,
+  PlaygroundChatSender,
+  PlaygroundChatUsage,
+  PlaygroundMessage,
+  PlaygroundParams,
+} from './types'
 
 export interface CreateChatSenderOptions {
   /**
@@ -9,7 +13,7 @@ export interface CreateChatSenderOptions {
    */
   baseURL: string | (() => string)
   /**
-   * 直连网关的 API Key;提供时由 SDK 自动携带 Authorization 头,优先于 getToken。
+   * 直连网关的 API Key;提供时自动携带 Authorization 头,优先于 getToken。
    * 传函数时每次发送解析当前值(用户切换 Key 场景),动态模式下解析为空时发送直接报错。
    */
   apiKey?: string | (() => string | undefined)
@@ -23,7 +27,7 @@ function resolveOption<T>(option: T | (() => T)): T {
 }
 
 /**
- * 数据面根地址转 OpenAI SDK baseURL:去尾斜杠并补 `/v1` 前缀
+ * 数据面根地址转 OpenAI 兼容 baseURL:去尾斜杠并补 `/v1` 前缀
  * (proxy-endpoint 返回的 base_url 不含版本段,接入文档地址 = base_url + /v1/...)。
  */
 export function toOpenAIBaseURL(baseUrl: string): string {
@@ -45,12 +49,45 @@ function pickReasoning(carrier: ReasoningCarrier | undefined): string {
   return reasoning ?? ''
 }
 
-/** 网关在 200 响应/SSE 数据帧中返回的 OpenAI 标准错误体(one-api 类网关的渠道错误)。 */
+/** 从 OpenAI 响应/SSE 帧提取标准 usage 用量(字段全缺省时返回 null)。 */
+function pickUsage(
+  raw:
+    | { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number }
+    | null
+    | undefined,
+): PlaygroundChatUsage | null {
+  if (!raw) return null
+  const usage: PlaygroundChatUsage = {}
+  if (typeof raw.prompt_tokens === 'number') usage.promptTokens = raw.prompt_tokens
+  if (typeof raw.completion_tokens === 'number') usage.completionTokens = raw.completion_tokens
+  if (typeof raw.total_tokens === 'number') usage.totalTokens = raw.total_tokens
+  return Object.keys(usage).length > 0 ? usage : null
+}
+
+/** 网关在 200 响应/SSE 数据帧/HTTP 错误响应中返回的 OpenAI 标准错误体。 */
 interface GatewayErrorFrame {
   message?: string
-  type?: string
+  type?: string | null
   param?: string | null
   code?: string | null
+}
+
+interface RawUsage {
+  prompt_tokens?: number
+  completion_tokens?: number
+  total_tokens?: number
+}
+
+interface ChatCompletionJson {
+  choices?: Array<{ message?: ReasoningCarrier }>
+  usage?: RawUsage | null
+  error?: GatewayErrorFrame
+}
+
+interface ChatCompletionChunkJson {
+  choices?: Array<{ delta?: ReasoningCarrier }>
+  usage?: RawUsage | null
+  error?: GatewayErrorFrame
 }
 
 /**
@@ -67,6 +104,24 @@ class GatewayError extends Error {
         : '请求失败',
     )
     this.error = errorBody
+  }
+}
+
+/** HTTP 非 2xx 错误:对齐 parsePlaygroundError 读取的 status/type/code/param/error 字段。 */
+class OpenAICompatApiError extends Error {
+  readonly status: number
+  readonly type?: string | null
+  readonly code?: string | null
+  readonly param?: string | null
+  readonly error?: GatewayErrorFrame
+
+  constructor(status: number, message: string, errorBody?: GatewayErrorFrame) {
+    super(message)
+    this.status = status
+    this.error = errorBody
+    this.type = errorBody?.type
+    this.code = errorBody?.code
+    this.param = errorBody?.param
   }
 }
 
@@ -98,100 +153,177 @@ function buildRequestBody(params: PlaygroundParams, messages: PlaygroundMessage[
   }
 }
 
+/** 解析非 2xx 响应体为 OpenAI 兼容 API 错误。 */
+async function buildHttpError(response: Response): Promise<OpenAICompatApiError> {
+  const rawText = await response.text().catch(() => '')
+  if (rawText) {
+    try {
+      const parsed = JSON.parse(rawText) as { error?: GatewayErrorFrame }
+      if (parsed && typeof parsed.error === 'object' && parsed.error !== null) {
+        const msg =
+          typeof parsed.error.message === 'string' && parsed.error.message !== ''
+            ? `${response.status} ${parsed.error.message}`
+            : `${response.status} ${response.statusText || 'Request failed'}`
+        return new OpenAICompatApiError(response.status, msg, parsed.error)
+      }
+    } catch {
+      // 非 JSON 错误体直接回落文本
+    }
+    return new OpenAICompatApiError(response.status, `${response.status} ${rawText.slice(0, 200)}`)
+  }
+  return new OpenAICompatApiError(
+    response.status,
+    `${response.status} ${response.statusText || 'Request failed'}`,
+  )
+}
+
+/** 原生 ReadableStream SSE 解析器:零 SDK 依赖,支持跨 chunk 换行与 UTF-8 多字节解码。 */
+async function consumeSseStream(
+  body: ReadableStream<Uint8Array>,
+  onFrame: (frame: ChatCompletionChunkJson) => void,
+): Promise<void> {
+  const reader = body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+
+  const processLine = (rawLine: string) => {
+    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine
+    if (!line || line.startsWith(':') || !line.startsWith('data:')) return
+    const payload = line.slice(5).trim()
+    if (!payload || payload === '[DONE]') return
+    const frame = JSON.parse(payload) as ChatCompletionChunkJson
+    onFrame(frame)
+  }
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read()
+      if (value) {
+        buffer += decoder.decode(value, { stream: !done })
+        let nl = buffer.indexOf('\n')
+        while (nl !== -1) {
+          processLine(buffer.slice(0, nl))
+          buffer = buffer.slice(nl + 1)
+          nl = buffer.indexOf('\n')
+        }
+      }
+      if (done) {
+        buffer += decoder.decode()
+        if (buffer.trim()) processLine(buffer)
+        break
+      }
+    }
+  } finally {
+    reader.releaseLock()
+  }
+}
+
 /**
- * 创建 playground 发送函数:
+ * 创建 playground 发送函数(原生 fetch + ReadableStream SSE,替代 144KB openai SDK):
  * - params.stream(默认 true)走 SSE 流式,失败时降级为非流式
  * - params.stream=false 直接非流式请求
- * 思考过程通过 onReasoning 回调(reasoning_content / reasoning 扩展字段),
- * 通过 dangerouslyAllowBrowser 在浏览器侧直连 OpenAI 兼容接口。
+ * 思考过程通过 onReasoning 回调(reasoning_content / reasoning 扩展字段)。
  */
 export function createChatSender(options: CreateChatSenderOptions): PlaygroundChatSender {
-  // 按当前解析值缓存的 client;baseURL/apiKey 变化(端点加载完成/用户切 Key)时重建
-  let client: OpenAI | null = null
-  let clientCacheKey = ''
-
-  /** 解析当前配置并返回可用 client;动态选项缺失时抛出可读错误。 */
-  function resolveClient(): { client: OpenAI; apiKey: string | undefined } {
+  function resolveRequestConfig(): { url: string; authorization: string } {
     const baseURL = resolveOption(options.baseURL)
     if (!baseURL) throw new Error('数据面接入地址未加载,请稍后重试')
 
     const apiKey = resolveOption(options.apiKey)
-    // 动态 Key 模式必须解析出有效 Key;静态模式保持旧缺省行为(placeholder,走 getToken 覆盖)
+    // 动态 Key 模式必须解析出有效 Key;静态模式允许回落 getToken
     if (typeof options.apiKey === 'function' && !apiKey) throw new Error('请先选择 API Key')
 
-    const effectiveApiKey = apiKey ?? 'playground-placeholder'
-    const cacheKey = `${baseURL}\n${effectiveApiKey}`
-    if (!client || clientCacheKey !== cacheKey) {
-      client = new OpenAI({
-        baseURL,
-        // SDK 要求 apiKey 非空;apiKey 模式由 SDK 默认头携带真实 key
-        apiKey: effectiveApiKey,
-        dangerouslyAllowBrowser: true,
-        maxRetries: 0,
-      })
-      clientCacheKey = cacheKey
+    const token = apiKey ?? options.getToken?.() ?? ''
+    const normalizedBase = baseURL.replace(/\/+$/, '')
+    return {
+      url: `${normalizedBase}/chat/completions`,
+      authorization: `Bearer ${token}`,
     }
-    return { client, apiKey }
   }
 
-  return async (params, messages, { onChunk, onReasoning, onRestart, signal }) => {
-    const { client, apiKey } = resolveClient()
-    // apiKey 模式用 SDK 默认 Authorization;登录态模式每次请求覆盖为真实 token
-    const requestOptions = apiKey
-      ? { signal }
-      : { signal, headers: { Authorization: `Bearer ${options.getToken?.() ?? ''}` } }
+  async function postCompletion(
+    url: string,
+    authorization: string,
+    body: Record<string, unknown>,
+    stream: boolean,
+    signal: AbortSignal,
+  ): Promise<Response> {
+    let response: Response
+    try {
+      response = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: stream ? 'text/event-stream' : 'application/json',
+          Authorization: authorization,
+        },
+        body: JSON.stringify({ ...body, stream }),
+        signal,
+      })
+    } catch (error) {
+      if (signal.aborted) throw error
+      throw new Error('Connection error.', { cause: error })
+    }
+    if (!response.ok) {
+      throw await buildHttpError(response)
+    }
+    return response
+  }
+
+  return async (params, messages, { onChunk, onReasoning, onRestart, onUsage, signal }) => {
+    const { url, authorization } = resolveRequestConfig()
+    const baseBody = buildRequestBody(params, messages)
 
     /** 非流式响应:正文与思考一次性回调。 */
-    const consumeCompletion = (response: OpenAI.ChatCompletion) => {
+    const consumeCompletion = (response: ChatCompletionJson) => {
       // 网关 200 响应也可能携带标准错误体:优先识别,避免 choices 缺失报难懂的 TypeError
-      const gatewayError = (response as { error?: GatewayErrorFrame }).error
-      if (gatewayError) throw new GatewayError(gatewayError)
-      const message = response.choices[0]?.message as ReasoningCarrier | undefined
+      if (response.error) throw new GatewayError(response.error)
+      const message = response.choices?.[0]?.message
       const reasoning = pickReasoning(message)
       if (reasoning) onReasoning?.(reasoning)
       onChunk(message?.content ?? '')
+      const usage = pickUsage(response.usage)
+      if (usage) onUsage?.(usage)
     }
 
     // 显式非流式:直接请求,失败不降级(尊重用户选择)
     if (!params.stream) {
-      const response = await client.chat.completions.create(
-        { ...buildRequestBody(params, messages), stream: false },
-        requestOptions,
-      )
-      consumeCompletion(response)
+      const response = await postCompletion(url, authorization, baseBody, false, signal)
+      const json = (await response.json()) as ChatCompletionJson
+      consumeCompletion(json)
       return
     }
 
     try {
-      const stream = await client.chat.completions.create(
-        { ...buildRequestBody(params, messages), stream: true },
-        requestOptions,
-      )
-      for await (const chunk of stream) {
+      const response = await postCompletion(url, authorization, baseBody, true, signal)
+      const contentType = response.headers.get('content-type') ?? ''
+      if (contentType.includes('application/json') || !response.body) {
+        const json = (await response.json()) as ChatCompletionJson
+        consumeCompletion(json)
+        return
+      }
+      await consumeSseStream(response.body, (chunk) => {
         // SSE 数据帧携带标准错误体(渠道错误等):直接抛出,不降级非流式
-        const gatewayError = (chunk as { error?: GatewayErrorFrame }).error
-        if (gatewayError) throw new GatewayError(gatewayError)
-        const delta = chunk.choices?.[0]?.delta as ReasoningCarrier | undefined
+        if (chunk.error) throw new GatewayError(chunk.error)
+        const delta = chunk.choices?.[0]?.delta
         const reasoning = pickReasoning(delta)
         if (reasoning) onReasoning?.(reasoning)
         const content = delta?.content
         if (content) onChunk(content)
-      }
+        const usage = pickUsage(chunk.usage)
+        if (usage) onUsage?.(usage)
+      })
     } catch (error) {
       // 用户主动停止,直接结束
       if (signal.aborted) return
       // 网关错误帧已是明确错误:直接抛给界面渲染原因
       if (error instanceof GatewayError) throw error
       // 降级为非流式请求;再失败则抛给界面提示。
-      // 降级前通知调用方重置累积缓冲:SSE 已消费的增量会被本轮完整响应替换,
-      // 追加语义下不清缓冲会得到「半截回复 + 完整回复」的重复拼接。
       onRestart?.()
       try {
-        const response = await client.chat.completions.create(
-          { ...buildRequestBody(params, messages), stream: false },
-          requestOptions,
-        )
-        consumeCompletion(response)
+        const fallbackResponse = await postCompletion(url, authorization, baseBody, false, signal)
+        const json = (await fallbackResponse.json()) as ChatCompletionJson
+        consumeCompletion(json)
       } catch (fallbackError) {
         if (signal.aborted) return
         throw fallbackError

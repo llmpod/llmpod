@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { splitReasoning } from '../../src'
+import { createReasoningSplitter } from '../../src/components/playground/parse-reasoning'
 
 describe('splitReasoning', () => {
   it('无标签:原文全部为可见正文', () => {
@@ -40,5 +41,19 @@ describe('splitReasoning', () => {
     const first = splitReasoning(buffer)
     const second = splitReasoning(buffer)
     expect(first).toEqual(second)
+  })
+})
+
+describe('createReasoningSplitter 增量状态机', () => {
+  it('跨 chunk 拆分的 <think> / </think> 标签与全量 splitReasoning 逐片完全一致', () => {
+    const chunks = ['前置 ', '<thi', 'nk>先分析', '一下</th', 'ink>\n正文A', '<t', 'hink>二</think>', '正文B']
+    const splitter = createReasoningSplitter()
+    let acc = ''
+    for (const chunk of chunks) {
+      acc += chunk
+      expect(splitter.push(chunk)).toEqual(splitReasoning(acc))
+    }
+    splitter.reset()
+    expect(splitter.push('纯文本')).toEqual({ reasoning: '', visible: '纯文本' })
   })
 })

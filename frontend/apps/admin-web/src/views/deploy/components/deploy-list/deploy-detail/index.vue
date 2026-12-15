@@ -293,7 +293,7 @@ const endpointHealth = computed(() =>
 @import '@vue-flow/minimap/dist/style.css';
 </style>
 
-<style lang="scss">
+<style>
 /* 画布配色:全部走主题变量,明暗自适应;scoped 无法命中 Vue Flow 内部 DOM,故用全局块 + 前缀限定(同 node-pool TopologyView) */
 .workflow-flow {
   .vue-flow__edge {
@@ -321,14 +321,15 @@ const endpointHealth = computed(() =>
   .replica-provisioning {
     animation: replica-provisioning-pulse 1.6s ease-in-out infinite;
   }
-  @keyframes replica-provisioning-pulse {
-    0%,
-    100% {
-      opacity: 1;
-    }
-    50% {
-      opacity: 0.55;
-    }
+}
+
+@keyframes replica-provisioning-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.55;
   }
 }
 </style>

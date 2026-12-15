@@ -1,114 +1,162 @@
 <script setup lang="ts">
-import { message, useBreakpoint } from '@repo/hooks'
-import {
-  ArrowUndoOutline,
-  OptionsOutline,
-  SendOutline,
-  StopOutline,
-  TrashBinOutline,
-} from '@vicons/ionicons5'
-import {
-  NButton,
-  NIcon,
-  NInput,
-  NInputNumber,
-  NScrollbar,
-  NSlider,
-  NSwitch,
-  NTag,
-  NTooltip,
-} from 'naive-ui'
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { useBreakpoint } from '@repo/hooks'
+import { CodeSlashOutline, OptionsOutline } from '@vicons/ionicons5'
+import { NButton, NIcon, NTab, NTabs } from 'naive-ui'
+import { computed, reactive, ref, watch } from 'vue'
 import LmSelect from '../form/LmSelect.vue'
-import MessageItem from './MessageItem.vue'
-import { PLAYGROUND_PRESETS } from './presets'
-import { PLAYGROUND_REASONING_EFFORT_OPTIONS } from './types'
-import type {
-  PlaygroundApiKeyOption,
-  PlaygroundChatSender,
-  PlaygroundModelOption,
+import AudioWorkspace from './AudioWorkspace.vue'
+import ChatWorkspace from './ChatWorkspace.vue'
+import ImageWorkspace from './ImageWorkspace.vue'
+import CodePreviewModal from './shared/CodePreviewModal.vue'
+import VideoWorkspace from './VideoWorkspace.vue'
+import {
+  PLAYGROUND_MODES,
+  type PlaygroundApiKeyOption,
+  type PlaygroundAudioSender,
+  type PlaygroundChatSender,
+  type PlaygroundCodeSnapshot,
+  type PlaygroundImageSender,
+  type PlaygroundMode,
+  type PlaygroundModelOption,
+  type PlaygroundVideoSender,
 } from './types'
-import { applyModelDefaults, PLAYGROUND_DEFAULT_SAMPLING, usePlayground } from './usePlayground'
 
 interface Props {
-  /** 模型下拉选项。 */
+  /** 全部可调试模型选项(按 model.mode 分发到对应工坊;缺省视为 'chat')。 */
   models: PlaygroundModelOption[]
   /**
    * 初始优先选中的模型 value(如模型市场「在线调试」跳转携带的路由参数)。
-   * 仅在尚未选中模型时生效;不在选项中时回退第一项,用户手动切换后不再覆盖。
+   * 若模型属于图像/视频工坊且用户尚未手动切模态,自动定位到对应工坊。
    */
   initialModel?: string | null
-  /** 由 createChatSender 创建的发送函数。 */
+  /** 当前激活工坊(可选受控 v-model:mode;缺省内部维护,默认 'chat')。 */
+  mode?: PlaygroundMode
+  /** 顶栏开放的调试模态列表;默认 ['chat', 'image', 'audio'](视频生成暂隐藏)。 */
+  modes?: readonly PlaygroundMode[]
+  /** 文本对话发送器(createChatSender)。 */
   sender: PlaygroundChatSender
+  /** 图像生成发送器(createImageSender)。 */
+  imageSender?: PlaygroundImageSender
+  /** 是否开放图像工坊「图生图 / 编辑」子能力(默认 true 开放,可显式传 false 关闭)。 */
+  enableImageEdit?: boolean
+  /** 语音调试发送器(createAudioSender)。 */
+  audioSender?: PlaygroundAudioSender
+  /** 视频生成发送器(createVideoSender)。 */
+  videoSender?: PlaygroundVideoSender
   /** 顶部额度说明文案,例如 `剩余免费额度:45,000 / 100,000 Tokens`。 */
   quotaText?: string
-  /** API Key 下拉选项;非空时展示 Key 选择且发送前必须选中。 */
+  /** API Key 下拉选项;非空时展示 Key 选择且发送前必须选中(跨模态共享)。 */
   apiKeys?: PlaygroundApiKeyOption[]
   /** 当前选中的 API Key(v-model:api-key)。 */
   apiKey?: string | null
   /** 未选中 API Key 时禁止发送(租户端直连数据面必选 Key);列表为空时提示先创建。 */
   requireApiKey?: boolean
+  /** 供「查看代码」弹窗展示的接口基址。 */
+  codeBaseUrl?: string
+  /** 对话输入框未发送草稿的 sessionStorage key(按平台前缀隔离)。 */
+  draftKey?: string
+  /** 记忆上次退出语音调试子能力的 localStorage key(按平台前缀隔离)。 */
+  audioSubModeKey?: string
 }
 
 const props = withDefaults(defineProps<Props>(), {
   initialModel: null,
+  mode: undefined,
+  modes: () => PLAYGROUND_MODES,
+  imageSender: undefined,
+  enableImageEdit: true,
+  audioSender: undefined,
+  videoSender: undefined,
   quotaText: '',
   apiKeys: () => [],
   apiKey: null,
   requireApiKey: false,
+  codeBaseUrl: 'https://your-gateway/v1',
+  draftKey: undefined,
+  audioSubModeKey: undefined,
 })
 
 const emit = defineEmits<{
   'update:apiKey': [value: string | null]
+  'update:mode': [value: PlaygroundMode]
 }>()
 
-const {
-  params,
-  messages,
-  input,
-  pendingImages,
-  sending,
-  send,
-  stop,
-  clear,
-  addImageFiles,
-  removePendingImage,
-  removeMessage,
-  resendMessage,
-  regenerateMessage,
-} = usePlayground({
-  sender: props.sender,
-  // onError 仅处理图片校验等本地错误;AI 请求失败以 error 消息直接渲染在对话内容区
-  onError: (msg) => message.error(msg),
+const MODE_LABELS: Record<PlaygroundMode, string> = {
+  chat: '文本对话',
+  image: '图像生成',
+  audio: '语音调试',
+  video: '视频生成',
+}
+
+// ===== 模态管理(支持受控与非受控;initialModel 所属模态优先自动定位) =====
+const innerMode = ref<PlaygroundMode>(props.mode ?? props.modes[0] ?? 'chat')
+const manualModeSwitched = ref(false)
+
+const activeMode = computed<PlaygroundMode>({
+  get: () => {
+    const candidate = props.mode ?? innerMode.value
+    return props.modes.includes(candidate) ? candidate : (props.modes[0] ?? 'chat')
+  },
+  set: (nextMode) => {
+    manualModeSwitched.value = true
+    innerMode.value = nextMode
+    emit('update:mode', nextMode)
+    panelOpen.value = false
+  },
 })
 
-// 初始选中:优先 initialModel(路由参数),未匹配/未传回退第一个模型;
-// 切换模型时自动填充模型特有配置(思考强度,其余参数保持用户当前值——数据来自调用方传入的模型元数据,未提供时不动)
+watch(
+  () => props.mode,
+  (val) => {
+    if (val) innerMode.value = val
+  },
+)
+
+// 切模态过渡方向:按页签顺序决定轻滑方向,切页更自然
+const modeTransitionName = ref<'lm-mode-next' | 'lm-mode-prev'>('lm-mode-next')
+watch(
+  activeMode,
+  (next, prev) => {
+    if (!prev || next === prev) return
+    const nextIdx = props.modes.indexOf(next)
+    const prevIdx = props.modes.indexOf(prev)
+    modeTransitionName.value = nextIdx >= prevIdx ? 'lm-mode-next' : 'lm-mode-prev'
+  },
+  { flush: 'sync' },
+)
+
+// 当从模型市场携带 initialModel 跳转时,按目标模型类型自动切至对应工坊
 watch(
   [() => props.models, () => props.initialModel],
   ([models, initialModel]) => {
-    if (params.model !== '' || models.length === 0) return
-    const preferred =
-      initialModel && models.some((model) => model.value === initialModel)
-        ? initialModel
-        : models[0].value
-    params.model = preferred
+    if (manualModeSwitched.value || !initialModel) return
+    const target = models.find((item) => item.value === initialModel)
+    if (!target) return
+    const targetMode: PlaygroundMode = target.mode ?? 'chat'
+    if (props.modes.includes(targetMode) && activeMode.value !== targetMode) {
+      innerMode.value = targetMode
+      emit('update:mode', targetMode)
+    }
   },
   { immediate: true },
 )
 
-watch(
-  () => params.model,
-  (value) => {
-    applyModelDefaults(params, props.models.find((model) => model.value === value))
-  },
-  { immediate: true },
+// 按模态分发模型列表
+const chatModels = computed(() =>
+  props.models.filter((item) => (item.mode ?? 'chat') === 'chat'),
 )
+const imageModels = computed(() => props.models.filter((item) => item.mode === 'image'))
+const audioModels = computed(() => props.models.filter((item) => item.mode === 'audio'))
+const videoModels = computed(() => props.models.filter((item) => item.mode === 'video'))
 
-/** 「最大 Token」输入上限:固定值,不随模型上下文变化。 */
-const PLAYGROUND_MAX_TOKENS_LIMIT = 131072
+// 各工坊后台运行任务数(用于页签脉冲角标提示)
+const runningCounts = reactive<Partial<Record<PlaygroundMode, number>>>({
+  image: 0,
+  audio: 0,
+  video: 0,
+})
 
-// ===== API Key 选择:当前值失效(列表刷新/清空)时回退到第一项
+// ===== 跨模态共享 API Key =====
 const selectedApiKey = computed({
   get: () => props.apiKey ?? null,
   set: (value: string | null) => emit('update:apiKey', value),
@@ -125,284 +173,76 @@ watch(
   { immediate: true },
 )
 
-/** 重置采样参数与系统提示词(保留模型选择)。 */
-function resetParams() {
-  Object.assign(params, PLAYGROUND_DEFAULT_SAMPLING)
-  message.success('参数已重置')
-}
-
-// ===== 消息滚动:贴近底部时自动跟随,用户上滑回看不强制拉底 =====
-const scrollbarRef = ref<InstanceType<typeof NScrollbar>>()
-const stickToBottom = ref(true)
-let scrollRafId: number | null = null
-
-function handleMessagesScroll(event: Event) {
-  const el = event.target as HTMLElement
-  stickToBottom.value = el.scrollHeight - el.scrollTop - el.clientHeight < 60
-}
-
-function scheduleScrollToBottom() {
-  if (!stickToBottom.value || scrollRafId !== null) return
-  const run = () => {
-    scrollRafId = null
-    if (!stickToBottom.value) return
-    void nextTick(() => scrollbarRef.value?.scrollTo({ top: Number.MAX_SAFE_INTEGER }))
-  }
-  if (typeof requestAnimationFrame === 'function') {
-    scrollRafId = requestAnimationFrame(run)
-  } else {
-    run()
-  }
-}
-
-// 仅追踪消息数与末条消息摘要,避免 deep watch 每帧递归遍历全部历史消息与图片列表
-watch(
-  () => {
-    const list = messages.value
-    const last = list[list.length - 1]
-    return `${list.length}:${last?.id ?? 0}:${last?.content.length ?? 0}:${last?.reasoning.length ?? 0}:${last?.status ?? ''}`
-  },
-  scheduleScrollToBottom,
-)
-
-// ===== 输入区:图片粘贴/拖拽 =====
-const dragging = ref(false)
-
-/** 粘贴图片:拦截图片文件,避免作为文件名文本插入。 */
-function handlePaste(event: ClipboardEvent) {
-  const files = Array.from(event.clipboardData?.files ?? []).filter((file) =>
-    file.type.startsWith('image/'),
-  )
-  if (files.length) {
-    event.preventDefault()
-    addImageFiles(files)
-  }
-}
-
-function handleDrop(event: DragEvent) {
-  dragging.value = false
-  const files = Array.from(event.dataTransfer?.files ?? [])
-  if (files.length) addImageFiles(files)
-}
-
-// ===== 发送 =====
-/** 发送禁用原因;null 表示可发送(优先级:模型 → API Key → 输入内容)。 */
-const sendDisabledReason = computed<string | null>(() => {
-  if (params.model === '') return '请先选择模型'
-  // Key 必选:列表非空需选中;requireApiKey 下列表为空(尚未创建)同样拦截
-  if ((props.apiKeys.length > 0 || props.requireApiKey) && !props.apiKey) {
-    return props.apiKeys.length === 0 ? '请先创建 API Key' : '请先选择 API Key'
-  }
-  if (input.value.trim() === '' && pendingImages.value.length === 0) return '请输入消息内容'
-  return null
-})
-const canSend = computed(() => sendDisabledReason.value === null)
-
-// ===== 必填字段错误态:尝试发送(Enter 被拦/点击发送)后显示,值补上即自动恢复
-/** API Key 是否必选(与发送拦截条件一致);模型恒必选。 */
 const apiKeyRequired = computed(() => props.apiKeys.length > 0 || props.requireApiKey)
-const fieldErrorVisible = ref(false)
+
+const apiKeyMissingReason = computed<string | null>(() => {
+  if (!apiKeyRequired.value || props.apiKey) return null
+  return props.apiKeys.length === 0 ? '请先创建 API Key' : '请先选择 API Key'
+})
+
+const apiKeyErrorVisible = ref(false)
 const apiKeyInvalid = computed(
-  () => fieldErrorVisible.value && apiKeyRequired.value && !props.apiKey,
-)
-const modelInvalid = computed(() => fieldErrorVisible.value && params.model === '')
-
-// 可发送后清除错误标记,避免外部刷新清空已选值时残留红框
-watch(canSend, (value) => {
-  if (value) fieldErrorVisible.value = false
-})
-
-// 禁用原因 tooltip 显隐:hover 禁用按钮时跟随,Enter 被拦时脉冲显示 1.6s
-const hoveringSend = ref(false)
-const sendTipPulse = ref(false)
-let sendTipTimer: ReturnType<typeof setTimeout> | undefined
-
-const sendTipShow = computed(
-  () => sendDisabledReason.value !== null && (hoveringSend.value || sendTipPulse.value),
+  () => apiKeyErrorVisible.value && apiKeyRequired.value && !props.apiKey,
 )
 
-/** Enter 发送被禁用时脉冲显示原因提示,并标记必填字段错误态。 */
-function flashSendTip() {
-  fieldErrorVisible.value = true
-  sendTipPulse.value = true
-  clearTimeout(sendTipTimer)
-  sendTipTimer = setTimeout(() => {
-    sendTipPulse.value = false
-  }, 1600)
-}
+watch(
+  () => props.apiKey,
+  (value) => {
+    if (value) apiKeyErrorVisible.value = false
+  },
+)
 
-onBeforeUnmount(() => {
-  clearTimeout(sendTipTimer)
-  if (scrollRafId !== null && typeof cancelAnimationFrame === 'function') {
-    cancelAnimationFrame(scrollRafId)
-    scrollRafId = null
-  }
-})
-
-// 窄屏(≤767px):参数面板转抽屉覆盖层,聊天区占满全宽;回到桌面自动关闭并复位
+// ===== 窄屏(≤767px)参数面板抽屉 =====
 const { isMobile } = useBreakpoint()
 const panelOpen = ref(false)
 watch(isMobile, (mobile) => {
   if (!mobile) panelOpen.value = false
 })
 
-/** Enter 发送,Shift+Enter 换行;输入法组词中不触发;禁用时提示原因。 */
-function handleInputKeydown(event: KeyboardEvent) {
-  if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
-    event.preventDefault()
-    if (canSend.value) send()
-    else flashSendTip()
-  }
+// ===== 「查看请求代码」右侧实时联动抽屉 =====
+const chatRef = ref<InstanceType<typeof ChatWorkspace> | null>(null)
+const imageRef = ref<InstanceType<typeof ImageWorkspace> | null>(null)
+const audioRef = ref<InstanceType<typeof AudioWorkspace> | null>(null)
+const videoRef = ref<InstanceType<typeof VideoWorkspace> | null>(null)
+
+const codeModalShow = ref(false)
+const EMPTY_CODE_SNAPSHOT: PlaygroundCodeSnapshot = {
+  mode: 'chat',
+  endpoint: 'POST /v1/chat/completions',
+  code: '',
+  variants: [],
 }
 
-/** 点击发送:可发送则发送,否则标记必填错误态并脉冲提示原因。 */
-function handleSendClick() {
-  if (canSend.value) send()
-  else flashSendTip()
+/** 抽屉打开时实时读取当前工坊的参数与提示词,实现左侧调参右侧代码毫秒级同步。 */
+const codeSnapshot = computed<PlaygroundCodeSnapshot>(() => {
+  if (!codeModalShow.value) return EMPTY_CODE_SNAPSHOT
+  const activeInstance =
+    activeMode.value === 'chat'
+      ? chatRef.value
+      : activeMode.value === 'image'
+        ? imageRef.value
+        : activeMode.value === 'audio'
+          ? audioRef.value
+          : videoRef.value
+  return activeInstance ? activeInstance.getCodeSnapshot() : EMPTY_CODE_SNAPSHOT
+})
+
+function toggleCodePreview() {
+  codeModalShow.value = !codeModalShow.value
 }
 </script>
 
 <template>
   <div class="lm-playground">
-    <!-- 窄屏抽屉遮罩:点击关闭参数面板 -->
-    <div
-      v-if="isMobile && panelOpen"
-      class="lm-playground__mask"
-      @click="panelOpen = false"
-    />
-    <!-- 左侧:参数配置面板(窄屏转抽屉) -->
-    <aside
-      class="lm-playground__panel"
-      :class="{ 'lm-playground__panel--open': isMobile && panelOpen }"
+    <!-- 顶部原生 n-tabs 页签栏(与基准测试/发布中心/模型管理保持一致) -->
+    <n-tabs
+      v-model:value="activeMode"
+      size="large"
+      type="line"
+      class="lm-playground__tabs"
     >
-      <div class="lm-playground__panel-head">
-        <h3 class="lm-playground__panel-title">参数设置</h3>
-        <n-button quaternary size="tiny" @click="resetParams">
-          <template #icon>
-            <n-icon :component="ArrowUndoOutline" />
-          </template>
-          重置
-        </n-button>
-      </div>
-
-      <div v-if="apiKeys.length || $slots['api-key-empty']" class="lm-playground__field">
-        <span
-          class="lm-playground__label"
-          :class="{ 'lm-playground__label--required': apiKeyRequired }"
-        >API Key</span>
-        <LmSelect
-          v-if="apiKeys.length"
-          v-model:value="selectedApiKey"
-          :options="apiKeys"
-          :status="apiKeyInvalid ? 'error' : undefined"
-          placeholder="请选择要使用的 API Key"
-          filterable
-        />
-        <!-- 空态:提供了 api-key-empty 插槽(创建入口)时字段仍展示,否则整块隐藏 -->
-        <div v-else class="lm-playground__key-empty">
-          <span class="lm-playground__hint">暂无可用 API Key</span>
-          <slot name="api-key-empty" />
-        </div>
-      </div>
-
-      <div class="lm-playground__field">
-        <span class="lm-playground__label lm-playground__label--required">模型</span>
-        <LmSelect
-          v-model:value="params.model"
-          :options="models"
-          :status="modelInvalid ? 'error' : undefined"
-          placeholder="请选择模型"
-          filterable
-        />
-      </div>
-
-      <div class="lm-playground__field lm-playground__field--row">
-        <div class="lm-playground__label-row">
-          <span class="lm-playground__label">流式输出</span>
-          <n-switch v-model:value="params.stream" size="small" />
-        </div>
-        <span class="lm-playground__hint">关闭后等待完整响应一次性返回</span>
-      </div>
-
-      <div class="lm-playground__field">
-        <span class="lm-playground__label">思考强度</span>
-        <LmSelect
-          v-model:value="params.reasoningEffort"
-          :options="PLAYGROUND_REASONING_EFFORT_OPTIONS"
-        />
-      </div>
-
-      <div class="lm-playground__group-title">采样参数</div>
-
-      <div class="lm-playground__field">
-        <div class="lm-playground__label-row">
-          <span class="lm-playground__label">温度 Temperature</span>
-          <span class="lm-playground__value">{{ params.temperature.toFixed(2) }}</span>
-        </div>
-        <n-slider v-model:value="params.temperature" :min="0" :max="2" :step="0.05" />
-      </div>
-
-      <div class="lm-playground__field">
-        <div class="lm-playground__label-row">
-          <span class="lm-playground__label">Top P</span>
-          <span class="lm-playground__value">{{ params.topP.toFixed(2) }}</span>
-        </div>
-        <n-slider v-model:value="params.topP" :min="0" :max="1" :step="0.05" />
-      </div>
-
-      <div class="lm-playground__field">
-        <span class="lm-playground__label">最大输出 Token</span>
-        <n-input-number
-          v-model:value="params.maxTokens"
-          class="lm-playground__number"
-          :min="1"
-          :max="PLAYGROUND_MAX_TOKENS_LIMIT"
-          :step="256"
-          :show-button="false"
-          placeholder="4096"
-        >
-          <template #suffix>tokens</template>
-        </n-input-number>
-      </div>
-
-      <div class="lm-playground__group-title">系统提示词</div>
-
-      <div class="lm-playground__field">
-        <div class="lm-playground__presets">
-          <n-tag
-            v-for="preset in PLAYGROUND_PRESETS"
-            :key="preset.label"
-            class="lm-playground__preset"
-            :bordered="false"
-            :type="params.systemPrompt === preset.prompt ? 'primary' : 'default'"
-            size="small"
-            @click="params.systemPrompt = preset.prompt"
-          >
-            {{ preset.label }}
-          </n-tag>
-        </div>
-        <n-input
-          v-model:value="params.systemPrompt"
-          type="textarea"
-          class="lm-playground__system"
-          :autosize="{ minRows: 3, maxRows: 8 }"
-          placeholder="设定模型的角色与行为,如:你是一名资深程序员..."
-        />
-      </div>
-    </aside>
-
-    <!-- 右侧:对话区 -->
-    <section
-      class="lm-playground__chat"
-      :class="{ 'lm-playground__chat--dragging': dragging }"
-      @dragover.prevent="dragging = true"
-      @dragleave="dragging = false"
-      @drop.prevent="handleDrop"
-    >
-      <header class="lm-playground__chat-header">
-        <!-- 窄屏:参数面板开关(桌面隐藏) -->
+      <template v-if="isMobile" #prefix>
         <n-button
-          v-if="isMobile"
           quaternary
           size="small"
           class="lm-playground__panel-toggle"
@@ -413,386 +253,351 @@ function handleSendClick() {
           </template>
           参数
         </n-button>
-        <span v-if="quotaText" class="lm-playground__quota">{{ quotaText }}</span>
-        <span v-else />
-        <div class="lm-playground__chat-actions">
-          <n-button quaternary size="small" @click="clear">
+      </template>
+
+      <n-tab v-for="item in modes" :key="item" :name="item">
+        <span class="lm-playground__tab-label">
+          <span>{{ MODE_LABELS[item] }}</span>
+          <span
+            v-if="(runningCounts[item] ?? 0) > 0"
+            class="lm-playground__tab-running"
+            :title="`${runningCounts[item]} 个任务进行中`"
+          >
+            <i class="lm-playground__tab-dot" />
+            {{ runningCounts[item] }}
+          </span>
+        </span>
+      </n-tab>
+
+      <template #suffix>
+        <div class="lm-playground__tabs-extra">
+          <div
+            v-if="apiKeys.length || $slots['api-key-empty']"
+            class="lm-playground__key-bar"
+          >
+            <span
+              class="lm-playground__label lm-playground__key-label"
+              :class="{ 'lm-playground__label--required': apiKeyRequired }"
+            >
+              API Key
+            </span>
+            <LmSelect
+              v-if="apiKeys.length"
+              v-model:value="selectedApiKey"
+              :options="apiKeys"
+              :status="apiKeyInvalid ? 'error' : undefined"
+              placeholder="请选择要使用的 API Key"
+              size="small"
+              filterable
+              class="lm-playground__key-select"
+            />
+            <div v-else class="lm-playground__key-empty">
+              <span class="lm-playground__hint">暂无可用 API Key</span>
+              <slot name="api-key-empty" />
+            </div>
+          </div>
+
+          <span
+            v-if="apiKeys.length || $slots['api-key-empty']"
+            class="lm-playground__divider"
+            aria-hidden="true"
+          />
+
+          <n-button
+            size="small"
+            secondary
+            :type="codeModalShow ? 'primary' : 'default'"
+            class="lm-playground__code-btn"
+            title="打开右侧抽屉，实时查看当前参数对应的请求代码"
+            @click="toggleCodePreview"
+          >
             <template #icon>
-              <n-icon :component="TrashBinOutline" />
+              <n-icon :component="CodeSlashOutline" />
             </template>
-            清空
+            <span class="lm-playground__code-label">查看请求代码</span>
           </n-button>
         </div>
-      </header>
+      </template>
+    </n-tabs>
 
-      <n-scrollbar
-        ref="scrollbarRef"
-        class="lm-playground__messages"
-        @scroll="handleMessagesScroll"
-      >
-        <div class="lm-playground__messages-inner">
-          <MessageItem
-            v-for="item in messages"
-            :key="item.id"
-            :message="item"
-            :streaming="sending && item.status === 'streaming'"
-            :actions-disabled="sending"
-            @delete="removeMessage(item)"
-            @resend="(content) => resendMessage(item, content)"
-            @regenerate="regenerateMessage(item)"
+    <!-- 窄屏抽屉遮罩:点击关闭当前工坊参数面板 -->
+    <div
+      v-if="isMobile && panelOpen"
+      class="lm-playground__mask"
+      @click="panelOpen = false"
+    />
+
+    <!-- 工作区主体:Transition + KeepAlive 平滑切模态且保活各工坊状态(对话/画廊与视频后台轮询) -->
+    <div class="lm-playground__body">
+      <Transition :name="modeTransitionName" mode="out-in">
+        <KeepAlive>
+          <ChatWorkspace
+            v-if="activeMode === 'chat'"
+            ref="chatRef"
+            key="chat"
+            :models="chatModels"
+            :initial-model="initialModel"
+            :sender="sender"
+            :quota-text="quotaText"
+            :api-key-missing-reason="apiKeyMissingReason"
+            :panel-open="isMobile && panelOpen"
+            :code-base-url="codeBaseUrl"
+            :draft-key="draftKey"
+            @api-key-invalid="apiKeyErrorVisible = true"
           />
-        </div>
-      </n-scrollbar>
-
-      <footer class="lm-playground__composer">
-        <!-- 待发送图片预览条 -->
-        <div v-if="pendingImages.length" class="lm-playground__pending">
-          <div
-            v-for="(image, index) in pendingImages"
-            :key="index"
-            class="lm-playground__pending-item"
+          <ImageWorkspace
+            v-else-if="activeMode === 'image'"
+            ref="imageRef"
+            key="image"
+            :models="imageModels"
+            :initial-model="initialModel"
+            :sender="imageSender"
+            :enable-image-edit="enableImageEdit"
+            :api-key-missing-reason="apiKeyMissingReason"
+            :panel-open="isMobile && panelOpen"
+            :code-base-url="codeBaseUrl"
+            :draft-key="draftKey"
+            @api-key-invalid="apiKeyErrorVisible = true"
+            @running-change="(count) => (runningCounts.image = count)"
           >
-            <img :src="image" alt="待发送图片" decoding="async" />
-            <button
-              type="button"
-              class="lm-playground__pending-remove"
-              @click="removePendingImage(index)"
-            >
-              ×
-            </button>
-          </div>
-        </div>
+            <template v-if="$slots['image-empty']" #mode-empty>
+              <slot name="image-empty" />
+            </template>
+          </ImageWorkspace>
+          <AudioWorkspace
+            v-else-if="activeMode === 'audio'"
+            ref="audioRef"
+            key="audio"
+            :models="audioModels"
+            :initial-model="initialModel"
+            :sender="audioSender"
+            :api-key-missing-reason="apiKeyMissingReason"
+            :panel-open="isMobile && panelOpen"
+            :code-base-url="codeBaseUrl"
+            :sub-mode-storage-key="audioSubModeKey"
+            :api-key="apiKey"
+            @api-key-invalid="apiKeyErrorVisible = true"
+            @running-change="(count) => (runningCounts.audio = count)"
+          >
+            <template v-if="$slots['audio-empty']" #mode-empty>
+              <slot name="audio-empty" />
+            </template>
+          </AudioWorkspace>
+          <VideoWorkspace
+            v-else-if="activeMode === 'video'"
+            ref="videoRef"
+            key="video"
+            :models="videoModels"
+            :initial-model="initialModel"
+            :sender="videoSender"
+            :api-key-missing-reason="apiKeyMissingReason"
+            :panel-open="isMobile && panelOpen"
+            :code-base-url="codeBaseUrl"
+            :draft-key="draftKey"
+            @api-key-invalid="apiKeyErrorVisible = true"
+            @running-change="(count) => (runningCounts.video = count)"
+          >
+            <template v-if="$slots['video-empty']" #mode-empty>
+              <slot name="video-empty" />
+            </template>
+          </VideoWorkspace>
+        </KeepAlive>
+      </Transition>
+    </div>
 
-        <n-input
-          v-model:value="input"
-          type="textarea"
-          class="lm-playground__input"
-          :autosize="{ minRows: 2, maxRows: 8 }"
-          :placeholder="
-            sending
-              ? '生成中,可先编辑下一条...'
-              : '输入消息,Enter 发送,Shift+Enter 换行,支持粘贴图片'
-          "
-          @keydown="handleInputKeydown"
-          @paste="handlePaste"
-        >
-          <template #suffix>
-            <button
-              v-if="sending"
-              type="button"
-              class="lm-playground__send-btn lm-playground__send-btn--stop"
-              title="停止生成"
-              @click="stop"
-            >
-              <n-icon :component="StopOutline" />
-            </button>
-            <!-- 不可发送时 hover/Enter/点击显示原因 tooltip 与必填错误态 -->
-            <n-tooltip v-else :show="sendTipShow" placement="top">
-              <template #trigger>
-                <span
-                  class="lm-playground__send-wrap"
-                  @mouseenter="hoveringSend = !canSend"
-                  @mouseleave="hoveringSend = false"
-                >
-                  <button
-                    type="button"
-                    class="lm-playground__send-btn"
-                    :class="{ 'lm-playground__send-btn--disabled': !canSend }"
-                    :title="canSend ? '发送' : undefined"
-                    @click="handleSendClick"
-                  >
-                    <n-icon :component="SendOutline" />
-                  </button>
-                </span>
-              </template>
-              {{ sendDisabledReason }}
-            </n-tooltip>
-          </template>
-        </n-input>
-      </footer>
-    </section>
+    <!-- 动态 SDK 代码预览弹窗 -->
+    <CodePreviewModal v-model:show="codeModalShow" :snapshot="codeSnapshot" />
   </div>
 </template>
 
-<style scoped lang="scss">
+<style scoped>
 .lm-playground {
   display: flex;
-  gap: 1.6rem;
+  flex-direction: column;
+  gap: 0;
   height: 100%;
-
-  &__panel {
-    display: flex;
-    flex-direction: column;
-    flex-shrink: 0;
-    width: 28rem;
-    padding: 2rem;
-    overflow-y: auto;
-    background: var(--c-fill-1);
-    border-radius: 0.8rem;
-  }
-
-  /* 窄屏(≤767px):参数面板转抽屉覆盖层,聊天区占满全宽 */
-  &__mask {
-    position: fixed;
-    inset: 0;
-    z-index: 2001;
-    background: rgba(0, 0, 0, 0.4);
-  }
-
-  &__panel-toggle {
-    display: none;
-  }
-
-  &__panel-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    margin-bottom: 1.6rem;
-  }
-
-  &__panel-title {
-    margin: 0;
-    font-size: 1.6rem;
-    font-weight: 600;
-    color: var(--c-strong);
-  }
-
-  &__group-title {
-    padding: 1.6rem 0 1rem;
-    margin-top: 0.8rem;
-    font-size: 1.3rem;
-    color: var(--c-secondary);
-  }
-
-  &__field {
-    display: flex;
-    flex-direction: column;
-    gap: 0.8rem;
-    margin-bottom: 1.6rem;
-
-    &--row {
-      gap: 0.4rem;
-    }
-  }
-
-  &__label-row {
-    display: flex;
-    justify-content: space-between;
-  }
-
-  &__label {
-    font-size: 1.4rem;
-    color: var(--c-default);
-
-    // 必填星号:与发送拦截条件联动,红色跟随主题 error 色
-    &--required::after {
-      margin-left: 0.4rem;
-      color: rgb(var(--n-error-color));
-      content: '*';
-    }
-  }
-
-  &__value {
-    font-size: 1.3rem;
-    color: var(--c-secondary);
-  }
-
-  &__hint {
-    font-size: 1.2rem;
-    color: var(--c-tertiary);
-  }
-
-  &__number {
-    width: 100%;
-  }
-
-  &__presets {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0.8rem;
-  }
-
-  &__key-empty {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 0.8rem;
-    padding: 1rem;
-    border: 1px dashed var(--c-line-strong);
-    border-radius: 0.8rem;
-  }
-
-  &__preset {
-    cursor: pointer;
-  }
-
-  &__system {
-    // 系统提示词输入框固定最小高度,避免预设切换时跳动
-    :deep(textarea) {
-      resize: none;
-    }
-  }
-
-  &__chat {
+  min-height: 0;
+  overflow: hidden;
+  background: var(--c-fill-1);
+  border: 1px solid var(--c-line-strong);
+  border-radius: 0.6rem;
+}
+.lm-playground__tabs {
+  --n-tab-text-color-active: var(--c-primary-text);
+  --n-tab-text-color-hover: var(--c-primary-text);
+  --n-bar-color: rgb(var(--n-primary-color));
+  flex-shrink: 0;
+}
+.lm-playground__tabs > :deep(.n-tabs-nav.n-tabs-nav--line-type.n-tabs-nav--top) {
+  background-color: var(--c-fill-1);
+  border-bottom: 1px solid var(--c-line-strong);
+  border-radius: 0;
+  padding: 0 2rem;
+}
+.lm-playground__tabs :deep(.n-tabs-nav__prefix) {
+  padding-right: 1.2rem;
+}
+.lm-playground__tabs :deep(.n-tabs-nav__suffix) {
+  padding-left: 1.6rem;
+}
+.lm-playground__tabs :deep(.n-tabs-pane-wrapper) {
+  display: none;
+}
+.lm-playground__tab-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.6rem;
+}
+.lm-playground__tab-running {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.1rem 0.6rem;
+  font-size: 1.1rem;
+  font-weight: 500;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+  color: var(--c-default);
+  background: var(--c-fill-4);
+  border: 1px solid var(--c-line-strong);
+  border-radius: 99rem;
+}
+.lm-playground__tab-dot {
+  width: 0.5rem;
+  height: 0.5rem;
+  background: rgb(var(--n-primary-color));
+  border-radius: 50%;
+  animation: lm-tab-pulse 1.5s infinite ease-in-out;
+}
+.lm-playground__tabs-extra {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+}
+.lm-playground__divider {
+  width: 1px;
+  height: 1.6rem;
+  background: var(--c-line-strong);
+}
+.lm-playground__key-bar {
+  display: flex;
+  align-items: center;
+  gap: 0.8rem;
+}
+.lm-playground__label {
+  font-size: 1.2rem;
+  font-weight: 500;
+  color: var(--c-secondary);
+  white-space: nowrap;
+}
+.lm-playground__label--required::after {
+  margin-left: 0.3rem;
+  color: rgb(var(--n-error-color));
+  content: "*";
+}
+.lm-playground__key-select {
+  width: 20rem;
+}
+.lm-playground__key-empty {
+  display: flex;
+  align-items: center;
+  gap: 0.8rem;
+}
+.lm-playground__hint {
+  font-size: 1.2rem;
+  color: var(--c-tertiary);
+  white-space: nowrap;
+}
+.lm-playground__code-btn {
+  font-weight: 500;
+}
+.lm-playground__body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+}
+.lm-playground__mask {
+  position: fixed;
+  inset: 0;
+  z-index: 2001;
+  background: rgba(0, 0, 0, 0.4);
+}
+.lm-playground__panel-toggle {
+  display: none;
+}
+@media (max-width: 767px) {
+  .lm-playground {
     position: relative;
-    display: flex;
-    flex: 1;
-    flex-direction: column;
-    min-width: 0;
-    background: var(--c-fill-1);
-    border-radius: 0.8rem;
-    outline: 2px dashed transparent;
-    outline-offset: -0.8rem;
-    transition: outline-color 0.2s ease;
-
-    &--dragging {
-      outline-color: rgb(var(--n-primary-color));
-    }
+    border-radius: 0;
+    border-inline: none;
   }
-
-  &__chat-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 1.2rem 2rem;
-    border-bottom: 1px solid var(--c-line);
+  .lm-playground__tabs > :deep(.n-tabs-nav.n-tabs-nav--line-type.n-tabs-nav--top) {
+    padding: 0 1rem;
   }
-
-  &__quota {
-    font-size: 1.3rem;
-    color: var(--c-secondary);
+  .lm-playground__tabs :deep(.n-tabs-nav__prefix) {
+    padding-right: 0.6rem;
   }
-
-  &__chat-actions {
-    display: flex;
-    gap: 0.8rem;
+  .lm-playground__tabs :deep(.n-tabs-nav__suffix) {
+    padding-left: 0.8rem;
   }
-
-  &__messages {
-    flex: 1;
-    min-height: 0;
-  }
-
-  &__messages-inner {
-    max-width: 96rem;
-    padding: 2rem;
-    margin: 0 auto;
-  }
-
-  &__composer {
-    padding: 1.4rem 2rem 1.6rem;
-    border-top: 1px solid var(--c-line);
-  }
-
-  &__pending {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0.8rem;
-    margin-bottom: 1rem;
-  }
-
-  &__pending-item {
-    position: relative;
-    width: 6.4rem;
-    height: 6.4rem;
-    overflow: hidden;
-    border: 1px solid var(--c-line-strong);
-    border-radius: 0.8rem;
-
-    img {
-      width: 100%;
-      height: 100%;
-      object-fit: cover;
-    }
-  }
-
-  &__pending-remove {
-    position: absolute;
-    top: 0;
-    right: 0;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    width: 2rem;
-    height: 2rem;
-    font-size: 1.4rem;
-    line-height: 1;
-    color: #fff;
-    cursor: pointer;
-    background: rgba(0, 0, 0, 0.55);
-    border: none;
-    border-radius: 0 0 0 0.6rem;
-  }
-
-  &__input {
-    :deep(textarea) {
-      resize: none;
-    }
-  }
-
-  // 发送按钮包裹层:承载 tooltip 触发与 hover 事件(disabled 按钮不派发指针事件)
-  &__send-wrap {
+  .lm-playground__panel-toggle {
     display: inline-flex;
   }
-
-  // 输入框内圆形发送/停止按钮(suffix 插槽)
-  &__send-btn {
-    display: flex;
-    flex-shrink: 0;
-    align-items: center;
-    justify-content: center;
-    width: 3.2rem;
-    height: 3.2rem;
-    padding: 0;
-    font-size: 1.6rem;
-    color: var(--c-inverse);
-    cursor: pointer;
-    background: rgb(var(--n-primary-color));
-    border: none;
-    border-radius: 50%;
-    transition: opacity 0.2s ease;
-
-    &:hover:not(.lm-playground__send-btn--disabled) {
-      opacity: 0.85;
-    }
-
-    // 禁用态用类而非原生 disabled,保证点击仍派发事件以触发必填提示
-    &--disabled {
-      cursor: not-allowed;
-      opacity: 0.4;
-    }
-
-    &--stop {
-      background: rgb(var(--n-error-color));
-    }
+  .lm-playground__key-label, .lm-playground__code-label, .lm-playground__divider {
+    display: none;
   }
+  .lm-playground__key-select {
+    width: 14rem;
+  }
+}
 
-  /* === 窄屏(≤767px):面板抽屉化 ===
-   * 面板 fixed 左侧抽屉(默认收起),开关按钮浮出;聊天区 flex:1 占满全宽。
-   * 与 LmLayout 侧栏抽屉同交互模型(遮罩+平移),z-index 低于全局弹窗(2002)。 */
-  @media (max-width: 767px) {
-    position: relative;
+@keyframes lm-tab-pulse {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(1.3);
+  }
+}
+.lm-mode-next-enter-active,
+.lm-mode-prev-enter-active {
+  transition: opacity 0.18s cubic-bezier(0.22, 1, 0.36, 1), transform 0.18s cubic-bezier(0.22, 1, 0.36, 1);
+}
 
-    &__panel {
-      position: fixed;
-      inset-block: 0;
-      left: 0;
-      z-index: 2002;
-      width: 85vw !important;
-      max-width: 85vw;
-      border-radius: 0 0.8rem 0.8rem 0;
-      transform: translateX(-100%);
-      transition: transform 0.25s ease;
-      box-shadow: 0 0 2.4rem rgba(0, 0, 0, 0.18);
+.lm-mode-next-leave-active,
+.lm-mode-prev-leave-active {
+  transition: opacity 0.11s ease-in, transform 0.11s ease-in;
+}
 
-      &--open {
-        transform: translateX(0);
-      }
-    }
+.lm-mode-next-enter-from {
+  opacity: 0;
+  transform: translateX(1rem);
+}
 
-    &__panel-toggle {
-      display: inline-flex;
-    }
+.lm-mode-next-leave-to {
+  opacity: 0;
+  transform: translateX(-1rem);
+}
+
+.lm-mode-prev-enter-from {
+  opacity: 0;
+  transform: translateX(-1rem);
+}
+
+.lm-mode-prev-leave-to {
+  opacity: 0;
+  transform: translateX(1rem);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lm-mode-next-enter-active,
+  .lm-mode-next-leave-active,
+  .lm-mode-prev-enter-active,
+  .lm-mode-prev-leave-active {
+    transition-duration: 0.01ms !important;
   }
 }
 </style>

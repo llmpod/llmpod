@@ -102,10 +102,10 @@ function handleScoreChange(): void {
   </div>
 </template>
 
-<style scoped lang="scss">
-// 星星：naive 默认未选中是实心灰，这里改成描边空星；选中态保留实心，用圆角笔触 + 同色微光贴合 3D 质感
+<style scoped>
+/* 星星：naive 默认未选中是实心灰，这里改成描边空星；选中态保留实心，用圆角笔触 + 同色微光贴合 3D 质感 */
 .nps-feedback__rate {
-  // 设计稿星距 26px（默认 6px），配合 50px 星级撑开量尺宽度
+  /* 设计稿星距 26px（默认 6px），配合 50px 星级撑开量尺宽度 */
   :deep(.n-rate__item:not(:first-child)) {
     margin-left: 2.6rem;
   }
@@ -124,7 +124,7 @@ function handleScoreChange(): void {
     filter: drop-shadow(0 0 0.6rem currentColor);
   }
 
-  // 窄屏（同 LmDialog 的 767px 断点）：50px × 5 + 26px 间距会撑破近全屏弹窗，按比例缩一档
+  /* 窄屏（同 LmDialog 的 767px 断点）：50px × 5 + 26px 间距会撑破近全屏弹窗，按比例缩一档 */
   @media (max-width: 767px) {
     :deep(.n-rate__item) {
       font-size: 3.6rem;
@@ -137,7 +137,7 @@ function handleScoreChange(): void {
 }
 </style>
 
-<style lang="scss">
+<style>
 /*
  * 只作用于 NPS 弹窗（卡片 class 由 useNpsFeedback 传入），不影响其它 LmDialog：
  * 头部去掉标题下分割线（与内容连成一体）、关闭按钮钉在右上角，底部单按钮居中且不加分割线。
@@ -146,20 +146,20 @@ function handleScoreChange(): void {
 .lm-dialog.lm-nps-dialog {
   border-radius: 1rem;
 
-  // 背景图铺法：素材已按卡片比例（680×434）重采样，cover 恰好铺满、不产生裁切
+  /* 背景图铺法：素材已按卡片比例（680×434）重采样，cover 恰好铺满、不产生裁切 */
   background-size: cover;
   background-position: center;
   background-repeat: no-repeat;
 
-  // 右侧留出关闭按钮的位置，避免长标题压到它下面
+  /* 右侧留出关闭按钮的位置，避免长标题压到它下面 */
   .n-card-header {
     position: relative;
     border-bottom: none;
     padding: 1.6rem 5.6rem 0.8rem 2.4rem;
   }
 
-  // 关闭按钮脱离头部流：头部含插画时流内居中会让它落在标题下半区，观感怪；
-  // 24px 的落点与内容区左右内边距对齐，和插画左缘形成对称留白
+  /* 关闭按钮脱离头部流：头部含插画时流内居中会让它落在标题下半区，观感怪； */
+  /* 24px 的落点与内容区左右内边距对齐，和插画左缘形成对称留白 */
   .n-card-header__close {
     position: absolute;
     top: 2.4rem;
@@ -171,7 +171,7 @@ function handleScoreChange(): void {
     padding: 1.2rem 2.4rem 2.4rem;
   }
 
-  // 只剩一个「提交」：居中呈现，去掉与内容之间的分割线
+  /* 只剩一个「提交」：居中呈现，去掉与内容之间的分割线 */
   .n-card__footer {
     display: flex;
     justify-content: center;
@@ -184,15 +184,15 @@ function handleScoreChange(): void {
     line-height: 1.4;
   }
 
-  // 单按钮是弹窗的主操作：横向内边距放到 24px（全局 token 是 12px），并给到 12rem 定宽，
-  // 与设计稿的主按钮观感一致；高度沿用全局 32px。颜色与各状态交回主题，不做覆盖。
+  /* 单按钮是弹窗的主操作：横向内边距放到 24px（全局 token 是 12px），并给到 12rem 定宽， */
+  /* 与设计稿的主按钮观感一致；高度沿用全局 32px。颜色与各状态交回主题，不做覆盖。 */
   .n-card__footer .n-button {
     width: 12rem;
     padding: 0 2.4rem;
     border-radius: 0.6rem;
   }
 
-  // 窄屏（同 LmDialog 的 767px 断点）：插画与内边距一起收一档，把宽度让给标题
+  /* 窄屏（同 LmDialog 的 767px 断点）：插画与内边距一起收一档，把宽度让给标题 */
   @media (max-width: 767px) {
     .n-card-header {
       padding: 1.6rem 4.8rem 0.8rem 1.6rem;

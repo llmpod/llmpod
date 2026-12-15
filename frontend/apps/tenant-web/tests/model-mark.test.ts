@@ -19,7 +19,17 @@ const routerMock = { push: vi.fn() }
 
 import { listTenantModels, type RouteData } from '@/api/model'
 import { getProxyEndpoint } from '@/api/proxy-endpoint'
-import { useStore, brandIconOf, modelTypeMap, formatContextLength, type RouteData as StoreRouteData } from '@/views/model-mark/useStore'
+import {
+  useStore,
+  brandIconOf,
+  modelTypeMap,
+  formatContextLength,
+  billingRowsOf,
+  formatImagePriceSummary,
+  formatSttPriceSummary,
+  modelApiEndpoints,
+  type RouteData as StoreRouteData,
+} from '@/views/model-mark/useStore'
 import { engineBrandIcon, gpuBrandIcon, protocolBrandIcon } from '@/views/model-mark/brandIcons'
 import { useController } from '@/views/model-mark/useController'
 
@@ -146,6 +156,60 @@ describe('model-mark useStore', () => {
     expect(nameOf(protocolBrandIcon('openai'))).toBe('BrandOpenai')
     expect(nameOf(protocolBrandIcon('anthropic'))).toBe('BrandClaude')
     expect(protocolBrandIcon('unknown')).toBeNull()
+  })
+
+  it('图片/STT/TTS 定价摘要与计费明细行按模型类型展示', () => {
+    expect(formatImagePriceSummary([{ until_edge: 1024, price: '0.100000' }])).toBe('¥0.1/张')
+    expect(
+      formatImagePriceSummary([
+        { until_edge: 1024, price: '0.1' },
+        { until_edge: null, price: '0.2' },
+      ]),
+    ).toBe('¥0.1/张起')
+    expect(formatSttPriceSummary('0.002500')).toBe('¥0.0025 / 秒')
+
+    const imageRows = billingRowsOf(
+      makeRoute({
+        model_type: 'image',
+        image_tiers: [
+          { until_edge: 1024, price: '0.1' },
+          { until_edge: null, price: '0.2' },
+        ],
+      }),
+    )
+    expect(imageRows.map((row) => `${row.dimension}:${row.price}`)).toEqual([
+      '≤ 1024px:¥0.1 / 张',
+      '> 1024px（不限）:¥0.2 / 张',
+    ])
+    const sttRows = billingRowsOf(
+      makeRoute({ model_type: 'stt', stt_price_per_second: '0.002500' }),
+    )
+    expect(sttRows[0].price).toBe('¥0.0025 / 秒')
+    const ttsRows = billingRowsOf(
+      makeRoute({
+        model_type: 'tts',
+        input_price_per_mtok: '2.000000',
+        output_price_per_mtok: '8.000000',
+      }),
+    )
+    expect(ttsRows.map((row) => row.price)).toEqual(['¥2 / 百万 tokens', '¥8 / 百万 tokens'])
+  })
+
+  it('modelApiEndpoints: 按 model_type 动态展示支持接口', () => {
+    expect(modelApiEndpoints(makeRoute({ model_type: 'image' })).map((item) => item.path)).toEqual([
+      'POST /v1/images/generations',
+      'POST /v1/images/edits',
+    ])
+    expect(modelApiEndpoints(makeRoute({ model_type: 'tts' })).map((item) => item.path)).toEqual([
+      'POST /v1/audio/speech',
+      'POST /v1/audio/voices',
+      'GET /v1/audio/voices',
+      'DELETE /v1/audio/voices/{id}',
+    ])
+    expect(modelApiEndpoints(makeRoute({ model_type: 'stt' })).map((item) => item.path)).toEqual([
+      'POST /v1/audio/transcriptions',
+      'POST /v1/audio/translations',
+    ])
   })
 })
 

@@ -1,106 +1,95 @@
 <script setup lang="ts">
 /**
- * 星空背景:深色渐变光晕 + 缓慢闪烁的星星。
- * 低干扰设计,仅作氛围烘托;尊重 prefers-reduced-motion(退化为静态星空)。
+ * 星空背景:深色渐变光晕 + 三层不同相位的纯 CSS GPU 合成呼吸星点。
+ * 替代旧版 60-144fps Canvas requestAnimationFrame 循环(每帧 160 次 arc + 322 次 clientWidth/Height 读取),
+ * 零主线程 JS 帧开销;尊重 prefers-reduced-motion(退化为静态星空)。
  */
-
-interface Star {
-  /** 相对坐标(0~1),与画布尺寸解耦,resize 后无需重建 */
-  x: number
-  y: number
-  radius: number
-  baseAlpha: number
-  /** 闪烁角速度(rad/ms)与初始相位 */
-  twinkleSpeed: number
-  twinklePhase: number
+interface StarLayer {
+  shadows: string
+  size: string
+  duration: string
+  delay: string
 }
 
-const STAR_COUNT = 160
-/** 闪烁时透明度最低保留比例,越接近 1 越安静 */
-const TWINKLE_MIN_RATIO = 0
-
-const canvasRef = ref<HTMLCanvasElement | null>(null)
-let animationId = 0
-let resizeObserver: ResizeObserver | null = null
-let stars: Star[] = []
-
-function createStars(): Star[] {
-  return Array.from({ length: STAR_COUNT }, () => ({
-    x: Math.random(),
-    y: Math.random(),
-    radius: 0.4 + Math.random() * 0.9,
-    baseAlpha: 0.25 + Math.random() * 0.5,
-    twinkleSpeed: 0.0002 + Math.random() * 0.0005,
-    twinklePhase: Math.random() * Math.PI * 2,
-  }))
-}
-
-function syncCanvasSize() {
-  const canvas = canvasRef.value
-  if (!canvas) return
-  const dpr = window.devicePixelRatio || 1
-  const { clientWidth, clientHeight } = canvas
-  canvas.width = clientWidth * dpr
-  canvas.height = clientHeight * dpr
-  canvas.getContext('2d')?.setTransform(dpr, 0, 0, dpr, 0, 0)
-}
-
-function drawFrame(time: number) {
-  const canvas = canvasRef.value
-  const ctx = canvas?.getContext('2d')
-  if (!canvas || !ctx) return
-
-  ctx.clearRect(0, 0, canvas.clientWidth, canvas.clientHeight)
-  for (const star of stars) {
-    const ratio =
-      TWINKLE_MIN_RATIO +
-      (1 - TWINKLE_MIN_RATIO) * (0.5 + 0.5 * Math.sin(time * star.twinkleSpeed + star.twinklePhase))
-    ctx.globalAlpha = star.baseAlpha * ratio
-    ctx.fillStyle = '#ffffff'
-    ctx.beginPath()
-    ctx.arc(star.x * canvas.clientWidth, star.y * canvas.clientHeight, star.radius, 0, Math.PI * 2)
-    ctx.fill()
+/** 确定性伪随机(LCG):无运行时抖动,三层共 150 颗星点以单一 box-shadow 绘制,仅 GPU opacity 动画 */
+function generateLayerShadows(count: number, seed: number, maxAlpha: number): string {
+  let state = seed
+  const next = () => {
+    state = (state * 1664525 + 1013904223) >>> 0
+    return state / 0xffffffff
   }
-  ctx.globalAlpha = 1
-}
-
-function loop(time: number) {
-  drawFrame(time)
-  animationId = requestAnimationFrame(loop)
-}
-
-onMounted(() => {
-  stars = createStars()
-  syncCanvasSize()
-  resizeObserver = new ResizeObserver(syncCanvasSize)
-  resizeObserver.observe(canvasRef.value!)
-
-  if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
-    drawFrame(0)
-  } else {
-    animationId = requestAnimationFrame(loop)
+  const parts: string[] = []
+  for (let i = 0; i < count; i += 1) {
+    const x = (next() * 100).toFixed(2)
+    const y = (next() * 100).toFixed(2)
+    const alpha = (0.25 + next() * maxAlpha).toFixed(2)
+    parts.push(`${x}vw ${y}vh 0 rgba(255,255,255,${alpha})`)
   }
-})
+  return parts.join(',')
+}
 
-onBeforeUnmount(() => {
-  cancelAnimationFrame(animationId)
-  resizeObserver?.disconnect()
-})
+const layers: StarLayer[] = [
+  { shadows: generateLayerShadows(70, 104729, 0.45), size: '1px', duration: '7s', delay: '0s' },
+  { shadows: generateLayerShadows(50, 224737, 0.55), size: '1.5px', duration: '11s', delay: '-3.5s' },
+  { shadows: generateLayerShadows(30, 350377, 0.65), size: '2px', duration: '15s', delay: '-7s' },
+]
 </script>
 
 <template>
   <div class="starfield-background">
-    <canvas ref="canvasRef" class="block h-full w-full" />
+    <div
+      v-for="(layer, idx) in layers"
+      :key="idx"
+      class="starfield-layer"
+      :style="{
+        width: layer.size,
+        height: layer.size,
+        boxShadow: layer.shadows,
+        animationDuration: layer.duration,
+        animationDelay: layer.delay,
+      }"
+    />
   </div>
 </template>
 
 <style scoped>
 .starfield-background {
+  position: relative;
   width: 100%;
   height: 100%;
+  overflow: hidden;
   /* 两层极淡的径向光晕,增加纵深又不喧宾夺主 */
   background:
     radial-gradient(ellipse 80% 60% at 70% 15%, rgb(64 96 180 / 16%), transparent),
     radial-gradient(ellipse 60% 55% at 20% 85%, rgb(110 80 170 / 12%), transparent);
+}
+
+.starfield-layer {
+  position: absolute;
+  top: 0;
+  left: 0;
+  border-radius: 50%;
+  background: transparent;
+  will-change: opacity;
+  animation-name: starfield-twinkle;
+  animation-timing-function: ease-in-out;
+  animation-iteration-count: infinite;
+}
+
+@keyframes starfield-twinkle {
+  0%,
+  100% {
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .starfield-layer {
+    animation: none;
+    opacity: 0.75;
+  }
 }
 </style>

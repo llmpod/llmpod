@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import type { GlobalSearchItem, LayoutMenuGroup } from '@repo/naive-ui'
+import { SearchOutline } from '@vicons/ionicons5'
 import { goToPortalLogin, useBrand, useDialog, useVersionCheck } from '@repo/hooks'
 import { useAuthStore } from '@/store/auth'
 import { logout as logoutApi } from '@/api/auth'
 import { checkUpdate } from '@/api/version'
-import ChangePasswordDialog from '@/components/ChangePasswordDialog.vue'
 import { maybeShowFirstGuide } from '@/components/firstGuide'
+import { pinyinChars, pinyinMap } from 'virtual:llmpod-pinyin-map'
 import { useSearchActions } from './useSearchActions'
 import { useSubTabs } from './useSubTabs'
 import { allMenus } from './menus'
@@ -13,6 +14,7 @@ import { allMenus } from './menus'
 const auth = useAuthStore()
 const { brandConfig } = useBrand()
 const router = useRouter()
+const globalSearchRef = ref<{ open: () => void } | null>(null)
 
 const MENU_MIGRATION_KEY = 'llmpod:admin:menu-expanded:v1-migrated'
 
@@ -155,7 +157,7 @@ const userOptions = [
 function openChangePassword() {
   useDialog({
     title: '修改密码',
-    component: ChangePasswordDialog,
+    component: () => import('@/components/ChangePasswordDialog.vue'),
     area: 36,
     btn: { confirmText: '确认修改', cancelText: '取消' },
     dialogProps: { maskClosable: false },
@@ -196,11 +198,34 @@ async function logout() {
     <!-- 全局搜索入口移至侧栏首个菜单项上方;折叠态由 slot 透出的 collapsed 收成方形图标按钮 -->
     <template #search="{ collapsed }">
       <LmGlobalSearch
+        ref="globalSearchRef"
         :items="searchItems"
+        :pinyin-map="pinyinMap"
+        :pinyin-chars="pinyinChars"
         variant="bar"
         :collapsed="collapsed"
         recent-key="llmpod:admin:search-recent"
       />
+    </template>
+    <template #mobile-header-extra>
+      <n-tooltip placement="bottom">
+        <template #trigger>
+          <n-button
+            quaternary
+            circle
+            class="lm-icon-btn"
+            aria-label="搜索页面或操作"
+            @click="globalSearchRef?.open()"
+          >
+            <template #icon>
+              <n-icon :size="18">
+                <SearchOutline />
+              </n-icon>
+            </template>
+          </n-button>
+        </template>
+        搜索页面或操作
+      </n-tooltip>
     </template>
     <template #header-extra>
       <n-dropdown :options="userOptions" trigger="click" @select="handleUserSelect">

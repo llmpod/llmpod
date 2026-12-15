@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { useController } from './useController'
-import TopologyView from './topology/TopologyView.vue'
+const TopologyView = defineAsyncComponent(() => import('./topology/TopologyView.vue'))
 
 const {
   LmTableGroup,

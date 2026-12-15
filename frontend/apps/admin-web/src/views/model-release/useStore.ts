@@ -1,5 +1,6 @@
 import type { TableRequestContext } from '@repo/hooks'
 import type { SelectOption } from 'naive-ui'
+import { formatDecimal } from '@repo/hooks'
 import type { EndpointData } from '@/api/endpoint'
 import {
   listPublishes,
@@ -22,9 +23,128 @@ import {
   type CreateRoutePayload,
   type CreateBindingSpec,
   type UpdateBindingPayload,
+  type ImagePriceTier,
 } from '@/api/publish'
 
-export type { PublishData, RouteData, RouteStatus, ModelType, RouteBindingData, UpdateRoutePayload, CreateRoutePayload, CreateBindingSpec, UpdateBindingPayload }
+export type { PublishData, RouteData, RouteStatus, ModelType, RouteBindingData, UpdateRoutePayload, CreateRoutePayload, CreateBindingSpec, UpdateBindingPayload, ImagePriceTier }
+
+/** 图片分档定价表单行（until_edge 为空=兜底档位） */
+export interface ImagePriceTierFormItem {
+  until_edge: number | null
+  price: string
+}
+
+/** 图片分档最大长边上限（px） */
+export const IMAGE_TIER_MAX_EDGE = 2147483647
+/** 图片分档单价上限（元/张） */
+export const IMAGE_TIER_MAX_PRICE = 999999.999999
+
+/** 后端 image_tiers → 表单行 */
+export function toImagePriceTierFormItems(
+  tiers?: readonly ImagePriceTier[] | null,
+): ImagePriceTierFormItem[] {
+  return (tiers ?? []).map((tier) => ({
+    until_edge:
+      tier.until_edge == null || Number.isNaN(Number(tier.until_edge))
+        ? null
+        : Number(tier.until_edge),
+    price: tier.price == null ? '' : String(tier.price),
+  }))
+}
+
+/** 统一图片分档单价展示（去尾零） */
+function parseTierPrice(value: number | string): number {
+  const price = typeof value === 'number' ? value : Number(String(value ?? '').trim())
+  return Number.isFinite(price) ? price : Number.NaN
+}
+
+/**
+ * 表单行 → 后端 image_tiers：按 until_edge 升序、兜底档放最后；
+ * 空列表返回 null（免费）。
+ */
+export function normalizeImageTiers(
+  items?: readonly ImagePriceTierFormItem[] | null,
+): ImagePriceTier[] | null {
+  if (!items || items.length === 0) return null
+  const normalized = items.map((item) => {
+    const rawEdge = item.until_edge
+    const edge =
+      rawEdge == null || String(rawEdge).trim() === ''
+        ? null
+        : Number(rawEdge)
+    const price = String(item.price ?? '').trim()
+    return {
+      until_edge: edge !== null && Number.isFinite(edge) ? Math.trunc(edge) : null,
+      price,
+    }
+  })
+  normalized.sort((a, b) => {
+    if (a.until_edge === null && b.until_edge === null) return 0
+    if (a.until_edge === null) return 1
+    if (b.until_edge === null) return -1
+    return a.until_edge - b.until_edge
+  })
+  return normalized
+}
+
+/** 校验图片分档表单：返回 null 表示通过，否则返回首条错误文案 */
+export function validateImageTiers(
+  items?: readonly ImagePriceTierFormItem[] | null,
+): string | null {
+  const rows = items ?? []
+  let fallbackCount = 0
+  const seenEdges = new Set<number>()
+  for (let index = 0; index < rows.length; index += 1) {
+    const row = rows[index]
+    const priceText = String(row.price ?? '').trim()
+    if (!priceText) return `第 ${index + 1} 档价格必填`
+    if (!/^\d+(\.\d+)?$/.test(priceText)) {
+      return `第 ${index + 1} 档价格需为非负数字`
+    }
+    if (Number(priceText) > IMAGE_TIER_MAX_PRICE) {
+      return `第 ${index + 1} 档价格不能超过 ${IMAGE_TIER_MAX_PRICE}`
+    }
+    if (row.until_edge == null || String(row.until_edge).trim() === '') {
+      fallbackCount += 1
+      continue
+    }
+    const edge = Number(row.until_edge)
+    if (!Number.isInteger(edge) || edge < 1 || edge > IMAGE_TIER_MAX_EDGE) {
+      return `第 ${index + 1} 档最大长边需为 1 ~ ${IMAGE_TIER_MAX_EDGE} 的正整数`
+    }
+    if (seenEdges.has(edge)) return `最大长边 ${edge} 存在重复档位`
+    seenEdges.add(edge)
+  }
+  if (fallbackCount > 1) return '兜底档位（不限最大长边）至多 1 条'
+  return null
+}
+
+/** 语音识别单价归一化：空值统一为 null（不计费） */
+export function normalizeSttPrice(value?: string | number | null): string | null {
+  if (value == null) return null
+  const text = String(value).trim()
+  return text === '' ? null : text
+}
+
+/** 图片分档定价摘要：单档「¥x/张」，多档「¥最低价/张起（N 档）」，空=免费 */
+export function formatImageTiersSummary(tiers?: readonly ImagePriceTier[] | null): string {
+  if (!tiers || tiers.length === 0) return '免费'
+  const validTiers = tiers
+    .map((tier) => ({ tier, price: parseTierPrice(tier.price) }))
+    .filter((item) => Number.isFinite(item.price))
+  if (validTiers.length === 0) return '免费'
+  const minTier = validTiers.reduce((min, current) =>
+    current.price < min.price ? current : min,
+  )
+  const priceText = formatDecimal(String(minTier.tier.price))
+  return tiers.length === 1 ? `¥${priceText}/张` : `¥${priceText}/张起（${tiers.length} 档）`
+}
+
+/** 语音识别单价展示：空=免费 */
+export function formatSttPrice(value?: string | number | null): string {
+  const normalized = normalizeSttPrice(value)
+  return normalized == null ? '免费' : `¥${formatDecimal(normalized)}/秒`
+}
 
 /** 路由状态文案与标签类型映射 */
 export const routeStatusMap: Record<
@@ -76,6 +196,10 @@ export interface RouteFormValues {
   input_price_per_mtok: string
   output_price_per_mtok: string
   cached_input_price_per_mtok: string
+  /** 语音识别单价（元/秒，空串=不计费） */
+  stt_price_per_second: string
+  /** 图片长边分档定价（空数组=免费） */
+  image_tiers: ImagePriceTierFormItem[]
   failover_enabled: boolean
   failover_max_retries: number | null
   /** 创建时随请求挂上的端点(仅新建用,编辑走成员抽屉) */
@@ -91,7 +215,7 @@ export interface BindingFormValues {
 }
 
 /** Decimal 字符串去尾零展示 */
-export { formatDecimal as formatPrice } from '@repo/hooks'
+export { formatDecimal as formatPrice }
 
 /** 端点列表 → 对外模型名下拉选项:取上游模型名(served_model),同名去重(按返回顺序保留首个) */
 export function toModelNameOptions(list: EndpointData[]): SelectOption[] {
@@ -132,6 +256,8 @@ export function hasAdvancedSettings(initial?: RouteData | null): boolean {
     !!initial.input_price_per_mtok ||
     !!initial.output_price_per_mtok ||
     !!initial.cached_input_price_per_mtok ||
+    Boolean(initial.stt_price_per_second) ||
+    Boolean(initial.image_tiers?.length) ||
     initial.failover_enabled ||
     initial.failover_max_retries > 0
   )
@@ -192,6 +318,10 @@ export function useStore() {
       input_price_per_mtok: model.input_price_per_mtok || null,
       output_price_per_mtok: model.output_price_per_mtok || null,
       cached_input_price_per_mtok: model.cached_input_price_per_mtok || null,
+      stt_price_per_second:
+        model.model_type === 'stt' ? normalizeSttPrice(model.stt_price_per_second) : null,
+      image_tiers:
+        model.model_type === 'image' ? normalizeImageTiers(model.image_tiers) : null,
       failover_enabled: model.failover_enabled,
       failover_max_retries: model.failover_max_retries ?? 0,
       ...(bindings.length ? { bindings } : {}),
@@ -214,6 +344,10 @@ export function useStore() {
       input_price_per_mtok: model.input_price_per_mtok || null,
       output_price_per_mtok: model.output_price_per_mtok || null,
       cached_input_price_per_mtok: model.cached_input_price_per_mtok || null,
+      stt_price_per_second:
+        model.model_type === 'stt' ? normalizeSttPrice(model.stt_price_per_second) : null,
+      image_tiers:
+        model.model_type === 'image' ? normalizeImageTiers(model.image_tiers) : null,
       failover_enabled: model.failover_enabled,
       failover_max_retries: model.failover_max_retries,
     })

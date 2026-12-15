@@ -38,7 +38,7 @@ export default defineConfig(({ command, mode }) => {
           new URL('../../packages/http-client/src/index.ts', import.meta.url),
         ),
         '@repo/naive-ui/styles': fileURLToPath(
-          new URL('../../packages/naive-ui/src/styles/index.scss', import.meta.url),
+          new URL('../../packages/naive-ui/src/styles/index.css', import.meta.url),
         ),
         '@repo/naive-ui': fileURLToPath(new URL('../../packages/naive-ui/src', import.meta.url)),
       },

@@ -9,6 +9,8 @@ import {
   routeStatusMap,
   modelTypeMap,
   formatPrice,
+  formatImageTiersSummary,
+  formatSttPrice,
   type PublishData,
 } from './useStore'
 
@@ -102,13 +104,26 @@ export function useController() {
           title: '输入定价',
           key: 'input_price',
           width: 110,
-          render: (row) => formatPrice(row.route.input_price_per_mtok),
+          render: (row) => {
+            if (row.route.model_type === 'image') {
+              return formatImageTiersSummary(row.route.image_tiers)
+            }
+            if (row.route.model_type === 'stt') {
+              return formatSttPrice(row.route.stt_price_per_second)
+            }
+            return formatPrice(row.route.input_price_per_mtok)
+          },
         },
         {
           title: '输出定价',
           key: 'output_price',
           width: 110,
-          render: (row) => formatPrice(row.route.output_price_per_mtok),
+          render: (row) => {
+            if (row.route.model_type === 'image' || row.route.model_type === 'stt') {
+              return '—'
+            }
+            return formatPrice(row.route.output_price_per_mtok)
+          },
         },
         {
           title: '成员数',
@@ -144,7 +159,7 @@ export function useController() {
     useDialog({
       title: '新建发布',
       component: RouteForm,
-      area: 45,
+      area: 62,
       btn: { confirmText: '创建', cancelText: '取消' },
       dialogProps: { maskClosable: false },
     })
@@ -156,7 +171,7 @@ export function useController() {
       title: '编辑路由定价',
       component: RouteForm,
       props: { initial: row.route },
-      area: 45,
+      area: 62,
       btn: { confirmText: '保存', cancelText: '取消' },
       dialogProps: { maskClosable: false },
     })

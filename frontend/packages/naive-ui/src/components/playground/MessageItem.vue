@@ -72,6 +72,31 @@ const canSubmitEdit = computed(
   () => draft.value.trim() !== '' || props.message.images.length > 0,
 )
 
+/** 格式化毫秒耗时:不足 1s 显示 ms,否则显示秒。 */
+function formatMetricDuration(ms: number): string {
+  if (ms < 1000) return `${Math.round(ms)} ms`
+  return `${(ms / 1000).toFixed(ms < 10_000 ? 2 : 1)} s`
+}
+
+/** 助手消息推理观测摘要(TTFT / 总耗时 / 生成速率 / Token 用量)。 */
+const metricItems = computed<string[]>(() => {
+  const metrics = props.message.metrics
+  if (props.message.role !== 'assistant' || props.streaming || !metrics) return []
+  const items: string[] = []
+  if (metrics.ttftMs != null) items.push(`首字 ${formatMetricDuration(metrics.ttftMs)}`)
+  if (metrics.durationMs != null) items.push(`耗时 ${formatMetricDuration(metrics.durationMs)}`)
+  if (metrics.tokensPerSecond != null) items.push(`${metrics.tokensPerSecond} tok/s`)
+  const usage = metrics.usage
+  if (usage) {
+    if (usage.promptTokens != null && usage.completionTokens != null) {
+      items.push(`输入 ${usage.promptTokens} / 输出 ${usage.completionTokens} tokens`)
+    } else if (usage.totalTokens != null) {
+      items.push(`共 ${usage.totalTokens} tokens`)
+    }
+  }
+  return items
+})
+
 const showActions = computed(() => !props.streaming && !props.actionsDisabled && !editing.value)
 
 function startEdit() {
@@ -164,7 +189,12 @@ onBeforeUnmount(() => clearTimeout(copyTimer))
           </div>
           <div v-if="message.content" class="msg-item__text">{{ message.content }}</div>
         </div>
-        <div v-if="showActions" class="msg-item__actions">
+        <div v-if="metricItems.length" class="msg-item__metrics">
+        <span v-for="item in metricItems" :key="item" class="msg-item__metric">
+          {{ item }}
+        </span>
+      </div>
+      <div v-if="showActions" class="msg-item__actions">
           <button
             v-if="message.content"
             type="button"
@@ -214,6 +244,11 @@ onBeforeUnmount(() => clearTimeout(copyTimer))
           </div>
         </div>
       </div>
+      <div v-if="metricItems.length" class="msg-item__metrics">
+        <span v-for="item in metricItems" :key="item" class="msg-item__metric">
+          {{ item }}
+        </span>
+      </div>
       <div v-if="showActions" class="msg-item__actions">
         <button
           v-if="message.content"
@@ -235,248 +270,220 @@ onBeforeUnmount(() => clearTimeout(copyTimer))
   </div>
 </template>
 
-<style scoped lang="scss">
+<style scoped>
 .msg-item {
   display: flex;
   gap: 1rem;
   align-items: flex-start;
   margin-bottom: 1.2rem;
-
-  &--user {
-    flex-direction: row-reverse;
-  }
-
-  &__avatar {
-    display: flex;
-    flex-shrink: 0;
-    align-items: center;
-    justify-content: center;
-    width: 3.2rem;
-    height: 3.2rem;
-    overflow: hidden;
-    border-radius: 50%;
-
-    &--user {
-      font-size: 1.8rem;
-      color: var(--c-icon);
-      background: var(--c-fill-4);
-    }
-
-    &--assistant {
-      background: var(--c-fill-1);
-      border: 1px solid var(--c-line-strong);
-    }
-  }
-
-  &__main {
-    display: flex;
-    flex: 1;
-    flex-direction: column;
-    min-width: 0;
-
-    &--user {
-      align-items: flex-end;
-    }
-  }
-
-  &__bubble {
-    max-width: 88%;
-    padding: 1.2rem 1.4rem;
-    font-size: 1.4rem;
-    line-height: 1.7;
-    border-radius: 0.8rem;
-
-    &--user {
-      color: var(--c-inverse);
-      background: rgb(var(--n-primary-color));
-    }
-
-    &--assistant {
-      min-width: 12rem;
-      color: var(--c-default);
-      background: var(--c-fill-4);
-    }
-  }
-
-  &__images {
-    display: grid;
-    grid-template-columns: repeat(3, 1fr);
-    gap: 0.6rem;
-    margin-bottom: 0.8rem;
-
-    &--single {
-      grid-template-columns: minmax(0, 24rem);
-
-      .msg-item__image {
-        height: auto;
-      }
-
-      .msg-item__image :deep(img) {
-        height: auto;
-      }
-    }
-  }
-
-  &__image {
-    overflow: hidden;
-    width: 100%;
-    height: 10rem;
-    border-radius: 0.6rem;
-
-    :deep(img) {
-      width: 100%;
-      height: 100%;
-    }
-  }
-
-  &__text {
-    white-space: pre-wrap;
-    word-break: break-word;
-  }
-
-  &__typing {
-    display: flex;
-    gap: 0.2rem;
-    align-items: center;
-    color: var(--c-secondary);
-  }
-
-  &__typing-dots {
-    display: inline-flex;
-    gap: 0.3rem;
-
-    i {
-      width: 0.3rem;
-      height: 0.3rem;
-      background: currentColor;
-      border-radius: 50%;
-      animation: msg-typing-dot 1.2s infinite ease-in-out;
-
-      &:nth-child(2) {
-        animation-delay: 0.2s;
-      }
-
-      &:nth-child(3) {
-        animation-delay: 0.4s;
-      }
-    }
-  }
-
-  &__stopped,
-  &__error {
-    display: flex;
-    gap: 0.5rem;
-    align-items: flex-start;
-    margin-top: 0.8rem;
-    font-size: 1.3rem;
-    word-break: break-word;
-  }
-
-  &__stopped {
-    align-items: center;
-    color: var(--c-secondary);
-  }
-
-  &__error {
-    color: rgb(var(--n-error-color));
-
-    :deep(.n-icon) {
-      flex-shrink: 0;
-      margin-top: 0.3rem;
-    }
-  }
-
-  &__error-body {
-    display: flex;
-    flex: 1;
-    flex-direction: column;
-    gap: 0.5rem;
-    min-width: 0;
-  }
-
-  &__error-tags {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0.4rem;
-  }
-
-  &__error-tag {
-    padding: 0.1rem 0.6rem;
-    font-size: 1.2rem;
-    line-height: 1.6;
-    color: rgb(var(--n-error-color));
-    background: rgb(var(--n-error-color) / 0.12);
-    border-radius: 0.4rem;
-  }
-
-  &__actions {
-    display: flex;
-    gap: 0.4rem;
-    margin-top: 0.6rem;
-    visibility: hidden;
-    opacity: 0;
-    transition:
-      opacity 0.2s ease,
-      visibility 0.2s ease;
-  }
-
-  &__action {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    width: 2.4rem;
-    height: 2.4rem;
-    padding: 0;
-    font-size: 1.4rem;
-    color: var(--c-secondary);
-    cursor: pointer;
-    background: transparent;
-    border: none;
-    border-radius: 0.6rem;
-    transition: color 0.2s ease;
-
-    &:hover {
-      color: var(--c-default);
-    }
-  }
-
-  &__editor {
-    display: flex;
-    flex-direction: column;
-    gap: 0.8rem;
-    width: 88%;
-    padding: 1rem;
-    background: var(--c-fill-1);
-    border: 1px solid rgb(var(--n-primary-color));
-    border-radius: 0.8rem;
-  }
-
-  &__editor-input {
-    :deep(textarea) {
-      resize: none;
-    }
-  }
-
-  &__editor-actions {
-    display: flex;
-    gap: 0.8rem;
-    justify-content: flex-end;
-  }
-
-  &:hover &__actions {
+}
+.msg-item--user {
+  flex-direction: row-reverse;
+}
+.msg-item__avatar {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  width: 3.2rem;
+  height: 3.2rem;
+  overflow: hidden;
+  border-radius: 50%;
+}
+.msg-item__avatar--user {
+  font-size: 1.8rem;
+  color: var(--c-icon);
+  background: var(--c-fill-4);
+}
+.msg-item__avatar--assistant {
+  background: var(--c-fill-1);
+  border: 1px solid var(--c-line-strong);
+}
+.msg-item__main {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+}
+.msg-item__main--user {
+  align-items: flex-end;
+}
+.msg-item__bubble {
+  max-width: 88%;
+  padding: 1.2rem 1.4rem;
+  font-size: 1.4rem;
+  line-height: 1.7;
+  border-radius: 0.8rem;
+}
+.msg-item__bubble--user {
+  color: var(--c-inverse);
+  background: rgb(var(--n-primary-color));
+}
+.msg-item__bubble--assistant {
+  min-width: 12rem;
+  color: var(--c-default);
+  background: var(--c-fill-4);
+}
+.msg-item__images {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 0.6rem;
+  margin-bottom: 0.8rem;
+}
+.msg-item__images--single {
+  grid-template-columns: minmax(0, 24rem);
+}
+.msg-item__images--single .msg-item__image {
+  height: auto;
+}
+.msg-item__images--single .msg-item__image :deep(img) {
+  height: auto;
+}
+.msg-item__image {
+  overflow: hidden;
+  width: 100%;
+  height: 10rem;
+  border-radius: 0.6rem;
+}
+.msg-item__image :deep(img) {
+  width: 100%;
+  height: 100%;
+}
+.msg-item__text {
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.msg-item__typing {
+  display: flex;
+  gap: 0.2rem;
+  align-items: center;
+  color: var(--c-secondary);
+}
+.msg-item__typing-dots {
+  display: inline-flex;
+  gap: 0.3rem;
+}
+.msg-item__typing-dots i {
+  width: 0.3rem;
+  height: 0.3rem;
+  background: currentColor;
+  border-radius: 50%;
+  animation: msg-typing-dot 1.2s infinite ease-in-out;
+}
+.msg-item__typing-dots i:nth-child(2) {
+  animation-delay: 0.2s;
+}
+.msg-item__typing-dots i:nth-child(3) {
+  animation-delay: 0.4s;
+}
+.msg-item__stopped, .msg-item__error {
+  display: flex;
+  gap: 0.5rem;
+  align-items: flex-start;
+  margin-top: 0.8rem;
+  font-size: 1.3rem;
+  word-break: break-word;
+}
+.msg-item__stopped {
+  align-items: center;
+  color: var(--c-secondary);
+}
+.msg-item__error {
+  color: rgb(var(--n-error-color));
+}
+.msg-item__error :deep(.n-icon) {
+  flex-shrink: 0;
+  margin-top: 0.3rem;
+}
+.msg-item__error-body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 0.5rem;
+  min-width: 0;
+}
+.msg-item__error-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+.msg-item__error-tag {
+  padding: 0.1rem 0.6rem;
+  font-size: 1.2rem;
+  line-height: 1.6;
+  color: rgb(var(--n-error-color));
+  background: rgb(var(--n-error-color)/0.12);
+  border-radius: 0.4rem;
+}
+.msg-item__metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem 1rem;
+  margin-top: 0.5rem;
+  font-size: 1.15rem;
+  font-variant-numeric: tabular-nums;
+  color: var(--c-secondary);
+}
+.msg-item__actions {
+  display: flex;
+  gap: 0.4rem;
+  margin-top: 0.6rem;
+  visibility: hidden;
+  opacity: 0;
+  transition: opacity 0.2s ease, visibility 0.2s ease;
+}
+.msg-item__action {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 2.4rem;
+  height: 2.4rem;
+  padding: 0;
+  font-size: 1.4rem;
+  color: var(--c-secondary);
+  cursor: pointer;
+  background: transparent;
+  border: none;
+  border-radius: 0.6rem;
+  transition: color 0.2s ease;
+}
+.msg-item__action:hover {
+  color: var(--c-default);
+}
+.msg-item__editor {
+  display: flex;
+  flex-direction: column;
+  gap: 0.8rem;
+  width: 88%;
+  padding: 1rem;
+  background: var(--c-fill-1);
+  border: 1px solid rgb(var(--n-primary-color));
+  border-radius: 0.8rem;
+}
+.msg-item__editor-input :deep(textarea) {
+  resize: none;
+}
+.msg-item__editor-actions {
+  display: flex;
+  gap: 0.8rem;
+  justify-content: flex-end;
+}
+.msg-item:hover .msg-item__actions, .msg-item:focus-within .msg-item__actions {
+  visibility: visible;
+  opacity: 1;
+}
+@media (hover: none), (pointer: coarse) {
+  .msg-item__actions {
     visibility: visible;
     opacity: 1;
   }
 }
 
 @keyframes msg-typing-dot {
-  0%,
-  60%,
-  100% {
+  0%, 60%, 100% {
     opacity: 0.3;
     transform: translateY(0);
   }
-
   30% {
     opacity: 1;
     transform: translateY(-0.2rem);

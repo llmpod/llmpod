@@ -56,7 +56,7 @@ const gpus = computed(() => props.node?.gpus ?? [])
   />
 </template>
 
-<style scoped lang="scss">
+<style scoped>
 .gpu-title {
   display: flex;
   align-items: center;
@@ -68,14 +68,12 @@ const gpus = computed(() => props.node?.gpus ?? [])
   display: flex;
   align-items: baseline;
   gap: 8px;
-
-  &__label {
-    font-weight: 600;
-    white-space: nowrap;
-
-    &::after {
-      content: ':';
-    }
-  }
+}
+.info-row__label {
+  font-weight: 600;
+  white-space: nowrap;
+}
+.info-row__label::after {
+  content: ":";
 }
 </style>

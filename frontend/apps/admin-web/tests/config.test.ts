@@ -402,25 +402,30 @@ describe('config 调用日志', () => {
     expect(switchChecked(form)).toBe('false')
     expect(form.findAll('input[type="radio"]')).toHaveLength(0)
     expect(form.find('input[placeholder="系统默认"]').exists()).toBe(false)
+    expect(form.find('.n-alert').exists()).toBe(false)
     expect(form.text()).not.toContain('轮转方式')
     expect(form.text()).not.toContain('保留天数')
     expect(form.text()).not.toContain('容量上限')
     wrapper.unmount()
   })
 
-  it('打开开关后展示轮转设置:按时间默认选中,保留天数留空即系统默认', async () => {
+  it('打开开关后展示轮转设置:未配置默认按大小选中(对齐后端 env 默认),三档齐全', async () => {
     const { form, wrapper } = await mountBodyLog()
 
     await form.find('.n-switch').trigger('click')
     await nextTick()
 
     expect(form.text()).toContain('轮转方式')
+    expect(form.text()).toContain('按时间')
+    expect(form.text()).toContain('按大小')
+    expect(form.text()).toContain('关闭')
     const radios = form.findAll('input[type="radio"]')
-    expect(radios).toHaveLength(2)
-    expect((radios[0].element as HTMLInputElement).checked).toBe(true)
-    // time 模式只渲染「保留天数」行,空值以 placeholder 提示系统默认
-    expect(form.text()).toContain('保留天数')
-    expect(form.text()).not.toContain('容量上限')
+    expect(radios).toHaveLength(3)
+    expect((radios[1].element as HTMLInputElement).checked).toBe(true)
+    // 未配置回显归一成 size 模式:只渲染「容量上限」行,空值以 placeholder 提示系统默认
+    expect(form.text()).toContain('容量上限')
+    expect(form.text()).not.toContain('保留天数')
+    expect(form.find('.n-alert').exists()).toBe(false)
     expect(form.find('input[placeholder="系统默认"]').exists()).toBe(true)
     // 轮转设置不随开关禁用(仅按显隐控制)
     expect(form.find('input[type="radio"]').attributes('disabled')).toBeUndefined()
@@ -441,18 +446,40 @@ describe('config 调用日志', () => {
     wrapper.unmount()
   })
 
-  it('切按大小:数值行整体替换为容量上限,提交 GiB→字节,不带上未动的天数', async () => {
+  it('未配置回显下切按时间并填保留天数:数值行整体替换,同时提交 mode=time 与天数', async () => {
     const { form, wrapper } = await mountBodyLog()
 
-    // 轮转设置跟随记录开关显隐:先开启再切模式
     await form.find('.n-switch').trigger('click')
     await nextTick()
-    await form.findAll('input[type="radio"]')[1].setValue(true)
+    await form.findAll('input[type="radio"]')[0].setValue(true)
     await nextTick()
 
+    expect(form.text()).toContain('保留天数')
+    expect(form.text()).toContain('天')
+    expect(form.text()).not.toContain('容量上限')
+
+    const days = form.find('input[placeholder="系统默认"]')
+    await days.setValue('7')
+    await days.trigger('blur')
+    await saveBodyLogBtn(form).trigger('click')
+
+    await vi.waitFor(() => expect(message.success).toHaveBeenCalled())
+    // 回显 null 归一为 size 后,切到按时间会显式写入 bodyRetentionMode='time',避免后端继续按默认 size 跑
+    expect(vi.mocked(updateAdminSettings).mock.calls[0][0]).toEqual({
+      bodySnapshot: true,
+      bodyRetentionMode: 'time',
+      bodyRetentionDays: 7,
+    })
+    wrapper.unmount()
+  })
+
+  it('未配置回显下填容量上限:提交 GiB→字节,未切的轮转方式不回写', async () => {
+    const { form, wrapper } = await mountBodyLog()
+
+    await form.find('.n-switch').trigger('click')
+    await nextTick()
     expect(form.text()).toContain('容量上限')
     expect(form.text()).toContain('GiB')
-    expect(form.text()).not.toContain('保留天数')
 
     const capacity = form.find('input[placeholder="系统默认"]')
     await capacity.setValue('5')
@@ -460,10 +487,9 @@ describe('config 调用日志', () => {
     await saveBodyLogBtn(form).trigger('click')
 
     await vi.waitFor(() => expect(message.success).toHaveBeenCalled())
-    // 开启记录才能编辑轮转设置,同一次提交带上开关;天数未动不进载荷
+    // 开启记录才能编辑轮转设置,同一次提交带上开关;轮转方式未切不回写
     expect(vi.mocked(updateAdminSettings).mock.calls[0][0]).toEqual({
       bodySnapshot: true,
-      bodyRetentionMode: 'size',
       bodyMaxBytes: 5368709120,
     })
     wrapper.unmount()
@@ -495,25 +521,6 @@ describe('config 调用日志', () => {
     wrapper.unmount()
   })
 
-  it('填保留天数:仅提交 bodyRetentionDays,未切的轮转方式不回写', async () => {
-    const { form, wrapper } = await mountBodyLog()
-
-    await form.find('.n-switch').trigger('click')
-    await nextTick()
-    const days = form.find('input[placeholder="系统默认"]')
-    await days.setValue('7')
-    await days.trigger('blur')
-    await saveBodyLogBtn(form).trigger('click')
-
-    await vi.waitFor(() => expect(message.success).toHaveBeenCalled())
-    // 开启记录才能编辑轮转设置,同一次提交带上开关;轮转方式未切不回写
-    expect(vi.mocked(updateAdminSettings).mock.calls[0][0]).toEqual({
-      bodySnapshot: true,
-      bodyRetentionDays: 7,
-    })
-    wrapper.unmount()
-  })
-
   it('清空容量上限:提交 null 回落部署默认', async () => {
     settingsRow = {
       ...settingsRow,
@@ -530,6 +537,86 @@ describe('config 调用日志', () => {
 
     await vi.waitFor(() => expect(message.success).toHaveBeenCalled())
     expect(vi.mocked(updateAdminSettings).mock.calls[0][0]).toEqual({ bodyMaxBytes: null })
+    wrapper.unmount()
+  })
+
+  it('切关闭轮转:隐藏天数与容量输入,保存仅提交 bodyRetentionMode: off', async () => {
+    settingsRow = {
+      ...settingsRow,
+      bodySnapshot: true,
+      bodyRetentionMode: 'time',
+      bodyRetentionDays: 7,
+      bodyMaxBytes: 5368709120,
+    }
+    const { form, wrapper } = await mountBodyLog()
+
+    await form.findAll('input[type="radio"]')[2].setValue(true)
+    await nextTick()
+
+    expect(form.find('input[placeholder="系统默认"]').exists()).toBe(false)
+    expect(form.text()).not.toContain('保留天数')
+    expect(form.text()).not.toContain('容量上限')
+    expect(form.find('.n-alert').exists()).toBe(false)
+
+    await saveBodyLogBtn(form).trigger('click')
+    await vi.waitFor(() =>
+      expect(message.success).toHaveBeenCalledWith('调用日志设置已保存,网关将在数秒内热生效'),
+    )
+    // 仅提交轮转方式,不清空也不回写旧天数/旧容量
+    expect(vi.mocked(updateAdminSettings).mock.calls[0][0]).toEqual({ bodyRetentionMode: 'off' })
+    wrapper.unmount()
+  })
+
+  it('回显关闭轮转:切回按时间/按大小旧值保留,编辑后切关闭再切回也不清空', async () => {
+    settingsRow = {
+      ...settingsRow,
+      bodySnapshot: true,
+      bodyRetentionMode: 'off',
+      bodyRetentionDays: 7,
+      bodyMaxBytes: 5368709120,
+    }
+    const { form, wrapper } = await mountBodyLog()
+
+    const radios = () => form.findAll('input[type="radio"]')
+    expect((radios()[2].element as HTMLInputElement).checked).toBe(true)
+    expect(form.find('.n-alert').exists()).toBe(false)
+    expect(form.find('input[placeholder="系统默认"]').exists()).toBe(false)
+
+    // 切回按时间:旧天数 7 直接可用
+    await radios()[0].setValue(true)
+    await nextTick()
+    const daysInput = form.find('input[placeholder="系统默认"]')
+    expect(Number((daysInput.element as HTMLInputElement).value)).toBe(7)
+
+    // 修改天数后再切到关闭又切回按时间:未保存的编辑值同样不被联动清空
+    await daysInput.setValue('14')
+    await daysInput.trigger('blur')
+    await radios()[2].setValue(true)
+    await nextTick()
+    expect(form.find('input[placeholder="系统默认"]').exists()).toBe(false)
+    await radios()[0].setValue(true)
+    await nextTick()
+    expect(Number((form.find('input[placeholder="系统默认"]').element as HTMLInputElement).value)).toBe(14)
+
+    // 切到按大小:旧容量 5 GiB 直接可用
+    await radios()[1].setValue(true)
+    await nextTick()
+    expect(Number((form.find('input[placeholder="系统默认"]').element as HTMLInputElement).value)).toBe(5)
+    wrapper.unmount()
+  })
+
+  it('保存失败(如后端 422):不触发成功提示', async () => {
+    vi.mocked(updateAdminSettings).mockRejectedValueOnce(new Error('422 validation error'))
+    settingsRow = { ...settingsRow, bodySnapshot: true, bodyRetentionMode: 'size' }
+    const { form, wrapper } = await mountBodyLog()
+
+    await form.findAll('input[type="radio"]')[2].setValue(true)
+    await nextTick()
+    await saveBodyLogBtn(form).trigger('click')
+    await flushPromises()
+
+    expect(updateAdminSettings).toHaveBeenCalledWith({ bodyRetentionMode: 'off' })
+    expect(message.success).not.toHaveBeenCalled()
     wrapper.unmount()
   })
 

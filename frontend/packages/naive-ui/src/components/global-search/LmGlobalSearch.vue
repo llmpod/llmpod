@@ -1,9 +1,8 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { NButton, NIcon, NModal, NScrollbar, NTooltip } from 'naive-ui'
 import { SearchOutline } from '@vicons/ionicons5'
 import type { GlobalSearchItem } from './types'
-import type { pinyin } from 'pinyin-pro'
 
 defineOptions({ name: 'LmGlobalSearch' })
 
@@ -20,6 +19,10 @@ interface Props {
   variant?: 'icon' | 'bar'
   /** bar 形态的折叠态:收起占位文字与快捷键,宽度收成方形图标按钮 */
   collapsed?: boolean
+  /** 构建期预计算的 label → [全拼, 首字母] 映射(零运行时 pinyin-pro 开销) */
+  pinyinMap?: Readonly<Record<string, readonly [string, string]>>
+  /** 构建期预计算的单字 → 拼音映射(动态 label 兜底) */
+  pinyinChars?: Readonly<Record<string, string>>
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -28,6 +31,8 @@ const props = withDefaults(defineProps<Props>(), {
   recentKey: undefined,
   variant: 'icon',
   collapsed: false,
+  pinyinMap: undefined,
+  pinyinChars: undefined,
 })
 
 const show = ref(false)
@@ -35,6 +40,12 @@ const keyword = ref('')
 const activeIndex = ref(0)
 const inputRef = ref<HTMLInputElement>()
 const listRef = ref<HTMLElement>()
+/** 键鼠隔离:键盘 ↑/↓ 滚动列表时鼠标可能静止在某行上触发伪 hover,须真实指针位移才切回鼠标高亮 */
+let ignoreMouseSelection = false
+let lastPointerX = -1
+let lastPointerY = -1
+const LISTBOX_ID = 'lm-global-search-listbox'
+const optionIdOf = (index: number) => `lm-global-search-option-${index}`
 
 const isMac = /Mac|iPhone|iPad/.test(navigator.platform)
 
@@ -47,39 +58,43 @@ interface SearchIndex {
 }
 let indexCache = new WeakMap<GlobalSearchItem, SearchIndex>()
 
-/**
- * pinyin-pro(约 300KB)按需加载:仅 Ctrl+K 面板的拼音检索用,不进首屏。
- * 首次 open() 才拉取;未就绪时 getIndex 跳过拼音字段,label/关键词匹配不受影响,
- * 就绪后 pinyinFn 赋值触发 filtered 重算并重建索引,拼音匹配自动生效。
- */
-const pinyinFn = shallowRef<typeof pinyin | null>(null)
-let pinyinLoading: Promise<typeof pinyin> | null = null
+watch(
+  [() => props.pinyinMap, () => props.pinyinChars],
+  () => {
+    indexCache = new WeakMap()
+  },
+)
 
-function ensurePinyin(): Promise<typeof pinyin> {
-  if (!pinyinLoading) {
-    pinyinLoading = import('pinyin-pro').then((mod) => {
-      pinyinFn.value = mod.pinyin
-      indexCache = new WeakMap()
-      return mod.pinyin
-    })
+/** 通过构建期静态拼音表 O(1) 解析全拼/首字母,未收录的动态文案按单字表兜底。 */
+function resolveStaticPinyin(label: string): readonly [string, string] {
+  const exact = props.pinyinMap?.[label]
+  if (exact) return exact
+  const chars = props.pinyinChars
+  if (!chars) return ['', '']
+  let full = ''
+  let first = ''
+  for (const ch of label) {
+    const py = chars[ch]
+    if (py) {
+      full += py
+      first += py[0] ?? ''
+    } else {
+      const lower = ch.toLowerCase()
+      full += lower
+      first += lower
+    }
   }
-  return pinyinLoading
+  return [full, first]
 }
 
 function getIndex(item: GlobalSearchItem): SearchIndex {
   let index = indexCache.get(item)
   if (!index) {
-    const pinyin = pinyinFn.value
+    const [pinyinFull, pinyinFirst] = resolveStaticPinyin(item.label)
     index = {
       labelLower: item.label.toLowerCase(),
-      pinyinFull: pinyin
-        ? pinyin(item.label, { toneType: 'none', type: 'array' }).join('').toLowerCase()
-        : '',
-      pinyinFirst: pinyin
-        ? pinyin(item.label, { pattern: 'first', toneType: 'none', type: 'array' })
-            .join('')
-            .toLowerCase()
-        : '',
+      pinyinFull,
+      pinyinFirst,
       keywords: (item.keywords ?? []).map((word) => word.toLowerCase()),
     }
     indexCache.set(item, index)
@@ -173,6 +188,12 @@ const rows = computed(() =>
   })),
 )
 
+const activeOptionId = computed(() =>
+  rows.value.length > 0 && activeIndex.value >= 0 && activeIndex.value < rows.value.length
+    ? optionIdOf(activeIndex.value)
+    : undefined,
+)
+
 watch(keyword, () => {
   activeIndex.value = 0
 })
@@ -181,8 +202,20 @@ function open() {
   show.value = true
   keyword.value = ''
   activeIndex.value = 0
-  void ensurePinyin()
+  ignoreMouseSelection = false
+  lastPointerX = -1
+  lastPointerY = -1
   void nextTick(() => inputRef.value?.focus())
+}
+
+function onItemMouseMove(event: MouseEvent, index: number) {
+  if (ignoreMouseSelection) {
+    if (event.clientX === lastPointerX && event.clientY === lastPointerY) return
+    ignoreMouseSelection = false
+  }
+  lastPointerX = event.clientX
+  lastPointerY = event.clientY
+  if (activeIndex.value !== index) activeIndex.value = index
 }
 
 async function run(item: GlobalSearchItem) {
@@ -204,6 +237,7 @@ function onKeydown(event: KeyboardEvent) {
   if (event.isComposing) return
   if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
     event.preventDefault()
+    ignoreMouseSelection = true
     const step = event.key === 'ArrowDown' ? 1 : -1
     const total = rows.value.length
     if (total) activeIndex.value = (activeIndex.value + step + total) % total
@@ -258,7 +292,7 @@ defineExpose({ open })
   <!-- 触发入口 · icon 形态:头部纯图标按钮,点击或 Ctrl/⌘+K 唤起 -->
   <n-tooltip v-if="variant === 'icon'" trigger="hover" :delay="500">
     <template #trigger>
-      <n-button quaternary circle :focusable="false" :aria-label="placeholder" @click="open">
+      <n-button quaternary circle :aria-label="placeholder" @click="open">
         <template #icon>
           <n-icon :size="18">
             <SearchOutline />
@@ -298,6 +332,11 @@ defineExpose({ open })
         <input
           ref="inputRef"
           v-model="keyword"
+          role="combobox"
+          aria-autocomplete="list"
+          :aria-expanded="show"
+          :aria-controls="LISTBOX_ID"
+          :aria-activedescendant="activeOptionId"
           class="flex-1 h-[5.2rem] bg-transparent outline-none text-sm text-strong lm-global-search-input"
           :placeholder="placeholder"
           @keydown="onKeydown"
@@ -306,7 +345,13 @@ defineExpose({ open })
       </div>
 
       <n-scrollbar style="max-height: 40rem">
-        <div v-if="rows.length" ref="listRef" class="p-[.8rem]">
+        <div
+          v-if="rows.length"
+          :id="LISTBOX_ID"
+          ref="listRef"
+          role="listbox"
+          class="p-[.8rem]"
+        >
           <template v-for="row in rows" :key="row.item.key">
             <div
               v-if="row.groupStart"
@@ -315,11 +360,14 @@ defineExpose({ open })
               {{ row.item.group }}
             </div>
             <div
+              :id="optionIdOf(row.index)"
               :data-index="row.index"
+              role="option"
+              :aria-selected="row.index === activeIndex"
               class="flex items-center gap-[1rem] px-[.8rem] h-[3.6rem] rounded-[.6rem] cursor-pointer text-sm"
               :class="row.index === activeIndex ? 'bg-fill-3 text-strong' : 'text-default'"
               @click="run(row.item)"
-              @mouseenter="activeIndex = row.index"
+              @mousemove="onItemMouseMove($event, row.index)"
             >
               <component
                 :is="row.item.icon"

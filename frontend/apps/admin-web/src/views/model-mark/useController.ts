@@ -1,4 +1,5 @@
 import { onMounted } from 'vue'
+import { resolvePlaygroundMode } from '@repo/naive-ui'
 import { useStore, type RouteData } from './useStore'
 
 export function useController() {
@@ -30,9 +31,12 @@ export function useController() {
     detailDrawerShow.value = true
   }
 
-  /** 在线调试:跳转 Playground,携带模型名供动态加载 */
+  /** 在线调试:跳转 Playground,携带模型名;图像/视频类同步附带 ?tab= 一步定位工坊 */
   function goPlayground(model: RouteData) {
-    router.push({ name: 'playground', query: { model: model.name } })
+    const mode = resolvePlaygroundMode(model.model_type)
+    const query: Record<string, string> = { model: model.name }
+    if (mode && mode !== 'chat') query.tab = mode
+    router.push({ name: 'playground', query })
   }
 
   return {

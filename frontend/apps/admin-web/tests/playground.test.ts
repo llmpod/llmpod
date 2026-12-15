@@ -3,22 +3,45 @@ import { h } from 'vue'
 import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
+const routerState = vi.hoisted(() => ({
+  query: {} as Record<string, unknown>,
+  replace: vi.fn(),
+  push: vi.fn(),
+}))
+
 vi.mock('@repo/naive-ui', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@repo/naive-ui')>()
-  return { ...actual, createChatSender: vi.fn(() => ({ send: vi.fn() })) }
+  return {
+    ...actual,
+    createChatSender: vi.fn(() => ({ send: vi.fn() })),
+    createImageSender: vi.fn(() => vi.fn()),
+    createAudioSender: vi.fn(() => ({
+      transcribe: vi.fn(),
+      synthesize: vi.fn(),
+      designVoice: vi.fn(),
+      cloneVoice: vi.fn(),
+    })),
+    createVideoSender: vi.fn(() => vi.fn()),
+  }
 })
 vi.mock('@repo/hooks', () => ({ message: { error: vi.fn() } }))
-vi.mock('vue-router', () => ({ useRoute: () => ({ query: {} }) }))
+vi.mock('vue-router', () => ({
+  useRoute: () => ({ query: routerState.query }),
+  useRouter: () => ({ replace: routerState.replace, push: routerState.push }),
+}))
 vi.mock('@/api/publish', () => ({ listPublishes: vi.fn() }))
+vi.mock('@/api/endpoint', () => ({ listEndpoints: vi.fn() }))
 vi.mock('@/store/auth', () => {
   const auth = { token: '' }
   return { useAuthStore: () => auth, __auth: auth }
 })
 
-import { createChatSender } from '@repo/naive-ui'
+import { createAudioSender, createChatSender, createImageSender } from '@repo/naive-ui'
 import { message } from '@repo/hooks'
+import { listEndpoints } from '@/api/endpoint'
 import { listPublishes } from '@/api/publish'
 import * as authModule from '@/store/auth'
+import { searchTabs } from '@/views/playground/tabs'
 import { useController } from '@/views/playground/useController'
 
 const auth = (authModule as unknown as { __auth: { token: string } }).__auth
@@ -56,8 +79,10 @@ const publishFixtures = [
 
 beforeEach(() => {
   vi.clearAllMocks()
+  routerState.query = {}
   auth.token = 'admin-session-token'
   vi.mocked(listPublishes).mockResolvedValue(publishFixtures as never)
+  vi.mocked(listEndpoints).mockResolvedValue([] as never)
 })
 
 function mountController() {
@@ -123,5 +148,110 @@ describe('playground useController', () => {
     expect(controller.models.value).toEqual([])
     expect(message.error).toHaveBeenCalledWith('模型列表加载失败,请稍后重试')
     wrapper.unmount()
+  })
+
+  it('多模态扩展:同时纳入已发布的图像与语音(stt/tts)模型,隐藏视频并按 ?tab= 同步工坊', async () => {
+    routerState.query = { tab: 'audio' }
+    vi.mocked(listPublishes).mockResolvedValue([
+      ...publishFixtures,
+      {
+        route: { name: 'flux-pro', status: 'published', model_type: 'image', tags: ['图像生成'] },
+        bindings: [],
+      },
+      {
+        route: { name: 'whisper-v3', status: 'published', model_type: 'stt', tags: [] },
+        bindings: [],
+      },
+      {
+        route: { name: 'qwen3-tts', status: 'published', model_type: 'tts', tags: [] },
+        bindings: [],
+      },
+      {
+        route: { name: 'wan2.2', status: 'published', model_type: 'video', tags: [] },
+        bindings: [],
+      },
+    ] as never)
+
+    const { controller, wrapper } = mountController()
+    await flushPromises()
+
+    expect(controller.activeMode.value).toBe('audio')
+    expect(controller.models.value.map((m) => `${m.value}:${m.mode}`)).toEqual([
+      'deepseek-v3:chat',
+      'qwen-vl:chat',
+      'flux-pro:image',
+      'whisper-v3:audio',
+      'qwen3-tts:audio',
+    ])
+    expect(createImageSender).toHaveBeenCalledTimes(1)
+    expect(createAudioSender).toHaveBeenCalledTimes(1)
+    expect(createAudioSender).toHaveBeenCalledWith(
+      expect.objectContaining({ forwardedProxy: true }),
+    )
+
+    controller.activeMode.value = 'image'
+    expect(routerState.replace).toHaveBeenCalledWith({ query: { tab: 'image' } })
+
+    controller.goModelRelease()
+    expect(routerState.push).toHaveBeenCalledWith({ name: 'model-release' })
+
+    wrapper.unmount()
+
+    // 视频生成页已隐藏:?tab=video 挂载时自动回退到 chat,且全局搜索不含 video
+    routerState.query = { tab: 'video' }
+    const hidden = mountController()
+    await flushPromises()
+    expect(hidden.controller.activeMode.value).toBe('chat')
+    expect(searchTabs.map((t) => t.tab)).toEqual(['image', 'audio'])
+    const audioTab = searchTabs.find((t) => t.tab === 'audio')
+    const imageTab = searchTabs.find((t) => t.tab === 'image')
+    expect(audioTab?.keywords).toEqual(
+      expect.arrayContaining(['语音翻译', '音色管理']),
+    )
+    expect(audioTab?.keywords).not.toEqual(
+      expect.arrayContaining(['realtime', '实时转录', '实时语音转录', '实时语音通话']),
+    )
+    expect(imageTab?.keywords).toEqual(expect.arrayContaining(['图生图', '图片编辑']))
+    hidden.wrapper.unmount()
+  })
+
+  it('关联来源端点聚合实例健康态与框架标识,端点接口失败时降级不影响模型加载', async () => {
+    vi.mocked(listPublishes).mockResolvedValue([
+      {
+        route: { name: 'flux-pro', status: 'published', model_type: 'image', tags: [] },
+        bindings: [{ id: 1, route_id: 1, endpoint_id: 101, weight: 1, priority: 10, enabled: true }],
+      },
+      {
+        route: { name: 'whisper-v3', status: 'published', model_type: 'stt', tags: [] },
+        bindings: [{ id: 2, route_id: 2, endpoint_id: 102, weight: 1, priority: 10, enabled: true }],
+      },
+      {
+        route: { name: 'broken-img', status: 'published', model_type: 'image', tags: [] },
+        bindings: [{ id: 3, route_id: 3, endpoint_id: 103, weight: 1, priority: 10, enabled: true }],
+      },
+    ] as never)
+    vi.mocked(listEndpoints).mockResolvedValue([
+      { id: 101, engine_type: 'vllm', health_status: 'healthy', enabled: true, provider_name: null },
+      { id: 102, engine_type: 'sglang', health_status: 'degraded', enabled: true, provider_name: null },
+      { id: 103, engine_type: 'external', health_status: 'down', enabled: true, provider_name: 'OpenAI' },
+    ] as never)
+
+    const { controller, wrapper } = mountController()
+    await flushPromises()
+
+    expect(controller.models.value).toEqual([
+      expect.objectContaining({ value: 'flux-pro', healthStatus: 'healthy', framework: 'vLLM' }),
+      expect.objectContaining({ value: 'whisper-v3', healthStatus: 'cold-start', framework: 'SGLang' }),
+      expect.objectContaining({ value: 'broken-img', healthStatus: 'error', framework: 'OpenAI' }),
+    ])
+    wrapper.unmount()
+
+    // 降级验证:listEndpoints 失败不报错也不影响模型列表展示
+    vi.mocked(listEndpoints).mockRejectedValueOnce(new Error('forbidden'))
+    const fallback = mountController()
+    await flushPromises()
+    expect(fallback.controller.models.value).toHaveLength(3)
+    expect(message.error).not.toHaveBeenCalled()
+    fallback.wrapper.unmount()
   })
 })

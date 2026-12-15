@@ -1,4 +1,16 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
+import type { Component } from 'vue'
+import {
+  LmCheckboxGroup,
+  LmInput,
+  LmInputNumber,
+  LmPassword,
+  LmRadioGroup,
+  LmSelect,
+  LmSwitch,
+  LmTextarea,
+} from '@repo/naive-ui/components/form'
+import { LmDatePickerAsync, LmTreeSelectAsync } from '@repo/naive-ui/components/form/lazy'
 import type {
   FormButtonSchema,
   FormComponentName,
@@ -16,27 +28,28 @@ type FieldExtra = Omit<FormItemConfig, 'attrs'> & {
 
 function createField(
   component: FormComponentName,
+  resolveComponent: () => Component,
   label: string,
   field: string,
   config: FieldExtra = {},
 ): FormFieldSchema {
-  return { type: 'field', component, label, field, ...config }
+  return { type: 'field', component, resolveComponent, label, field, ...config }
 }
 
 export function FormInput(label: string, field: string, config: FieldExtra = {}) {
-  return createField('LmInput', label, field, config)
+  return createField('LmInput', () => LmInput, label, field, config)
 }
 
 export function FormTextarea(label: string, field: string, config: FieldExtra = {}) {
-  return createField('LmTextarea', label, field, config)
+  return createField('LmTextarea', () => LmTextarea, label, field, config)
 }
 
 export function FormPassword(label: string, field: string, config: FieldExtra = {}) {
-  return createField('LmPassword', label, field, config)
+  return createField('LmPassword', () => LmPassword, label, field, config)
 }
 
 export function FormInputNumber(label: string, field: string, config: FieldExtra = {}) {
-  return createField('LmInputNumber', label, field, config)
+  return createField('LmInputNumber', () => LmInputNumber, label, field, config)
 }
 
 export function FormSelect(
@@ -45,7 +58,7 @@ export function FormSelect(
   options: FormOptions,
   config: FieldExtra = {},
 ) {
-  return createField('LmSelect', label, field, {
+  return createField('LmSelect', () => LmSelect, label, field, {
     ...config,
     attrs: { clearable: true, ...config.attrs, options },
   })
@@ -57,7 +70,7 @@ export function FormTreeSelect(
   options: FormTreeOptions,
   config: FieldExtra = {},
 ) {
-  return createField('LmTreeSelect', label, field, {
+  return createField('LmTreeSelect', () => LmTreeSelectAsync, label, field, {
     ...config,
     attrs: { clearable: true, ...config.attrs, options },
   })
@@ -69,7 +82,7 @@ export function FormRadioGroup(
   options: FormOptions,
   config: FieldExtra = {},
 ) {
-  return createField('LmRadioGroup', label, field, {
+  return createField('LmRadioGroup', () => LmRadioGroup, label, field, {
     ...config,
     attrs: { ...config.attrs, options },
   })
@@ -81,7 +94,7 @@ export function FormRadioButtonGroup(
   options: FormOptions,
   config: FieldExtra = {},
 ) {
-  return createField('LmRadioGroup', label, field, {
+  return createField('LmRadioGroup', () => LmRadioGroup, label, field, {
     ...config,
     attrs: { button: true, ...config.attrs, options },
   })
@@ -93,18 +106,18 @@ export function FormCheckboxGroup(
   options: FormOptions,
   config: FieldExtra = {},
 ) {
-  return createField('LmCheckboxGroup', label, field, {
+  return createField('LmCheckboxGroup', () => LmCheckboxGroup, label, field, {
     ...config,
     attrs: { ...config.attrs, options },
   })
 }
 
 export function FormSwitch(label: string, field: string, config: FieldExtra = {}) {
-  return createField('LmSwitch', label, field, config)
+  return createField('LmSwitch', () => LmSwitch, label, field, config)
 }
 
 export function FormDatePicker(label: string, field: string, config: FieldExtra = {}) {
-  return createField('LmDatePicker', label, field, config)
+  return createField('LmDatePicker', () => LmDatePickerAsync, label, field, config)
 }
 
 export function FormGroup(

@@ -6,12 +6,16 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   LmVirtualText,
   estimateVirtualTextHeight,
+  findVirtualLineMatches,
   formatTextSize,
   prepareVirtualText,
+  splitHighlightSegments,
   splitTextToVirtualLines,
   stringifyVirtualContent,
   type VirtualTextLine,
 } from '../../src'
+
+const virtualScrollToSpy = vi.fn()
 
 /** 捕获 NVirtualList(name='VirtualList') props 并渲染前若干项，规避 happy-dom 下 ResizeObserver 测得 0 高度问题 */
 const VirtualListStub = defineComponent({
@@ -24,7 +28,8 @@ const VirtualListStub = defineComponent({
     paddingTop: { type: [Number, String], default: 0 },
     paddingBottom: { type: [Number, String], default: 0 },
   },
-  setup(props, { slots }) {
+  setup(props, { slots, expose }) {
+    expose({ scrollTo: virtualScrollToSpy })
     return () =>
       h(
         'div',
@@ -150,6 +155,19 @@ describe('virtual-text 纯函数', () => {
     expect(formatTextSize(150 * 1024)).toBe('150 KB')
     expect(formatTextSize(2.5 * 1024 * 1024)).toBe('2.50 MB')
   })
+
+  it('findVirtualLineMatches / splitHighlightSegments 纯函数行为', () => {
+    const rows = [{ text: 'INFO boot' }, { text: 'ERROR timeout' }, { text: 'error retry' }]
+    expect(findVirtualLineMatches(rows, 'ERROR')).toEqual([1, 2])
+    expect(findVirtualLineMatches(rows, '   ')).toEqual([])
+
+    expect(splitHighlightSegments('Error: error!', 'error')).toEqual([
+      { text: 'Error', hit: true },
+      { text: ': ', hit: false },
+      { text: 'error', hit: true },
+      { text: '!', hit: false },
+    ])
+  })
 })
 
 describe('LmVirtualText 组件', () => {
@@ -253,5 +271,112 @@ describe('LmVirtualText 组件', () => {
 
   it('保留 NVirtualList 真实组件引用检查（确保导出类型完整）', () => {
     expect(NVirtualList).toBeDefined()
+  })
+
+  it('顶部右上角仅保留复制按钮，容器聚焦后 Ctrl+F 在容器内右上角呼出悬浮搜索框', async () => {
+    virtualScrollToSpy.mockClear()
+    const content = [
+      'line-0 alpha',
+      'line-1 ERROR first',
+      'line-2 beta',
+      'line-3 error second',
+    ].join('\n')
+
+    const wrapper = mount(LmVirtualText, {
+      props: { title: '响应体', content, defer: false },
+      attachTo: document.body,
+      global: { stubs: { VirtualList: VirtualListStub } },
+    })
+
+    // 右上角仅保留「复制」按钮，不再渲染查找 / 自动换行 / 下载按钮
+    const headerButtons = wrapper.findAll('button')
+    expect(headerButtons).toHaveLength(1)
+    expect(headerButtons[0].text()).toContain('复制')
+    expect(wrapper.text()).not.toContain('自动换行')
+    expect(wrapper.text()).not.toContain('下载')
+
+    // 容器可聚焦，未按 Ctrl+F 时搜索浮层不展示
+    const body = wrapper.find('.lm-vt-body')
+    expect(body.exists()).toBe(true)
+    expect(body.attributes('tabindex')).toBe('0')
+    expect(body.find('.lm-vt-find').exists()).toBe(false)
+
+    // 聚焦容器后按 Ctrl+F，在容器内部右上角呼出搜索浮层
+    ;(body.element as HTMLElement).focus()
+    await body.trigger('keydown', { key: 'f', ctrlKey: true })
+    await nextTick()
+    const findWidget = body.find('.lm-vt-find')
+    expect(findWidget.exists()).toBe(true)
+    const input = findWidget.find('.lm-vt-search__input')
+    expect(input.exists()).toBe(true)
+
+    await input.setValue('error')
+    await nextTick()
+    expect(findWidget.text()).toContain('1 / 2')
+    expect(body.findAll('mark.lm-vt-hit').length).toBeGreaterThan(0)
+    expect(virtualScrollToSpy).toHaveBeenCalledWith({ index: 1 })
+
+    // 下一处匹配跳到下标 3
+    await findWidget.find('[aria-label="下一处匹配"]').trigger('click')
+    await nextTick()
+    expect(findWidget.text()).toContain('2 / 2')
+    expect(virtualScrollToSpy).toHaveBeenLastCalledWith({ index: 3 })
+
+    // 开启「仅看匹配」只传命中行给虚拟列表，且悬浮搜索框仍留在容器内
+    const onlyBtn = findWidget.findAll('button').find((b) => b.text().includes('仅看匹配'))!
+    await onlyBtn.trigger('click')
+    await nextTick()
+    const items = wrapper.findComponent(VirtualListStub).props('items') as VirtualTextLine[]
+    expect(items.map((row) => row.text)).toEqual(['line-1 ERROR first', 'line-3 error second'])
+    expect(body.find('.lm-vt-find').exists()).toBe(true)
+
+    // 仅看匹配无结果时，悬浮搜索框不消失且展示无结果提示
+    await input.setValue('not-found-xyz')
+    await nextTick()
+    expect(body.find('.lm-vt-find').exists()).toBe(true)
+    expect(body.text()).toContain('未找到包含「not-found-xyz」的内容')
+
+    // 按 Esc 关闭搜索浮层并阻止冒泡（避免误关外层详情弹窗），焦点归还容器
+    const outerEscSpy = vi.fn()
+    document.body.addEventListener('keydown', outerEscSpy)
+    try {
+      await input.trigger('keydown', { key: 'Escape' })
+      await nextTick()
+      expect(body.find('.lm-vt-find').exists()).toBe(false)
+      expect(outerEscSpy).not.toHaveBeenCalled()
+      expect(document.activeElement).toBe(body.element)
+    } finally {
+      document.body.removeEventListener('keydown', outerEscSpy)
+    }
+
+    wrapper.unmount()
+  })
+
+  it('双容器并存时，仅当前聚焦容器响应 Ctrl+F 呼出搜索框', async () => {
+    const Host = defineComponent({
+      components: { LmVirtualText },
+      template: `
+        <div>
+          <LmVirtualText class="req-box" title="请求体" content="req alpha" :defer="false" />
+          <LmVirtualText class="res-box" title="响应体" content="res beta" :defer="false" />
+        </div>
+      `,
+    })
+    const wrapper = mount(Host, {
+      attachTo: document.body,
+      global: { stubs: { VirtualList: VirtualListStub } },
+    })
+
+    const reqBody = wrapper.find('.req-box .lm-vt-body')
+    const resBody = wrapper.find('.res-box .lm-vt-body')
+
+    ;(resBody.element as HTMLElement).focus()
+    await resBody.trigger('keydown', { key: 'f', ctrlKey: true })
+    await nextTick()
+
+    expect(reqBody.find('.lm-vt-find').exists()).toBe(false)
+    expect(resBody.find('.lm-vt-find').exists()).toBe(true)
+
+    wrapper.unmount()
   })
 })

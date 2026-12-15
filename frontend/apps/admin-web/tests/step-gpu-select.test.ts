@@ -24,7 +24,7 @@ vi.mock('@vue-flow/core', async () => {
       template: `
         <div class="vue-flow-stub">
           <div v-for="node in nodes" :key="node.id">
-            <slot :name="'node-' + node.type" v-bind="{ ...node, zIndex: 0, events: {} }" />
+            <slot :name="'node-' + node.type" v-bind="{ selected: false, connectable: false, dragging: false, resizing: false, dimensions: { width: 100, height: 100 }, sourcePosition: 'right', targetPosition: 'left', zIndex: 0, events: {}, ...node }" />
           </div>
         </div>
       `,

@@ -8,6 +8,12 @@ import {
 import presetRemToPx from '@unocss/preset-rem-to-px'
 
 export default defineConfig({
+  content: {
+    pipeline: {
+      include: [/\.(vue|tsx|ts|html)($|\?)/],
+      exclude: [/[\\/]node_modules[\\/]/, /[\\/]\.git[\\/]/, /[\\/]dist[\\/]/],
+    },
+  },
   presets: [presetWind3(), presetAttributify(), presetRemToPx({ baseFontSize: 10 })],
   transformers: [transformerDirectives(), transformerVariantGroup()],
   blocklist: [/\$\{[^}]*\}/],

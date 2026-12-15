@@ -76,6 +76,66 @@ export function htmlToPlainText(html: string): string {
     .replace(/&amp;/g, '&')
 }
 
+function escapeHtmlText(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#x27;')
+}
+
+/** 在控制台行列表中大小写不敏感查找命中行下标(0 基) */
+export function findConsoleMatchIndices(
+  lines: ReadonlyArray<{ text: string }>,
+  keyword: string,
+): number[] {
+  const query = keyword.trim().toLowerCase()
+  if (!query) return []
+  const matched: number[] = []
+  for (let index = 0; index < lines.length; index += 1) {
+    if (lines[index]!.text.toLowerCase().includes(query)) {
+      matched.push(index)
+    }
+  }
+  return matched
+}
+
+/**
+ * 在 ansi_up 输出的 HTML 中仅对可见文本节点做关键词高亮(不破坏 <span style> 标签与 HTML 实体)。
+ * 注意:跨 ANSI 颜色切换边界拆开的关键词不做跨标签拼接,保留原始配色且保证 100% XSS 安全。
+ */
+export function highlightAnsiHtml(html: string, keyword: string): string {
+  const query = keyword.trim()
+  if (!query || !html) return html
+  const lowerQuery = query.toLowerCase()
+  const queryLen = lowerQuery.length
+
+  return html.replace(/(<[^>]*>)|([^<]+)/g, (_full, tag?: string, textNode?: string) => {
+    if (tag) return tag
+    if (!textNode) return ''
+    const plain = htmlToPlainText(textNode)
+    const lowerPlain = plain.toLowerCase()
+    if (!lowerPlain.includes(lowerQuery)) return textNode
+
+    let out = ''
+    let cursor = 0
+    while (cursor < plain.length) {
+      const hitAt = lowerPlain.indexOf(lowerQuery, cursor)
+      if (hitAt === -1) {
+        out += escapeHtmlText(plain.slice(cursor))
+        break
+      }
+      if (hitAt > cursor) {
+        out += escapeHtmlText(plain.slice(cursor, hitAt))
+      }
+      out += `<mark class="console-search-hit">${escapeHtmlText(plain.slice(hitAt, hitAt + queryLen))}</mark>`
+      cursor = hitAt + queryLen
+    }
+    return out
+  })
+}
+
 /** 控制台跨屏选区端点:index 为行下标(0 基),offset 为行内可见纯文本字符偏移 */
 export interface ConsoleSelectionPoint {
   index: number
@@ -187,32 +247,42 @@ function isYesterday(d: Date, now: number): boolean {
   )
 }
 
-/** 相对时间:刚刚 / N 秒前 / N 分钟前 / N 小时前 / 昨天 HH:mm / MM-DD HH:mm;未来按刚刚;非法原样 */
-export function formatRelativeTime(iso: string, now: number): string {
-  const d = new Date(iso)
-  if (Number.isNaN(d.getTime())) return iso
-  const diff = now - d.getTime()
+/** 相对时间(基于已解析的时间戳,零 new Date(iso) 重复开销):刚刚 / N 秒前 / N 分钟前 / N 小时前 / 昨天 HH:mm / MM-DD HH:mm */
+export function formatRelativeTimeFromTs(ts: number, rawIso: string, now: number): string {
+  if (Number.isNaN(ts)) return rawIso
+  const diff = now - ts
   if (diff < 5000) return '刚刚'
   if (diff < 60000) return `${Math.floor(diff / 1000)} 秒前`
   if (diff < 3600000) return `${Math.floor(diff / 60000)} 分钟前`
   if (diff < 86400000) return `${Math.floor(diff / 3600000)} 小时前`
+  const d = new Date(ts)
   const hm = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`
   return isYesterday(d, now) ? `昨天 ${hm}` : `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${hm}`
 }
 
+/** 相对时间:刚刚 / N 秒前 / N 分钟前 / N 小时前 / 昨天 HH:mm / MM-DD HH:mm;未来按刚刚;非法原样 */
+export function formatRelativeTime(iso: string, now: number): string {
+  return formatRelativeTimeFromTs(Date.parse(iso), iso, now)
+}
+
 /** 绝对时间:YYYY-MM-DD HH:mm:ss;非法原样 */
 export function formatAbsoluteTime(iso: string): string {
-  const d = new Date(iso)
-  if (Number.isNaN(d.getTime())) return iso
+  const ts = Date.parse(iso)
+  if (Number.isNaN(ts)) return iso
+  return formatAbsoluteTimeFromTs(ts)
+}
+
+function formatAbsoluteTimeFromTs(ts: number): string {
+  const d = new Date(ts)
   return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`
 }
 
 /** 同秒判断:按秒(截断毫秒)比较;任一非法返回 false */
 export function isSameSecond(aIso: string, bIso: string): boolean {
-  const a = new Date(aIso)
-  const b = new Date(bIso)
-  if (Number.isNaN(a.getTime()) || Number.isNaN(b.getTime())) return false
-  return Math.floor(a.getTime() / 1000) === Math.floor(b.getTime() / 1000)
+  const a = Date.parse(aIso)
+  const b = Date.parse(bIso)
+  if (Number.isNaN(a) || Number.isNaN(b)) return false
+  return Math.floor(a / 1000) === Math.floor(b / 1000)
 }
 
 /** 分组时间标签:与前一条同天 HH:mm,跨天 MM-DD HH:mm */
@@ -240,22 +310,85 @@ function describeGap(diff: number): string {
 /** 时间线分组:相邻两条 created_at 差 > GROUP_GAP_MINUTES 分钟时,在后一条之前插入分组行 */
 export function buildTimelineRows(logs: DeployLogItem[]): TimelineRow[] {
   const rows: TimelineRow[] = []
+  let prevTs = Number.NaN
   for (let i = 0; i < logs.length; i++) {
     const cur = logs[i]!
-    if (i > 0) {
-      const prev = logs[i - 1]!
-      const prevTime = new Date(prev.created_at)
-      const curTime = new Date(cur.created_at)
-      if (!Number.isNaN(prevTime.getTime()) && !Number.isNaN(curTime.getTime())) {
-        const diff = curTime.getTime() - prevTime.getTime()
-        if (diff > GROUP_GAP_MINUTES * 60000) {
-          rows.push({ kind: 'group', label: groupLabel(prevTime, curTime), gapText: describeGap(diff) })
-        }
+    const curTs = Date.parse(cur.created_at)
+    if (i > 0 && !Number.isNaN(prevTs) && !Number.isNaN(curTs)) {
+      const diff = curTs - prevTs
+      if (diff > GROUP_GAP_MINUTES * 60000) {
+        rows.push({ kind: 'group', label: groupLabel(new Date(prevTs), new Date(curTs)), gapText: describeGap(diff) })
       }
     }
     rows.push({ kind: 'log', item: cur })
+    prevTs = curTs
   }
   return rows
+}
+
+/** 静态渲染行(与 now 无关,仅随 logs 变更单遍构造;每条日志仅解析 1 次 Date.parse) */
+export type StaticDisplayRow =
+  | {
+      key: string | number
+      kind: 'log'
+      item: DeployLogItem
+      /** 已解析的毫秒时间戳(非法为 NaN) */
+      ts: number
+      /** 与上一行同秒时折叠为居中圆点 · */
+      folded: boolean
+      /** 悬浮完整时间(静态不变) */
+      timeTitle: string
+      /** 步骤 tag 文本 */
+      tagText: string
+      /** 节点展示名;编排事件(无 node)为 null */
+      nodeText: string | null
+    }
+  | { key: string | number; kind: 'group'; label: string; gapText: string }
+
+/**
+ * 构建静态渲染行(单遍 O(N),每条日志仅执行 1 次 Date.parse):
+ * 30s 相对时间心跳不再全量重建 5000 行对象数组,仅由虚拟列表视口内 ~25 行按 item.ts 实时格式化。
+ */
+export function buildStaticDisplayRows(logs: DeployLogItem[]): StaticDisplayRow[] {
+  const out: StaticDisplayRow[] = []
+  let prevTs = Number.NaN
+  let prevWasLog = false
+  for (let i = 0; i < logs.length; i += 1) {
+    const cur = logs[i]!
+    const curTs = Date.parse(cur.created_at)
+    let insertedGroup = false
+    if (i > 0 && !Number.isNaN(prevTs) && !Number.isNaN(curTs)) {
+      const diff = curTs - prevTs
+      if (diff > GROUP_GAP_MINUTES * 60000) {
+        out.push({
+          key: `group-${out.length}`,
+          kind: 'group',
+          label: groupLabel(new Date(prevTs), new Date(curTs)),
+          gapText: describeGap(diff),
+        })
+        insertedGroup = true
+      }
+    }
+    const folded =
+      !insertedGroup &&
+      prevWasLog &&
+      !Number.isNaN(prevTs) &&
+      !Number.isNaN(curTs) &&
+      Math.floor(prevTs / 1000) === Math.floor(curTs / 1000)
+    out.push({
+      key: cur.id,
+      kind: 'log',
+      item: cur,
+      ts: curTs,
+      folded,
+      timeTitle: Number.isNaN(curTs) ? cur.created_at : formatAbsoluteTimeFromTs(curTs),
+      tagText: stepTitle(cur.step, cur.extra),
+      nodeText: nodeDisplayName(cur),
+    })
+    prevTs = curTs
+    prevWasLog = true
+  }
+  return out
 }
 
 /** 渲染行(n-virtual-list 的 items, keyField="key"):时间列/tag/节点文本全部预计算,渲染时只读字段零函数调用 */
@@ -276,31 +409,26 @@ export type DisplayRow =
   | { key: string | number; kind: 'group'; label: string; gapText: string }
 
 /**
- * 构建渲染行:在 buildTimelineRows 结构上预计算全部行内文本。
- * 相对时间依赖 now,由调用方传入(30s 心跳驱动重算),避免模板渲染函数逐行调用
- * formatRelativeTime/formatAbsoluteTime(5000 行时每轮渲染上万次函数调用)。
+ * 构建渲染行(兼容旧调用方与单测):复用 buildStaticDisplayRows 单遍解析,消除每行 6 次重复 new Date。
  */
 export function buildDisplayRows(logs: DeployLogItem[], now: number): DisplayRow[] {
-  const rows = buildTimelineRows(logs)
-  const out: DisplayRow[] = []
-  let prev: TimelineRow | undefined
-  for (let index = 0; index < rows.length; index += 1) {
-    const row = rows[index]!
+  const staticRows = buildStaticDisplayRows(logs)
+  const out = new Array<DisplayRow>(staticRows.length)
+  for (let i = 0; i < staticRows.length; i += 1) {
+    const row = staticRows[i]!
     if (row.kind === 'group') {
-      out.push({ key: `group-${index}`, kind: 'group', label: row.label, gapText: row.gapText })
+      out[i] = row
     } else {
-      const folded = prev?.kind === 'log' && isSameSecond(prev.item.created_at, row.item.created_at)
-      out.push({
-        key: row.item.id,
+      out[i] = {
+        key: row.key,
         kind: 'log',
         item: row.item,
-        timeText: folded ? '·' : formatRelativeTime(row.item.created_at, now),
-        timeTitle: formatAbsoluteTime(row.item.created_at),
-        tagText: stepTitle(row.item.step, row.item.extra),
-        nodeText: nodeDisplayName(row.item),
-      })
+        timeText: row.folded ? '·' : formatRelativeTimeFromTs(row.ts, row.item.created_at, now),
+        timeTitle: row.timeTitle,
+        tagText: row.tagText,
+        nodeText: row.nodeText,
+      }
     }
-    prev = row
   }
   return out
 }

@@ -1,11 +1,29 @@
 // @vitest-environment jsdom
 
-import { colord } from 'colord'
 import { darkTheme } from 'naive-ui'
 import { nextTick } from 'vue'
 import { beforeAll, describe, expect, it } from 'vitest'
 
+import { normalizeHex, parseColorToRgb } from '../src/theme/color-math'
 import { DEFAULT_THEME_CONFIG } from '../src/theme/constants'
+
+function toHsl(color: string): { h: number; s: number; l: number } {
+  const { r, g, b } = parseColorToRgb(color)
+  const rn = r / 255
+  const gn = g / 255
+  const bn = b / 255
+  const max = Math.max(rn, gn, bn)
+  const min = Math.min(rn, gn, bn)
+  const l = (max + min) / 2
+  const delta = max - min
+  if (delta === 0) return { h: 0, s: 0, l: l * 100 }
+  const s = l > 0.5 ? delta / (2 - max - min) : delta / (max + min)
+  let h = 0
+  if (max === rn) h = ((gn - bn) / delta + (gn < bn ? 6 : 0)) * 60
+  else if (max === gn) h = ((bn - rn) / delta + 2) * 60
+  else h = ((rn - gn) / delta + 4) * 60
+  return { h, s: s * 100, l: l * 100 }
+}
 import { addCssVarsToHtml, parseCssText } from '../src/theme/css-vars'
 import { generatePalette, getPrimaryTextColor, getThemeColors } from '../src/theme/palette'
 import { getThemeOverrides } from '../src/theme/overrides'
@@ -102,7 +120,7 @@ describe('Menu overrides 活跃项取色', () => {
 describe('getPrimaryTextColor(--c-primary-text 求解)', () => {
   it('亮色下主色已达标时原样返回', () => {
     expect(getPrimaryTextColor(DEFAULT_THEME_CONFIG.primary, false)).toBe(
-      colord(DEFAULT_THEME_CONFIG.primary).toHex(),
+      normalizeHex(DEFAULT_THEME_CONFIG.primary),
     )
   })
 
@@ -112,17 +130,17 @@ describe('getPrimaryTextColor(--c-primary-text 求解)', () => {
 
     // 回归:曾硬编码 #4088d3,导致换主题色后菜单选中项文字仍是蓝色
     expect(text).not.toBe('#4088d3')
-    expect(text).not.toBe(colord(primary).toHex())
+    expect(text).not.toBe(normalizeHex(primary))
     // 提亮方向:HSL 的 L 必须高于主色本身
-    expect(colord(text).toHsl().l).toBeGreaterThan(colord(primary).toHsl().l)
+    expect(toHsl(text).l).toBeGreaterThan(toHsl(primary).l)
     // 色相保持(容差吸收 HSL 取整)
-    expect(Math.abs(colord(text).toHsl().h - colord(primary).toHsl().h)).toBeLessThanOrEqual(2)
+    expect(Math.abs(toHsl(text).h - toHsl(primary).h)).toBeLessThanOrEqual(2)
   })
 
   it('亮色下过浅的主色会被压深以达标', () => {
     const pale = '#4ade80'
     const text = getPrimaryTextColor(pale, false)
-    expect(colord(text).toHsl().l).toBeLessThan(colord(pale).toHsl().l)
+    expect(toHsl(text).l).toBeLessThan(toHsl(pale).l)
   })
 })
 
@@ -188,8 +206,8 @@ describe('useTheme', () => {
 
     // 纯绿白底仅 1.37:1,必须压深;同时不能变成某个与主题色无关的固定值
     expect(text).not.toBe('#00ff00')
-    expect(colord(text).toHsl().l).toBeLessThan(colord('#00ff00').toHsl().l)
-    expect(colord(text).toHsl().h).toBeCloseTo(colord('#00ff00').toHsl().h, 0)
+    expect(toHsl(text).l).toBeLessThan(toHsl('#00ff00').l)
+    expect(toHsl(text).h).toBeCloseTo(toHsl('#00ff00').h, 0)
   })
 
   it('--c-primary-text 在暗色下取提亮变体,而非固定色', async () => {
@@ -200,7 +218,7 @@ describe('useTheme', () => {
     const dark = document.documentElement.style.getPropertyValue('--c-primary-text')
 
     expect(dark).not.toBe('#4088d3')
-    expect(colord(dark).toHsl().l).toBeGreaterThan(colord('#7a1fa2').toHsl().l)
+    expect(toHsl(dark).l).toBeGreaterThan(toHsl('#7a1fa2').l)
 
     // 恢复到 light,保持后续用例对 mode 的既有前置假设
     theme.setThemeMode('light')

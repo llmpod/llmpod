@@ -1,4 +1,3 @@
-import { chartAxisColors, lazyRetryable, primaryColor, useTheme } from '@repo/hooks'
 import {
   AddOutline,
   BarChartOutline,
@@ -7,18 +6,8 @@ import {
   SettingsOutline,
   TimeOutline,
 } from '@vicons/ionicons5'
-import type * as echarts from 'echarts/core'
 import { useAuthStore } from '@/store/auth'
 import { useStore } from './useStore'
-
-/**
- * echarts(仅注册 BarChart,实测 490KB / gzip 164KB)按需加载:
- * 趋势图在骨架屏卸载、数据到达后才挂载,不在首屏关键路径上静态打包。
- * 模块内静态命名导入(见 ./echarts-lazy 注释),tree-shaking 完整生效。
- * 失败即清缓存(lazyRetryable):发版后旧 chunk hash 404 时下次调用重新拉取,
- * 不把 rejected Promise 永久缓存在模块级,导致会话内图表不可恢复。
- */
-const ensureEcharts = lazyRetryable(() => import('./echarts-lazy').then((mod) => mod.default))
 
 /** 定时刷新间隔:工作台整屏聚合每 30s 静默拉一轮 */
 const REFRESH_INTERVAL_MS = 30_000
@@ -26,7 +15,6 @@ const REFRESH_INTERVAL_MS = 30_000
 export function useController() {
   const auth = useAuthStore()
   const router = useRouter()
-  const { darkMode } = useTheme()
   const { statCards, trendDays, trendCalls, myModels, recentCalls, wallet, fetchConsole } =
     useStore()
 
@@ -57,61 +45,6 @@ export function useController() {
     void router.push({ name })
   }
 
-  const trendChartEl = ref<HTMLElement>()
-  let trendChart: echarts.ECharts | undefined
-  let resizeObserver: ResizeObserver | undefined
-
-  function buildTrendOption(): Record<string, unknown> {
-    const primary = primaryColor()
-    const { axisColor, splitColor } = chartAxisColors()
-    return {
-      tooltip: { trigger: 'axis' },
-      grid: { left: 8, right: 8, top: 24, bottom: 0, containLabel: true },
-      xAxis: {
-        type: 'category',
-        data: trendDays.value,
-        axisTick: { show: false },
-        axisLine: { lineStyle: { color: splitColor } },
-        axisLabel: { color: axisColor },
-      },
-      yAxis: {
-        type: 'value',
-        axisLabel: {
-          color: axisColor,
-          formatter: (value: number) => (value >= 10000 ? `${value / 10000}万` : String(value)),
-        },
-        splitLine: { lineStyle: { color: splitColor, type: 'dashed' } },
-      },
-      series: [
-        {
-          name: '调用量',
-          type: 'bar',
-          data: trendCalls.value,
-          barWidth: 32,
-          label: { show: true, position: 'top', color: axisColor, fontSize: 11 },
-          itemStyle: { color: primary, borderRadius: [3, 3, 0, 0] },
-        },
-      ],
-    }
-  }
-
-  async function renderTrendChart() {
-    if (!trendChartEl.value) return
-    // 首次渲染时拉 echarts;骨架屏期间容器未挂载,天然不会提前触发。
-    // 加载失败(如发版后旧 chunk 404)静默留空:缓存已清,下次重绘(轮询/主题切换)自动重试,
-    // 吞掉 rejection 避免调用侧 void renderTrendChart() 产生 unhandled rejection。
-    const echarts = await ensureEcharts().catch(() => null)
-    if (!echarts || !trendChartEl.value) return
-    if (!trendChart) trendChart = echarts.init(trendChartEl.value)
-    trendChart.setOption(buildTrendOption(), { notMerge: true })
-  }
-
-  function mountTrendChart() {
-    void renderTrendChart()
-    resizeObserver = new ResizeObserver(() => trendChart?.resize())
-    if (trendChartEl.value) resizeObserver.observe(trendChartEl.value)
-  }
-
   /** 定时刷新:可见时每 30s 静默拉一轮(失败静默重试);标签页隐藏暂停,回到前台立即刷新 */
   let refreshTimer: ReturnType<typeof setTimeout> | undefined
   let disposed = false
@@ -125,7 +58,6 @@ export function useController() {
 
   function scheduleNextRefresh() {
     if (disposed || document.hidden) return
-    // 已有排期不重复排,保证轮询链始终只有一条
     if (refreshTimer !== undefined) return
     refreshTimer = setTimeout(() => void refresh(), REFRESH_INTERVAL_MS)
   }
@@ -135,8 +67,6 @@ export function useController() {
     clearRefreshTimer()
     try {
       await fetchConsole()
-      // 趋势数据更新后重绘(骨架屏阶段容器未挂载,renderTrendChart 内部有守卫)
-      void renderTrendChart()
     } catch {
       // 单次刷新失败静默跳过,下个周期自动重试
     }
@@ -152,10 +82,7 @@ export function useController() {
     void fetchConsole()
       .catch(() => {})
       .then(() => {
-        // 失败也卸下骨架屏(空数据兜底由视图层承担),首屏 Promise 只负责一次
         loading.value = false
-        // 骨架屏卸载后图表容器才进入 DOM,需 nextTick 后再挂载
-        nextTick(mountTrendChart)
       })
       .finally(scheduleNextRefresh)
     document.addEventListener('visibilitychange', onVisibilityChange)
@@ -163,16 +90,7 @@ export function useController() {
   onUnmounted(() => {
     disposed = true
     clearRefreshTimer()
-    resizeObserver?.disconnect()
-    trendChart?.dispose()
     document.removeEventListener('visibilitychange', onVisibilityChange)
-  })
-
-  /** 明暗主题切换后重取 CSS 变量刷新图表配色;
-   * 需 nextTick 延迟:vueuse useColorMode 在 post 阶段才更新 html.dark 类名,
-   * 同步重绘会读到上一主题的 --c-* 变量(暗→亮时 splitLine 仍为半透明白,刻度线不可见) */
-  watch(darkMode, () => {
-    if (!loading.value) nextTick(renderTrendChart)
   })
 
   return {
@@ -182,7 +100,8 @@ export function useController() {
     quickActions,
     goRoute,
     statCards,
-    trendChartEl,
+    trendDays,
+    trendCalls,
     myModels,
     recentCalls,
     wallet,

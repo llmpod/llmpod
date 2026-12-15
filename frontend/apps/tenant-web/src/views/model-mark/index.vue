@@ -1,7 +1,13 @@
 <script setup lang="ts">
 import { useController } from './useController'
 import ModelDetailDrawer from './ModelDetailDrawer.vue'
-import { brandIconOf, formatDecimal, modelTypeMap } from './useStore'
+import {
+  brandIconOf,
+  formatDecimal,
+  formatImagePriceSummary,
+  formatSttPriceSummary,
+  modelTypeMap,
+} from './useStore'
 
 const {
   keyword,
@@ -141,22 +147,38 @@ function priceText(value: string | null): string {
           <!-- 定价摘要(左) + 在线调试按钮(右下角) -->
           <div class="mt-auto flex items-end justify-between gap-[1rem]">
             <div class="flex min-w-0 flex-col gap-[.5rem]">
-              <div class="flex items-center gap-[.5rem] text-base">
-                <span class="text-secondary">输入:</span>
-                <span class="text-default">{{ priceText(model.input_price_per_mtok) }}</span>
-                <span
-                  v-if="model.input_price_per_mtok != null"
-                  class="text-secondary text-base"
-                >/ 百万 tokens</span>
-              </div>
-              <div class="flex items-center gap-[.5rem] text-base">
-                <span class="text-secondary">输出:</span>
-                <span class="text-default">{{ priceText(model.output_price_per_mtok) }}</span>
-                <span
-                  v-if="model.output_price_per_mtok != null"
-                  class="text-secondary text-base"
-                >/ 百万 tokens</span>
-              </div>
+              <template v-if="model.model_type === 'image'">
+                <div class="flex items-center gap-[.5rem] text-base">
+                  <span class="text-secondary">图片:</span>
+                  <span class="text-default">{{ formatImagePriceSummary(model.image_tiers) }}</span>
+                </div>
+              </template>
+              <template v-else-if="model.model_type === 'stt'">
+                <div class="flex items-center gap-[.5rem] text-base">
+                  <span class="text-secondary">识别:</span>
+                  <span class="text-default">
+                    {{ formatSttPriceSummary(model.stt_price_per_second) }}
+                  </span>
+                </div>
+              </template>
+              <template v-else>
+                <div class="flex items-center gap-[.5rem] text-base">
+                  <span class="text-secondary">输入:</span>
+                  <span class="text-default">{{ priceText(model.input_price_per_mtok) }}</span>
+                  <span
+                    v-if="model.input_price_per_mtok != null"
+                    class="text-secondary text-base"
+                  >/ 百万 tokens</span>
+                </div>
+                <div class="flex items-center gap-[.5rem] text-base">
+                  <span class="text-secondary">输出:</span>
+                  <span class="text-default">{{ priceText(model.output_price_per_mtok) }}</span>
+                  <span
+                    v-if="model.output_price_per_mtok != null"
+                    class="text-secondary text-base"
+                  >/ 百万 tokens</span>
+                </div>
+              </template>
             </div>
             <n-button
               type="primary"

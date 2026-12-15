@@ -404,68 +404,58 @@ onBeforeUnmount(() => {
   </div>
 </template>
 
-<style scoped lang="scss">
+<style scoped>
 /* 仅在「基准测试」页签启用整屏弹性拉伸(准备态铺满视口、报告态按内容自然撑开)；
    「测试记录」页签遵循管理端表格页标准自然高度，避免干扰 useTable 的 useAutoMaxHeight 测量 */
 .benchmark-page {
   display: flex;
   flex-direction: column;
   min-width: 0;
-
-  &--fill {
-    flex: 1 0 auto;
-
-    .benchmark-tabs {
-      flex: 1 0 auto;
-
-      /* 仅「基准测试」页签保留 flex 列容器与 overflow-y: visible，撑满视口并支持报告态左侧栏 sticky */
-      > :deep(.n-tabs-pane-wrapper) {
-        display: flex;
-        flex: 1 0 auto;
-        flex-direction: column;
-        overflow-x: clip;
-        overflow-y: visible;
-      }
-
-      :deep(.benchmark-pane--test) {
-        display: flex;
-        flex: 1 0 auto;
-        flex-direction: column;
-      }
-    }
-  }
+}
+.benchmark-page--fill {
+  flex: 1 0 auto;
+}
+.benchmark-page--fill .benchmark-tabs {
+  flex: 1 0 auto;
+  /* 仅「基准测试」页签保留 flex 列容器与 overflow-y: visible，撑满视口并支持报告态左侧栏 sticky */
+}
+.benchmark-page--fill .benchmark-tabs > :deep(.n-tabs-pane-wrapper) {
+  display: flex;
+  flex: 1 0 auto;
+  flex-direction: column;
+  overflow-x: clip;
+  overflow-y: visible;
+}
+.benchmark-page--fill .benchmark-tabs :deep(.benchmark-pane--test) {
+  display: flex;
+  flex: 1 0 auto;
+  flex-direction: column;
 }
 
 .benchmark-tabs {
   --n-tab-text-color-active: var(--c-primary-text);
   --n-tab-text-color-hover: var(--c-primary-text);
   --n-bar-color: var(--c-primary-text);
-
   display: flex;
   flex-direction: column;
-
-  > :deep(.n-tabs-nav) {
-    flex-shrink: 0;
-    border: 1px solid var(--c-line-strong);
-    border-radius: 1rem;
-  }
-
-  :deep(.benchmark-pane) {
-    padding-top: 1rem;
-  }
+}
+.benchmark-tabs > :deep(.n-tabs-nav) {
+  flex-shrink: 0;
+  border: 1px solid var(--c-line-strong);
+  border-radius: 1rem;
+}
+.benchmark-tabs :deep(.benchmark-pane) {
+  padding-top: 1rem;
 }
 
-.bench-mobile-switch__btn {
-  &:focus-visible {
-    outline: .2rem solid var(--c-primary-edge);
-    outline-offset: -.1rem;
-  }
-
-  &--active {
-    color: var(--c-primary-text);
-    background: var(--c-primary-tint);
-    border-color: var(--c-primary-edge);
-  }
+.bench-mobile-switch__btn:focus-visible {
+  outline: 0.2rem solid var(--c-primary-edge);
+  outline-offset: -0.1rem;
+}
+.bench-mobile-switch__btn--active {
+  color: var(--c-primary-text);
+  background: var(--c-primary-tint);
+  border-color: var(--c-primary-edge);
 }
 
 .bench-workspace {
@@ -481,46 +471,41 @@ onBeforeUnmount(() => {
   flex-shrink: 0;
   flex-direction: column;
   width: 100%;
-
-  &--mobile-hidden {
-    display: none;
-  }
-
-  &__inner {
-    display: flex;
-    flex: 1;
-    flex-direction: column;
-    width: 100%;
-    background: var(--c-fill-1);
-    border-radius: 1rem;
-    overflow: clip;
-  }
-
-  &__head {
-    display: flex;
-    flex-shrink: 0;
-    align-items: center;
-    justify-content: space-between;
-    gap: 0.8rem;
-    padding: 0.95rem 1.6rem;
-    border-bottom: 1px solid var(--c-line);
-  }
-
-  &__body {
-    flex: 1;
-    padding: 1rem 1.6rem 1.2rem;
-  }
-
-  &__foot {
-    position: sticky;
-    bottom: 0;
-    z-index: 2;
-    flex-shrink: 0;
-    margin-top: auto;
-    padding: 0.95rem 1.6rem 1.1rem;
-    background: var(--c-fill-1);
-    border-top: 1px solid var(--c-line);
-  }
+}
+.bench-panel--mobile-hidden {
+  display: none;
+}
+.bench-panel__inner {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  width: 100%;
+  background: var(--c-fill-1);
+  border-radius: 1rem;
+  overflow: clip;
+}
+.bench-panel__head {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.8rem;
+  padding: 0.95rem 1.6rem;
+  border-bottom: 1px solid var(--c-line);
+}
+.bench-panel__body {
+  flex: 1;
+  padding: 1rem 1.6rem 1.2rem;
+}
+.bench-panel__foot {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
+  flex-shrink: 0;
+  margin-top: auto;
+  padding: 0.95rem 1.6rem 1.1rem;
+  background: var(--c-fill-1);
+  border-top: 1px solid var(--c-line);
 }
 
 .bench-plan-error {
@@ -529,8 +514,8 @@ onBeforeUnmount(() => {
 }
 
 .bench-icon-hint:focus-visible {
-  outline: .2rem solid var(--c-primary-edge);
-  outline-offset: .1rem;
+  outline: 0.2rem solid var(--c-primary-edge);
+  outline-offset: 0.1rem;
 }
 
 .bench-primary-btn {
@@ -545,10 +530,9 @@ onBeforeUnmount(() => {
   flex: 1;
   flex-direction: column;
   min-width: 0;
-
-  &--mobile-hidden {
-    display: none;
-  }
+}
+.bench-main--mobile-hidden {
+  display: none;
 }
 
 @media (min-width: 1024px) {
@@ -556,79 +540,68 @@ onBeforeUnmount(() => {
     flex-direction: row;
     align-items: stretch;
   }
-
   .bench-panel--mobile-hidden,
   .bench-main--mobile-hidden {
     display: flex;
   }
-
   .bench-panel {
     width: 30rem;
-    transition:
-      width 0.22s cubic-bezier(0.4, 0, 0.2, 1),
-      margin-right 0.22s cubic-bezier(0.4, 0, 0.2, 1),
-      opacity 0.18s ease;
-
-    &__inner {
-      position: sticky;
-      top: 0;
-      flex: 1;
-      width: 30rem;
-      min-height: 44rem;
-      max-height: calc(100vh - 18.8rem);
-      flex-shrink: 0;
-      transition: transform 0.22s cubic-bezier(0.4, 0, 0.2, 1);
-
-      .bench-panel__body {
-        min-height: 0;
-        padding-bottom: 0.4rem;
-        overflow-y: auto;
-        scrollbar-width: thin;
-      }
-
-      .bench-panel__foot {
-        position: static;
-      }
-
-      /* 报告态右侧较长时，配置卡占满当前视口余高粘性停靠，不缩成紧凑高度，也不随右侧拉出整页空白 */
-      &--sticky {
-        flex: none;
-        height: calc(100vh - 16.2rem);
-        min-height: 48rem;
-        max-height: none;
-      }
-    }
-
-    &--transitioning {
-      overflow: clip;
-      will-change: width, margin-right, opacity;
-
-      .bench-panel__inner {
-        pointer-events: none;
-        will-change: transform;
-      }
-    }
-
-    &--collapsed {
-      display: flex;
-      width: 0;
-      margin-right: -1.2rem;
-      overflow: clip;
-      pointer-events: none;
-      opacity: 0;
-
-      .bench-panel__inner {
-        transform: translate3d(-1.2rem, 0, 0);
-      }
-
-      /* 静止收起态跳过隐藏表单子树布局与绘制，同时保留 width:0 以支持下次平滑展开过渡 */
-      &:not(.bench-panel--transitioning) .bench-panel__inner {
-        content-visibility: hidden;
-      }
-    }
+    transition: width 0.22s cubic-bezier(0.4, 0, 0.2, 1), margin-right 0.22s cubic-bezier(0.4, 0, 0.2, 1), opacity 0.18s ease;
+  }
+  .bench-panel__inner {
+    position: sticky;
+    top: 0;
+    flex: 1;
+    width: 30rem;
+    min-height: 44rem;
+    max-height: calc(100vh - 18.8rem);
+    flex-shrink: 0;
+    transition: transform 0.22s cubic-bezier(0.4, 0, 0.2, 1);
+  }
+  .bench-panel__inner .bench-panel__body {
+    min-height: 0;
+    padding-bottom: 0.4rem;
+    overflow-y: auto;
+    scrollbar-width: thin;
+  }
+  .bench-panel__inner .bench-panel__foot {
+    position: static;
+  }
+  .bench-panel__inner {
+    /* 报告态右侧较长时，配置卡占满当前视口余高粘性停靠，不缩成紧凑高度，也不随右侧拉出整页空白 */
+  }
+  .bench-panel__inner--sticky {
+    flex: none;
+    height: calc(100vh - 16.2rem);
+    min-height: 48rem;
+    max-height: none;
+  }
+  .bench-panel--transitioning {
+    overflow: clip;
+    will-change: width, margin-right, opacity;
+  }
+  .bench-panel--transitioning .bench-panel__inner {
+    pointer-events: none;
+    will-change: transform;
+  }
+  .bench-panel--collapsed {
+    display: flex;
+    width: 0;
+    margin-right: -1.2rem;
+    overflow: clip;
+    pointer-events: none;
+    opacity: 0;
+  }
+  .bench-panel--collapsed .bench-panel__inner {
+    transform: translate3d(-1.2rem, 0, 0);
+  }
+  .bench-panel--collapsed {
+    /* 静止收起态跳过隐藏表单子树布局与绘制，同时保留 width:0 以支持下次平滑展开过渡 */
+  }
+  .bench-panel--collapsed:not(.bench-panel--transitioning) .bench-panel__inner {
+    content-visibility: hidden;
   }
 }
-
 @media (prefers-reduced-motion: reduce) {
   .bench-panel,
   .bench-panel__inner,
@@ -639,15 +612,12 @@ onBeforeUnmount(() => {
     transition: none !important;
   }
 }
-
 /* 准备态 ↔ 报告态方向滑动过渡 */
 .bench-view-forward-enter-active,
 .bench-view-forward-leave-active,
 .bench-view-back-enter-active,
 .bench-view-back-leave-active {
-  transition:
-    opacity 0.18s ease,
-    transform 0.18s ease;
+  transition: opacity 0.18s ease, transform 0.18s ease;
 }
 
 .bench-view-forward-enter-from {
@@ -670,98 +640,84 @@ onBeforeUnmount(() => {
   transform: translateX(1.2rem);
 }
 
+.bench-config-form :deep(.n-form-item) {
+  margin-bottom: 0.75rem;
+}
+.bench-config-form :deep(.n-form > :last-child),
+.bench-config-form :deep(.n-form > :last-child .n-form-item) {
+  margin-bottom: 0;
+}
+.bench-config-form :deep(.n-form-item-label) {
+  width: 100%;
+  padding-bottom: 0.3rem;
+  font-size: 1.3rem;
+  font-weight: 500;
+  color: var(--c-default);
+}
+.bench-config-form :deep(.n-form-item-label__text) {
+  width: 100%;
+}
 .bench-config-form {
-  :deep(.n-form-item) {
-    margin-bottom: 0.75rem;
-  }
-
-  :deep(.n-form > :last-child),
-  :deep(.n-form > :last-child .n-form-item) {
-    margin-bottom: 0;
-  }
-
-  :deep(.n-form-item-label) {
-    width: 100%;
-    padding-bottom: 0.3rem;
-    font-size: 1.3rem;
-    font-weight: 500;
-    color: var(--c-default);
-  }
-
-  :deep(.n-form-item-label__text) {
-    width: 100%;
-  }
-
   /* 统一配置区输入控件尺寸(34px)、圆角(6px)、边框与等宽数字，保证桌面一屏容纳且舒适可读 */
-  :deep(.n-input),
-  :deep(.n-base-selection) {
-    --n-height: 3.4rem !important;
-    --n-border-radius: .6rem !important;
-    --n-font-size: 1.3rem !important;
-    --n-border: 1px solid var(--c-line-strong) !important;
-    --n-border-hover: 1px solid var(--c-primary-edge) !important;
-    --n-border-focus: 1px solid var(--c-primary) !important;
-    --n-box-shadow-focus: 0 0 0 .2rem var(--c-primary-tint) !important;
-  }
-
-  :deep(.n-base-selection) {
-    --n-border-active: 1px solid var(--c-primary) !important;
-    --n-box-shadow-active: 0 0 0 .2rem var(--c-primary-tint) !important;
-  }
-
-  :deep(.n-input-number .n-input__input-el) {
-    font-variant-numeric: tabular-nums;
-    color: var(--c-strong);
-  }
-
-  :deep(.bench-switch-item) {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 0.25rem 0;
-
-    .n-form-item-label {
-      width: auto !important;
-      min-width: 0;
-      padding: 0 1.2rem 0 0 !important;
-      justify-content: flex-start !important;
-      text-align: left !important;
-      white-space: nowrap;
-    }
-
-    .n-form-item-blank {
-      flex: 0 0 auto;
-      justify-content: flex-end;
-      min-height: auto;
-    }
-  }
-
-  :deep(.bench-nested-field) {
-    padding-left: 1.2rem;
-    border-left: .2rem solid var(--c-line-strong);
-  }
-
-  :deep(.bench-seg-track) {
-    background: var(--c-fill-4);
-  }
-
-  :deep(.bench-seg-btn:focus-visible),
-  :deep(.bench-preset-btn:focus-visible),
-  :deep(.bench-advanced-toggle:focus-visible) {
-    outline: .2rem solid var(--c-primary-edge);
-    outline-offset: .1rem;
-  }
-
-  :deep(.bench-seg-item--active) {
-    color: var(--c-strong);
-    background: var(--c-fill-1);
-    border-color: var(--c-line-strong);
-  }
-
-  :deep(.bench-preset-active) {
-    color: var(--c-primary-text);
-    background-color: var(--c-primary-tint);
-    border-color: var(--c-primary-edge);
-  }
+}
+.bench-config-form :deep(.n-input),
+.bench-config-form :deep(.n-base-selection) {
+  --n-height: 3.4rem !important;
+  --n-border-radius: .6rem !important;
+  --n-font-size: 1.3rem !important;
+  --n-border: 1px solid var(--c-line-strong) !important;
+  --n-border-hover: 1px solid var(--c-primary-edge) !important;
+  --n-border-focus: 1px solid var(--c-primary) !important;
+  --n-box-shadow-focus: 0 0 0 .2rem var(--c-primary-tint) !important;
+}
+.bench-config-form :deep(.n-base-selection) {
+  --n-border-active: 1px solid var(--c-primary) !important;
+  --n-box-shadow-active: 0 0 0 .2rem var(--c-primary-tint) !important;
+}
+.bench-config-form :deep(.n-input-number .n-input__input-el) {
+  font-variant-numeric: tabular-nums;
+  color: var(--c-strong);
+}
+.bench-config-form :deep(.bench-switch-item) {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0.25rem 0;
+}
+.bench-config-form :deep(.bench-switch-item) .n-form-item-label {
+  width: auto !important;
+  min-width: 0;
+  padding: 0 1.2rem 0 0 !important;
+  justify-content: flex-start !important;
+  text-align: left !important;
+  white-space: nowrap;
+}
+.bench-config-form :deep(.bench-switch-item) .n-form-item-blank {
+  flex: 0 0 auto;
+  justify-content: flex-end;
+  min-height: auto;
+}
+.bench-config-form :deep(.bench-nested-field) {
+  padding-left: 1.2rem;
+  border-left: 0.2rem solid var(--c-line-strong);
+}
+.bench-config-form :deep(.bench-seg-track) {
+  background: var(--c-fill-4);
+}
+.bench-config-form :deep(.bench-seg-btn:focus-visible),
+.bench-config-form :deep(.bench-preset-btn:focus-visible),
+.bench-config-form :deep(.bench-advanced-toggle:focus-visible) {
+  outline: 0.2rem solid var(--c-primary-edge);
+  outline-offset: 0.1rem;
+}
+.bench-config-form :deep(.bench-seg-item--active) {
+  color: var(--c-strong);
+  background: var(--c-fill-1);
+  border-color: var(--c-line-strong);
+}
+.bench-config-form :deep(.bench-preset-active) {
+  color: var(--c-primary-text);
+  background-color: var(--c-primary-tint);
+  border-color: var(--c-primary-edge);
 }
 </style>

@@ -4,7 +4,6 @@ import { LmTableGroup, renderEllipsisTag } from '@repo/naive-ui'
 import type { LmSelectAction } from '@repo/naive-ui'
 import { useTable, useOperate, useDialog } from '@repo/hooks'
 import { listTenants, type TenantData } from '@/api/tenant'
-import RequestLogDetail from './RequestLogDetail.vue'
 import {
   useStore,
   logStatusMap,
@@ -14,6 +13,7 @@ import {
   formatNumber,
   formatDateTime,
   disableFutureDate,
+  formatMediaUsageSummary,
   type RequestLogData,
 } from './useStore'
 
@@ -45,7 +45,7 @@ export function useController() {
   function openDetail(row: RequestLogData) {
     useDialog({
       title: '调用日志详情',
-      component: RequestLogDetail,
+      component: () => import('./RequestLogDetail.vue'),
       area: 60,
       props: { requestId: row.request_id },
       btn: false,
@@ -126,15 +126,42 @@ export function useController() {
             : h('span', { class: 'text-secondary' }, '0'),
       },
       {
-        title: 'Token',
+        title: '用量',
         key: 'total_tokens',
-        width: 170,
+        width: 190,
         align: 'right',
-        render: (row) =>
-          h('div', { class: 'flex flex-col items-end' }, [
+        render: (row) => {
+          const mediaUsage = formatMediaUsageSummary(row)
+          if (mediaUsage) {
+            return h('div', { class: 'flex flex-col items-end gap-[.25rem]' }, [
+              h('span', mediaUsage),
+              ...(row.usage_estimated
+                ? [
+                    h(
+                      NTag,
+                      { size: 'small', type: 'warning', bordered: false },
+                      { default: () => '估算' },
+                    ),
+                  ]
+                : []),
+            ])
+          }
+          return h('div', { class: 'flex flex-col items-end gap-[.15rem]' }, [
             h('span', `${formatNumber(row.prompt_tokens)} + ${formatNumber(row.completion_tokens)}`),
-            h('span', { class: 'text-xs text-secondary' }, `= ${formatNumber(row.total_tokens)}`),
-          ]),
+            h('div', { class: 'flex items-center gap-[.3rem]' }, [
+              h('span', { class: 'text-xs text-secondary' }, `= ${formatNumber(row.total_tokens)}`),
+              ...(row.usage_estimated
+                ? [
+                    h(
+                      NTag,
+                      { size: 'small', type: 'warning', bordered: false },
+                      { default: () => '估算' },
+                    ),
+                  ]
+                : []),
+            ]),
+          ])
+        },
       },
       {
         title: '缓存',

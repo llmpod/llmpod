@@ -792,4 +792,67 @@ describe('usePlayground', () => {
       expect(pendingImages.value).toHaveLength(9)
     })
   })
+
+  describe('推理观测指标与草稿持久化', () => {
+    it('生成完成记录 ttftMs / durationMs / tokensPerSecond / usage,onRestart 重置统计', async () => {
+      vi.useFakeTimers()
+      try {
+        vi.setSystemTime(new Date('2026-01-01T00:00:00.000Z'))
+        const sender: PlaygroundChatSender = async (_params, _messages, callbacks) => {
+          await vi.advanceTimersByTimeAsync(200)
+          callbacks.onChunk('半截')
+          callbacks.onRestart?.()
+          await vi.advanceTimersByTimeAsync(300)
+          callbacks.onChunk('完整回复')
+          await vi.advanceTimersByTimeAsync(1000)
+          callbacks.onUsage?.({ promptTokens: 50, completionTokens: 100, totalTokens: 150 })
+        }
+
+        const { input, messages, send } = createPlayground(sender)
+        input.value = '测速'
+        await send()
+
+        const metrics = messages.value[3].metrics
+        expect(metrics).toBeTruthy()
+        expect(metrics?.ttftMs).toBe(300)
+        expect(metrics?.durationMs).toBe(1300)
+        expect(metrics?.tokensPerSecond).toBe(100)
+        expect(metrics?.usage).toEqual({
+          promptTokens: 50,
+          completionTokens: 100,
+          totalTokens: 150,
+        })
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    it('draftKey:未发送输入持久化到 sessionStorage,重新进入自动恢复,发送后清除', async () => {
+      const key = 'llmpod:test:playground:draft'
+      sessionStorage.removeItem(key)
+      try {
+        const scope1 = effectScope()
+        const first = scope1.run(() => usePlayground({ sender: vi.fn(), draftKey: key }))!
+        first.input.value = '尚未发送的草稿'
+        await flush()
+        expect(sessionStorage.getItem(key)).toBe('尚未发送的草稿')
+        scope1.stop()
+
+        const scope2 = effectScope()
+        const harness = createSenderHarness()
+        const second = scope2.run(() => usePlayground({ sender: harness.sender, draftKey: key }))!
+        second.params.model = 'glm-5.2'
+        expect(second.input.value).toBe('尚未发送的草稿')
+
+        const promise = second.send()
+        await flush()
+        expect(sessionStorage.getItem(key)).toBeNull()
+        harness.resolve()
+        await promise
+        scope2.stop()
+      } finally {
+        sessionStorage.removeItem(key)
+      }
+    })
+  })
 })

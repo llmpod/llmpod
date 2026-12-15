@@ -24,6 +24,10 @@ import {
   routeStatusMap,
   formatDecimal,
   formatContextLength,
+  billingRowsOf,
+  formatImagePriceSummary,
+  formatSttPriceSummary,
+  modelApiEndpoints,
   type RouteData as StoreRouteData,
 } from '@/views/model-mark/useStore'
 import { useController } from '@/views/model-mark/useController'
@@ -112,6 +116,79 @@ describe('model-mark useStore', () => {
     expect(nameOf(brandIconOf('Kimi-K2-Instruct'))).toBe('BrandKimi')
     expect(brandIconOf('bge-m3')).toBe(CubeOutline)
     expect(brandIconOf('')).toBe(CubeOutline)
+  })
+
+  it('图片/STT/TTS 定价摘要与计费明细行按模型类型展示', () => {
+    expect(formatImagePriceSummary(null)).toBe('免费')
+    expect(formatImagePriceSummary([{ until_edge: 1024, price: '0.100000' }])).toBe('¥0.1/张')
+    expect(
+      formatImagePriceSummary([
+        { until_edge: 1024, price: '0.100000' },
+        { until_edge: null, price: '0.200000' },
+      ]),
+    ).toBe('¥0.1/张起')
+    expect(formatSttPriceSummary(null)).toBe('免费')
+    expect(formatSttPriceSummary('0.002500')).toBe('¥0.0025 / 秒')
+
+    const imageRows = billingRowsOf(
+      makeRoute({
+        model_type: 'image',
+        image_tiers: [
+          { until_edge: null, price: '0.2' },
+          { until_edge: 1024, price: '0.1' },
+        ],
+      }),
+    )
+    expect(imageRows).toEqual([
+      { dimension: '≤ 1024px', price: '¥0.1 / 张', desc: '按图片长边分档计费' },
+      { dimension: '> 1024px（不限）', price: '¥0.2 / 张', desc: '超过上一档长边按兜底价计费' },
+    ])
+
+    const fallbackOnly = billingRowsOf(
+      makeRoute({ model_type: 'image', image_tiers: [{ until_edge: null, price: '0.3' }] }),
+    )
+    expect(fallbackOnly[0]).toMatchObject({ dimension: '全尺寸', price: '¥0.3 / 张' })
+
+    const imageFree = billingRowsOf(makeRoute({ model_type: 'image', image_tiers: [] }))
+    expect(imageFree[0]).toMatchObject({ dimension: '图片生成', price: '免费' })
+
+    const sttRows = billingRowsOf(
+      makeRoute({ model_type: 'stt', stt_price_per_second: '0.002500' }),
+    )
+    expect(sttRows[0]).toMatchObject({ dimension: '语音识别时长', price: '¥0.0025 / 秒' })
+    const sttFree = billingRowsOf(makeRoute({ model_type: 'stt', stt_price_per_second: null }))
+    expect(sttFree[0].price).toBe('免费')
+
+    const ttsRows = billingRowsOf(
+      makeRoute({
+        model_type: 'tts',
+        input_price_per_mtok: '2.000000',
+        output_price_per_mtok: '8.000000',
+      }),
+    )
+    expect(ttsRows.map((row) => row.price)).toEqual(['¥2 / 百万 tokens', '¥8 / 百万 tokens'])
+  })
+
+  it('modelApiEndpoints: 按 model_type 动态展示支持接口', () => {
+    expect(modelApiEndpoints(makeRoute({ model_type: 'image' })).map((item) => item.path)).toEqual([
+      'POST /v1/images/generations',
+      'POST /v1/images/edits',
+    ])
+    expect(modelApiEndpoints(makeRoute({ model_type: 'tts' })).map((item) => item.path)).toEqual([
+      'POST /v1/audio/speech',
+      'POST /v1/audio/voices',
+      'GET /v1/audio/voices',
+      'DELETE /v1/audio/voices/{id}',
+    ])
+    expect(modelApiEndpoints(makeRoute({ model_type: 'stt' })).map((item) => item.path)).toEqual([
+      'POST /v1/audio/transcriptions',
+      'POST /v1/audio/translations',
+    ])
+    expect(modelApiEndpoints(makeRoute({ model_type: 'llm' })).map((item) => item.path)).toEqual([
+      'POST /v1/chat/completions',
+      'POST /v1/responses',
+      'POST /v1/messages',
+    ])
   })
 })
 

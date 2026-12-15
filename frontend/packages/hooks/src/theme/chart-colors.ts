@@ -1,5 +1,4 @@
-import { colord } from 'colord'
-
+import { parseColorToRgb } from './color-math'
 import { DEFAULT_THEME_CONFIG } from './constants'
 
 /**
@@ -25,7 +24,7 @@ export const CHART_FALLBACK = {
 
 /** 默认主色的 rgb() 形式:由 DEFAULT_THEME_CONFIG.primary 推导,避免再抄一份色值 */
 const DEFAULT_PRIMARY_RGB = (() => {
-  const { r, g, b } = colord(DEFAULT_THEME_CONFIG.primary).toRgb()
+  const { r, g, b } = parseColorToRgb(DEFAULT_THEME_CONFIG.primary)
   return `rgb(${r}, ${g}, ${b})`
 })()
 

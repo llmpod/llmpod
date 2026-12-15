@@ -3,7 +3,11 @@ import vue from '@vitejs/plugin-vue'
 import vueJsx from '@vitejs/plugin-vue-jsx'
 import UnoCSS from 'unocss/vite'
 import { fileURLToPath, URL } from 'node:url'
-import { createAutoImportPlugins, injectThemeBootPlugin } from '../../vite.plugins.ts'
+import {
+  createAutoImportPlugins,
+  createStaticPinyinPlugin,
+  injectThemeBootPlugin,
+} from '../../vite.plugins.ts'
 
 // 控制平面后端（编排 WebSocket + BFF REST）
 // 地址来自根目录 env 的 API_TARGET(.env.local;--mode test 时读 .env.test)
@@ -24,6 +28,7 @@ export default defineConfig(({ command, mode }) => {
       vueJsx(),
       UnoCSS({ configFile: fileURLToPath(new URL('../../uno.config.ts', import.meta.url)) }),
       injectThemeBootPlugin(),
+      createStaticPinyinPlugin([fileURLToPath(new URL('./src', import.meta.url))]),
       ...createAutoImportPlugins({ router: true, pinia: true }),
     ],
     resolve: {
@@ -43,7 +48,7 @@ export default defineConfig(({ command, mode }) => {
           new URL('../../packages/http-client/src/index.ts', import.meta.url),
         ),
         '@repo/naive-ui/styles': fileURLToPath(
-          new URL('../../packages/naive-ui/src/styles/index.scss', import.meta.url),
+          new URL('../../packages/naive-ui/src/styles/index.css', import.meta.url),
         ),
         '@repo/naive-ui': fileURLToPath(new URL('../../packages/naive-ui/src', import.meta.url)),
       },

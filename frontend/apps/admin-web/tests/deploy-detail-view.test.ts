@@ -29,7 +29,7 @@ vi.mock('@vue-flow/core', async () => {
       name: 'VueFlow',
       props: ['nodes', 'edges'],
       template:
-        '<div><template v-for="n in nodes" :key="n.id"><slot :name="`node-${n.type}`" v-bind="n" /></template><slot /></div>',
+        '<div><template v-for="n in nodes" :key="n.id"><slot :name="`node-${n.type}`" v-bind="{ selected: false, connectable: false, dragging: false, resizing: false, zIndex: 0, events: {}, dimensions: { width: 100, height: 100 }, sourcePosition: \'right\', targetPosition: \'left\', ...n }" /></template><slot /></div>',
     },
     Handle: { name: 'Handle', template: '<div />' },
     Position: { Left: 'left', Right: 'right', Top: 'top', Bottom: 'bottom' },

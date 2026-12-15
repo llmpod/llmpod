@@ -129,7 +129,7 @@ function vramPercent(rt: GpuRuntime, total: number): number {
   <n-empty v-else description="该节点暂无 GPU" class="py-[2rem]" />
 </template>
 
-<style scoped lang="scss">
+<style scoped>
 /*
  * 八列栅格:GPU | 型号 | 状态 | 架构 | 显存 | 利用率 | 驱动 | UUID;表头与数据行共用,同列纵向对齐。
  * 关键:每行是独立 grid 容器,窄列必须用固定宽度——若用 max-content 会随各行内容(如"状态"文字 vs n-tag)

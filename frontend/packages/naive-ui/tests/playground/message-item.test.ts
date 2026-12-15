@@ -3,7 +3,11 @@ import { mount } from '@vue/test-utils'
 import { h, reactive } from 'vue'
 import { describe, expect, it, vi } from 'vitest'
 import MessageItem from '../../src/components/playground/MessageItem.vue'
-import type { PlaygroundChatMessage } from '../../src'
+import {
+  normalizeCodeLang,
+  parseMarkdownBlocks,
+  type PlaygroundChatMessage,
+} from '../../src'
 import { mountWithProvider } from '../helpers/mount'
 
 /** 构造消息对象(reactive,模拟 usePlayground 内部状态)。 */
@@ -238,5 +242,70 @@ describe('MessageItem', () => {
     expect(preview).toContain('尾部关键结论')
     expect(preview.length).toBeLessThanOrEqual(43)
     wrapper.unmount()
+  })
+
+  it('MarkdownView 代码块渲染语言标签、词法高亮 token 并支持一键复制原文', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    })
+
+    const { wrapper } = mountItem(
+      createMessage({
+        role: 'assistant',
+        content: '```ts\nconst answer = 42\n```',
+      }),
+    )
+
+    expect(wrapper.find('.md-code__lang').text()).toBe('ts')
+    expect(wrapper.find('.lm-hl--keyword').text()).toBe('const')
+    expect(wrapper.find('.lm-hl--number').text()).toBe('42')
+
+    const copyBtn = wrapper.find('.md-code__copy')
+    expect(copyBtn.exists()).toBe(true)
+    await copyBtn.trigger('click')
+    await vi.waitFor(() => expect(copyBtn.text()).toContain('已复制'))
+    expect(writeText).toHaveBeenCalledWith('const answer = 42')
+    wrapper.unmount()
+  })
+
+  it('parseMarkdownBlocks:流式追加后续段落时复用未变化的前置块对象引用(不打断划词)', () => {
+    expect(normalizeCodeLang('typescript')).toBe('js')
+    expect(normalizeCodeLang('py')).toBe('python')
+    expect(normalizeCodeLang('sh')).toBe('bash')
+    expect(normalizeCodeLang('unknown-lang')).toBeNull()
+
+    const first = parseMarkdownBlocks('第一段正文\n\n第二段开始', true)
+    expect(first).toHaveLength(2)
+
+    const second = parseMarkdownBlocks('第一段正文\n\n第二段开始继续输出', true, first)
+    expect(second).toHaveLength(2)
+    // 第一段 raw 未变 → 精确复用同一对象引用
+    expect(second[0]).toBe(first[0])
+    expect(second[1]).not.toBe(first[1])
+  })
+
+  it('助手消息展示推理观测指标(TTFT / 总耗时 / tok/s / Token 用量),流式中隐藏', () => {
+    const metrics = {
+      ttftMs: 320,
+      durationMs: 2450,
+      tokensPerSecond: 48.5,
+      usage: { promptTokens: 120, completionTokens: 256, totalTokens: 376 },
+    }
+    const streamingItem = mountItem(
+      createMessage({ role: 'assistant', content: '生成中', status: 'streaming', metrics }),
+      { streaming: true },
+    )
+    expect(streamingItem.wrapper.find('.msg-item__metrics').exists()).toBe(false)
+    streamingItem.wrapper.unmount()
+
+    const doneItem = mountItem(createMessage({ role: 'assistant', content: '完成', metrics }))
+    const metricsText = doneItem.wrapper.find('.msg-item__metrics').text()
+    expect(metricsText).toContain('首字 320 ms')
+    expect(metricsText).toContain('耗时 2.45 s')
+    expect(metricsText).toContain('48.5 tok/s')
+    expect(metricsText).toContain('输入 120 / 输出 256 tokens')
+    doneItem.wrapper.unmount()
   })
 })

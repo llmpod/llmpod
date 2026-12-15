@@ -29,9 +29,9 @@ defineProps<{
   </div>
 </template>
 
-<style scoped lang="scss">
-// 插画尺寸按浅色素材（288×240）定档，保证明暗两套布局完全一致；
-// 深色素材是 288×159 的横向构图，用 contain 居中留白，不会被裁切
+<style scoped>
+/* 插画尺寸按浅色素材（288×240）定档，保证明暗两套布局完全一致； */
+/* 深色素材是 288×159 的横向构图，用 contain 居中留白，不会被裁切 */
 .nps-feedback__illustration {
   display: block;
   flex-shrink: 0;

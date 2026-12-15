@@ -1,7 +1,5 @@
-import type { Method } from 'axios'
-
 import { HttpError, normalizeHttpError } from './errors'
-import type { HttpContext, HttpMiddleware } from './types'
+import type { HttpContext, HttpMethod, HttpMiddleware } from './types'
 
 /** 将请求链中的异常统一转换为 `HttpError`。 */
 export function errorNormalizerMiddleware(): HttpMiddleware {
@@ -49,7 +47,7 @@ export function defineBusinessResponseMiddleware<TResponse, TResult>(
 /** 自动重试配置。 */
 export interface RetryOptions {
   count?: number
-  methods?: Method[]
+  methods?: HttpMethod[]
   delay?: number
 }
 

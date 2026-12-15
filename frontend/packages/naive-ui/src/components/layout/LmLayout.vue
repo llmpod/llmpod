@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import type { MenuOption } from 'naive-ui'
+import type { LayoutInst, MenuOption } from 'naive-ui'
 import type { RouteLocationRaw } from 'vue-router'
-import { computed, h, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, h, nextTick, onBeforeUnmount, onMounted, ref, useSlots, watch } from 'vue'
 import { RouterView, useRoute, useRouter, type RouteComponent } from 'vue-router'
 import {
   NButton,
@@ -39,6 +39,12 @@ interface Props {
   flyToMenu?: Record<string, string>
   /** 侧栏底部「菜单显示设置」入口的跳转目标(一般指向设置页菜单子 tab,如 { name: 'config', query: { tab: 'menu' } });不传则不显示入口 */
   menuSettingTo?: RouteLocationRaw
+  /**
+   * 是否在首屏空闲期串行预取全部可见菜单路由 chunk(默认 false)。
+   * 默认关闭:通过侧栏 pointerover/focusin 意图预热已足以覆盖导航延迟,
+   * 避免首页挂载后把 20+ 个懒加载路由(~3MB JS/CSS)全量 V8 编译执行并污染 CSSOM。
+   */
+  idlePrefetch?: boolean
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -50,6 +56,7 @@ const props = withDefaults(defineProps<Props>(), {
   collapsedPersistKey: '',
   flyToMenu: () => ({}),
   menuSettingTo: undefined,
+  idlePrefetch: false,
 })
 
 const emit = defineEmits<{
@@ -58,14 +65,35 @@ const emit = defineEmits<{
 
 const route = useRoute()
 const router = useRouter()
+const slots = useSlots()
+const contentRef = ref<LayoutInst | null>(null)
+const siderContentRef = ref<HTMLElement | null>(null)
+const burgerBtnRef = ref<{ $el?: HTMLElement } | null>(null)
+
+/** 路由切换复位主内容区滚动位置(滚动发生在 n-layout-content 内部,window.scrollTo 无效) */
+function resetContentScroll() {
+  contentRef.value?.scrollTo?.({ top: 0, left: 0 })
+}
+
+// 外部覆盖默认插槽(未走内置 RouterView/transition)时,仍随路由 path 变化复位滚动
+watch(
+  () => route.path,
+  () => {
+    if (slots.default) resetContentScroll()
+  },
+)
 
 // 主题一键切换:仅在明暗之间切换,不改变 auto 以外的持久化策略
 const { darkMode, setThemeMode } = useTheme()
 
-// 优先用 View Transitions 从点击位置圆形展开,不支持的浏览器直接切换
+// 优先用 View Transitions 斜切展开;尊重系统减弱动效偏好,不支持的浏览器直接切换
 function handleToggleTheme() {
   const nextMode = darkMode.value ? 'light' : 'dark'
-  if (!document.startViewTransition) {
+  const prefersReducedMotion =
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  if (prefersReducedMotion || !document.startViewTransition) {
     setThemeMode(nextMode)
     return
   }
@@ -169,6 +197,21 @@ watch(isMobile, (mobile) => {
   if (!mobile) drawerOpen.value = false
 })
 
+// 窄屏抽屉展开时把焦点送入侧栏,收起时归还给汉堡按钮(仅移动端生效)
+watch(drawerOpen, (open) => {
+  if (!isMobile.value) return
+  void nextTick(() => {
+    if (open) {
+      const firstFocusable = siderContentRef.value?.querySelector<HTMLElement>(
+        'button:not([disabled]), [role="menuitem"][tabindex="0"], a[href]',
+      )
+      firstFocusable?.focus()
+    } else {
+      burgerBtnRef.value?.$el?.focus()
+    }
+  })
+})
+
 /** 渲染用有效折叠态:窄屏抽屉展开时视为未折叠(菜单/标题/底部按钮随之切换形态) */
 const siderCollapsed = computed(() => (isMobile.value ? !drawerOpen.value : collapsedState.value))
 
@@ -244,22 +287,63 @@ function handleSelect(key: string) {
   if (isMobile.value) drawerOpen.value = false
 }
 
-/**
- * 空闲预取全部路由懒 chunk:首次点击 ≈ 二次点击零延迟。
- * 串行加载 + 空闲触发,慢网下不与用户当前请求抢带宽;
- * 结果写回路由记录(与 vue-router 懒加载写回行为一致),后续导航与进度条判断均视作已加载。
- */
-function prefetchRouteChunks() {
-  void (async () => {
-    for (const record of router.getRoutes()) {
+interface NetworkInformationLike {
+  saveData?: boolean
+  effectiveType?: string
+}
+
+/** 省流模式或极慢网络下跳过空闲预取(用户悬停/聚焦菜单时仍会按需预热) */
+function shouldSkipIdlePrefetch(): boolean {
+  if (typeof navigator === 'undefined') return false
+  const conn = (navigator as Navigator & { connection?: NetworkInformationLike }).connection
+  if (!conn) return false
+  if (conn.saveData === true) return true
+  return conn.effectiveType === 'slow-2g' || conn.effectiveType === '2g'
+}
+
+/** 提取当前可见且未禁用的菜单路由名(过滤无权限/禁用项) */
+function collectVisibleRouteNames(groups: LayoutMenuGroup[]): string[] {
+  const names: string[] = []
+  const seen = new Set<string>()
+  const pushName = (name?: string) => {
+    if (!name || seen.has(name)) return
+    seen.add(name)
+    names.push(name)
+  }
+  for (const group of groups) {
+    if (group.disabled === true) continue
+    if (!group.children?.length) {
+      pushName(group.name)
+      continue
+    }
+    for (const item of group.children) {
+      if (item.disabled !== true) pushName(item.name)
+    }
+  }
+  return names
+}
+
+/** 进行中的按路由名预取去重表,防止 hover 与空闲预取并发重复拉取同一懒加载器 */
+const inflightPrefetch = new Map<string, Promise<void>>()
+let disposed = false
+let idlePrefetchTimer: ReturnType<typeof setTimeout> | undefined
+let idleCallbackId: number | undefined
+
+/** 预取单个具名路由的懒 chunk 并写回路由记录(与 vue-router 行为一致) */
+function prefetchRouteByName(routeName: string): Promise<void> {
+  if (!routeName) return Promise.resolve()
+  const existing = inflightPrefetch.get(routeName)
+  if (existing) return existing
+
+  const task = (async () => {
+    const records = router.getRoutes().filter((record) => record.name === routeName)
+    for (const record of records) {
       const components = record.components
       if (!components) continue
       for (const [name, comp] of Object.entries(components)) {
         if (typeof comp !== 'function') continue
         try {
-          // 函数式组件与懒加载器同为函数,统一按懒加载器调用(路由表只允许 lazy,无函数式组件)
           const resolved = await (comp as () => Promise<unknown>)()
-          // 动态 import 的 module 取 default(对齐 vue-router interop 行为)
           const component =
             resolved && typeof resolved === 'object' && 'default' in resolved
               ? (resolved as { default: RouteComponent }).default
@@ -270,19 +354,68 @@ function prefetchRouteChunks() {
         }
       }
     }
+  })().finally(() => {
+    inflightPrefetch.delete(routeName)
+  })
+
+  inflightPrefetch.set(routeName, task)
+  return task
+}
+
+/** 显式开启 idlePrefetch 时:仅空闲串行预取当前可见未禁用菜单路由,跳过弱网/省流与卸载态 */
+function prefetchRouteChunks() {
+  if (disposed || !props.idlePrefetch || shouldSkipIdlePrefetch()) return
+  const currentName = String(route.name ?? '')
+  const targets = collectVisibleRouteNames(props.menus).filter((name) => name !== currentName)
+  if (!targets.length) return
+  void (async () => {
+    for (const name of targets) {
+      if (disposed) return
+      await prefetchRouteByName(name)
+    }
   })()
 }
 
+/** 菜单悬停/键盘聚焦意图预热:点击前提前拉取目标路由 chunk(不受 saveData 闲时限制) */
+function handleMenuPrefetchIntent(event: Event) {
+  const item = (event.target as HTMLElement | null)?.closest<HTMLElement>(
+    '[role="menuitem"][data-menu-key]',
+  )
+  if (!item || item.querySelector('.n-menu-item-content--disabled')) return
+  const key = item.dataset.menuKey
+  if (key && key !== String(route.name ?? '')) {
+    void prefetchRouteByName(key)
+  }
+}
+
 onMounted(() => {
-  // 空闲期触发:优先 requestIdleCallback(浏览器真正空闲),不支持时延迟兜底
-  if (typeof window.requestIdleCallback === 'function') {
-    window.requestIdleCallback(() => prefetchRouteChunks())
-  } else {
-    setTimeout(prefetchRouteChunks, 500)
+  if (props.idlePrefetch) {
+    if (typeof window.requestIdleCallback === 'function') {
+      idleCallbackId = window.requestIdleCallback(() => {
+        idleCallbackId = undefined
+        prefetchRouteChunks()
+      })
+    } else {
+      idlePrefetchTimer = setTimeout(() => {
+        idlePrefetchTimer = undefined
+        prefetchRouteChunks()
+      }, 500)
+    }
   }
   window.addEventListener('keydown', handleDrawerEscape)
 })
-onBeforeUnmount(() => window.removeEventListener('keydown', handleDrawerEscape))
+onBeforeUnmount(() => {
+  disposed = true
+  if (idleCallbackId !== undefined && typeof window.cancelIdleCallback === 'function') {
+    window.cancelIdleCallback(idleCallbackId)
+    idleCallbackId = undefined
+  }
+  if (idlePrefetchTimer !== undefined) {
+    clearTimeout(idlePrefetchTimer)
+    idlePrefetchTimer = undefined
+  }
+  window.removeEventListener('keydown', handleDrawerEscape)
+})
 
 /**
  * 窄屏抽屉的键盘出口:遮罩是不可聚焦的 div,侧栏打开后也没有其它关闭入口,
@@ -397,14 +530,19 @@ function handleAfterLeave() {
       :collapsed-width="56"
       collapse-mode="width"
       :native-scrollbar="false"
+      :inert="isMobile && !drawerOpen"
+      :aria-hidden="isMobile && !drawerOpen ? 'true' : undefined"
       :class="isMobile ? 'lm-layout-sider--drawer bg-fill-1' : 'bg-fill-1'"
       :style="isMobile ? { transform: drawerOpen ? 'translateX(0)' : 'translateX(-100%)' } : undefined"
       @update:collapsed="onSiderCollapsedChange"
     >
       <!-- min-h-screen 撑满视口:菜单过短时把收起按钮顶到侧栏最底 -->
       <div
+        ref="siderContentRef"
         class="min-h-screen flex flex-col"
         @keydown="handleMenuKeydown"
+        @pointerover="handleMenuPrefetchIntent"
+        @focusin="handleMenuPrefetchIntent"
       >
         <!-- sticky 固定头部:菜单项过多滚动时 logo 区域不随菜单滚动;
              折叠态收起左右内边距,让标识方块在 56px 窄栏内居中 -->
@@ -515,6 +653,7 @@ function handleAfterLeave() {
         <n-tooltip v-if="isMobile" placement="bottom">
           <template #trigger>
             <n-button
+              ref="burgerBtnRef"
               quaternary
               circle
               class="lm-icon-btn mr-auto"
@@ -531,6 +670,8 @@ function handleAfterLeave() {
           打开菜单
         </n-tooltip>
         <div class="ml-auto flex items-center gap-[.8rem] md:gap-[1.2rem]">
+          <!-- 窄屏顶栏快捷插槽(如移动端全局搜索触发按钮,不依赖展开抽屉即可直达) -->
+          <slot v-if="isMobile" name="mobile-header-extra" />
           <n-tooltip placement="bottom">
             <template #trigger>
               <n-button
@@ -556,7 +697,7 @@ function handleAfterLeave() {
           <slot name="header-extra" />
         </div>
       </n-layout-header>
-      <n-layout-content class="bg-page" content-class="p-[1.6rem] flex flex-col">
+      <n-layout-content ref="contentRef" class="bg-page" content-class="p-[1.6rem] flex flex-col">
         <!-- 默认插槽兜底为路由出口并带过渡;外部可传入自定义内容覆盖 -->
         <slot>
           <RouterView v-slot="{ Component }">
@@ -566,6 +707,7 @@ function handleAfterLeave() {
               appear
               appear-from-class="lm-page-appear-from"
               appear-active-class="lm-page-appear-active"
+              @before-enter="resetContentScroll"
               @before-leave="handleBeforeLeave"
               @after-leave="handleAfterLeave"
             >

@@ -43,9 +43,11 @@ import {
   buildTimelineRows,
   containerNameFor,
   extractConsoleSelectionText,
+  findConsoleMatchIndices,
   firstLoadPage,
   formatAbsoluteTime,
   formatRelativeTime,
+  highlightAnsiHtml,
   htmlToPlainText,
   isSameSecond,
   mergeConsoleLines,
@@ -162,6 +164,22 @@ describe('logUtils 纯函数', () => {
         '<span style="color:rgb(0,187,0)">INFO</span>: a &lt; b &amp;&amp; c &gt; &quot;d&quot; &#x27;e&#x27; &amp;lt;',
       ),
     ).toBe('INFO: a < b && c > "d" \'e\' &lt;')
+  })
+
+  it('findConsoleMatchIndices & highlightAnsiHtml:大小写不敏感匹配并安全高亮 ANSI HTML', () => {
+    const rows = [{ text: 'INFO ready' }, { text: 'ERROR: <oom>' }, { text: 'warn error' }]
+    expect(findConsoleMatchIndices(rows, 'error')).toEqual([1, 2])
+    expect(findConsoleMatchIndices(rows, '  ')).toEqual([])
+
+    const colored = '<span style="color:rgb(255,0,0)">ERROR</span>: a &lt;error&gt;'
+    const highlighted = highlightAnsiHtml(colored, 'error')
+    expect(highlighted).toBe(
+      '<span style="color:rgb(255,0,0)"><mark class="console-search-hit">ERROR</mark></span>: a &lt;<mark class="console-search-hit">error</mark>&gt;',
+    )
+    // 标签内属性(color)不受关键词误伤
+    expect(highlightAnsiHtml('<span style="color:red">ok</span>', 'color')).toBe(
+      '<span style="color:red">ok</span>',
+    )
   })
 
   it('normalizeConsoleSelection & extractConsoleSelectionText:正反向归一化与跨屏文本提取', () => {
@@ -791,6 +809,50 @@ describe('ContainerConsole 容器 stdout', () => {
     expect(copyData.get('text/plain')).toBe(
       Array.from({ length: 10 }, (_, idx) => `INFO row-${idx}`).join('\n'),
     )
+
+    wrapper.unmount()
+  })
+
+  it('页内搜索、仅看匹配、跳转暂停跟随、换行切换与 Ctrl+F 聚焦', async () => {
+    const getStream = captureStream()
+    const wrapper = mount(ContainerConsole, {
+      props: { deploymentId: 'd1', instances: [makeInstance()] },
+      attachTo: document.body,
+    })
+    await vi.waitFor(() => expect(tailContainerLog).toHaveBeenCalledTimes(1))
+    const stream = getStream()!
+    stream.onFrame({ event: 'data', data: 'INFO booting' })
+    stream.onFrame({ event: 'data', data: 'ERROR cuda oom' })
+    stream.onFrame({ event: 'data', data: 'INFO recovered' })
+    stream.onFrame({ event: 'data', data: 'error retry failed' })
+    await vi.waitFor(() => expect(document.body.textContent).toContain('error retry failed'))
+
+    // 输入搜索词:统计 1 / 2 并高亮命中词
+    const searchInput = wrapper.find<HTMLInputElement>('.console-search-input')
+    await searchInput.setValue('error')
+    await vi.waitFor(() => expect(wrapper.text()).toContain('1 / 2'))
+    expect(wrapper.findAll('mark.console-search-hit')).toHaveLength(2)
+
+    // 跳转到命中行后自动解除贴底跟随:新到达的日志计入未读角标
+    stream.onFrame({ event: 'data', data: 'INFO after-search' })
+    await vi.waitFor(() => expect(wrapper.text()).toContain('1 条新日志'))
+
+    // 开启「仅看匹配」只保留命中行
+    const onlyBtn = wrapper.findAll('button').find((btn) => btn.text().includes('仅看匹配'))!
+    await onlyBtn.trigger('click')
+    await vi.waitFor(() => expect(wrapper.findAll('[data-line-index]')).toHaveLength(2))
+    expect(wrapper.text()).not.toContain('INFO booting')
+
+    // 切换不换行
+    const wrapBtn = wrapper.findAll('button').find((btn) => btn.text().includes('自动换行'))!
+    await wrapBtn.trigger('click')
+    expect(wrapper.text()).toContain('不换行')
+    expect(wrapper.find('[data-line-index="0"]').classes()).toContain('whitespace-pre')
+
+    // Ctrl+F 聚焦到日志搜索输入框(事件从日志行冒泡至 consoleWrapRef)
+    const firstRow = wrapper.find('[data-line-index="0"]')
+    await firstRow.trigger('keydown', { key: 'f', ctrlKey: true })
+    expect(document.activeElement).toBe(searchInput.element)
 
     wrapper.unmount()
   })

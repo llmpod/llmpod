@@ -1035,7 +1035,7 @@ function stepStage(delta: -1 | 1): void {
   </div>
 </template>
 
-<style scoped lang="scss">
+<style scoped>
 .bench-stage-tab:focus-visible,
 .bench-info-btn:focus-visible,
 .bench-details-toggle:focus-visible {

@@ -1,7 +1,9 @@
-import { colord } from 'colord'
-import { kebabCase } from 'lodash-es'
-import { commonDark, commonLight } from 'naive-ui'
-
+import {
+  NAIVE_COMMON_DARK,
+  NAIVE_COMMON_LIGHT,
+  parseColorToRgb,
+  toKebabCase,
+} from './color-math'
 import { generatePalette, getPrimaryTextColor, getTextColor, getThemeColors } from './palette'
 import type { ThemeColorKey, ThemeColorType, ThemeConfig } from './types'
 
@@ -31,28 +33,30 @@ export function addCssVarsToHtml(config: ThemeConfig, darkMode: boolean): void {
   const configCssObject: CssObject = {}
 
   // 文档根背景与文字色,供非 Naive 区域(body、原生控件)跟随主题
-  const bodyColor = darkMode ? commonDark.bodyColor : commonLight.bodyColor
+  const bodyColor = darkMode ? NAIVE_COMMON_DARK.bodyColor : NAIVE_COMMON_LIGHT.bodyColor
   const textColor = getTextColor(darkMode)
-  const bodyRgb = colord(bodyColor).toRgb()
-  const textRgb = colord(textColor).toRgb()
+  const bodyRgb = parseColorToRgb(bodyColor)
+  const textRgb = parseColorToRgb(textColor)
   configCssObject['--n-body-color'] = `${bodyRgb.r},${bodyRgb.g},${bodyRgb.b}`
   configCssObject['--n-text-color'] = `${textRgb.r},${textRgb.g},${textRgb.b}`
   // 全局默认边框色(完整色值),供 reset 的全元素 border 默认值与业务样式 var(--n-border-color) 消费;
   // 取 Naive UI common 的 borderColor,随明暗主题切换
-  configCssObject['--n-border-color'] = darkMode ? commonDark.borderColor : commonLight.borderColor
+  configCssObject['--n-border-color'] = darkMode
+    ? NAIVE_COMMON_DARK.borderColor
+    : NAIVE_COMMON_LIGHT.borderColor
 
   const themeColors = getThemeColors(config, darkMode)
   for (const [key, value] of Object.entries(themeColors) as [ThemeColorKey, string][]) {
-    const { r, g, b } = colord(value).toRgb()
-    configCssObject[`--n-${kebabCase(key)}`] = `${r},${g},${b}`
+    const { r, g, b } = parseColorToRgb(value)
+    configCssObject[`--n-${toKebabCase(key)}`] = `${r},${g},${b}`
   }
   for (const [key, value] of Object.entries(config) as [ThemeColorType, string][]) {
     // 完整色值变量:供 UnoCSS 的 bg-primary/text-primary 等工具类直接消费。
     // --n-*-color 是逗号串 RGB,被 rgb() 包裹后 UnoCSS 会拆 opacity 生成非法语法,
     // 故另存一份完整 hex 到 --c-*,与 tokens.scss 的 --c-* (完整色值) 命名约定一致。
-    configCssObject[`--c-${kebabCase(key)}`] = value
+    configCssObject[`--c-${toKebabCase(key)}`] = value
     generatePalette(value, darkMode).forEach((color, index) => {
-      const { r, g, b } = colord(color).toRgb()
+      const { r, g, b } = parseColorToRgb(color)
       configCssObject[`--n-${key}-color-${index + 1}`] = `${r},${g},${b}`
     })
   }

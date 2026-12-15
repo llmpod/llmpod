@@ -9,7 +9,7 @@ import {
   amountTone,
   formatDateTime,
   formatDecimal,
-  formatTokens,
+  formatUsage,
   type BalanceTransactionData,
 } from './useStore'
 
@@ -87,13 +87,13 @@ const { LmTable, LmPage, LmRefresh, LmColumn } = useTable<BalanceTransactionData
       render: (row) => h('span', { class: 'font-mono tabular-nums' }, formatDecimal(row.balance_after)),
     },
     {
-      title: 'Token',
+      title: '用量',
       key: 'tokens',
-      width: 110,
+      width: 160,
       align: 'right',
-      // 后端消费流水 meta 只存 prompt_tokens/completion_tokens(见 _billing_meta),前端合计展示
+      // 按流水 meta 智能展示:图片/STT 多模态用量优先,否则回退 Token 合计
       render: (row) =>
-        h('span', { class: 'font-mono tabular-nums' }, formatTokens(row.meta)),
+        h('span', { class: 'font-mono tabular-nums' }, formatUsage(row.meta)),
     },
   ],
   rowKey: 'id',

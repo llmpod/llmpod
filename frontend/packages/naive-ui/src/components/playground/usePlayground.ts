@@ -1,14 +1,14 @@
+import { getCurrentScope, onScopeDispose, reactive, ref, watch } from 'vue'
+import { parsePlaygroundError } from './parse-error'
+import { createReasoningSplitter } from './parse-reasoning'
 import type {
   ChatCompletionContentPart,
   ChatCompletionContentPartImage,
   ChatCompletionContentPartText,
-} from 'openai/resources/chat/completions'
-import { getCurrentScope, onScopeDispose, reactive, ref } from 'vue'
-import { parsePlaygroundError } from './parse-error'
-import { splitReasoning } from './parse-reasoning'
-import type {
   PlaygroundChatMessage,
+  PlaygroundChatMetrics,
   PlaygroundChatSender,
+  PlaygroundChatUsage,
   PlaygroundMessage,
   PlaygroundModelOption,
   PlaygroundParams,
@@ -22,6 +22,52 @@ export interface UsePlaygroundOptions {
   maxImageMB?: number
   /** 待发送图片数量上限,默认 9。 */
   maxImageCount?: number
+  /** 未发送输入框草稿的 sessionStorage key(按平台前缀隔离,缺省不持久化)。 */
+  draftKey?: string
+}
+
+function readDraft(draftKey?: string): string {
+  if (!draftKey || typeof sessionStorage === 'undefined') return ''
+  try {
+    return sessionStorage.getItem(draftKey) ?? ''
+  } catch {
+    return ''
+  }
+}
+
+function writeDraft(draftKey: string | undefined, value: string): void {
+  if (!draftKey || typeof sessionStorage === 'undefined') return
+  try {
+    if (value) sessionStorage.setItem(draftKey, value)
+    else sessionStorage.removeItem(draftKey)
+  } catch {
+    // 隐私模式或配额满时静默忽略
+  }
+}
+
+/** 构造单轮推理指标:计算 TTFT、总耗时与生成速率(tok/s)。 */
+function buildChatMetrics(
+  startedAt: number,
+  firstTokenAt: number | null,
+  endedAt: number,
+  usage: PlaygroundChatUsage | null,
+): PlaygroundChatMetrics {
+  const durationMs = Math.max(0, endedAt - startedAt)
+  const ttftMs = firstTokenAt != null ? Math.max(0, firstTokenAt - startedAt) : undefined
+  const completionTokens = usage?.completionTokens
+  let tokensPerSecond: number | undefined
+  if (typeof completionTokens === 'number' && completionTokens > 0) {
+    const decodeMs = ttftMs != null && durationMs > ttftMs ? durationMs - ttftMs : durationMs
+    if (decodeMs > 0) {
+      tokensPerSecond = Number((completionTokens / (decodeMs / 1000)).toFixed(1))
+    }
+  }
+  return {
+    ttftMs,
+    durationMs,
+    tokensPerSecond,
+    usage: usage ?? undefined,
+  }
 }
 
 /** 采样参数默认值(重置用,不含 model/mode)。 */
@@ -66,6 +112,7 @@ function createMessage(
     status: 'done',
     error: '',
     errorDetail: null,
+    metrics: null,
     ...partial,
   })
 }
@@ -138,7 +185,10 @@ export function usePlayground(options: UsePlaygroundOptions) {
   })
 
   const messages = ref<PlaygroundChatMessage[]>(createDefaultMessages())
-  const input = ref('')
+  const input = ref(readDraft(options.draftKey))
+  if (options.draftKey) {
+    watch(input, (value) => writeDraft(options.draftKey, value))
+  }
   /** 待发送图片预览地址(优先轻量 blob: objectURL,避免多张大图 Base64 常驻 JS 堆)。 */
   const pendingImages = ref<string[]>([])
   const sending = ref(false)
@@ -263,14 +313,20 @@ export function usePlayground(options: UsePlaygroundOptions) {
     const currentAbort = new AbortController()
     abortController = currentAbort
 
-    // content/reasoning 原始累积(含 <think> 标签);每次增量后对整体重解析,幂等无状态
-    let rawContent = ''
+    // O(|chunk|) 增量解析 <think> 标签,避免每个流式分片对整段累积文本重扫
+    const splitter = createReasoningSplitter()
     let rawReasoning = ''
+    let startedAt = Date.now()
+    let firstTokenAt: number | null = null
+    let usage: PlaygroundChatUsage | null = null
 
-    const applyParse = () => {
-      const { reasoning, visible } = splitReasoning(rawContent)
-      assistantMessage.content = visible
-      assistantMessage.reasoning = `${rawReasoning}${reasoning}`.trim()
+    const markFirstToken = (text: string) => {
+      if (firstTokenAt === null && text !== '') firstTokenAt = Date.now()
+    }
+
+    const syncAssistant = (parsed = splitter.snapshot()) => {
+      assistantMessage.content = parsed.visible
+      assistantMessage.reasoning = `${rawReasoning}${parsed.reasoning}`.trim()
     }
 
     const hasBody = () => assistantMessage.content !== '' || assistantMessage.reasoning !== ''
@@ -312,22 +368,30 @@ export function usePlayground(options: UsePlaygroundOptions) {
         return
       }
 
+      startedAt = Date.now()
       await options.sender(params, history, {
         signal: currentAbort.signal,
         onChunk: (text) => {
-          rawContent += text
-          applyParse()
+          markFirstToken(text)
+          syncAssistant(splitter.push(text))
         },
         onReasoning: (text) => {
+          markFirstToken(text)
           rawReasoning += text
-          applyParse()
+          syncAssistant()
         },
         onRestart: () => {
           // 发送器将重发请求(流式中断降级非流式):新一轮完整响应替换已消费增量,
           // 清空缓冲重解析,避免追加语义下的重复拼接
-          rawContent = ''
+          splitter.reset()
           rawReasoning = ''
-          applyParse()
+          startedAt = Date.now()
+          firstTokenAt = null
+          usage = null
+          syncAssistant()
+        },
+        onUsage: (nextUsage) => {
+          usage = { ...usage, ...nextUsage }
         },
       })
       // 中断或后端返回空内容时,移除占位消息
@@ -335,12 +399,16 @@ export function usePlayground(options: UsePlaygroundOptions) {
         spliceMessage(assistantMessage)
       } else {
         assistantMessage.status = currentAbort.signal.aborted ? 'stopped' : 'done'
+        assistantMessage.metrics = buildChatMetrics(startedAt, firstTokenAt, Date.now(), usage)
       }
     } catch (error) {
       if (currentAbort.signal.aborted) {
         // sender 契约外仍被中断:按停止处理
         if (!hasBody()) spliceMessage(assistantMessage)
-        else assistantMessage.status = 'stopped'
+        else {
+          assistantMessage.status = 'stopped'
+          assistantMessage.metrics = buildChatMetrics(startedAt, firstTokenAt, Date.now(), usage)
+        }
       } else {
         // 请求失败:解析 OpenAI 标准错误,原因与 type/code/状态码渲染在消息气泡内(内容区)
         const { message: reason, detail } = parsePlaygroundError(error)

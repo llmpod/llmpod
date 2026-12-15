@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import CreateWizard from './create-wizard/index.vue'
-import DeployDetailView from './deploy-detail/index.vue'
+const CreateWizard = defineAsyncComponent(() => import('./create-wizard/index.vue'))
+const DeployDetailView = defineAsyncComponent(() => import('./deploy-detail/index.vue'))
 import { useController } from './useController'
 
 const {

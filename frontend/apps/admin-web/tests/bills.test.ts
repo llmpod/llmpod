@@ -45,6 +45,8 @@ import {
   logStatusMap,
   statusFilterOptions,
   upstreamTypeConf,
+  usageSourceMap,
+  formatMediaUsageSummary,
   useStore,
 } from '@/views/bills/useStore'
 import { useController } from '@/views/bills/useController'
@@ -204,6 +206,31 @@ describe('bills useStore', () => {
     expect(upstreamTypeConf('external')).toEqual({ label: '外部', type: 'info' })
     expect(upstreamTypeConf(null)).toEqual({ label: '未转发', type: 'default' })
   })
+
+  it('usageSourceMap 与多模态用量摘要: 图片张数/尺寸/档位优先,其次 STT 时长', () => {
+    expect(usageSourceMap).toEqual({
+      delivered: '已交付统计',
+      upstream: '上游返回',
+      estimated: '本地估算',
+      media: '媒体计费',
+      missing: '缺失',
+    })
+    expect(
+      formatMediaUsageSummary({ image_count: 2, image_size: '1024x1024' }),
+    ).toBe('2 张 · 1024x1024')
+    expect(
+      formatMediaUsageSummary({
+        image_count: 2,
+        image_size: null,
+        image_size_tier: 1024,
+      }),
+    ).toBe('2 张 · ≤1024px')
+    expect(
+      formatMediaUsageSummary({ image_count: 1, image_size: null, image_size_tier: null }),
+    ).toBe('1 张')
+    expect(formatMediaUsageSummary({ image_count: null, stt_seconds: '12.500000' })).toBe('12.5 秒')
+    expect(formatMediaUsageSummary({ image_count: null, stt_seconds: null })).toBeNull()
+  })
 })
 
 // ---------- controller: 编排 ----------
@@ -328,6 +355,64 @@ describe('bills useController 上游列', () => {
     // 契约:文案原样传入,标签宽度上限 8rem(组件内再 min(…, 100%) 兜住更窄的列)
     // 内层包 NEllipsis/truncate 无效——naive 的 span.n-tag__content 是不收缩的 flex item
     expect(vnode.props).toMatchObject({ text: name, maxWidth: 8 })
+    wrapper.unmount()
+  })
+})
+
+/** useTable 收到的列定义(用量列渲染断言入口) */
+function usageColumn() {
+  const options = useTableMock.mock.calls.at(-1)?.[0] as {
+    columns: Array<DataTableColumn<RequestLogData>>
+  }
+  const column = options.columns.find((col) => col.key === 'total_tokens') as unknown as {
+    title: string
+    render: (row: RequestLogData) => VNode
+  }
+  return column
+}
+
+/** 递归提取 vnode 文本 */
+function vnodeText(node: unknown): string {
+  if (typeof node === 'string' || typeof node === 'number') return String(node)
+  if (Array.isArray(node)) return node.map(vnodeText).join(' ')
+  if (!node || typeof node !== 'object') return ''
+  const record = node as { children?: unknown; default?: unknown }
+  if (typeof record.default === 'function') {
+    return vnodeText((record.default as () => unknown)())
+  }
+  if (typeof record.default === 'string') return record.default
+  return vnodeText(record.children)
+}
+
+describe('bills useController 用量列', () => {
+  it('列标题为用量;图片/STT 多模态展示优先,Token 估算带估算标识', () => {
+    const { wrapper } = mountController()
+    const column = usageColumn()
+    expect(column.title).toBe('用量')
+
+    expect(vnodeText(column.render(makeLog({ image_count: 2, image_size: '1024x1024' })))).toContain(
+      '2 张 · 1024x1024',
+    )
+    expect(
+      vnodeText(
+        column.render(makeLog({ image_count: 2, image_size: null, image_size_tier: 1024 })),
+      ),
+    ).toContain('2 张 · ≤1024px')
+    expect(vnodeText(column.render(makeLog({ image_count: null, stt_seconds: '12.5' })))).toContain(
+      '12.5 秒',
+    )
+
+    const estimated = vnodeText(
+      column.render(makeLog({ image_count: null, stt_seconds: null, usage_estimated: true })),
+    )
+    expect(estimated).toContain('100 + 50')
+    expect(estimated).toContain('= 150')
+    expect(estimated).toContain('估算')
+
+    const normal = vnodeText(
+      column.render(makeLog({ image_count: null, stt_seconds: null, usage_estimated: false })),
+    )
+    expect(normal).not.toContain('估算')
     wrapper.unmount()
   })
 })

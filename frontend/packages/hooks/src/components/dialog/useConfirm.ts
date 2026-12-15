@@ -1,6 +1,6 @@
 import { h, ref, type VNode } from 'vue'
 import { NCheckbox, NInputNumber } from 'naive-ui'
-import { LmDialog } from '@repo/naive-ui'
+import { LmDialog } from '@repo/naive-ui/components/dialog'
 import { pushDialog, removeDialog } from './imperative'
 import { resolveArea } from './useDialog'
 import type { UseConfirmOptions } from './types'

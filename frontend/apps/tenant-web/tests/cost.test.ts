@@ -32,6 +32,7 @@ import {
   formatDecimal,
   formatDateTime,
   formatTokens,
+  formatUsage,
   useStore,
 } from '@/views/cost/useStore'
 
@@ -133,6 +134,20 @@ describe('cost useStore', () => {
     expect(formatTokens(null)).toBe('—')
     // 旧版后端写的单值 tokens
     expect(formatTokens({ tokens: 1500 })).toBe('1,500')
+  })
+
+  it('formatUsage: image_sizes(空键未知尺寸)/image_count/stt_seconds/回退 formatTokens', () => {
+    expect(formatUsage({ image_sizes: { '1024x768': 1, '': 1 } })).toBe(
+      '2 张（1024x768×1、未知尺寸×1）',
+    )
+    expect(formatUsage({ image_sizes: {} , image_count: 3 })).toBe('3 张')
+    expect(formatUsage({ image_count: 2 })).toBe('2 张')
+    expect(formatUsage({ stt_seconds: '12.500000' })).toBe('12.5 秒')
+    expect(formatUsage({ stt_seconds: 12.5 })).toBe('12.5 秒')
+    expect(formatUsage({ prompt_tokens: 1000, completion_tokens: 500 })).toBe('1,500')
+    expect(formatUsage({ tokens: 1500 })).toBe('1,500')
+    expect(formatUsage({ reason: '季度充值' })).toBe('—')
+    expect(formatUsage(null)).toBe('—')
   })
 })
 

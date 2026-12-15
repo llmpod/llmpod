@@ -1,6 +1,6 @@
 import { computed, defineComponent, h, reactive, ref, toRaw, unref } from 'vue'
 import type { FormInst } from 'naive-ui'
-import { LmForm } from '@repo/naive-ui'
+import { LmForm } from '@repo/naive-ui/components/form'
 import { renderSchema } from './render'
 import type { FormRenderContext, UseFormOptions, UseFormReturn } from './types'
 

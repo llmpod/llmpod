@@ -395,6 +395,43 @@ describe('useTable 查询与参数', () => {
     wrapper.unmount()
   })
 
+  it('翻页与切换每页条数时调用 tableRef.scrollTo({ top: 0 }) 复位表体滚动', async () => {
+    const request = vi.fn().mockResolvedValue({
+      data: Array.from({ length: 20 }, (_, i) => ({ id: i + 1, name: `r${i}`, status: 'ok' })),
+      total: 40,
+    })
+    let api!: TableApi
+    const wrapper = mount(
+      {
+        setup() {
+          api = useTable({
+            request,
+            columns: [],
+            immediate: false,
+            config: { pagination: { page: 1, pageSize: 20 } },
+          }) as TableApi
+          return () => h('div', [h(api.LmTable), h(api.LmPage)])
+        },
+      },
+      { attachTo: document.body },
+    )
+
+    await api.refresh()
+    const scrollToSpy = vi.spyOn(api.tableRef.value!, 'scrollTo').mockImplementation(() => {})
+
+    const pagination = wrapper.findComponent({ name: 'Pagination' })
+    pagination.vm.$emit('update:page', 2)
+    await flush()
+    expect(scrollToSpy).toHaveBeenCalledWith({ top: 0 })
+
+    scrollToSpy.mockClear()
+    pagination.vm.$emit('update:page-size', 50)
+    await flush()
+    expect(scrollToSpy).toHaveBeenCalledWith({ top: 0 })
+
+    wrapper.unmount()
+  })
+
   it('排序/筛选回调写入状态并随下次请求透传', async () => {
     const request = vi.fn().mockResolvedValue({ data: [], total: 0 })
     let api!: TableApi

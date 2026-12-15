@@ -61,10 +61,16 @@ export function useController(options: TopologyControllerOptions) {
     pendingFit += 1
   }
 
+  /** 上一次拓扑快照签名:10s 轮询数据无变化时直接跳过整图 nodes/edges 销毁重建 */
+  let lastTopologySignature = ''
+
   /** 全量拓扑回填:首拉与轮询共用;空响应视为瞬态异常保留旧图;当前集群被移除(下线/删除)时回退首个可用集群 */
   function applyTopologies(list: ClusterGraphData[]) {
     // 空列表(后端瞬态异常/部分成功)不回填:否则画布被清空、集群回退 0、下轮数据回来再 fitView,等于重置视图
     if (!list.length) return
+    const nextSignature = JSON.stringify(list)
+    if (nextSignature === lastTopologySignature) return
+    lastTopologySignature = nextSignature
     graphMap.value = new Map(list.map((item) => [item.cluster.id, item]))
     if (!graphMap.value.has(currentClusterId.value)) {
       currentClusterId.value = [...graphMap.value.keys()][0] ?? 0

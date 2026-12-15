@@ -28,15 +28,11 @@ const { brandConfig } = useBrand()
 
 /**
  * logo 为 Emoji/URL 二选一:URL/data: 走图片渲染,其余按文本(emoji)渲染。
- * 品牌未自定义 logo 时渲染产品默认 logo,并挂 hover 触发的 Lottie 动效
- * (素材 public/animations/logo.json);已自定义时保持原样,不因 hover 被产品 logo 覆盖。
+ * 品牌未自定义 logo 时渲染产品默认矢量 Logo + 轻量 CSS hover 缩放动效(零 lottie-web 运行时)。
  */
 const isImageLogo = computed(() =>
   /^(https?:)?\/\/|^(data:image|\/)/i.test(brandConfig.value.logo?.trim() || ''),
 )
-
-/** hover Lottie 素材地址:带 BASE_URL(admin 端为 /admin/),避免裸绝对路径在子路径部署下 404 */
-const logoLottieSrc = `${import.meta.env.BASE_URL}animations/logo.json`
 
 /** 独立实例化版本检查:storageKey 与 BasicLayout 一致,localStorage 同文档多实例自动同步红点状态 */
 const { hasNewVersion, currentVersion, latestVersion, updateInfo, silentCheck, manualCheck } = useVersionCheck({
@@ -168,17 +164,11 @@ onBeforeUnmount(() => {
           >
             {{ brandConfig.logo }}
           </span>
-          <LmLottie
+          <LmLogo
             v-else
-            :src="logoLottieSrc"
-            width="5.2rem"
-            height="5.2rem"
-            :loop="false"
-            trigger="hover"
-          >
-            <!-- 未 hover / 触屏 / reduced-motion / 加载失败:静态产品 logo 即终态 -->
-            <LmLogo :size="44" class="text-primary" />
-          </LmLottie>
+            :size="44"
+            class="text-primary transition-transform duration-300 hover:scale-110"
+          />
         </div>
 
         <!-- 平台名称与副标 -->

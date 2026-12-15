@@ -1,5 +1,9 @@
+// @vitest-environment happy-dom
+import { nextTick } from 'vue'
+import { mount } from '@vue/test-utils'
 import { describe, expect, it, vi } from 'vitest'
 import { collectSearchActions, collectSubTabs } from '../../src/components/global-search/collect-actions'
+import LmGlobalSearch from '../../src/components/global-search/LmGlobalSearch.vue'
 
 describe('collectSearchActions 操作聚合', () => {
   const modules = {
@@ -104,5 +108,42 @@ describe('collectSubTabs 子 tab 聚合', () => {
       navigate: vi.fn(),
     })
     expect(none).toEqual([])
+  })
+})
+
+describe('LmGlobalSearch 静态拼音表检索', () => {
+  it('命中 pinyinMap 全拼与首字母,并对未收录动态文案经 pinyinChars 兜底', async () => {
+    const wrapper = mount(LmGlobalSearch, {
+      props: {
+        items: [
+          { key: 'node', label: '节点列表', group: '基础设施', onSelect: vi.fn() },
+          { key: 'dyn', label: '新建节点', group: '操作', onSelect: vi.fn() },
+        ],
+        pinyinMap: { 节点列表: ['jiedianliebiao', 'jdlb'] },
+        pinyinChars: { 新: 'xin', 建: 'jian', 节: 'jie', 点: 'dian' },
+      },
+      attachTo: document.body,
+    })
+
+    ;(wrapper.vm as unknown as { open: () => void }).open()
+    await nextTick()
+
+    const input = document.body.querySelector<HTMLInputElement>('.lm-global-search-input')!
+    expect(input).toBeTruthy()
+
+    // 首字母精确命中 pinyinMap
+    input.value = 'jdlb'
+    input.dispatchEvent(new Event('input'))
+    await nextTick()
+    expect(document.body.textContent).toContain('节点列表')
+    expect(document.body.textContent).not.toContain('新建节点')
+
+    // 未收录动态标签通过 pinyinChars 首字母兜底命中
+    input.value = 'xjjd'
+    input.dispatchEvent(new Event('input'))
+    await nextTick()
+    expect(document.body.textContent).toContain('新建节点')
+
+    wrapper.unmount()
   })
 })

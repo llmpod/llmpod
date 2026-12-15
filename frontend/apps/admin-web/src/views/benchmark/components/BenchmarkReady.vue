@@ -1397,14 +1397,14 @@ function formatHealthTagType(tone: 'ok' | 'warn' | 'down'): 'success' | 'warning
   </div>
 </template>
 
-<style scoped lang="scss">
+<style scoped>
 .bench-secondary-btn:focus-visible,
 .bench-link-btn:focus-visible,
 .bench-gateway-toggle:focus-visible,
 .bench-info-trigger:focus-visible,
 .bench-preview-col:focus-visible {
-  outline: .2rem solid var(--c-primary-edge);
-  outline-offset: .1rem;
+  outline: 0.2rem solid var(--c-primary-edge);
+  outline-offset: 0.1rem;
 }
 
 .bench-health--ok {
@@ -1421,31 +1421,27 @@ function formatHealthTagType(tone: 'ok' | 'warn' | 'down'): 'success' | 'warning
 
 .bench-stair-step {
   background: rgba(var(--n-primary-color), var(--bench-step-alpha, 0.12));
-  border-top: .2rem solid var(--c-primary-text);
-  transition:
-    height 0.18s ease,
-    background-color 0.15s ease;
-
-  &--next {
-    border-left: 1px dashed var(--c-line-strong);
-  }
-
-  &--active {
-    background: rgba(var(--n-primary-color), 0.28);
-  }
+  border-top: 0.2rem solid var(--c-primary-text);
+  transition: height 0.18s ease, background-color 0.15s ease;
+}
+.bench-stair-step--next {
+  border-left: 1px dashed var(--c-line-strong);
+}
+.bench-stair-step--active {
+  background: rgba(var(--n-primary-color), 0.28);
 }
 
 .bench-stair-riser-bar {
   position: absolute;
-  top: -.2rem;
-  left: -.1rem;
-  width: .2rem;
+  top: -0.2rem;
+  left: -0.1rem;
+  width: 0.2rem;
   background: var(--c-primary-text);
   pointer-events: none;
 }
 
 .bench-stair-tick::before {
-  content: '';
+  content: "";
   position: absolute;
   top: 0;
   left: 0;
@@ -1455,7 +1451,7 @@ function formatHealthTagType(tone: 'ok' | 'warn' | 'down'): 'success' | 'warning
 }
 
 .bench-stair-tick--last::after {
-  content: '';
+  content: "";
   position: absolute;
   top: 0;
   right: 0;
@@ -1466,40 +1462,34 @@ function formatHealthTagType(tone: 'ok' | 'warn' | 'down'): 'success' | 'warning
 
 .bench-fixed-bar {
   position: relative;
-  border-top: .2rem solid var(--c-accent-teal);
+  border-top: 0.2rem solid var(--c-accent-teal);
   transition: height 0.18s ease;
-
-  &::before {
-    content: '';
-    position: absolute;
-    inset: 0;
-    border-top-left-radius: .3rem;
-    border-top-right-radius: .3rem;
-    background: var(--c-accent-teal);
-    opacity: 0.24;
-    transition: opacity 0.15s ease;
-    pointer-events: none;
-  }
-
-  &--active::before {
-    opacity: 0.42;
-  }
+}
+.bench-fixed-bar::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-top-left-radius: 0.3rem;
+  border-top-right-radius: 0.3rem;
+  background: var(--c-accent-teal);
+  opacity: 0.24;
+  transition: opacity 0.15s ease;
+  pointer-events: none;
+}
+.bench-fixed-bar--active::before {
+  opacity: 0.42;
 }
 
 .bench-agent-bar {
   background: rgba(var(--n-primary-color), 0.2);
-  border-top: .2rem solid var(--c-primary-text);
-  transition:
-    height 0.18s ease,
-    background-color 0.15s ease;
-
-  &--peak {
-    background: rgba(var(--n-primary-color), 0.34);
-  }
-
-  &--active {
-    background: rgba(var(--n-primary-color), 0.46);
-  }
+  border-top: 0.2rem solid var(--c-primary-text);
+  transition: height 0.18s ease, background-color 0.15s ease;
+}
+.bench-agent-bar--peak {
+  background: rgba(var(--n-primary-color), 0.34);
+}
+.bench-agent-bar--active {
+  background: rgba(var(--n-primary-color), 0.46);
 }
 
 .bench-budget-bar--input {

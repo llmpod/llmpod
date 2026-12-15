@@ -6,7 +6,7 @@ import {
   shallowRef,
   type ShallowRef,
 } from 'vue'
-import { LmMessage } from '@repo/naive-ui'
+import { LmMessage } from '@repo/naive-ui/components/message'
 import type { MessageInstance } from './types'
 
 const MESSAGE_GLOBAL_KEY = '__lm_message__'

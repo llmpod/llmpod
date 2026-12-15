@@ -9,10 +9,15 @@ vi.mock('@/api/request-log', () => ({
 }))
 vi.mock('@/api/api-key', () => ({ listTenantKeys: vi.fn() }))
 vi.mock('@/views/statistics/RequestLogDetail.vue', () => ({ default: {} }))
+const useTableMock = vi.fn()
 vi.mock('@repo/hooks', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@repo/hooks')>()
   return {
     ...actual,
+    useTable: (...args: unknown[]) => {
+      useTableMock(...args)
+      return (actual.useTable as (...rest: unknown[]) => unknown)(...args)
+    },
     useDialog: vi.fn(),
     message: { error: vi.fn(), success: vi.fn() },
   }
@@ -33,6 +38,8 @@ import {
   formatDateTime,
   logStatusMap,
   upstreamTypeConf,
+  usageSourceMap,
+  formatMediaUsageSummary,
   useStore,
 } from '@/views/statistics/useStore'
 import { useController } from '@/views/statistics/useController'
@@ -197,6 +204,24 @@ describe('statistics useStore', () => {
     expect(upstreamTypeConf('external')).toEqual({ label: '外部', type: 'info' })
     expect(upstreamTypeConf(null)).toEqual({ label: '未转发', type: 'default' })
   })
+
+  it('usageSourceMap 与多模态用量摘要: 图片张数/尺寸/档位优先,其次 STT 时长', () => {
+    expect(usageSourceMap).toEqual({
+      delivered: '已交付统计',
+      upstream: '上游返回',
+      estimated: '本地估算',
+      media: '媒体计费',
+      missing: '缺失',
+    })
+    expect(
+      formatMediaUsageSummary({ image_count: 2, image_size: '1024x1024' }),
+    ).toBe('2 张 · 1024x1024')
+    expect(
+      formatMediaUsageSummary({ image_count: 2, image_size: null, image_size_tier: 1024 }),
+    ).toBe('2 张 · ≤1024px')
+    expect(formatMediaUsageSummary({ image_count: null, stt_seconds: '12.500000' })).toBe('12.5 秒')
+    expect(formatMediaUsageSummary({ image_count: null, stt_seconds: null })).toBeNull()
+  })
 })
 
 // ---------- controller ----------
@@ -274,6 +299,53 @@ describe('statistics useController', () => {
       expect(lastCall.until_ms).toBeUndefined()
     })
     expect(controller.param.dateRange).toBeNull()
+    wrapper.unmount()
+  })
+})
+
+function vnodeText(node: unknown): string {
+  if (typeof node === 'string' || typeof node === 'number') return String(node)
+  if (Array.isArray(node)) return node.map(vnodeText).join(' ')
+  if (!node || typeof node !== 'object') return ''
+  const record = node as { children?: unknown; default?: unknown }
+  if (typeof record.default === 'function') {
+    return vnodeText((record.default as () => unknown)())
+  }
+  if (typeof record.default === 'string') return record.default
+  return vnodeText(record.children)
+}
+
+describe('statistics useController 用量列', () => {
+  it('列标题为用量;图片/STT 多模态展示优先,Token 估算带估算标识', () => {
+    const { wrapper } = mountController()
+    const options = useTableMock.mock.calls.at(-1)?.[0] as {
+      columns: Array<{ key?: string; title?: string; render?: (row: RequestLogData) => unknown }>
+    }
+    const column = options.columns.find((col) => col.key === 'total_tokens') as {
+      title: string
+      render: (row: RequestLogData) => unknown
+    }
+    expect(column.title).toBe('用量')
+    expect(vnodeText(column.render(makeLog({ image_count: 2, image_size: '1024x1024' })))).toContain(
+      '2 张 · 1024x1024',
+    )
+    expect(
+      vnodeText(
+        column.render(makeLog({ image_count: 2, image_size: null, image_size_tier: 1024 })),
+      ),
+    ).toContain('2 张 · ≤1024px')
+    expect(vnodeText(column.render(makeLog({ image_count: null, stt_seconds: '12.5' })))).toContain(
+      '12.5 秒',
+    )
+    const estimated = vnodeText(
+      column.render(makeLog({ image_count: null, stt_seconds: null, usage_estimated: true })),
+    )
+    expect(estimated).toContain('100 + 50')
+    expect(estimated).toContain('估算')
+    const normal = vnodeText(
+      column.render(makeLog({ image_count: null, stt_seconds: null, usage_estimated: false })),
+    )
+    expect(normal).not.toContain('估算')
     wrapper.unmount()
   })
 })

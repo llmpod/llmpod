@@ -306,46 +306,43 @@ defineExpose({ canNext, nextDisabledTip, validate })
   </div>
 </template>
 
-<style scoped lang="scss">
+<style scoped>
 /* 注册命令终端风格面板(与 NodeRegisterModal 共用 --c-terminal-* token) */
 .cmd {
   position: relative;
   background-color: var(--c-terminal-bg);
   border-radius: 0.6rem;
   padding: 1.2rem 1.4rem;
-
-  &__text {
-    font-family: monospace;
-    font-size: 1.2rem;
-    line-height: 1.8;
-    color: var(--c-terminal-text);
-    white-space: pre-wrap;
-    word-break: break-all;
-    margin: 0;
-  }
-
+}
+.cmd__text {
+  font-family: monospace;
+  font-size: 1.2rem;
+  line-height: 1.8;
+  color: var(--c-terminal-text);
+  white-space: pre-wrap;
+  word-break: break-all;
+  margin: 0;
+}
+.cmd {
   /* 签发中/失败占位文案(与 NodeRegisterModal 的 __note 同色) */
-  &__text--muted {
-    color: var(--c-terminal-muted);
-  }
-
-  &__copy {
-    position: absolute;
-    top: 0.8rem;
-    right: 0.8rem;
-    display: flex;
-    padding: 0.4rem;
-    border-radius: 0.4rem;
-    color: var(--c-terminal-icon);
-    cursor: pointer;
-
-    &:hover {
-      color: var(--c-primary);
-    }
-
-    &--copied {
-      color: var(--c-primary);
-    }
-  }
+}
+.cmd__text--muted {
+  color: var(--c-terminal-muted);
+}
+.cmd__copy {
+  position: absolute;
+  top: 0.8rem;
+  right: 0.8rem;
+  display: flex;
+  padding: 0.4rem;
+  border-radius: 0.4rem;
+  color: var(--c-terminal-icon);
+  cursor: pointer;
+}
+.cmd__copy:hover {
+  color: var(--c-primary);
+}
+.cmd__copy--copied {
+  color: var(--c-primary);
 }
 </style>

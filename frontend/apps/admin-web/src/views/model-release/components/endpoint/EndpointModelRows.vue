@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { AddOutline, TrashOutline } from '@vicons/ionicons5'
+import type { SelectOption } from 'naive-ui'
+import { getEndpointOperationOptions, type EndpointProtocol } from '@/api/endpoint'
 import { createModelItem, type EndpointModelItem } from './useStore'
 
 defineOptions({ name: 'EndpointModelRows' })
@@ -15,11 +17,14 @@ const props = withDefaults(
     loading?: boolean
     /** 上游清单拉取失败：行下方给出「直接手填」引导 */
     failed?: boolean
+    /** 当前协议（决定支持操作候选） */
+    protocol?: EndpointProtocol
   }>(),
   {
     options: () => [],
     loading: false,
     failed: false,
+    protocol: 'openai',
   },
 )
 
@@ -32,11 +37,30 @@ const emit = defineEmits<{
 /** 行下方的一句话说明：清单没取到时不弹 message，只在这里交代「直接手填」 */
 const hint = computed(() => (props.failed ? '未取到上游模型清单，直接填写模型 ID 即可' : ''))
 
+/** 当前协议对应的标准支持操作选项 */
+const operationOptions = computed<SelectOption[]>(() => getEndpointOperationOptions(props.protocol))
+
 /** 改单行字段：整数组替换上行，父级 setValues 才是唯一数据源 */
 function patch(index: number, key: keyof EndpointModelItem, value: string): void {
   emit(
     'update:value',
     props.value.map((row, i) => (i === index ? { ...row, [key]: value } : row)),
+  )
+}
+
+/** 回写某行支持操作；清空时移除 operations 键，提交时自动省略 */
+function patchOperations(index: number, operations: string[]): void {
+  emit(
+    'update:value',
+    props.value.map((row, i) => {
+      if (i !== index) return row
+      if (operations.length === 0) {
+        const next = { ...row }
+        delete next.operations
+        return next
+      }
+      return { ...row, operations: [...operations] }
+    }),
   )
 }
 
@@ -96,7 +120,7 @@ const emptyHint = computed(() => {
     <div
       v-for="(row, index) in value"
       :key="index"
-      class="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] items-center gap-[.6rem]"
+      class="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(0,1fr)_auto] items-center gap-[.6rem]"
     >
       <n-auto-complete
         class="w-full"
@@ -124,6 +148,19 @@ const emptyHint = computed(() => {
         placeholder="显示名称，留空同模型 ID"
         :maxlength="255"
         @update:value="(value: string) => patch(index, 'name', value)"
+      />
+      <n-select
+        class="w-full"
+        size="small"
+        multiple
+        tag
+        filterable
+        clearable
+        :value="row.operations ?? []"
+        :options="operationOptions"
+        placeholder="支持操作（可选，留空自动）"
+        :max-tag-count="'responsive'"
+        @update:value="(value: string[]) => patchOperations(index, value)"
       />
       <n-button quaternary title="删除该模型" aria-label="删除该模型" @click="remove(index)">
         <template #icon>

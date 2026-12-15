@@ -135,7 +135,7 @@ const driverRunning = computed(() => gpus.value[0]?.status === 'online')
   </n-drawer>
 </template>
 
-<style scoped lang="scss">
+<style scoped>
 .drawer-subtitle {
   font-weight: 600;
   margin-bottom: 8px;

@@ -1,10 +1,12 @@
 <script setup lang="ts">
 import { message, copyToClipboard, protocolTagColor } from '@repo/hooks'
+import { resolvePlaygroundMode } from '@repo/naive-ui'
 import { CheckmarkOutline, CopyOutline } from '@vicons/ionicons5'
 import {
+  billingRowsOf,
   brandIconOf,
   formatContextLength,
-  formatDecimal,
+  modelApiEndpoints,
   modelTypeMap,
   routeOriginMap,
   routeStatusMap,
@@ -49,27 +51,13 @@ const apiBaseUrls = computed(() => {
   ]
 })
 
-/** 支持的接口(辅助信息:完整路径从域名根算起,与 SDK 实际请求一致) */
-const apiEndpoints = [
-  {
-    key: 'openai',
-    label: 'OpenAI',
-    path: 'POST /v1/chat/completions',
-    tagColor: protocolTagColor('openai'),
-  },
-  {
-    key: 'openai-responses',
-    label: 'OpenAI Responses',
-    path: 'POST /v1/responses',
-    tagColor: protocolTagColor('openai'),
-  },
-  {
-    key: 'anthropic',
-    label: 'Anthropic',
-    path: 'POST /v1/messages',
-    tagColor: protocolTagColor('anthropic'),
-  },
-]
+/** 支持的接口(辅助信息:完整路径从域名根算起,与 SDK 实际请求一致;按模型类型动态展示) */
+const apiEndpoints = computed(() =>
+  modelApiEndpoints(props.model).map((item) => ({
+    ...item,
+    tagColor: protocolTagColor(item.protocol),
+  })),
+)
 
 /** 复制成功后短暂显示对勾的标识 */
 const copiedKey = ref('')
@@ -94,11 +82,14 @@ onUnmounted(() => {
   if (copyTimer) clearTimeout(copyTimer)
 })
 
-/** 在线调试:关闭抽屉并跳转 Playground(仅已发布模型) */
+/** 在线调试:关闭抽屉并跳转 Playground(仅已发布模型);图像/视频类同步附带 ?tab= */
 function goPlayground() {
   if (!props.model) return
   innerShow.value = false
-  router.push({ name: 'playground', query: { model: props.model.name } })
+  const mode = resolvePlaygroundMode(props.model.model_type)
+  const query: Record<string, string> = { model: props.model.name }
+  if (mode && mode !== 'chat') query.tab = mode
+  router.push({ name: 'playground', query })
 }
 
 /** 获取 API Key:关闭抽屉并跳转 API Key 管理页 */
@@ -107,34 +98,10 @@ function goApiKey() {
   router.push({ name: 'api-key' })
 }
 
-/** 定价展示:Decimal 字符串去尾零;null=不计费 */
-function priceText(value: string | null): string {
-  return value == null ? '不计费' : `¥${formatDecimal(value)} / 百万 tokens`
-}
-
 /** 定价明细行 */
 const billingRows = computed(() => {
   if (!props.model) return []
-  return [
-    {
-      dimension: '输入(chat / embeddings / rerank)',
-      price: priceText(props.model.input_price_per_mtok),
-      desc: 'embeddings 与 rerank 按输入价全量计费',
-    },
-    {
-      dimension: '输出(仅生成类)',
-      price: priceText(props.model.output_price_per_mtok),
-      desc: 'chat 补全输出 token',
-    },
-    {
-      dimension: '缓存命中输入',
-      price:
-        props.model.cached_input_price_per_mtok == null
-          ? '未配置,按输入全价计'
-          : priceText(props.model.cached_input_price_per_mtok),
-      desc: '命中前缀缓存的输入 token',
-    },
-  ]
+  return billingRowsOf(props.model)
 })
 </script>
 

@@ -1,5 +1,4 @@
 // @vitest-environment happy-dom
-import { h } from 'vue'
 import { mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -14,30 +13,22 @@ vi.mock('@repo/hooks', async (importOriginal) => {
 })
 
 import { login } from '@/api/auth'
-import { NCheckbox } from 'naive-ui'
 import { HttpError } from '@repo/http-client'
 import { goToPlatform, message } from '@repo/hooks'
+import LoginView from '@/views/login/index.vue'
 import { useController } from '@/views/login/useController'
 
-function mountLogin() {
-  let controller!: ReturnType<typeof useController>
-  mount({
-    setup: () => {
-      controller = useController()
-      return () => h('div')
-    },
-  })
-  const form = mount(controller.LmForm, { attachTo: document.body })
-  return { controller, form }
+function mountLoginView() {
+  return mount(LoginView, { attachTo: document.body })
 }
 
-async function fillCredentials(username: string, password: string, form: ReturnType<typeof mount>) {
-  const usernameInput = form.findAll('input').find((input) =>
-    input.attributes('placeholder') === '用户名',
-  )!
-  const passwordInput = form.findAll('input').find((input) => input.attributes('type') === 'password')!
-  await usernameInput.setValue(username)
-  await passwordInput.setValue(password)
+async function fillCredentials(
+  username: string,
+  password: string,
+  wrapper: ReturnType<typeof mountLoginView>,
+) {
+  await wrapper.find('input[name="username"]').setValue(username)
+  await wrapper.find('input[name="password"]').setValue(password)
 }
 
 beforeEach(() => {
@@ -49,77 +40,93 @@ beforeEach(() => {
 describe('portal login 记住我', () => {
   it('已记忆用户名:挂载时回填用户名并勾选记住我', () => {
     localStorage.setItem('portal-login-username', 'remembered-user')
-    const { form } = mountLogin()
-    const usernameInput = form.findAll('input').find((input) =>
-      input.attributes('placeholder') === '用户名',
-    )!
-    expect((usernameInput.element as HTMLInputElement).value).toBe('remembered-user')
-    // 勾选态经 NCheckbox checked 传入
-    expect(form.findComponent(NCheckbox).props('checked')).toBe(true)
+    const wrapper = mountLoginView()
+    const usernameInput = wrapper.find('input[name="username"]').element as HTMLInputElement
+    const rememberBox = wrapper.find('input[type="checkbox"]').element as HTMLInputElement
+    expect(usernameInput.value).toBe('remembered-user')
+    expect(rememberBox.checked).toBe(true)
+    wrapper.unmount()
   })
 
   it('未记忆:用户名为空且不勾选', () => {
-    const { form } = mountLogin()
-    const usernameInput = form.findAll('input').find((input) =>
-      input.attributes('placeholder') === '用户名',
-    )!
-    expect((usernameInput.element as HTMLInputElement).value).toBe('')
-    expect(form.findComponent(NCheckbox).props('checked')).toBe(false)
+    const wrapper = mountLoginView()
+    const usernameInput = wrapper.find('input[name="username"]').element as HTMLInputElement
+    const rememberBox = wrapper.find('input[type="checkbox"]').element as HTMLInputElement
+    expect(usernameInput.value).toBe('')
+    expect(rememberBox.checked).toBe(false)
+    wrapper.unmount()
   })
 })
 
 describe('portal login 提交流程', () => {
   it('登录成功:access_domain=platform 落 admin token 并整页跳转', async () => {
     vi.mocked(login).mockResolvedValue({ platform: 'admin', accessToken: 'tok-admin' })
-    const { controller, form } = mountLogin()
-    await fillCredentials('admin', 'secret', form)
+    const wrapper = mountLoginView()
+    await fillCredentials('admin', 'secret', wrapper)
 
-    await controller.submit()
+    await wrapper.find('form').trigger('submit')
+    await vi.waitFor(() => expect(goToPlatform).toHaveBeenCalledWith('admin'))
 
     expect(login).toHaveBeenCalledWith({ username: 'admin', password: 'secret' })
     expect(localStorage.getItem('admin_access_token')).toBe('tok-admin')
-    expect(goToPlatform).toHaveBeenCalledWith('admin')
+    wrapper.unmount()
   })
 
   it('access_domain=tenant 落 tenant token 并跳租户端', async () => {
     vi.mocked(login).mockResolvedValue({ platform: 'tenant', accessToken: 'tok-tenant' })
-    const { controller, form } = mountLogin()
-    await fillCredentials('user', 'secret', form)
+    const wrapper = mountLoginView()
+    await fillCredentials('user', 'secret', wrapper)
 
-    await controller.submit()
+    await wrapper.find('form').trigger('submit')
+    await vi.waitFor(() => expect(goToPlatform).toHaveBeenCalledWith('tenant'))
 
     expect(localStorage.getItem('tenant_access_token')).toBe('tok-tenant')
-    expect(goToPlatform).toHaveBeenCalledWith('tenant')
+    wrapper.unmount()
   })
 
   it('勾选记住我:登录成功写入用户名;未勾选清除记忆', async () => {
     vi.mocked(login).mockResolvedValue({ platform: 'admin', accessToken: 'tok' })
-    const { controller, form } = mountLogin()
-    await fillCredentials('zhangsan', 'secret', form)
+    const wrapper = mountLoginView()
+    await fillCredentials('zhangsan', 'secret', wrapper)
+    await wrapper.find('input[type="checkbox"]').setValue(true)
 
-    // 勾选记住我
-    form.findComponent(NCheckbox).vm.$emit('update:checked', true)
-    await controller.submit()
+    await wrapper.find('form').trigger('submit')
+    await vi.waitFor(() => expect(goToPlatform).toHaveBeenCalledTimes(1))
     expect(localStorage.getItem('portal-login-username')).toBe('zhangsan')
+    wrapper.unmount()
 
     // 未勾选:清除记忆
     localStorage.clear()
     vi.clearAllMocks()
-    const { controller: c2, form: f2 } = mountLogin()
-    await fillCredentials('lisi', 'secret', f2)
-    await c2.submit()
+    const wrapper2 = mountLoginView()
+    await fillCredentials('lisi', 'secret', wrapper2)
+    await wrapper2.find('form').trigger('submit')
+    await vi.waitFor(() => expect(goToPlatform).toHaveBeenCalledTimes(1))
     expect(localStorage.getItem('portal-login-username')).toBeNull()
+    wrapper2.unmount()
   })
 
-  it('必填缺失:校验拦截不调登录接口不跳转', async () => {
-    const { controller } = mountLogin()
+  it('必填缺失:校验拦截不调登录接口不跳转,并渲染校验提示', async () => {
+    const controller = useController()
     await expect(controller.submit()).rejects.toBeTruthy()
     expect(login).not.toHaveBeenCalled()
     expect(goToPlatform).not.toHaveBeenCalled()
+
+    const wrapper = mountLoginView()
+    await wrapper.find('form').trigger('submit')
+    expect(wrapper.text()).toContain('请输入用户名')
+    expect(wrapper.text()).toContain('请输入密码')
+    expect(login).not.toHaveBeenCalled()
+    wrapper.unmount()
   })
 
-  it('忘记密码与 SSO 提示', () => {
-    const { controller } = mountLogin()
+  it('忘记密码与 SSO 提示', async () => {
+    const wrapper = mountLoginView()
+    await wrapper.find('.login-link').trigger('click')
+    expect(message.error).toHaveBeenCalledWith('请联系管理员重置密码')
+    wrapper.unmount()
+
+    const controller = useController()
     controller.handleSsoLogin()
     expect(message.info).toHaveBeenCalledWith('企业SSO登录即将上线')
   })
@@ -140,10 +147,11 @@ describe('portal login 维护感知', () => {
       maintenanceMode: true,
       maintenanceMessage: null,
     }
-    const { controller } = mountLogin()
+    const wrapper = mountLoginView()
 
-    expect(controller.maintenanceActive.value).toBe(true)
-    expect(controller.maintenanceMessage.value).toBe('系统维护中')
+    expect(wrapper.find('.login-alert').exists()).toBe(true)
+    expect(wrapper.find('.login-alert').text()).toContain('系统维护中')
+    wrapper.unmount()
   })
 
   it('登录被拒 MAINTENANCE:横幅置位并采用后端文案,不跳转', async () => {
@@ -155,8 +163,9 @@ describe('portal login 维护感知', () => {
         status: 503,
       }),
     )
-    const { controller, form } = mountLogin()
-    await fillCredentials('user', 'secret', form)
+    const controller = useController()
+    controller.form.username = 'user'
+    controller.form.password = 'secret'
 
     // 维护被拒走横幅分支,错误不向上抛(提示已由 http 中间件给出)
     await expect(controller.submit()).resolves.toBeUndefined()
@@ -170,8 +179,9 @@ describe('portal login 维护感知', () => {
     vi.mocked(login).mockRejectedValue(
       new HttpError({ type: 'http', message: '用户名或密码错误', status: 401 }),
     )
-    const { controller, form } = mountLogin()
-    await fillCredentials('user', 'wrong', form)
+    const controller = useController()
+    controller.form.username = 'user'
+    controller.form.password = 'wrong'
 
     await expect(controller.submit()).resolves.toBeUndefined()
 
@@ -180,28 +190,35 @@ describe('portal login 维护感知', () => {
   })
 })
 
-describe('portal login 自动填充', () => {
-  it('凭据字段落在真实 input 上:稳定 name + autocomplete + required', () => {
-    const { form } = mountLogin()
+describe('portal login 自动填充与语义化控件', () => {
+  it('凭据字段落在真实 input 上:稳定 name + autocomplete + required,密码可切换显隐', async () => {
+    const wrapper = mountLoginView()
 
-    const username = form.find('input[placeholder="用户名"]')
+    const username = wrapper.find('input[placeholder="用户名"]')
     expect(username.attributes('name')).toBe('username')
     expect(username.attributes('autocomplete')).toBe('username')
     expect(username.attributes('spellcheck')).toBe('false')
     expect(username.attributes('required')).toBeDefined()
 
-    const password = form.find('input[type="password"]')
-    expect(password.attributes('name')).toBe('password')
+    const password = wrapper.find('input[name="password"]')
+    expect(password.attributes('type')).toBe('password')
     expect(password.attributes('autocomplete')).toBe('current-password')
     expect(password.attributes('required')).toBeDefined()
+
+    await wrapper.find('.login-eye-btn').trigger('click')
+    expect(wrapper.find('input[name="password"]').attributes('type')).toBe('text')
+    wrapper.unmount()
   })
 
-  it('外层表单带 id 且关闭原生校验提示(必填校验只由 rules 给)', () => {
-    const { form } = mountLogin()
+  it('外层表单带 id 与 novalidate,提交按钮经 form 属性关联', () => {
+    const wrapper = mountLoginView()
 
-    const formEl = form.find('form')
+    const formEl = wrapper.find('form')
     expect(formEl.attributes('id')).toBe('portal-login-form')
-    // novalidate:避免 Enter 隐式提交时浏览器原生气泡与 n-form 校验提示叠加
     expect(formEl.attributes('novalidate')).toBeDefined()
+
+    const submitBtn = wrapper.find('button[type="submit"]')
+    expect(submitBtn.attributes('form')).toBe('portal-login-form')
+    wrapper.unmount()
   })
 })

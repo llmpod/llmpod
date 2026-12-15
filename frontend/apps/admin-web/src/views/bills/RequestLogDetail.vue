@@ -7,6 +7,7 @@ import {
   formatDecimal,
   formatNumber,
   formatDateTime,
+  usageSourceMap,
   type RequestLogDetailData,
 } from './useStore'
 
@@ -142,6 +143,9 @@ onBeforeUnmount(() => {
           <n-descriptions-item label="HTTP 状态码">
             {{ detail.http_status ?? '—' }}
           </n-descriptions-item>
+          <n-descriptions-item v-if="detail.route_reason" label="路由原因">
+            {{ detail.route_reason }}
+          </n-descriptions-item>
         </n-descriptions>
       </section>
 
@@ -167,6 +171,42 @@ onBeforeUnmount(() => {
           </n-descriptions-item>
           <n-descriptions-item label="缓存 Token">
             {{ formatNumber(detail.cached_tokens) }}
+          </n-descriptions-item>
+          <n-descriptions-item label="用量来源">
+            {{
+              detail.usage_source
+                ? (usageSourceMap[detail.usage_source] ?? detail.usage_source)
+                : '—'
+            }}
+          </n-descriptions-item>
+          <n-descriptions-item label="用量估算">
+            <n-tag
+              v-if="detail.usage_estimated"
+              size="small"
+              type="warning"
+              :bordered="false"
+            >
+              估算
+            </n-tag>
+            <span v-else>否</span>
+          </n-descriptions-item>
+          <n-descriptions-item v-if="detail.image_count != null" label="图片张数">
+            {{ detail.image_count }}
+          </n-descriptions-item>
+          <n-descriptions-item v-if="detail.image_size" label="图片尺寸">
+            {{ detail.image_size }}
+          </n-descriptions-item>
+          <n-descriptions-item
+            v-if="detail.image_size_tier != null"
+            label="长边计费档位"
+          >
+            {{ detail.image_size_tier }} px
+          </n-descriptions-item>
+          <n-descriptions-item
+            v-if="detail.stt_seconds != null && String(detail.stt_seconds).trim() !== ''"
+            label="识别时长"
+          >
+            {{ formatDecimal(String(detail.stt_seconds)) }} 秒
           </n-descriptions-item>
           <n-descriptions-item label="费用">
             {{ formatDecimal(detail.cost) }}
@@ -205,6 +245,14 @@ onBeforeUnmount(() => {
         <LmVirtualText
           title="响应体"
           :content="detail.response_body"
+        />
+      </section>
+
+      <!-- 上游原始用量（仅管理端可见） -->
+      <section v-if="detail.upstream_usage && Object.keys(detail.upstream_usage).length > 0">
+        <LmVirtualText
+          title="上游用量"
+          :content="detail.upstream_usage"
         />
       </section>
     </div>

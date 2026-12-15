@@ -279,3 +279,51 @@ export function estimateVirtualTextHeight(
   const estimated = visualLines * lineHeight + paddingY * 2
   return Math.max(minHeight, Math.min(maxHeight, estimated))
 }
+
+/** 高亮切片项(纯数据,供模板安全渲染,不走 v-html) */
+export interface HighlightSegment {
+  text: string
+  hit: boolean
+}
+
+/** 在虚拟行列表中大小写不敏感查找包含 keyword 的行下标(0 基) */
+export function findVirtualLineMatches(
+  lines: ReadonlyArray<{ text: string }>,
+  keyword: string,
+): number[] {
+  const query = keyword.trim().toLowerCase()
+  if (!query) return []
+  const matched: number[] = []
+  for (let index = 0; index < lines.length; index += 1) {
+    if (lines[index].text.toLowerCase().includes(query)) {
+      matched.push(index)
+    }
+  }
+  return matched
+}
+
+/** 按大小写不敏感子串将单行切分为普通段与命中高亮段(无损还原原文) */
+export function splitHighlightSegments(text: string, keyword: string): HighlightSegment[] {
+  const query = keyword.trim()
+  if (!query || !text) return [{ text, hit: false }]
+  const lowerText = text.toLowerCase()
+  const lowerQuery = query.toLowerCase()
+  const queryLen = lowerQuery.length
+  const segments: HighlightSegment[] = []
+  let cursor = 0
+
+  while (cursor < text.length) {
+    const hitAt = lowerText.indexOf(lowerQuery, cursor)
+    if (hitAt === -1) {
+      segments.push({ text: text.slice(cursor), hit: false })
+      break
+    }
+    if (hitAt > cursor) {
+      segments.push({ text: text.slice(cursor, hitAt), hit: false })
+    }
+    segments.push({ text: text.slice(hitAt, hitAt + queryLen), hit: true })
+    cursor = hitAt + queryLen
+  }
+
+  return segments.length ? segments : [{ text, hit: false }]
+}

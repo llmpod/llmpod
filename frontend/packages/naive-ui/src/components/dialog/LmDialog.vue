@@ -86,14 +86,14 @@ const emit = defineEmits<{
   </n-modal>
 </template>
 
-<style scoped lang="scss">
-// 限制弹窗最大高度不超出视口:与 area 设定的固定 height 取交集,超出时由内容区滚动
+<style scoped>
+/* 限制弹窗最大高度不超出视口:与 area 设定的固定 height 取交集,超出时由内容区滚动 */
 :global(.lm-dialog) {
   max-height: calc(100vh - 3.2rem);
 }
 
-// 窄屏(≤767px):宽度强制近全屏(两侧各留 1rem),覆盖 useDialog/useConfirm 的 area 内联宽;
-// 内联 style 非 important,!important 媒体查询规则胜出
+/* 窄屏(≤767px):宽度强制近全屏(两侧各留 1rem),覆盖 useDialog/useConfirm 的 area 内联宽; */
+/* 内联 style 非 important,!important 媒体查询规则胜出 */
 @media (max-width: 767px) {
   :global(.lm-dialog) {
     width: calc(100vw - 2rem) !important;

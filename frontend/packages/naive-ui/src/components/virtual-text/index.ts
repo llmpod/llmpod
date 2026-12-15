@@ -5,13 +5,16 @@ export {
   DEFAULT_MAX_VIRTUAL_LINES,
   DEFAULT_PRETTY_LIMIT,
   estimateVirtualTextHeight,
+  findVirtualLineMatches,
   formatTextSize,
   prepareVirtualText,
+  splitHighlightSegments,
   splitTextToVirtualLines,
   stringifyVirtualContent,
 } from './format'
 export type {
   EstimateHeightOptions,
+  HighlightSegment,
   PreparedVirtualText,
   PrepareVirtualTextOptions,
   VirtualTextLine,

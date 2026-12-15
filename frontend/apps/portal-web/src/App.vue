@@ -1,14 +1,12 @@
 <script setup lang="ts">
-import { NaiveProvider } from '@repo/naive-ui'
-import { useTheme, MessageHost, DialogHost } from '@repo/hooks'
+import { MessageHost, useThemeBase } from '@repo/hooks'
 
-const { theme, themeOverrides } = useTheme()
+// 仅同步明暗与 --c-*/--n-* CSS 变量,不挂载 NaiveProvider/DialogHost,
+// 让门户入口保持零 naive-ui 组件运行时体积
+useThemeBase()
 </script>
 
 <template>
-  <NaiveProvider :theme="theme" :theme-overrides="themeOverrides">
-    <RouterView />
-    <MessageHost />
-    <DialogHost />
-  </NaiveProvider>
+  <RouterView />
+  <MessageHost />
 </template>

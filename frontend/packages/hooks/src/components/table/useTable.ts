@@ -12,7 +12,7 @@ import {
   LmTableSearch as NaiveLmTableSearch,
   provideLmTableContext,
   type LmTableContext,
-} from '@repo/naive-ui'
+} from '@repo/naive-ui/components/table'
 import type { TableConfig, TableExtension, UseTableOptions, UseTableReturn } from './table-types'
 import { useBreakpoint } from '../../breakpoint'
 import { useAutoMaxHeight } from './use-auto-max-height'
@@ -40,7 +40,13 @@ function autoColumnStorageKey(): string | undefined {
   const name = useRoute()?.name
   if (!name || typeof name !== 'string') return undefined
   const env = (import.meta as unknown as { env?: { BASE_URL?: string } }).env
-  return buildColumnStorageKey(env?.BASE_URL || '/', name)
+  let baseUrl = env?.BASE_URL || '/'
+  // 统一多入口构建下 BASE_URL 为 '/',回落从 location.pathname 首段识别 /admin/ 或 /tenant/ 平台隔离键
+  if (baseUrl === '/' && typeof window !== 'undefined') {
+    const match = /^\/(admin|tenant)(?:\/|$)/.exec(window.location.pathname)
+    if (match) baseUrl = `/${match[1]}/`
+  }
+  return buildColumnStorageKey(baseUrl, name)
 }
 
 /**
@@ -89,6 +95,35 @@ export function useTable<
   const filters = ref<any>(null)
   const columnVisibleMap = ref<Record<string, boolean>>({})
   const tableRef = ref<DataTableInst | null>(null)
+  const tableRootRef = ref<HTMLElement | null>(null)
+  let pendingScrollReset = false
+
+  /** 翻页/切换每页条数后把表格视口滚回顶部(桌面走 n-data-table scrollTo,窄屏卡片滚动到表头容器顶) */
+  function scrollTableToTop(): void {
+    if (tableRef.value?.scrollTo) {
+      tableRef.value.scrollTo({ top: 0 })
+      return
+    }
+    const rootEl = tableRootRef.value
+    if (!rootEl || typeof window === 'undefined') return
+    let scroller: HTMLElement | null = null
+    for (let node = rootEl.parentElement; node; node = node.parentElement) {
+      const { overflowY } = window.getComputedStyle(node)
+      if (overflowY === 'auto' || overflowY === 'scroll' || overflowY === 'overlay') {
+        scroller = node
+        break
+      }
+    }
+    if (scroller) {
+      const targetTop = Math.max(
+        0,
+        scroller.scrollTop + rootEl.getBoundingClientRect().top - scroller.getBoundingClientRect().top,
+      )
+      if (scroller.scrollTop > targetTop) {
+        scroller.scrollTo?.({ top: targetTop })
+      }
+    }
+  }
 
   const defaultParams = (config.defaultParams ?? {}) as Record<string, any>
   const initialParamMerged = { ...defaultParams, ...(initialParam as object) }
@@ -199,6 +234,10 @@ export function useTable<
       data.value = result.data
       total.value = result.total
       other.value = result.other
+      if (pendingScrollReset) {
+        pendingScrollReset = false
+        scrollTableToTop()
+      }
 
       // 当前页删空后自动回退上一页重请求
       if (result.data.length === 0 && page.value > 1) {
@@ -250,13 +289,21 @@ export function useTable<
   // === 分页/选择/排序回调 ===
   function onPageChange(p: number): void {
     page.value = p
-    // local 模式仅本地切片,不发请求
-    if (filterMode !== 'local') void refresh()
+    scrollTableToTop()
+    // local 模式仅本地切片,不发请求;remote 模式数据回来后补一次复位,防新页高度变化残留偏移
+    if (filterMode !== 'local') {
+      pendingScrollReset = true
+      void refresh()
+    }
   }
   function onPageSizeChange(ps: number): void {
     pageSize.value = ps
     page.value = 1
-    if (filterMode !== 'local') void refresh()
+    scrollTableToTop()
+    if (filterMode !== 'local') {
+      pendingScrollReset = true
+      void refresh()
+    }
   }
   function onCheckedRowKeysChange(keys: Array<string | number>, rows: Row[]): void {
     checkedRowKeys.value = keys
@@ -334,6 +381,13 @@ export function useTable<
     },
     setup(props, { attrs, slots }) {
       const rootRef = ref<HTMLElement | null>(null)
+      watch(
+        rootRef,
+        (el) => {
+          tableRootRef.value = el
+        },
+        { flush: 'sync' },
+      )
       const staticMaxHeight = (config.tableProps as Record<string, unknown> | undefined)?.maxHeight
       const { maxHeight: autoMaxHeight } = useAutoMaxHeight(rootRef, {
         initialMaxHeight: lastAutoMaxHeight,

@@ -1,6 +1,11 @@
-import { generate } from '@ant-design/colors'
-import { colord } from 'colord'
-import { commonDark, commonLight } from 'naive-ui'
+import {
+  NAIVE_COMMON_DARK,
+  NAIVE_COMMON_LIGHT,
+  generateAntPalette,
+  normalizeHex,
+  parseColorToRgb,
+  shiftLightnessHex,
+} from './color-math'
 
 import type { ThemeColorType, ThemeColors, ThemeConfig } from './types'
 
@@ -13,8 +18,8 @@ export function generatePalette(color: string, darkMode: boolean): string[] {
   let palette = paletteCache.get(cacheKey)
   if (!palette) {
     palette = darkMode
-      ? generate(color, { theme: 'dark', backgroundColor: commonDark.bodyColor })
-      : generate(color)
+      ? generateAntPalette(color, { dark: true, backgroundColor: NAIVE_COMMON_DARK.bodyColor })
+      : generateAntPalette(color)
     paletteCache.set(cacheKey, palette)
   }
   return palette
@@ -22,7 +27,7 @@ export function generatePalette(color: string, darkMode: boolean): string[] {
 
 /** Naive UI 明暗主题的基础文本色(表单类部件、开关按钮等复用)。 */
 export function getTextColor(darkMode: boolean): string {
-  return darkMode ? commonDark.textColor2 : commonLight.baseColor
+  return darkMode ? NAIVE_COMMON_DARK.textColor2 : NAIVE_COMMON_LIGHT.baseColor
 }
 
 interface ColorScene {
@@ -65,7 +70,7 @@ const TEXT_CONTRAST_TARGET = 4.5
 
 /** WCAG 相对亮度:0(黑)–1(白),按 sRGB 线性化后加权。 */
 function relativeLuminance(color: string): number {
-  const { r, g, b } = colord(color).toRgb()
+  const { r, g, b } = parseColorToRgb(color)
   const linear = (channel: number): number => {
     const srgb = channel / 255
     return srgb <= 0.03928 ? srgb / 12.92 : ((srgb + 0.055) / 1.055) ** 2.4
@@ -90,13 +95,13 @@ function contrastRatio(a: string, b: string): number {
  */
 export function getPrimaryTextColor(color: string, darkMode: boolean): string {
   const surface = darkMode ? SURFACE_DARK : SURFACE_LIGHT
-  if (contrastRatio(color, surface) >= TEXT_CONTRAST_TARGET) return colord(color).toHex()
+  if (contrastRatio(color, surface) >= TEXT_CONTRAST_TARGET) return normalizeHex(color)
   // 暗底提亮、亮底压深;步长 0.02 保证临界值附近不会跳过首个达标档位
   const step = darkMode ? 0.02 : -0.02
-  let current = color
+  let current = normalizeHex(color)
   // 50 步(±100% L)足以把任意合法色推到纯黑/纯白,兼作非法色值的终止兜底
   for (let index = 0; index < 50; index += 1) {
-    current = step > 0 ? colord(current).lighten(step).toHex() : colord(current).darken(-step).toHex()
+    current = shiftLightnessHex(current, step)
     if (contrastRatio(current, surface) >= TEXT_CONTRAST_TARGET) break
   }
   return current

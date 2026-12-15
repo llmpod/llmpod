@@ -12,8 +12,6 @@ import {
   type DeployRecord,
 } from '../useStore'
 import { startDeploymentFlow } from '../startFlow'
-import ScaleDialog from './components/ScaleDialog.vue'
-import CommandDialog from './components/CommandDialog.vue'
 import {
   buildDeployGraph,
   HEALTH_STATUS_TEXT,
@@ -21,8 +19,6 @@ import {
   type LogEntry,
   type PanelSelection,
 } from './graph'
-import ContainerConsole from './logs/ContainerConsole.vue'
-import LogTimeline from './logs/LogTimeline.vue'
 import { pollIntervalMs, useStore } from './useStore'
 
 /**
@@ -142,7 +138,7 @@ export function useController(record: DeployRecord, onExit: () => void) {
   function openScaleDialog() {
     useDialog({
       title: `调整副本 · ${deployment.value.name}`,
-      component: ScaleDialog,
+      component: () => import('./components/ScaleDialog.vue'),
       area: 56,
       btn: false,
       props: {
@@ -299,7 +295,7 @@ export function useController(record: DeployRecord, onExit: () => void) {
     if (entry.type === 'console') {
       useDialog({
         title: `容器日志 · ${deploy.name}`,
-        component: ContainerConsole,
+        component: () => import('./logs/ContainerConsole.vue'),
         area: 90,
         btn: false,
         props: {
@@ -312,7 +308,7 @@ export function useController(record: DeployRecord, onExit: () => void) {
     }
     useDialog({
       title: entry.nodeId ? `节点日志 · ${entry.nodeId.slice(0, 8)}` : `编排日志 · ${deploy.name}`,
-      component: LogTimeline,
+      component: () => import('./logs/LogTimeline.vue'),
       area: 90,
       btn: false,
       props: {
@@ -333,7 +329,7 @@ export function useController(record: DeployRecord, onExit: () => void) {
     const label = inst ? `#${inst.rank} ${inst.role}` : instanceId
     useDialog({
       title: `启动命令 · ${deploy.name} ${label}`,
-      component: CommandDialog,
+      component: () => import('./components/CommandDialog.vue'),
       area: 62,
       btn: false,
       props: {

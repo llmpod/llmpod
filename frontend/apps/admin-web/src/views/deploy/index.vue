@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import DeployList from './components/deploy-list/DeployList.vue'
-import ModelManagement from '@/views/model-management/index.vue'
+const DeployList = defineAsyncComponent(() => import('./components/deploy-list/DeployList.vue'))
+const ModelManagement = defineAsyncComponent(() => import('@/views/model-management/index.vue'))
 
 const route = useRoute()
 const router = useRouter()

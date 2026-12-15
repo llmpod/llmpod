@@ -1,5 +1,13 @@
 <script setup lang="ts">
-import { ArrowDownOutline, PlayOutline, StopOutline } from '@vicons/ionicons5'
+import {
+  ArrowDownOutline,
+  ChevronDownOutline,
+  ChevronUpOutline,
+  DownloadOutline,
+  PlayOutline,
+  SearchOutline,
+  StopOutline,
+} from '@vicons/ionicons5'
 import { copyToClipboard } from '@repo/hooks'
 import { AnsiUp } from 'ansi_up'
 import type { VirtualListInst } from 'naive-ui'
@@ -8,6 +16,8 @@ import { tailContainerLog } from '@/api/tail-log'
 import {
   containerNameFor,
   extractConsoleSelectionText,
+  findConsoleMatchIndices,
+  highlightAnsiHtml,
   htmlToPlainText,
   normalizeConsoleSelection,
   shiftConsoleSelectionPoint,
@@ -96,8 +106,93 @@ function createConsoleLine(raw: string): ConsoleLine {
 // 滚动模型:贴底自动跟随;用户上滚/按住拖动解除跟随并累计角标;scroll 事件只负责贴底重新跟随
 const listRef = ref<VirtualListInst | null>(null)
 const consoleWrapRef = ref<HTMLElement | null>(null)
+const searchInputRef = ref<HTMLInputElement | null>(null)
 const atBottom = ref(true)
 const pendingCount = ref(0)
+
+// ===== 页内日志检索 / 仅看匹配 / 换行 / 下载 =====
+const searchKeyword = ref('')
+const onlyMatched = ref(false)
+const wordWrap = ref(true)
+const activeMatchCursor = ref(0)
+
+const trimmedKeyword = computed(() => searchKeyword.value.trim())
+
+/** 全部命中行在 consoleLines 中的下标 */
+const matchedLineIndices = computed(() =>
+  findConsoleMatchIndices(consoleLines.value, trimmedKeyword.value),
+)
+
+/** 实际渲染给虚拟列表的行(未开仅看匹配时直接复用 consoleLines 原引用) */
+const displayedLines = computed<ConsoleLine[]>(() => {
+  if (!onlyMatched.value || !trimmedKeyword.value) return consoleLines.value
+  return matchedLineIndices.value.map((index) => consoleLines.value[index]!)
+})
+
+/** 当前定位到的命中行 key */
+const activeMatchLineKey = computed<number | null>(() => {
+  if (!matchedLineIndices.value.length) return null
+  const clamped = Math.min(activeMatchCursor.value, matchedLineIndices.value.length - 1)
+  const sourceIndex = matchedLineIndices.value[clamped]!
+  return consoleLines.value[sourceIndex]?.key ?? null
+})
+
+const matchCountLabel = computed(() => {
+  if (!trimmedKeyword.value) return ''
+  if (!matchedLineIndices.value.length) return '0 / 0'
+  return `${activeMatchCursor.value + 1} / ${matchedLineIndices.value.length}`
+})
+
+function scrollToMatch(cursor: number) {
+  if (!matchedLineIndices.value.length) return
+  const total = matchedLineIndices.value.length
+  const normalized = ((cursor % total) + total) % total
+  activeMatchCursor.value = normalized
+  // 主动跳转到搜索命中行时解除贴底跟随,避免新日志把视口拉回底部
+  atBottom.value = false
+  const targetIndex = onlyMatched.value ? normalized : matchedLineIndices.value[normalized]!
+  listRef.value?.scrollTo?.({ index: targetIndex })
+}
+
+function stepMatch(delta: number) {
+  if (!matchedLineIndices.value.length) return
+  scrollToMatch(activeMatchCursor.value + delta)
+}
+
+function handleSearchKeydown(e: KeyboardEvent) {
+  if (e.isComposing || e.keyCode === 229) return
+  if (e.key === 'Escape') {
+    e.preventDefault()
+    searchKeyword.value = ''
+    onlyMatched.value = false
+    consoleWrapRef.value?.focus({ preventScroll: true })
+    return
+  }
+  if (e.key === 'Enter') {
+    e.preventDefault()
+    stepMatch(e.shiftKey ? -1 : 1)
+  }
+}
+
+function renderLineHtml(item: ConsoleLine): string {
+  return trimmedKeyword.value ? highlightAnsiHtml(item.html, trimmedKeyword.value) : item.html
+}
+
+function downloadLogs() {
+  if (!consoleLines.value.length || typeof document === 'undefined') return
+  const inst = currentInstance.value
+  const name = inst ? containerNameFor(props.deploymentId, inst.instance_id) : 'container'
+  const text = consoleLines.value.map((line) => line.text).join('\n')
+  const blob = new Blob([text], { type: 'text/plain;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = `${name}.log`
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+  URL.revokeObjectURL(url)
+}
 
 // 跨屏选区模型:虚拟列表滚动会卸载视口外 DOM,导致浏览器原生 Selection 丢失起点;
 // 以行下标 + 字符偏移维护逻辑选区 [selAnchor, selFocus],滚动/拖拽时实时投影到当前视口 DOM,
@@ -117,7 +212,7 @@ let autoScrollRafId: number | null = null
 let postScrollSyncPending = false
 
 function lineTextLength(index: number): number {
-  return consoleLines.value[index]?.text.length ?? 0
+  return displayedLines.value[index]?.text.length ?? 0
 }
 
 function isLineSelected(index: number): boolean {
@@ -531,7 +626,7 @@ function onCopy(e: ClipboardEvent) {
   refreshSelectionFromNativeIfSingleViewport()
   const range = activeSelectionRange.value
   if (!range) return
-  const text = extractConsoleSelectionText(consoleLines.value, range)
+  const text = extractConsoleSelectionText(displayedLines.value, range)
   if (!text) return
   e.preventDefault()
   if (e.clipboardData) {
@@ -544,10 +639,16 @@ function onCopy(e: ClipboardEvent) {
 function onKeyDown(e: KeyboardEvent) {
   const isMod = e.ctrlKey || e.metaKey
   const key = e.key.toLowerCase()
-  if (isMod && key === 'a') {
-    if (!consoleLines.value.length) return
+  if (isMod && key === 'f') {
     e.preventDefault()
-    const lastIdx = consoleLines.value.length - 1
+    searchInputRef.value?.focus()
+    searchInputRef.value?.select()
+    return
+  }
+  if (isMod && key === 'a') {
+    if (!displayedLines.value.length) return
+    e.preventDefault()
+    const lastIdx = displayedLines.value.length - 1
     selAnchor.value = { index: 0, offset: 0 }
     selFocus.value = { index: lastIdx, offset: lineTextLength(lastIdx) }
     hasCrossedViewport = true
@@ -561,7 +662,7 @@ function onKeyDown(e: KeyboardEvent) {
     // 当选区所在行已全部滚出视口时,原生 Selection 为空不会派发 copy 事件,此处直接写剪贴板
     const sel = window.getSelection?.()
     if (!sel || sel.isCollapsed) {
-      const text = extractConsoleSelectionText(consoleLines.value, range)
+      const text = extractConsoleSelectionText(displayedLines.value, range)
       if (text) {
         e.preventDefault()
         void copyToClipboard(text)
@@ -802,6 +903,15 @@ function loadEarlier() {
   openStream(true)
 }
 
+/** 搜索词或仅看匹配变化时重置定位并清理旧选区(避免过滤后行下标错位) */
+watch([trimmedKeyword, onlyMatched], ([keyword]) => {
+  clearSelection()
+  activeMatchCursor.value = 0
+  if (keyword && matchedLineIndices.value.length > 0) {
+    void nextTick(() => scrollToMatch(0))
+  }
+})
+
 /** 实例变化 → 清空重开;回看行数由 n-select @update:value 手动处理(expand 翻倍不经过它) */
 watch([instanceId], () => {
   if (instanceId.value) openStream(false)
@@ -885,6 +995,79 @@ const statusText = computed(() => {
       </span>
     </div>
 
+    <!-- 检索与显示工具条:解决虚拟列表下 Ctrl+F 无法搜索视口外行的问题 -->
+    <div class="flex items-center gap-[.6rem] mb-[.8rem] flex-wrap">
+      <div class="console-search-box flex items-center gap-[.6rem] flex-1 min-w-[20rem] h-[2.8rem] px-[.8rem] rounded-md border border-line-strong bg-fill-1">
+        <n-icon :size="14" class="text-tertiary shrink-0" :component="SearchOutline" />
+        <input
+          ref="searchInputRef"
+          v-model="searchKeyword"
+          type="text"
+          class="console-search-input flex-1 min-w-0 bg-transparent text-xs text-strong outline-none"
+          placeholder="搜索日志（Ctrl+F，Enter 下一个，Shift+Enter 上一个）"
+          @keydown="handleSearchKeydown"
+        />
+        <span
+          v-if="matchCountLabel"
+          class="text-xs tabular-nums shrink-0"
+          :class="matchedLineIndices.length ? 'text-secondary' : 'text-error'"
+        >
+          {{ matchCountLabel }}
+        </span>
+      </div>
+      <n-button
+        size="tiny"
+        quaternary
+        :disabled="!matchedLineIndices.length"
+        aria-label="上一处匹配"
+        @click="stepMatch(-1)"
+      >
+        <template #icon>
+          <n-icon :component="ChevronUpOutline" />
+        </template>
+      </n-button>
+      <n-button
+        size="tiny"
+        quaternary
+        :disabled="!matchedLineIndices.length"
+        aria-label="下一处匹配"
+        @click="stepMatch(1)"
+      >
+        <template #icon>
+          <n-icon :component="ChevronDownOutline" />
+        </template>
+      </n-button>
+      <n-button
+        size="tiny"
+        :type="onlyMatched ? 'primary' : 'default'"
+        :secondary="onlyMatched"
+        :quaternary="!onlyMatched"
+        @click="onlyMatched = !onlyMatched"
+      >
+        仅看匹配
+      </n-button>
+      <n-button
+        size="tiny"
+        quaternary
+        :type="wordWrap ? 'default' : 'primary'"
+        @click="wordWrap = !wordWrap"
+      >
+        {{ wordWrap ? '自动换行' : '不换行' }}
+      </n-button>
+      <n-button
+        size="tiny"
+        quaternary
+        :disabled="!consoleLines.length"
+        aria-label="下载日志"
+        @click="downloadLogs"
+      >
+        <template #icon>
+          <n-icon :component="DownloadOutline" />
+        </template>
+        下载
+      </n-button>
+    </div>
+
     <div
       ref="consoleWrapRef"
       tabindex="0"
@@ -915,13 +1098,19 @@ const statusText = computed(() => {
       >
         <n-empty size="small" description="暂无输出" class="!text-gray-100" />
       </div>
+      <div
+        v-else-if="onlyMatched && trimmedKeyword && !displayedLines.length"
+        class="h-[46rem] flex items-center justify-center rounded-md border border-line bg-gray-900"
+      >
+        <n-empty size="small" :description="`未找到包含「${trimmedKeyword}」的日志`" class="!text-gray-100" />
+      </div>
       <!-- padding-top/bottom 必须传数字:vueuc 内部经 seemly depx() 参与滚动窗口计算,该函数
            只认数字/px——rem 字符串得 NaN,getBound(NaN) 恒返回 N/2,渲染窗口会钉死列表中部与
            真实滚动脱钩,行数超过一屏后弹窗恒空白 -->
       <n-virtual-list
         v-else
         ref="listRef"
-        :items="consoleLines"
+        :items="displayedLines"
         :item-size="22"
         item-resizable
         key-field="key"
@@ -935,12 +1124,33 @@ const statusText = computed(() => {
           <div
             :data-line-index="index"
             :data-selected="isLineSelected(index) ? 'true' : undefined"
-            class="leading-[1.8] break-all"
-            :class="{ 'bg-primary-soft': isMultiLineSelected(index) }"
-            v-html="item.html"
+            class="leading-[1.8]"
+            :class="[
+              wordWrap ? 'break-all' : 'whitespace-pre',
+              { 'bg-primary-soft': isMultiLineSelected(index) },
+              { 'console-search-active-row': activeMatchLineKey === item.key },
+            ]"
+            v-html="renderLineHtml(item)"
           />
         </template>
       </n-virtual-list>
     </div>
   </div>
 </template>
+
+<style scoped>
+.console-search-input::placeholder {
+  color: var(--c-tertiary);
+}
+
+.console-search-active-row {
+  background-color: rgba(var(--n-primary-color), 0.24);
+}
+
+:deep(.console-search-hit) {
+  padding: 0 0.1rem;
+  color: var(--c-terminal-bg);
+  background-color: var(--c-progress);
+  border-radius: 0.2rem;
+}
+</style>

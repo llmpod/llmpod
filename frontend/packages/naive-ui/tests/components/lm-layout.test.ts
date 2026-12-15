@@ -144,10 +144,122 @@ describe('LmLayout 移动端抽屉导航(useBreakpoint 驱动)', () => {
     wrapper.unmount()
   })
 
-  it('宽屏(>767)不渲染汉堡按钮', () => {
+  it('宽屏(>767)不渲染汉堡按钮且侧栏不带 inert', () => {
     mockMatchMedia(false)
     const { wrapper } = mountLayout({ menus: testMenus })
     expect(wrapper.find('[aria-label="打开菜单"]').exists()).toBe(false)
+    expect(wrapper.find('.n-layout-sider').attributes('inert')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('窄屏抽屉收起时侧栏带 inert 隔离键盘焦点,展开后移除;移动端顶栏插槽仅窄屏渲染', async () => {
+    mockMatchMedia(true)
+    const router = createTestRouter()
+    const wrapper = mount(LmLayout, {
+      props: { title: 't', menus: testMenus },
+      slots: {
+        'mobile-header-extra': () => h('button', { class: 'mobile-search-btn' }, '搜索'),
+      },
+      global: { plugins: [router] },
+    })
+    await nextTick()
+
+    expect(wrapper.find('.mobile-search-btn').exists()).toBe(true)
+    expect(wrapper.find('.n-layout-sider').attributes('inert')).toBeDefined()
+    expect(wrapper.find('.n-layout-sider').attributes('aria-hidden')).toBe('true')
+
+    await wrapper.find('[aria-label="打开菜单"]').trigger('click')
+    await nextTick()
+    expect(wrapper.find('.n-layout-sider').attributes('inert')).toBeUndefined()
+    expect(wrapper.find('.n-layout-sider').attributes('aria-hidden')).toBeUndefined()
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+    await nextTick()
+    expect(wrapper.find('.n-layout-sider').attributes('inert')).toBeDefined()
+    expect(wrapper.find('.n-layout-sider').attributes('aria-hidden')).toBe('true')
+    wrapper.unmount()
+
+    mockMatchMedia(false)
+    const desktopWrapper = mount(LmLayout, {
+      props: { title: 't', menus: testMenus },
+      slots: {
+        'mobile-header-extra': () => h('button', { class: 'mobile-search-btn' }, '搜索'),
+      },
+      global: { plugins: [createTestRouter()] },
+    })
+    expect(desktopWrapper.find('.mobile-search-btn').exists()).toBe(false)
+    desktopWrapper.unmount()
+  })
+})
+
+describe('LmLayout 减弱动效与切页滚动复位', () => {
+  const originalMatchMedia = window.matchMedia
+  const originalStartViewTransition = document.startViewTransition
+
+  afterEach(() => {
+    Object.defineProperty(window, 'matchMedia', {
+      configurable: true,
+      value: originalMatchMedia,
+    })
+    Object.defineProperty(document, 'startViewTransition', {
+      configurable: true,
+      value: originalStartViewTransition,
+    })
+  })
+
+  it('prefers-reduced-motion:reduce 时切换主题直接生效,不调用 startViewTransition', async () => {
+    Object.defineProperty(window, 'matchMedia', {
+      configurable: true,
+      value: (query: string) => ({
+        matches: query === '(prefers-reduced-motion: reduce)',
+        media: query,
+        onchange: null,
+        addEventListener: () => undefined,
+        removeEventListener: () => undefined,
+        addListener: () => undefined,
+        removeListener: () => undefined,
+        dispatchEvent: () => true,
+      }),
+    })
+    const startViewTransition = vi.fn()
+    Object.defineProperty(document, 'startViewTransition', {
+      configurable: true,
+      value: startViewTransition,
+    })
+
+    const { wrapper } = mountLayout({ menus: testMenus })
+    const toggleBtn = wrapper.find('.lm-theme-toggle')
+    expect(toggleBtn.exists()).toBe(true)
+    await toggleBtn.trigger('click')
+    expect(startViewTransition).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('路由切换时将 n-layout-content 滚动位置复位至顶部', async () => {
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/', name: 'home', component: { render: () => h('div', { class: 'home-p' }, 'h') } },
+        { path: '/next', name: 'next', component: { render: () => h('div', { class: 'next-p' }, 'n') } },
+      ],
+    })
+    await router.push('/')
+    await router.isReady()
+
+    const wrapper = mount(LmLayout, {
+      props: { title: 't', menus: testMenus },
+      global: { plugins: [router], stubs: { transition: false } },
+    })
+
+    const contentComp = wrapper.findComponent({ name: 'LayoutContent' })
+    const scrollToSpy = vi.spyOn(
+      contentComp.vm as unknown as { scrollTo: (opts: { top: number; left: number }) => void },
+      'scrollTo',
+    )
+
+    await router.push('/next')
+    await vi.waitFor(() => expect(wrapper.find('.next-p').exists()).toBe(true))
+    expect(scrollToSpy).toHaveBeenCalledWith({ top: 0, left: 0 })
     wrapper.unmount()
   })
 })
@@ -245,7 +357,7 @@ describe('LmLayout 菜单乐观高亮(懒 chunk 下载期即时反馈)', () => {
   })
 })
 
-describe('LmLayout 空闲预取路由懒 chunk', () => {
+describe('LmLayout 路由懒 chunk 预取(默认 hover 按需预热,可选空闲串行预取)', () => {
   /** 测试环境无 requestIdleCallback:显式置空钉住 setTimeout 兜底路径;restore 恢复 */
   function stubNoIdleCallback() {
     const original = (window as { requestIdleCallback?: unknown }).requestIdleCallback
@@ -259,31 +371,53 @@ describe('LmLayout 空闲预取路由懒 chunk', () => {
     }
   }
 
-  it('挂载后空闲触发,懒组件被预加载并写回路由记录(视作已加载)', async () => {
+  function stubConnection(connection: { saveData?: boolean; effectiveType?: string } | undefined) {
+    const original = (navigator as Navigator & { connection?: unknown }).connection
+    Object.defineProperty(navigator, 'connection', { configurable: true, value: connection })
+    return () => {
+      Object.defineProperty(navigator, 'connection', { configurable: true, value: original })
+    }
+  }
+
+  it('默认不开启空闲全量预取,鼠标悬停菜单项时按需预取并写回路由记录', async () => {
     const restore = stubNoIdleCallback()
     try {
-      const loader = vi.fn(() => Promise.resolve({ template: '<div>b</div>' }))
+      const loaderA = vi.fn(() => Promise.resolve({ template: '<div>a</div>' }))
+      const loaderB = vi.fn(() => Promise.resolve({ template: '<div>b</div>' }))
       const router = createRouter({
         history: createMemoryHistory(),
         routes: [
           { path: '/', component: { template: '<div />' } },
-          { path: '/b', name: 'page-b', component: loader },
+          { path: '/a', name: 'page-a', component: loaderA },
+          { path: '/b', name: 'page-b', component: loaderB },
         ],
       })
       const { wrapper } = mountLayout({ menus: testMenus }, router)
-      // 兜底 setTimeout(500ms) 后触发
+      // 默认 idlePrefetch=false:空闲期不盲拉所有路由
       await new Promise((resolve) => setTimeout(resolve, 550))
-      expect(loader).toHaveBeenCalledTimes(1)
-      // 写回:组件不再是函数,后续导航/进度条判断都视作已加载
-      const record = router.resolve({ name: 'page-b' }).matched[0]
-      expect(typeof record.components.default).not.toBe('function')
+      expect(loaderA).not.toHaveBeenCalled()
+      expect(loaderB).not.toHaveBeenCalled()
+
+      // 悬停未禁用的 page-a 菜单项:立即按需预热并写回路由记录
+      const itemA = wrapper.find('[data-menu-key="page-a"]')
+      expect(itemA.exists()).toBe(true)
+      await itemA.trigger('pointerover')
+      await vi.waitFor(() => expect(loaderA).toHaveBeenCalledTimes(1))
+      const recordA = router.resolve({ name: 'page-a' }).matched[0]
+      expect(typeof recordA.components.default).not.toBe('function')
+
+      // 悬停已禁用的 page-b 菜单项:不触发预取
+      const itemB = wrapper.find('[data-menu-key="page-b"]')
+      await itemB.trigger('pointerover')
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      expect(loaderB).not.toHaveBeenCalled()
       wrapper.unmount()
     } finally {
       restore()
     }
   })
 
-  it('串行预取:上一 chunk 完成后才调用下一个,慢网不并发抢带宽', async () => {
+  it('显式开启 idlePrefetch 后按可见菜单串行预取,跳过无权限/禁用路由并静默忽略失败', async () => {
     const restore = stubNoIdleCallback()
     try {
       const order: string[] = []
@@ -303,48 +437,83 @@ describe('LmLayout 空闲预取路由懒 chunk', () => {
       }
       const first = gated('first')
       const second = gated('second')
+      const failed = vi.fn(() => Promise.reject(new Error('network offline')))
+      const disabledLoader = vi.fn(() => Promise.resolve({ template: '<div>disabled</div>' }))
+      const hiddenLoader = vi.fn(() => Promise.resolve({ template: '<div>secret</div>' }))
+      const menus: LayoutMenuGroup[] = [
+        {
+          label: '组',
+          key: 'g',
+          children: [
+            { label: '一', name: 'first' },
+            { label: '二', name: 'second' },
+            { label: '三', name: 'failed' },
+            { label: '禁用', name: 'disabled', disabled: true },
+          ],
+        },
+      ]
       const router = createRouter({
         history: createMemoryHistory(),
         routes: [
           { path: '/', component: { template: '<div />' } },
           { path: '/first', name: 'first', component: first.loader },
           { path: '/second', name: 'second', component: second.loader },
+          { path: '/failed', name: 'failed', component: failed },
+          { path: '/disabled', name: 'disabled', component: disabledLoader },
+          { path: '/secret', name: 'secret', component: hiddenLoader },
         ],
       })
-      const { wrapper } = mountLayout({ menus: testMenus }, router)
+      const { wrapper } = mountLayout({ menus, idlePrefetch: true }, router)
       await new Promise((resolve) => setTimeout(resolve, 550))
-      // 第一个开始后第二个未开始(串行);释放后第二个才继续
       expect(order).toEqual(['start:first'])
       first.release()
       await new Promise((resolve) => setTimeout(resolve, 20))
       second.release()
-      await new Promise((resolve) => setTimeout(resolve, 20))
+      await vi.waitFor(() => expect(failed).toHaveBeenCalledTimes(1))
       expect(order).toEqual(['start:first', 'end:first', 'start:second', 'end:second'])
+      expect(disabledLoader).not.toHaveBeenCalled()
+      expect(hiddenLoader).not.toHaveBeenCalled()
       wrapper.unmount()
+      await new Promise((resolve) => setTimeout(resolve, 10))
     } finally {
       restore()
     }
   })
 
-  it('预取失败静默忽略,不抛错不重试', async () => {
-    const restore = stubNoIdleCallback()
+  it('saveData 或 2g 弱网跳过空闲预取,但菜单悬停/聚焦意图仍可即时预热', async () => {
+    const restoreIdle = stubNoIdleCallback()
+    const restoreConn = stubConnection({ saveData: true, effectiveType: '4g' })
     try {
-      const loader = vi.fn(() => Promise.reject(new Error('network offline')))
+      const loaderA = vi.fn(() => Promise.resolve({ template: '<div>a</div>' }))
+      const loaderB = vi.fn(() => Promise.resolve({ template: '<div>b</div>' }))
       const router = createRouter({
         history: createMemoryHistory(),
         routes: [
           { path: '/', component: { template: '<div />' } },
-          { path: '/b', name: 'page-b', component: loader },
+          { path: '/a', name: 'page-a', component: loaderA },
+          { path: '/b', name: 'page-b', component: loaderB },
         ],
       })
-      const { wrapper } = mountLayout({ menus: testMenus }, router)
+      const { wrapper } = mountLayout({ menus: testMenus, idlePrefetch: true }, router)
       await new Promise((resolve) => setTimeout(resolve, 550))
-      expect(loader).toHaveBeenCalledTimes(1)
-      // 挂件卸载正常,无 unhandled rejection
+      // saveData=true:空闲预取跳过
+      expect(loaderA).not.toHaveBeenCalled()
+
+      // 悬停启用菜单项:即时预热
+      const itemA = wrapper.find('[data-menu-key="page-a"]')
+      await itemA.trigger('pointerover')
+      await vi.waitFor(() => expect(loaderA).toHaveBeenCalledTimes(1))
+
+      // 悬停禁用菜单项:不预热
+      const itemB = wrapper.find('[data-menu-key="page-b"]')
+      await itemB.trigger('pointerover')
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      expect(loaderB).not.toHaveBeenCalled()
+
       wrapper.unmount()
-      await new Promise((resolve) => setTimeout(resolve, 10))
     } finally {
-      restore()
+      restoreConn()
+      restoreIdle()
     }
   })
 })

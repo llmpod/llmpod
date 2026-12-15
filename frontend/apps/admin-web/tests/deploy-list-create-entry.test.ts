@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { nextTick } from 'vue'
-import { mount } from '@vue/test-utils'
+import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 vi.mock('vue-router', async () => {
@@ -152,8 +152,8 @@ describe('DeployList 入口动作「?action=deploy&model=」(模型管理「新�
       btn.textContent?.includes('部署向导'),
     )
     expect(toolbarButtons).toHaveLength(0)
-    // 向导标题 + 步骤条出现
-    expect(document.body.textContent).toContain('新建部署')
+    // 向导走 defineAsyncComponent 按需拆包:等待异步chunk加载完成后断言标题与步骤条
+    await vi.waitFor(() => expect(document.body.textContent).toContain('新建部署'))
     expect(document.body.textContent).toContain('基本信息')
     // query 清理:action/model 随一次性参数移除,tab 保留
     expect(router.replace).toHaveBeenCalledWith({ query: { tab: 'list' } })
@@ -172,7 +172,7 @@ describe('DeployList 入口动作「?action=deploy&model=」(模型管理「新�
   it('model 缺失时仍打开向导但不预选(回到常规新建)', async () => {
     route.query = { action: 'deploy' }
     const wrapper = mount(DeployList, { attachTo: document.body })
-    await nextTick()
+    await flushPromises()
 
     const store = useWizardStore()
     expect(store.form.modelId).toBeNull()
@@ -183,7 +183,7 @@ describe('DeployList 入口动作「?action=deploy&model=」(模型管理「新�
   it('?action=create(全局搜索)仍打开向导,不预选模型', async () => {
     route.query = { action: 'create' }
     const wrapper = mount(DeployList, { attachTo: document.body })
-    await nextTick()
+    await flushPromises()
 
     const store = useWizardStore()
     expect(store.form.modelId).toBeNull()

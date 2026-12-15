@@ -3,6 +3,7 @@ import { h, nextTick, ref } from 'vue'
 import { mount } from '@vue/test-utils'
 import { describe, expect, it, vi } from 'vitest'
 import LmPlayground from '../../src/components/playground/LmPlayground.vue'
+import { resolvePlaygroundMode } from '../../src/components/playground/types'
 import { mountWithProvider } from '../helpers/mount'
 
 /** 挂载完整 LmPlayground,返回 wrapper 与 sender spy。 */
@@ -275,6 +276,547 @@ describe('LmPlayground 窄屏(≤767px)参数面板抽屉', () => {
     expect(wrapper.find('.lm-playground__panel-toggle').exists()).toBe(false)
     expect(wrapper.find('.lm-playground__panel').exists()).toBe(true)
     expect(wrapper.find('.lm-playground__panel--open').exists()).toBe(false)
+    wrapper.unmount()
+  })
+})
+
+describe('LmPlayground 多模态工坊切换与路由自动定位', () => {
+  it('resolvePlaygroundMode:精确映射 llm/multimodal/image/stt/tts,隐藏 video 并排除 embedding/rerank', () => {
+    expect(resolvePlaygroundMode('llm')).toBe('chat')
+    expect(resolvePlaygroundMode('multimodal')).toBe('chat')
+    expect(resolvePlaygroundMode('image')).toBe('image')
+    expect(resolvePlaygroundMode('stt')).toBe('audio')
+    expect(resolvePlaygroundMode('tts')).toBe('audio')
+    expect(resolvePlaygroundMode('video')).toBeNull()
+    expect(resolvePlaygroundMode('embedding')).toBeNull()
+    expect(resolvePlaygroundMode('rerank')).toBeNull()
+  })
+
+  it('默认顶栏仅展示文本对话/图像生成/语音调试(隐藏视频生成),图像页默认开放图生图/编辑入口', async () => {
+    const { wrapper } = mountPlayground({
+      models: [
+        { label: 'deepseek-r1', value: 'deepseek-r1', mode: 'chat' },
+        { label: 'flux-pro', value: 'flux-pro', mode: 'image' },
+        { label: 'whisper-v3', value: 'whisper-v3', mode: 'audio', modelType: 'stt' },
+        { label: 'qwen3-tts', value: 'qwen3-tts', mode: 'audio', modelType: 'tts' },
+      ],
+    })
+
+    // 顶栏不含「视频生成」页签
+    const tabNames = wrapper.findAll('.n-tabs-tab').map((el) => el.attributes('data-name'))
+    expect(tabNames).toEqual(['chat', 'image', 'audio'])
+
+    await composerTextarea(wrapper).setValue('保留这段草稿')
+
+    // 图像页默认开放「图生图 / 编辑」分段开关与参考底图入口
+    await wrapper.find('.n-tabs-tab[data-name="image"]').trigger('click')
+    await nextTick()
+    expect(wrapper.find('.lm-image-studio').exists()).toBe(true)
+    expect(wrapper.find('.lm-image-studio__segment').exists()).toBe(true)
+    expect(wrapper.text()).toContain('图生图 / 编辑')
+
+    // 语音调试页渲染四大子能力导航(已移除实时语音转录)
+    await wrapper.find('.n-tabs-tab[data-name="audio"]').trigger('click')
+    await nextTick()
+    expect(wrapper.find('.lm-audio-studio').exists()).toBe(true)
+    const subTabs = wrapper.findAll('.lm-audio-studio__subtab').map((el) => el.text().trim())
+    expect(subTabs).toEqual(['语音识别', '语音合成', '音色设计', '音色复刻'])
+
+    // 切回对话保留原输入
+    await wrapper.find('.n-tabs-tab[data-name="chat"]').trigger('click')
+    await nextTick()
+    expect(wrapper.find('.lm-chat-studio').exists()).toBe(true)
+    expect((composerTextarea(wrapper).element as HTMLTextAreaElement).value).toBe('保留这段草稿')
+
+    wrapper.unmount()
+  })
+
+  it('显式传 enableImageEdit=false 时隐藏图生图/编辑入口', async () => {
+    const { wrapper } = mountPlayground({
+      enableImageEdit: false,
+      models: [{ label: 'flux-pro', value: 'flux-pro', mode: 'image' }],
+      mode: 'image',
+    })
+    await flushTicks()
+    expect(wrapper.find('.lm-image-studio').exists()).toBe(true)
+    expect(wrapper.find('.lm-image-studio__segment').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('语音调试查看请求代码抽屉随子能力实时同步(统一 /audio/voices 注册入口与独立试听)', async () => {
+    const { wrapper } = mountPlayground({
+      models: [
+        { label: 'gpt-4o-transcribe', value: 'gpt-4o-transcribe', mode: 'audio', modelType: 'stt' },
+        { label: 'qwen3-tts', value: 'qwen3-tts', mode: 'audio', modelType: 'tts' },
+      ],
+      mode: 'audio',
+    })
+    await flushTicks()
+
+    await wrapper.find('.lm-playground__code-btn').trigger('click')
+    await flushTicks()
+    const drawerText = () => document.querySelector('.lm-code-drawer')?.textContent ?? ''
+    expect(drawerText()).toContain('/audio/transcriptions')
+
+    await wrapper.find('.lm-audio-studio__subtab[data-submode="tts"]').trigger('click')
+    await flushTicks()
+    expect(drawerText()).toContain('/audio/speech')
+
+    await wrapper.find('.lm-audio-studio__subtab[data-submode="voice-design"]').trigger('click')
+    await flushTicks()
+    expect(drawerText()).toContain('/audio/voices')
+    expect(drawerText()).toContain('"type": "prompt"')
+    expect(drawerText()).not.toContain('/audio/voices/design')
+
+    await wrapper.find('.lm-audio-studio__subtab[data-submode="voice-clone"]').trigger('click')
+    await flushTicks()
+    expect(drawerText()).toContain('/audio/voices')
+    expect(drawerText()).toContain('audio_sample')
+    expect(drawerText()).not.toContain('/audio/voices/clone')
+
+    wrapper.unmount()
+  })
+
+  it('语音调试能力切签融合进右栏顶栏且无模型时仍可切换,音色复刻参考槽在左栏,TTS 渲染自研音频条', async () => {
+    const audioSender = {
+      transcribe: vi.fn(),
+      synthesize: vi.fn(async () => ({
+        audioUrl: 'blob:tts-preview',
+        audioSizeBytes: 12345,
+        isManagedBlobUrl: false,
+        requestId: 'req-tts-1',
+        rawResponse: { ok: true },
+      })),
+      designVoice: vi.fn(),
+      cloneVoice: vi.fn(),
+    }
+
+    const { wrapper } = mountPlayground({
+      models: [{ label: 'qwen3-tts', value: 'qwen3-tts', mode: 'audio', modelType: 'tts' }],
+      mode: 'audio',
+      audioSender,
+    })
+    await flushTicks()
+
+    // 无独立二级导航条，4 项极简切签原位融合在右侧 4rem 顶栏中，左栏首行直接是纯参数
+    expect(wrapper.find('.lm-audio-studio__subbar').exists()).toBe(false)
+    expect(wrapper.findAll('.lm-audio-studio__header .lm-audio-studio__subtab')).toHaveLength(4)
+    expect(wrapper.findAll('.lm-playground__panel .lm-audio-studio__subtab')).toHaveLength(0)
+
+    // 切到无模型的语音识别子能力，能力选择器按钮仍保持可点击切换
+    await wrapper.find('.lm-audio-studio__subtab[data-submode="asr"]').trigger('click')
+    await nextTick()
+    expect(wrapper.find('.lm-playground__panel--disabled').exists()).toBe(true)
+    expect(wrapper.find('.lm-audio-studio__hero-title').text()).toBe('暂无已发布的语音识别 (STT) 模型')
+    // 语音识别侧栏含 转写/翻译为英文 任务切换与流式开关
+    expect(wrapper.find('.lm-playground__panel').text()).toContain('翻译为英文')
+    expect(wrapper.find('.lm-playground__panel').text()).toContain('流式输出 (stream)')
+    const ttsTab = wrapper.find('.lm-audio-studio__subtab[data-submode="tts"]')
+    expect((ttsTab.element as HTMLButtonElement).disabled).toBe(false)
+
+    // 切回语音合成并执行一次合成：渲染自研主题联动 AudioPlayerBar，不再裸用原生 controls
+    await ttsTab.trigger('click')
+    await nextTick()
+    expect(wrapper.find('.lm-playground__panel').text()).toContain('传输方式')
+    expect(wrapper.find('.lm-audio-studio__voice-head-ops').exists()).toBe(true)
+    await wrapper.find('.lm-audio-studio__input textarea').setValue('测试自研播放器')
+    await wrapper.find('.lm-audio-studio__action-btn').trigger('click')
+    await flushTicks()
+    expect(audioSender.synthesize).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('.lm-audio-player').exists()).toBe(true)
+    expect(wrapper.find('audio[controls]').exists()).toBe(false)
+
+    // 切到音色设计：快捷声线标签默认折叠，点击展开后可追加特征
+    await wrapper.find('.lm-audio-studio__subtab[data-submode="voice-design"]').trigger('click')
+    await nextTick()
+    expect(wrapper.find('.lm-audio-studio__collapse-body').exists()).toBe(false)
+    await wrapper.find('.lm-audio-studio__collapse-trigger').trigger('click')
+    await nextTick()
+    expect(wrapper.find('.lm-audio-studio__collapse-body').exists()).toBe(true)
+
+    // 切到音色复刻：参考人声上传槽位于左侧参数面板内
+    await wrapper.find('.lm-audio-studio__subtab[data-submode="voice-clone"]').trigger('click')
+    await nextTick()
+    expect(wrapper.find('.lm-playground__panel .lm-audio-slot').exists()).toBe(true)
+
+    wrapper.unmount()
+  })
+
+  it('audioSubModeKey: 记住上次退出的语音子页面,重进且模型异步到达后不覆盖,但显式 initialModel 优先', async () => {
+    const storageKey = 'llmpod:test:playground:audio-sub-mode-ui'
+    localStorage.removeItem(storageKey)
+
+    const first = mountPlayground({
+      mode: 'audio',
+      audioSubModeKey: storageKey,
+      models: [{ label: 'whisper-v3', value: 'whisper-v3', mode: 'audio', modelType: 'stt' }],
+    })
+    await flushTicks()
+
+    // 切换到音色复刻并卸载，验证持久化写入
+    await first.wrapper.find('.lm-audio-studio__subtab[data-submode="voice-clone"]').trigger('click')
+    await nextTick()
+    expect(localStorage.getItem(storageKey)).toBe('voice-clone')
+    first.wrapper.unmount()
+
+    // 再次进入（模拟模型列表初始为空、随后异步加载 STT 模型）：保持记忆的音色复刻子页，不被 STT 默认规则覆盖
+    const asyncModels = ref<Array<{ label: string; value: string; mode: 'audio'; modelType: string }>>([])
+    const second = mountWithProvider(() =>
+      h(LmPlayground, {
+        mode: 'audio',
+        audioSubModeKey: storageKey,
+        models: asyncModels.value,
+        sender: vi.fn(async () => {}),
+      }),
+    )
+    await flushTicks()
+    expect(
+      second.find('.lm-audio-studio__subtab[data-submode="voice-clone"]').classes(),
+    ).toContain('lm-audio-studio__subtab--active')
+
+    asyncModels.value = [{ label: 'whisper-v3', value: 'whisper-v3', mode: 'audio', modelType: 'stt' }]
+    await flushTicks()
+    expect(
+      second.find('.lm-audio-studio__subtab[data-submode="voice-clone"]').classes(),
+    ).toContain('lm-audio-studio__subtab--active')
+    second.unmount()
+
+    // 显式携带 initialModel 跳转时优先定位对应模型能力（STT -> asr）
+    const deepLink = mountPlayground({
+      mode: 'audio',
+      audioSubModeKey: storageKey,
+      initialModel: 'whisper-v3',
+      models: [{ label: 'whisper-v3', value: 'whisper-v3', mode: 'audio', modelType: 'stt' }],
+    })
+    await flushTicks()
+    expect(
+      deepLink.wrapper.find('.lm-audio-studio__subtab[data-submode="asr"]').classes(),
+    ).toContain('lm-audio-studio__subtab--active')
+    deepLink.wrapper.unmount()
+
+    localStorage.removeItem(storageKey)
+  })
+
+  it('显式开启 video 模态时保留视频工坊兼容能力', async () => {
+    const { wrapper } = mountPlayground({
+      modes: ['chat', 'image', 'audio', 'video'],
+      models: [
+        { label: 'deepseek-r1', value: 'deepseek-r1', mode: 'chat' },
+        { label: 'wan2.2', value: 'wan2.2', mode: 'video' },
+      ],
+    })
+
+    await wrapper.find('.n-tabs-tab[data-name="video"]').trigger('click')
+    await nextTick()
+    expect(wrapper.find('.lm-video-studio').exists()).toBe(true)
+
+    wrapper.unmount()
+  })
+
+  it('initialModel 指向图像模型时自动切入图像工坊并选中该模型', async () => {
+    const { wrapper } = mountPlayground({
+      models: [
+        { label: 'deepseek-r1', value: 'deepseek-r1', mode: 'chat' },
+        { label: 'flux-pro', value: 'flux-pro', mode: 'image' },
+      ],
+      initialModel: 'flux-pro',
+    })
+    await nextTick()
+
+    expect(wrapper.find('.lm-image-studio').exists()).toBe(true)
+    const select = wrapper.findComponent({ name: 'Select' })
+    expect(select.props('value')).toBe('flux-pro')
+
+    wrapper.unmount()
+  })
+
+  it('图像与视频工坊(有模型):展示单行 4 个冒烟测试 Chips,点击填入提示词并高亮选中态,且视频分辨率联动一致', async () => {
+    const { wrapper } = mountPlayground({
+      modes: ['chat', 'image', 'audio', 'video'],
+      models: [
+        { label: 'flux-pro', value: 'flux-pro', mode: 'image', healthStatus: 'healthy', framework: 'ComfyUI' },
+        { label: 'wan2.2', value: 'wan2.2', mode: 'video', healthStatus: 'healthy', framework: 'Diffusers' },
+      ],
+    })
+
+    await wrapper.find('.n-tabs-tab[data-name="image"]').trigger('click')
+    await nextTick()
+    expect(wrapper.find('.lm-image-studio__header-title').text()).toBe('调试输出 / 生成记录')
+    expect(wrapper.find('.lm-image-studio__badge').text()).toBe('0')
+    expect(wrapper.find('.lm-image-studio__summary').exists()).toBe(false)
+    const imageChips = wrapper.findAll('.lm-image-studio__smoke-chip')
+    expect(imageChips).toHaveLength(4)
+    await imageChips[1].trigger('click')
+    await nextTick()
+    expect(imageChips[1].classes()).toContain('lm-image-studio__smoke-chip--active')
+
+    await wrapper.find('.n-tabs-tab[data-name="video"]').trigger('click')
+    await nextTick()
+    expect(wrapper.find('.lm-video-studio__header-title').text()).toBe('异步任务队列')
+    expect(wrapper.find('.lm-video-studio__badge').text()).toBe('0')
+    expect(wrapper.find('.lm-video-studio__summary').exists()).toBe(false)
+    // 默认 1080p + 16:9 回显 1920x1080,不再出现 1280x720 穿帮
+    expect(wrapper.find('.lm-video-studio .lm-playground__value').text()).toBe('1920x1080')
+    const videoChips = wrapper.findAll('.lm-video-studio__smoke-chip')
+    expect(videoChips).toHaveLength(4)
+    await videoChips[3].trigger('click')
+    await nextTick()
+    expect(videoChips[3].classes()).toContain('lm-video-studio__smoke-chip--active')
+
+    wrapper.unmount()
+  })
+
+  it('无可用图像/语音/视频模型时:隐藏冒烟测试 Chips,左侧参数栏与底部输入框统一进入禁用态', async () => {
+    const { wrapper } = mountPlayground({
+      modes: ['chat', 'image', 'audio', 'video'],
+      models: [{ label: 'deepseek-r1', value: 'deepseek-r1', mode: 'chat' }],
+    })
+
+    await wrapper.find('.n-tabs-tab[data-name="image"]').trigger('click')
+    await nextTick()
+    expect(wrapper.find('.lm-image-studio__smoke-bar').exists()).toBe(false)
+    expect(wrapper.find('.lm-playground__panel--disabled').exists()).toBe(true)
+    expect(wrapper.find('.lm-image-studio__composer-box--disabled').exists()).toBe(true)
+    expect(wrapper.find('.lm-image-studio__hero-svg').exists()).toBe(true)
+    expect(wrapper.find('.lm-image-studio__hero-title').text()).toBe('暂无已发布的图像生成模型')
+    expect(wrapper.find('.lm-image-studio__hero-desc').exists()).toBe(false)
+
+    await wrapper.find('.n-tabs-tab[data-name="audio"]').trigger('click')
+    await nextTick()
+    expect(wrapper.find('.lm-playground__panel--disabled').exists()).toBe(true)
+    expect(wrapper.find('.lm-audio-studio__hero-title').text()).toBe('暂无已发布的语音识别 (STT) 模型')
+
+    await wrapper.find('.n-tabs-tab[data-name="video"]').trigger('click')
+    await nextTick()
+    expect(wrapper.find('.lm-video-studio__smoke-bar').exists()).toBe(false)
+    expect(wrapper.find('.lm-playground__panel--disabled').exists()).toBe(true)
+    expect(wrapper.find('.lm-video-studio__composer-box--disabled').exists()).toBe(true)
+    expect(wrapper.find('.lm-video-studio__hero-svg').exists()).toBe(true)
+    expect(wrapper.find('.lm-video-studio__hero-title').text()).toBe('暂无已发布的视频生成模型')
+    expect(wrapper.find('.lm-video-studio__hero-desc').exists()).toBe(false)
+
+    wrapper.unmount()
+  })
+
+  it('查看请求代码抽屉随左侧参数与提示词修改实时同步,并包含 JSON Payload', async () => {
+    const { wrapper } = mountPlayground({
+      modes: ['chat', 'image', 'audio', 'video'],
+      models: [{ label: 'wan2.2', value: 'wan2.2', mode: 'video', healthStatus: 'healthy' }],
+      mode: 'video',
+    })
+    await flushTicks()
+
+    expect(wrapper.find('.lm-playground__code-btn').text()).toContain('查看请求代码')
+    await wrapper.find('.lm-playground__code-btn').trigger('click')
+    await flushTicks()
+
+    // 抽屉传送至 body,检查默认 1080p -> 1920x1080 已映射进请求代码
+    const drawerText = () => document.querySelector('.lm-code-drawer')?.textContent ?? ''
+    expect(drawerText()).toContain('1920x1080')
+    expect(drawerText()).toContain('JSON Payload')
+
+    // 切换左侧分辨率到 720p 并修改提示词,抽屉代码毫秒级实时同步
+    const resButtons = wrapper.findAll('.lm-video-studio__mini-btn')
+    const btn720 = resButtons.find((btn) => btn.text().trim() === '720p')
+    expect(btn720).toBeTruthy()
+    await btn720!.trigger('click')
+    await wrapper.find('.lm-video-studio__input textarea').setValue('实时联动测试脚本')
+    await flushTicks()
+
+    expect(drawerText()).toContain('1280x720')
+    expect(drawerText()).toContain('实时联动测试脚本')
+
+    wrapper.unmount()
+  })
+
+  it('图像结果遥测栏透出 Seed/分辨率/Request ID,视频失败队列支持展开堆栈与一键重试', async () => {
+    const imageSender = vi.fn(async ({ onMeta }) => {
+      onMeta?.({
+        requestId: 'req-img-tele',
+        seed: '667788',
+        rawResponse: { request_id: 'req-img-tele', seed: 667788, data: [{ url: 'https://img/a.png' }] },
+      })
+      return [{ id: 'img-a', url: 'https://img/a.png' }]
+    })
+
+    let videoCalls = 0
+    const videoSender = vi.fn(async () => {
+      videoCalls += 1
+      if (videoCalls === 1) {
+        const err = new Error('模型推理超时') as Error & {
+          status?: number
+          code?: string
+          error?: { message: string; code: string }
+        }
+        err.status = 504
+        err.code = 'inference_timeout'
+        err.error = { message: '模型推理超时', code: 'inference_timeout' }
+        throw err
+      }
+      return {
+        remoteId: 'job-ok-2',
+        videoUrl: 'https://vid/ok.mp4',
+        rawResponse: { id: 'job-ok-2', status: 'completed' },
+      }
+    })
+
+    const { wrapper } = mountPlayground({
+      modes: ['chat', 'image', 'audio', 'video'],
+      models: [
+        { label: 'flux-pro', value: 'flux-pro', mode: 'image', healthStatus: 'healthy' },
+        { label: 'wan2.2', value: 'wan2.2', mode: 'video', healthStatus: 'healthy' },
+      ],
+      imageSender,
+      videoSender,
+    })
+    await wrapper.find('.n-tabs-tab[data-name="image"]').trigger('click')
+    await flushTicks()
+
+    await wrapper.find('.lm-image-studio__input textarea').setValue('人像细节验证')
+    await wrapper.find('.lm-image-studio__gen-btn').trigger('click')
+    await flushTicks()
+
+    const teleText = wrapper.find('.lm-image-batch__telemetry').text()
+    expect(teleText).toContain('667788')
+    expect(teleText).toContain('1536x1024')
+    expect(teleText).toContain('req-img-tele')
+    expect(teleText).toContain('复用参数重跑')
+    expect(teleText).toContain('查看完整 JSON 响应')
+
+    // 切到视频工坊触发失败 -> 展开堆栈 -> 一键重试成功
+    await wrapper.find('.n-tabs-tab[data-name="video"]').trigger('click')
+    await flushTicks()
+    await wrapper.find('.lm-video-studio__input textarea').setValue('航拍大场景测试')
+    await wrapper.find('.lm-video-studio__gen-btn').trigger('click')
+    await flushTicks()
+
+    expect(wrapper.find('.lm-video-task__error-msg').text()).toBe('模型推理超时')
+    expect(wrapper.find('.lm-video-task__error-tags').text()).toContain('HTTP 504')
+    expect(wrapper.find('.lm-video-task__error-tags').text()).toContain('inference_timeout')
+
+    const expandBtn = wrapper
+      .findAll('.lm-video-task__error-actions button')
+      .find((btn) => btn.text().includes('展开报错堆栈'))
+    expect(expandBtn).toBeTruthy()
+    await expandBtn!.trigger('click')
+    await nextTick()
+    expect(wrapper.find('.lm-video-task__stack-pre').text()).toContain('模型推理超时')
+
+    const retryBtn = wrapper
+      .findAll('.lm-video-task__error-actions button')
+      .find((btn) => btn.text().includes('一键重试'))
+    expect(retryBtn).toBeTruthy()
+    await retryBtn!.trigger('click')
+    await flushTicks()
+
+    expect(videoSender).toHaveBeenCalledTimes(2)
+    expect(wrapper.findAll('.lm-video-task')).toHaveLength(2)
+    expect(wrapper.find('.lm-video-task__video').exists()).toBe(true)
+
+    wrapper.unmount()
+  })
+
+  it('切页签按方向切换过渡动画名:向右为 lm-mode-next,向左为 lm-mode-prev', async () => {
+    const { wrapper } = mountPlayground()
+
+    const transition = () =>
+      wrapper
+        .findAllComponents({ name: 'Transition' })
+        .find((item) => item.props('mode') === 'out-in')
+    await wrapper.find('.n-tabs-tab[data-name="image"]').trigger('click')
+    await nextTick()
+    expect(transition()?.props('name')).toBe('lm-mode-next')
+
+    await wrapper.find('.n-tabs-tab[data-name="audio"]').trigger('click')
+    await nextTick()
+    expect(transition()?.props('name')).toBe('lm-mode-next')
+
+    await wrapper.find('.n-tabs-tab[data-name="chat"]').trigger('click')
+    await nextTick()
+    expect(transition()?.props('name')).toBe('lm-mode-prev')
+
+    wrapper.unmount()
+  })
+
+  it('视频后台轮询提示不在顶栏常驻，仅在任务生成过程中于进度面板内展示', async () => {
+    let resolveVideo!: (res: { remoteId: string; videoUrl: string }) => void
+    const videoSender = vi.fn(
+      () =>
+        new Promise<{ remoteId: string; videoUrl: string }>((resolve) => {
+          resolveVideo = resolve
+        }),
+    )
+
+    const { wrapper } = mountPlayground({
+      modes: ['chat', 'image', 'audio', 'video'],
+      models: [{ label: 'wan2.2', value: 'wan2.2', mode: 'video', healthStatus: 'healthy' }],
+      mode: 'video',
+      videoSender,
+    })
+    await flushTicks()
+
+    // 空闲态：顶栏不展示静态提示，进度提示也不存在
+    expect(wrapper.find('.lm-video-studio__header-hint').exists()).toBe(false)
+    expect(wrapper.find('.lm-video-studio__header').text()).not.toContain('切页不中断渲染')
+    expect(wrapper.find('.lm-video-task__progress-hint').exists()).toBe(false)
+
+    // 提交进入生成过程（queued/running）：进度面板内展示后台轮询提示
+    await wrapper.find('.lm-video-studio__input textarea').setValue('海浪拍打礁石')
+    await wrapper.find('.lm-video-studio__gen-btn').trigger('click')
+    await flushTicks()
+
+    const progressHint = wrapper.find('.lm-video-task__progress-hint')
+    expect(progressHint.exists()).toBe(true)
+    expect(progressHint.text()).toContain('不会中断推理进度')
+
+    // 生成完成：进度面板连同提示一起收起
+    resolveVideo({ remoteId: 'job-done-1', videoUrl: 'https://vid/done.mp4' })
+    await flushTicks()
+    expect(wrapper.find('.lm-video-task__progress-hint').exists()).toBe(false)
+    expect(wrapper.find('.lm-video-task__video').exists()).toBe(true)
+
+    wrapper.unmount()
+  })
+
+  it('对话区交互增强:上滑浮现回到底部按钮、嵌套拖拽不闪烁、支持点击按钮上传图片', async () => {
+    const { wrapper } = mountPlayground()
+
+    // 1) 上滑距底 >= 60px 时展示「回到底部」浮动按钮,点击后隐藏
+    const scrollContainer = wrapper.find('.lm-playground__messages .n-scrollbar-container')
+    expect(wrapper.find('.lm-playground__scroll-bottom').exists()).toBe(false)
+    Object.defineProperty(scrollContainer.element, 'scrollHeight', { value: 2000, configurable: true })
+    Object.defineProperty(scrollContainer.element, 'clientHeight', { value: 400, configurable: true })
+    Object.defineProperty(scrollContainer.element, 'scrollTop', {
+      value: 200,
+      writable: true,
+      configurable: true,
+    })
+    await scrollContainer.trigger('scroll')
+    await nextTick()
+    const bottomBtn = wrapper.find('.lm-playground__scroll-bottom')
+    expect(bottomBtn.exists()).toBe(true)
+    await bottomBtn.trigger('click')
+    await nextTick()
+    expect(wrapper.find('.lm-playground__scroll-bottom').exists()).toBe(false)
+
+    // 2) 嵌套 dragenter/dragleave 计数防闪烁
+    const chatSection = wrapper.find('.lm-playground__chat')
+    await chatSection.trigger('dragenter')
+    await chatSection.trigger('dragenter')
+    expect(chatSection.classes()).toContain('lm-playground__chat--dragging')
+    await chatSection.trigger('dragleave')
+    expect(chatSection.classes()).toContain('lm-playground__chat--dragging')
+    await chatSection.trigger('dragleave')
+    expect(chatSection.classes()).not.toContain('lm-playground__chat--dragging')
+
+    // 3) 上传图片按钮存在且点击触发隐藏 file input
+    const uploadBtn = wrapper.find('.lm-playground__upload-btn')
+    expect(uploadBtn.exists()).toBe(true)
+    const fileInput = wrapper.find<HTMLInputElement>('.lm-playground__file-input')
+    const clickSpy = vi.spyOn(fileInput.element, 'click')
+    await uploadBtn.trigger('click')
+    expect(clickSpy).toHaveBeenCalledTimes(1)
+
     wrapper.unmount()
   })
 })

@@ -33,9 +33,9 @@ function notify(): void {
   listeners.forEach((fn) => fn())
 }
 
-/** 模拟远程延迟 */
-function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms))
+/** 本地模拟异步边界(零人工延迟,不阻塞真实交互与单测) */
+function delay(_ms?: number): Promise<void> {
+  return Promise.resolve()
 }
 
 /**

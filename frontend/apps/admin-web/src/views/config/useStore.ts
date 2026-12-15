@@ -14,14 +14,14 @@ export interface MaintenanceModel {
   maintenanceMessage: string
 }
 
-/** body 块轮转方式（后端枚举：size=按容量 / time=按时间，非法值 422） */
-export type BodyRetentionMode = 'size' | 'time'
+/** body 块轮转方式（后端枚举：size=按容量 / time=按时间 / off=关闭轮转，非法值 422） */
+export type BodyRetentionMode = 'size' | 'time' | 'off'
 
 /** 调用日志设置表单模型 */
 export interface BodyLogModel {
   /** 记录请求体快照（默认关闭） */
   bodySnapshot: boolean
-  /** 轮转方式：回显 null 时页面按「按时间」展示，用户未切换则不回写 */
+  /** 轮转方式：回显 null 时页面按「按大小」展示（对齐后端 env 默认 size），用户未切换则不回写 */
   bodyRetentionMode: BodyRetentionMode
   /** 保留天数（仅 time 模式消费）；null = 用系统默认 */
   bodyRetentionDays: number | null
@@ -69,14 +69,14 @@ export function useStore() {
   }
 
   /**
-   * 调用日志组回显：mode 为 null 时归一成「按时间」供 radio 展示，
+   * 调用日志组回显：mode 为 null 时归一成「按大小」供 radio 展示（对齐后端 env 默认 size），
    * 容量按字节回显、页面以 GiB 呈现（null 保持 null = 用系统默认）。
    */
   function toBodyLogModel(settings: LlmpodSettings | null): BodyLogModel {
     const maxBytes = settings?.bodyMaxBytes
     return {
       bodySnapshot: settings?.bodySnapshot ?? false,
-      bodyRetentionMode: settings?.bodyRetentionMode ?? 'time',
+      bodyRetentionMode: settings?.bodyRetentionMode ?? 'size',
       bodyRetentionDays: settings?.bodyRetentionDays ?? null,
       bodyMaxBytes: maxBytes == null ? null : bytesToGib(maxBytes),
     }
@@ -110,7 +110,7 @@ export function useStore() {
 
   /**
    * 调用日志组部分更新载荷：只带用户实际改动的键（键缺省 = 后端不动 / null = 清空回落默认）。
-   * 回显 bodyRetentionMode 为 null 时页面按「按时间」展示，未切 radio 不回写，
+   * 回显 bodyRetentionMode 为 null 时页面按「按大小」展示，未切 radio 不回写，
    * 避免仅改开关或数值就把「未配置」固化成某个模式。无改动返回 null。
    */
   function diffBodyLog(model: BodyLogModel): SettingsUpdatePayload | null {

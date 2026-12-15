@@ -26,6 +26,7 @@ const DEFAULT_SITE_TEXT = 'LLMPod'
 const RETENTION_MODE_OPTIONS: { label: string; value: BodyRetentionMode }[] = [
   { label: '按时间', value: 'time' },
   { label: '按大小', value: 'size' },
+  { label: '关闭', value: 'off' },
 ]
 
 /**
@@ -136,8 +137,8 @@ export function useController() {
   const bodyLogEnabled = ref(toBodyLogModel(settingsStore.settings).bodySnapshot)
 
   /**
-   * 轮转方式镜像:数值行随它整行替换(time → 保留天数 / size → 容量上限)。
-   * 回显 mode 为 null 时按「按时间」展示,但不回写后端,除非用户真的切了 radio。
+   * 轮转方式镜像:数值行随它切换(time → 保留天数 / size → 容量上限 / off → 隐藏输入)。
+   * 回显 mode 为 null 时按「按大小」展示(对齐后端 env 默认 size),但不回写后端,除非用户真的切了 radio。
    */
   const bodyLogMode = ref<BodyRetentionMode>(
     toBodyLogModel(settingsStore.settings).bodyRetentionMode,
@@ -151,15 +152,16 @@ export function useController() {
     data: () => toBodyLogModel(settingsStore.settings),
     options: () =>
       computed(() => {
-        const isTimeMode = bodyLogMode.value === 'time'
+        const mode = bodyLogMode.value
         return [
           FormSwitch('记录请求体', 'bodySnapshot'),
           // 关闭记录时不展示轮转设置(规则仍作用于存量块,重新开启即可编辑)
           ...(bodyLogEnabled.value
             ? [
                 FormRadioGroup('轮转方式', 'bodyRetentionMode', RETENTION_MODE_OPTIONS),
-                // 数值行整体替换:仅 time 消费天数 / 仅 size 消费容量,清空即回落系统默认
-                ...(isTimeMode
+                // 数值行按模式切换:仅 time 消费天数 / 仅 size 消费容量 / off 隐藏数值输入
+                // 隐藏仅卸载控件而不清空 model,切回 time/size 时旧值直接可用
+                ...(mode === 'time'
                   ? [
                       FormInputNumber('保留天数', 'bodyRetentionDays', {
                         attrs: {
@@ -181,25 +183,27 @@ export function useController() {
                         ],
                       }),
                     ]
-                  : [
-                      FormInputNumber('容量上限', 'bodyMaxBytes', {
-                        attrs: {
-                          class: 'w-[12rem]',
-                          min: 0,
-                          precision: 1,
-                          clearable: true,
-                          placeholder: '系统默认',
-                        },
-                        controlSlots: { suffix: () => 'GiB' },
-                        rules: [
-                          {
-                            validator: (_rule: unknown, value: number | null) =>
-                              isValidBodyMaxGib(value) ? true : new Error('容量上限至少 1 MiB'),
-                            trigger: ['blur', 'change'],
+                  : mode === 'size'
+                    ? [
+                        FormInputNumber('容量上限', 'bodyMaxBytes', {
+                          attrs: {
+                            class: 'w-[12rem]',
+                            min: 0,
+                            precision: 1,
+                            clearable: true,
+                            placeholder: '系统默认',
                           },
-                        ],
-                      }),
-                    ]),
+                          controlSlots: { suffix: () => 'GiB' },
+                          rules: [
+                            {
+                              validator: (_rule: unknown, value: number | null) =>
+                                isValidBodyMaxGib(value) ? true : new Error('容量上限至少 1 MiB'),
+                              trigger: ['blur', 'change'],
+                            },
+                          ],
+                        }),
+                      ]
+                    : []),
               ]
             : []),
           FormButton('保存调用日志设置', {

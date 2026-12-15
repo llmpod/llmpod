@@ -14,5 +14,5 @@ export interface ProxyEndpointData {
 
 /** 获取数据面接入地址（GET /api/v1/proxy-endpoint，供在线调试等场景确定「API 打到哪」） */
 export function getProxyEndpoint(signal?: AbortSignal): Promise<ProxyEndpointData> {
-  return request({ url: '/proxy-endpoint', method: 'GET', signal })
+  return request({ url: '/proxy-endpoint', method: 'GET', signal, meta: { cacheTtlMs: 60_000 } })
 }

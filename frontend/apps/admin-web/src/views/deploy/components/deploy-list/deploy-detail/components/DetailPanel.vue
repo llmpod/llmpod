@@ -275,7 +275,7 @@ const rows = computed<[string, string, string?, boolean?][]>(() => {
   </transition>
 </template>
 
-<style lang="scss" scoped>
+<style scoped>
 .panel-slide-enter-active,
 .panel-slide-leave-active {
   transition: all 0.2s ease;

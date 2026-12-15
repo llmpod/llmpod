@@ -36,16 +36,28 @@ vi.mock('@repo/hooks', async (importOriginal) => {
 
 import {
   listPublishes,
+  createRoute,
+  updateRoute,
   unpublishRoute,
   republishRoute,
   deleteRoute,
   type PublishData,
   type RouteData,
 } from '@/api/publish'
-import { useConfirm, message } from '@repo/hooks'
+import { useConfirm, useDialog, message } from '@repo/hooks'
 import type { LmSelectAction } from '@repo/naive-ui'
 import type { EndpointData } from '@/api/endpoint'
-import { toProviderOptions, useStore } from '@/views/model-release/useStore'
+import {
+  formatImageTiersSummary,
+  formatSttPrice,
+  hasAdvancedSettings,
+  normalizeImageTiers,
+  toImagePriceTierFormItems,
+  toProviderOptions,
+  useStore,
+  validateImageTiers,
+  type RouteFormValues,
+} from '@/views/model-release/useStore'
 import { useController } from '@/views/model-release/useController'
 
 function makeRoute(overrides: Partial<RouteData> = {}): RouteData {
@@ -167,6 +179,144 @@ describe('model-release useStore', () => {
     ])
     expect(options.map((option) => option.value)).toEqual([1, 2, 3])
   })
+
+  it('image_tiers 工具: 表单回填/排序兜底放最后/空列表提交 null', () => {
+    const tiers = [{ until_edge: null, price: '0.2' }, { until_edge: 1024, price: '0.1' }]
+    expect(toImagePriceTierFormItems(tiers)).toEqual([
+      { until_edge: null, price: '0.2' },
+      { until_edge: 1024, price: '0.1' },
+    ])
+    expect(toImagePriceTierFormItems(null)).toEqual([])
+    expect(
+      normalizeImageTiers([
+        { until_edge: null, price: ' 0.2 ' },
+        { until_edge: 2048, price: '0.15' },
+        { until_edge: 1024, price: '0.1' },
+      ]),
+    ).toEqual([
+      { until_edge: 1024, price: '0.1' },
+      { until_edge: 2048, price: '0.15' },
+      { until_edge: null, price: '0.2' },
+    ])
+    expect(normalizeImageTiers([])).toBeNull()
+    expect(normalizeImageTiers(null)).toBeNull()
+  })
+
+  it('validateImageTiers: 价格必填/边界/正整数长边/重复档/兜底档唯一', () => {
+    expect(validateImageTiers([{ until_edge: 1024, price: '0.1' }])).toBeNull()
+    expect(
+      validateImageTiers([{ until_edge: 1024, price: '0.1' }, { until_edge: null, price: '0.2' }]),
+    ).toBeNull()
+    expect(validateImageTiers([{ until_edge: null, price: '' }])).toContain('价格必填')
+    expect(validateImageTiers([{ until_edge: null, price: '-1' }])).toContain('非负数字')
+    expect(validateImageTiers([{ until_edge: null, price: '1000000' }])).toContain('不能超过')
+    expect(validateImageTiers([{ until_edge: 0, price: '0.1' }])).toContain('正整数')
+    expect(validateImageTiers([{ until_edge: 1.5, price: '0.1' }])).toContain('正整数')
+    expect(
+      validateImageTiers([{ until_edge: 1024, price: '0.1' }, { until_edge: 1024, price: '0.2' }]),
+    ).toContain('重复')
+    expect(
+      validateImageTiers([
+        { until_edge: null, price: '0.1' },
+        { until_edge: null, price: '0.2' },
+      ]),
+    ).toContain('至多 1 条')
+  })
+
+  it('hasAdvancedSettings: 识别 stt_price_per_second 与 image_tiers', () => {
+    const base = makeRoute({
+      description: null,
+      tags: [],
+      input_price_per_mtok: null,
+      output_price_per_mtok: null,
+      cached_input_price_per_mtok: null,
+      failover_enabled: false,
+      failover_max_retries: 0,
+    })
+    expect(hasAdvancedSettings(base)).toBe(false)
+    expect(hasAdvancedSettings({ ...base, stt_price_per_second: '0.0025' })).toBe(true)
+    expect(
+      hasAdvancedSettings({
+        ...base,
+        image_tiers: [{ until_edge: 1024, price: '0.1' }],
+      }),
+    ).toBe(true)
+  })
+
+  it('create/update: 按 model_type 提交 stt_price_per_second 与 image_tiers(空列表=null)', async () => {
+    vi.mocked(createRoute).mockResolvedValue(makePublish({ route: makeRoute({ id: 10 }) }))
+    const imageModel: RouteFormValues = {
+      name: 'img-1',
+      model_type: 'image',
+      description: '',
+      context_length: null,
+      tags: [],
+      input_price_per_mtok: '',
+      output_price_per_mtok: '',
+      cached_input_price_per_mtok: '',
+      stt_price_per_second: '',
+      image_tiers: [
+        { until_edge: null, price: '0.2' },
+        { until_edge: 1024, price: '0.1' },
+      ],
+      failover_enabled: false,
+      failover_max_retries: 0,
+      binding_endpoint_ids: [],
+    }
+    await store.create(imageModel)
+    expect(createRoute).toHaveBeenCalledWith(
+      expect.objectContaining({
+        model_type: 'image',
+        stt_price_per_second: null,
+        image_tiers: [
+          { until_edge: 1024, price: '0.1' },
+          { until_edge: null, price: '0.2' },
+        ],
+      }),
+    )
+
+    vi.mocked(createRoute).mockClear()
+    await store.create({
+      ...imageModel,
+      name: 'stt-1',
+      model_type: 'stt',
+      stt_price_per_second: '0.002500',
+      image_tiers: [],
+    })
+    expect(createRoute).toHaveBeenCalledWith(
+      expect.objectContaining({
+        model_type: 'stt',
+        stt_price_per_second: '0.002500',
+        image_tiers: null,
+      }),
+    )
+
+    vi.mocked(updateRoute).mockResolvedValue(makeRoute({ id: 10, model_type: 'image' }))
+    await store.update({
+      ...imageModel,
+      id: 10,
+      image_tiers: [],
+    })
+    expect(updateRoute).toHaveBeenCalledWith(
+      10,
+      expect.objectContaining({ image_tiers: null, stt_price_per_second: null }),
+    )
+  })
+
+  it('定价摘要格式化: 图片单档/多档起/免费,STT 按秒/免费', () => {
+    expect(formatImageTiersSummary(null)).toBe('免费')
+    expect(formatImageTiersSummary([])).toBe('免费')
+    expect(formatImageTiersSummary([{ until_edge: 1024, price: '0.100000' }])).toBe('¥0.1/张')
+    expect(
+      formatImageTiersSummary([
+        { until_edge: 1024, price: '0.100000' },
+        { until_edge: null, price: '0.200000' },
+      ]),
+    ).toBe('¥0.1/张起（2 档）')
+    expect(formatSttPrice(null)).toBe('免费')
+    expect(formatSttPrice('')).toBe('免费')
+    expect(formatSttPrice('0.002500')).toBe('¥0.0025/秒')
+  })
 })
 
 // ---------- controller: 编排 ----------
@@ -240,6 +390,76 @@ describe('model-release useController', () => {
 
     expect(useConfirm).toHaveBeenCalledWith(expect.objectContaining({ title: '删除路由' }))
     expect(deleteRoute).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('openCreate/openEdit: 传给 useDialog 的 area 为 62', () => {
+    const { controller, wrapper } = mountController()
+
+    controller.openCreate()
+    expect(useDialog).toHaveBeenCalledWith(
+      expect.objectContaining({ title: '新建发布', component: expect.anything(), area: 62 }),
+    )
+
+    vi.mocked(useDialog).mockClear()
+    const editAction = operateActions().find((action) => action.title === '编辑定价')!
+    editAction.onClick!(makePublish({ route: makeRoute({ id: 9, name: 'edit-model' }) }))
+    expect(useDialog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: '编辑路由定价',
+        component: expect.anything(),
+        props: { initial: expect.objectContaining({ id: 9, name: 'edit-model' }) },
+        area: 62,
+      }),
+    )
+
+    wrapper.unmount()
+  })
+
+  it('列表定价列: image 展示分档最低价起/单档,stt 展示按秒单价,输出列对多模态显示破折号', () => {
+    const { wrapper } = mountController()
+    const options = useTableMock.mock.calls.at(-1)?.[0] as {
+      columns: Array<{ key?: string; render?: (row: PublishData) => unknown }>
+    }
+    const inputCol = options.columns.find((col) => col.key === 'input_price') as {
+      render: (row: PublishData) => string
+    }
+    const outputCol = options.columns.find((col) => col.key === 'output_price') as {
+      render: (row: PublishData) => string
+    }
+
+    const imageMulti = makePublish({
+      route: makeRoute({
+        model_type: 'image',
+        image_tiers: [
+          { until_edge: 1024, price: '0.1' },
+          { until_edge: null, price: '0.2' },
+        ],
+      }),
+    })
+    expect(inputCol.render(imageMulti)).toBe('¥0.1/张起（2 档）')
+    expect(outputCol.render(imageMulti)).toBe('—')
+
+    const imageSingle = makePublish({
+      route: makeRoute({ model_type: 'image', image_tiers: [{ until_edge: null, price: '0.1' }] }),
+    })
+    expect(inputCol.render(imageSingle)).toBe('¥0.1/张')
+
+    const imageFree = makePublish({
+      route: makeRoute({ model_type: 'image', image_tiers: [] }),
+    })
+    expect(inputCol.render(imageFree)).toBe('免费')
+
+    const stt = makePublish({
+      route: makeRoute({ model_type: 'stt', stt_price_per_second: '0.002500' }),
+    })
+    expect(inputCol.render(stt)).toBe('¥0.0025/秒')
+    expect(outputCol.render(stt)).toBe('—')
+
+    const sttFree = makePublish({
+      route: makeRoute({ model_type: 'stt', stt_price_per_second: null }),
+    })
+    expect(inputCol.render(sttFree)).toBe('免费')
     wrapper.unmount()
   })
 })

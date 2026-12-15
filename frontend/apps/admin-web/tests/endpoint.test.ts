@@ -1,20 +1,24 @@
 // @vitest-environment happy-dom
 import { h } from 'vue'
 import type { VNode } from 'vue'
-import { NIcon, NSwitch } from 'naive-ui'
+import { NIcon, NSwitch, NTag } from 'naive-ui'
 import type { DataTableColumn } from 'naive-ui'
 import type { LmSelectAction } from '@repo/naive-ui'
 import { mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-vi.mock('@/api/endpoint', () => ({
-  listEndpoints: vi.fn(),
-  createEndpoints: vi.fn(),
-  fetchUpstreamModels: vi.fn(),
-  testEndpoint: vi.fn(),
-  updateEndpoint: vi.fn(),
-  deleteEndpoint: vi.fn(),
-}))
+vi.mock('@/api/endpoint', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/api/endpoint')>()
+  return {
+    ...actual,
+    listEndpoints: vi.fn(),
+    createEndpoints: vi.fn(),
+    fetchUpstreamModels: vi.fn(),
+    testEndpoint: vi.fn(),
+    updateEndpoint: vi.fn(),
+    deleteEndpoint: vi.fn(),
+  }
+})
 vi.mock('@/views/model-release/components/endpoint/EndpointForm.vue', () => ({ default: {} }))
 
 // useTable 替换为桩以捕获列定义;useOperate 保留真实现(操作列 render 可断言)
@@ -168,6 +172,47 @@ describe('endpoint useStore', () => {
     ])
   })
 
+  it('create: 行级 operations 非空才下发,空数组省略键;skip_probe 仅 true 时下发', async () => {
+    vi.mocked(createEndpoints).mockResolvedValue([makeEndpoint({ id: 1 })])
+    await store.create({
+      protocol: 'openai',
+      api_base: 'https://api.openai.com/v1',
+      models: [
+        createModelItem('gpt-4o', '', ['openai.chat', ' openai.chat ', '']),
+        createModelItem('gpt-4o-mini', '', []),
+      ],
+      served_model: '',
+      name: '',
+      api_key: '',
+      provider_name: '',
+      path: '',
+      operations: [],
+      skip_probe: true,
+    })
+    const payload = createEndpoints.mock.calls[0][0]
+    expect(payload.skip_probe).toBe(true)
+    expect(payload.models).toEqual([
+      { served_model: 'gpt-4o', operations: ['openai.chat'] },
+      { served_model: 'gpt-4o-mini' },
+    ])
+    expect(Object.keys(payload.models[1])).toEqual(['served_model'])
+
+    vi.mocked(createEndpoints).mockClear()
+    await store.create({
+      protocol: 'openai',
+      api_base: 'https://api.openai.com/v1',
+      models: [createModelItem('gpt-4o')],
+      served_model: '',
+      name: '',
+      api_key: '',
+      provider_name: '',
+      path: '',
+      operations: [],
+      skip_probe: false,
+    })
+    expect(createEndpoints.mock.calls[0][0]).not.toHaveProperty('skip_probe')
+  })
+
   it('normalizeModels: 模型 ID 去空白/去重/丢空行,显示名空白不带 name 键,不按逗号拆分', () => {
     expect(
       normalizeModels([createModelItem(' a '), createModelItem('b'), createModelItem('a')]),
@@ -181,6 +226,15 @@ describe('endpoint useStore', () => {
     expect(normalizeModels([])).toEqual([])
     expect(normalizeModels(undefined)).toEqual([])
     expect(normalizeModels([createModelItem('  '), createModelItem('', ' 别名 ')])).toEqual([])
+    expect(
+      normalizeModels([
+        createModelItem('m', '', ['openai.chat', ' openai.chat ', '']),
+        createModelItem('n', '别名', []),
+      ]),
+    ).toEqual([
+      { served_model: 'm', operations: ['openai.chat'] },
+      { served_model: 'n', name: '别名' },
+    ])
   })
 
   it('fetchUpstreamModels: 透传入参并返回上游清单(不落库、不 notify)', async () => {
@@ -217,6 +271,45 @@ describe('endpoint useStore', () => {
       store.update({ id: undefined as unknown as number, protocol: 'openai', api_base: '', models: [], served_model: '', name: '', api_key: '', provider_name: '', path: '', operations: [] }),
     ).rejects.toThrow('缺少端点 ID')
     unsubscribe()
+  })
+
+  it('update: operations 整数组替换([] 清空),undefined 不下发;skip_probe 仅 true 下发', async () => {
+    vi.mocked(updateEndpoint).mockResolvedValue(makeEndpoint({ id: 1 }))
+    await store.update({
+      id: 1,
+      protocol: 'openai',
+      api_base: 'https://api.openai.com/v1',
+      models: [],
+      served_model: 'gpt-4o',
+      name: '改名',
+      api_key: '',
+      provider_name: '',
+      path: '',
+      operations: [],
+      skip_probe: true,
+    })
+    expect(updateEndpoint).toHaveBeenCalledWith(
+      1,
+      expect.objectContaining({ operations: [], skip_probe: true }),
+    )
+
+    vi.mocked(updateEndpoint).mockClear()
+    await store.update({
+      id: 1,
+      protocol: 'openai',
+      api_base: 'https://api.openai.com/v1',
+      models: [],
+      served_model: 'gpt-4o',
+      name: '改名',
+      api_key: '',
+      provider_name: '',
+      path: '',
+      operations: undefined as unknown as string[],
+      skip_probe: false,
+    })
+    const payload = updateEndpoint.mock.calls[0][1] as Record<string, unknown>
+    expect(payload).not.toHaveProperty('operations')
+    expect(payload).not.toHaveProperty('skip_probe')
   })
 
   it('toggleEnabled: 切换启用状态 + notify', async () => {
@@ -366,6 +459,24 @@ describe('endpoint useController', () => {
     expect(render(makeEndpoint({ provider_name: 'OpenAI', upstream_type: 'external' }))).toBe('OpenAI')
     expect(render(makeEndpoint({ provider_name: null, upstream_type: 'local' }))).toBe('本地')
     expect(render(makeEndpoint({ provider_name: null, upstream_type: 'external' }))).toBe('外部')
+    wrapper.unmount()
+  })
+
+  it('支持操作列: 非空以紧凑标签展示,空时展示「自动」', () => {
+    const { wrapper } = mountController()
+    const render = columnRender('operations') as unknown as (row: EndpointData) => VNode | string
+    expect(render(makeEndpoint({ operations: [] }))).toBe('自动')
+
+    const vnode = render(
+      makeEndpoint({ operations: ['openai.chat', 'openai.audio_speech'] }),
+    ) as VNode
+    const tags = vnode.children as VNode[]
+    expect(tags).toHaveLength(2)
+    expect(tags[0].type).toBe(NTag)
+    expect((tags[0].children as { default: () => string }).default()).toBe('openai.chat')
+    expect((tags[1].children as { default: () => string }).default()).toBe(
+      'openai.audio_speech',
+    )
     wrapper.unmount()
   })
 
@@ -582,7 +693,8 @@ describe('EndpointModelRows', () => {
   it('改模型 ID / 显示名称:按行回写且不动其它行', async () => {
     const value = [createModelItem('a', 'A'), createModelItem('b', 'B')]
 
-    // 行内字段顺序:模型 ID(auto-complete) → 显示名称(input),第二行显示名下标 3
+    // 行内字段顺序:模型 ID(auto-complete) → 显示名称(input) → 支持操作(select),
+    // 每行 3 个 input,第二行显示名下标 4
     const idWrapper = mount(EndpointModelRows, { props: { value } })
     await idWrapper.findAll('input')[0].setValue('a1')
     expect(lastRows(idWrapper)).toEqual([
@@ -592,7 +704,7 @@ describe('EndpointModelRows', () => {
     idWrapper.unmount()
 
     const nameWrapper = mount(EndpointModelRows, { props: { value } })
-    await nameWrapper.findAll('input')[3].setValue('B1')
+    await nameWrapper.findAll('input')[4].setValue('B1')
     expect(lastRows(nameWrapper)).toEqual([
       { served_model: 'a', name: 'A' },
       { served_model: 'b', name: 'B1' },
@@ -692,5 +804,40 @@ describe('EndpointModelRows', () => {
 
     expect(wrapper.emitted('fetch')).toHaveLength(1)
     wrapper.unmount()
+  })
+
+  it('每行支持操作多选: 选择后回写 operations,清空移除键,选项按协议过滤', async () => {
+    const wrapper = mount(EndpointModelRows, {
+      props: { value: [createModelItem('gpt-4o')], protocol: 'openai' },
+    })
+    const select = wrapper.findComponent({ name: 'Select' })
+    expect(select.exists()).toBe(true)
+    const openaiOptions = select.props('options') as Array<{ value: string }>
+    expect(openaiOptions.map((option) => option.value)).toContain('openai.images_generations')
+    expect(openaiOptions.map((option) => option.value)).not.toContain('anthropic.messages')
+
+    await select.vm.$emit('update:value', ['openai.chat', 'openai.responses'])
+    expect(lastRows(wrapper)).toEqual([
+      {
+        served_model: 'gpt-4o',
+        name: '',
+        operations: ['openai.chat', 'openai.responses'],
+      },
+    ])
+    wrapper.unmount()
+
+    const withOps = mount(EndpointModelRows, {
+      props: {
+        value: [createModelItem('gpt-4o', 'G', ['openai.chat'])],
+        protocol: 'anthropic',
+      },
+    })
+    const anthSelect = withOps.findComponent({ name: 'Select' })
+    expect((anthSelect.props('options') as Array<{ value: string }>).map((o) => o.value)).toEqual([
+      'anthropic.messages',
+    ])
+    await anthSelect.vm.$emit('update:value', [])
+    expect(lastRows(withOps)).toEqual([{ served_model: 'gpt-4o', name: 'G' }])
+    withOps.unmount()
   })
 })

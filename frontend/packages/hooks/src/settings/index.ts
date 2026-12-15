@@ -43,8 +43,8 @@ export interface LlmpodSettings {
    * false = 仅记计量。默认关闭；旧版后端 / 旧缓存种子不带此键，消费侧按 `?? false` 回落。
    */
   bodySnapshot?: boolean
-  /** body 块轮转方式：`size` = 按容量 / `time` = 按时间；null = 未配置（回落部署环境变量默认） */
-  bodyRetentionMode?: 'size' | 'time' | null
+  /** body 块轮转方式：`size` = 按容量 / `time` = 按时间 / `off` = 关闭轮转；null = 未配置（回落部署环境变量默认） */
+  bodyRetentionMode?: 'size' | 'time' | 'off' | null
   /** body 块保留天数（仅 time 模式消费）；null = 未配置（回落部署默认），正整数 ≥ 1 */
   bodyRetentionDays?: number | null
   /** body 块容量上限，字节（仅 size 模式消费）；null = 未配置（回落部署默认），≥ 1 MiB */

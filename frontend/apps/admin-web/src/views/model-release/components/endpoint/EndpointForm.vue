@@ -4,10 +4,12 @@ import {
   useForm,
   FormInput,
   FormSelect,
+  FormSwitch,
   FormCustom,
   useDialogClose,
   message,
 } from '@repo/hooks'
+import { getEndpointOperationOptions } from '@/api/endpoint'
 import {
   useStore,
   protocolOptions,
@@ -26,6 +28,9 @@ const props = defineProps<{
 const close = useDialogClose()
 const { create, update, fetchUpstreamModels } = useStore()
 const isEdit = computed(() => !!props.initial?.id)
+
+/** 编辑模式协议不可改，支持操作候选直接按初始协议生成 */
+const editOperationOptions = getEndpointOperationOptions(props.initial?.protocol)
 
 /** 上游模型清单候选（登记前发现，不落库）；拉取失败仍可手动录入 */
 const upstreamOptions = ref<{ label: string; value: string }[]>([])
@@ -65,6 +70,7 @@ const { LmForm, submit, setValues, setInitialValues, params } = useForm<Endpoint
     provider_name: props.initial?.provider_name ?? '',
     path: props.initial?.path ?? '',
     operations: props.initial?.operations ?? [],
+    skip_probe: false,
   }),
   options: () => [
     FormSelect('协议', 'protocol', protocolOptions, {
@@ -92,6 +98,9 @@ const { LmForm, submit, setValues, setInitialValues, params } = useForm<Endpoint
         maxlength: 255,
       },
     }),
+    FormSwitch('跳过上游探测', 'skip_probe', {
+      attrs: { size: 'small' },
+    }),
     // 新建：多行模型（左=上游模型 ID，右=显示名，可「添加模型」续行）
     FormCustom(
       (ctx) =>
@@ -101,6 +110,7 @@ const { LmForm, submit, setValues, setInitialValues, params } = useForm<Endpoint
           options: upstreamOptions.value,
           loading: upstreamLoading.value,
           failed: upstreamFailed.value,
+          protocol: ctx.model.protocol,
           // 点模型 ID 输入框时才打上游拉清单（同入参只拉一次）
           onFetch: () => void loadUpstreamModels(),
         }),
@@ -128,14 +138,15 @@ const { LmForm, submit, setValues, setInitialValues, params } = useForm<Endpoint
       visible: false,
       attrs: { placeholder: '不含 /v1，如 chat/completions；空=按协议约定', maxlength: 255 },
     }),
-    FormSelect('支持操作', 'operations', [], {
-      // 暂不开放编辑,需要时移除 visible 即可
-      visible: false,
+    FormSelect('支持操作', 'operations', editOperationOptions, {
+      // 编辑模式可整数组替换（清空提交 [] 表示仅查询模型清单）
+      visible: isEdit.value,
       attrs: {
         placeholder: '输入操作名，回车添加',
         multiple: true,
         filterable: true,
         tag: true,
+        clearable: true,
         maxTagCount: 'responsive',
       },
     }),
@@ -144,7 +155,10 @@ const { LmForm, submit, setValues, setInitialValues, params } = useForm<Endpoint
   submit: async (model, validate) => {
     await validate()
     if (isEdit.value) {
-      const { name } = await update(model)
+      const { name } = await update({
+        ...model,
+        operations: Array.isArray(model.operations) ? model.operations : [],
+      })
       message.success(`已更新：${name}`)
     } else {
       const names = (await create(model)).map((item) => item.name)
@@ -213,7 +227,8 @@ if (props.initial) {
     api_key: '',
     provider_name: props.initial.provider_name ?? '',
     path: props.initial.path ?? '',
-    operations: [...props.initial.operations],
+    operations: [...(props.initial.operations ?? [])],
+    skip_probe: false,
   })
 }
 

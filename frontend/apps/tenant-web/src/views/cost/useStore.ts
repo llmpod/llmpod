@@ -1,4 +1,5 @@
 import type { TableRequestContext } from '@repo/hooks'
+import { formatDecimal, formatSignedAmount } from '@repo/hooks'
 import { ref } from 'vue'
 import {
   getTenantWallet,
@@ -22,7 +23,7 @@ export const transactionTypeMap: Record<
 }
 
 /** Decimal 字符串去尾零展示("12.500000" → "12.5","0.0000005" 不进科学计数法);空值显示 — */
-export { formatDecimal, formatSignedAmount as formatAmount } from '@repo/hooks'
+export { formatDecimal, formatSignedAmount as formatAmount }
 
 /** 金额方向:正=入账(success),负=出账(error) */
 export function amountTone(amount: string): 'success' | 'error' {
@@ -44,6 +45,51 @@ export function formatTokens(meta: Record<string, unknown> | null | undefined): 
   const total =
     (typeof prompt === 'number' ? prompt : 0) + (typeof completion === 'number' ? completion : 0)
   return total.toLocaleString('zh-CN')
+}
+
+/**
+ * 消费流水用量展示（多模态优先）:
+ * image_sizes（空键=未知尺寸）→ image_count → stt_seconds → 回退 formatTokens。
+ */
+export function formatUsage(meta: Record<string, unknown> | null | undefined): string {
+  if (!meta) return '—'
+  const rawImageSizes = meta.image_sizes
+  if (rawImageSizes && typeof rawImageSizes === 'object' && !Array.isArray(rawImageSizes)) {
+    const entries = Object.entries(rawImageSizes as Record<string, unknown>).filter(
+      (entry): entry is [string, number] =>
+        typeof entry[1] === 'number' && Number.isFinite(entry[1]),
+    )
+    if (entries.length > 0) {
+      const total = entries.reduce((sum, [, count]) => sum + count, 0)
+      const detail = entries
+        .map(
+          ([size, count]) =>
+            `${size === '' ? '未知尺寸' : size}×${count.toLocaleString('zh-CN')}`,
+        )
+        .join('、')
+      return `${total.toLocaleString('zh-CN')} 张（${detail}）`
+    }
+  }
+  const rawImageCount = meta.image_count
+  const imageCount =
+    typeof rawImageCount === 'number'
+      ? rawImageCount
+      : typeof rawImageCount === 'string' && rawImageCount.trim() !== ''
+        ? Number(rawImageCount)
+        : Number.NaN
+  if (Number.isFinite(imageCount)) {
+    return `${imageCount.toLocaleString('zh-CN')} 张`
+  }
+  const rawSttSeconds = meta.stt_seconds
+  if (rawSttSeconds != null && String(rawSttSeconds).trim() !== '') {
+    const numeric = Number(rawSttSeconds)
+    if (Number.isFinite(numeric)) {
+      const text =
+        typeof rawSttSeconds === 'string' ? formatDecimal(rawSttSeconds) : String(rawSttSeconds)
+      return `${text} 秒`
+    }
+  }
+  return formatTokens(meta)
 }
 
 /** ISO8601 时间格式化为 YYYY-MM-DD HH:mm;空值显示 — */

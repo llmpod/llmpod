@@ -3,9 +3,6 @@ import { NEllipsis, NButton, NTag } from 'naive-ui'
 import { LmTableGroup } from '@repo/naive-ui'
 import type { LmSelectAction } from '@repo/naive-ui'
 import { useDialog, useOperate, useTable, useConfirm, useEntryAction, message } from '@repo/hooks'
-import AddModelDialog from './add-model/AddModelDialog.vue'
-import EditModelDialog from './EditModelDialog.vue'
-import ModelNodesDialog from './ModelNodesDialog.vue'
 import {
   formatDateTime,
   SOURCE_LABEL,
@@ -27,7 +24,7 @@ export function useController() {
   function openAdd() {
     useDialog({
       title: '添加模型',
-      component: AddModelDialog,
+      component: () => import('./add-model/AddModelDialog.vue'),
       area: 60,
       btn: false,
       dialogProps: { maskClosable: false },
@@ -38,7 +35,7 @@ export function useController() {
   function openEdit(row: ModelRecord) {
     useDialog({
       title: '编辑模型',
-      component: EditModelDialog,
+      component: () => import('./EditModelDialog.vue'),
       area: 60,
       btn: { confirmText: '保存', cancelText: '取消' },
       props: { initial: row },
@@ -70,7 +67,7 @@ export function useController() {
   function openNodes(row: ModelRecord) {
     useDialog({
       title: `已下载节点 · ${row.name}`,
-      component: ModelNodesDialog,
+      component: () => import('./ModelNodesDialog.vue'),
       area: 62,
       btn: false,
       props: { modelId: row.id, modelName: row.name },

@@ -1,4 +1,3 @@
-import axios, { AxiosError, AxiosHeaders, type AxiosAdapter, type AxiosResponse } from 'axios'
 import { describe, expect, it, vi } from 'vitest'
 
 import {
@@ -10,16 +9,18 @@ import {
   defineBusinessResponseMiddleware,
   errorNormalizerMiddleware,
   retryMiddleware,
+  type HttpAdapter,
   type HttpMiddleware,
+  type HttpResponse,
 } from '../src'
 
-function response<T>(data: T, status = 200): AxiosResponse<T> {
+function response<T>(data: T, status = 200): HttpResponse<T> {
   return {
     data,
     status,
     statusText: String(status),
     headers: {},
-    config: { headers: {} } as AxiosResponse<T>['config'],
+    config: { headers: {} },
   }
 }
 
@@ -43,9 +44,9 @@ describe('HTTP middleware core', () => {
 
   it('retries recoverable GET failures once', async () => {
     let attempts = 0
-    const adapter: AxiosAdapter = async (config) => {
+    const adapter: HttpAdapter = async () => {
       attempts += 1
-      if (attempts === 1) throw new AxiosError('offline', 'ERR_NETWORK', config)
+      if (attempts === 1) throw new HttpError({ type: 'network', message: 'offline', code: 'ERR_NETWORK' })
       return response({ ok: true })
     }
     const client = createHttpClient({
@@ -58,11 +59,11 @@ describe('HTTP middleware core', () => {
   })
 
   it('supports latest cancellation and deduplication', async () => {
-    const resolvers: Array<(value: AxiosResponse) => void> = []
-    const adapter: AxiosAdapter = (config) =>
+    const resolvers: Array<(value: HttpResponse) => void> = []
+    const adapter: HttpAdapter = (config) =>
       new Promise((resolve, reject) => {
         config.signal?.addEventListener?.('abort', () =>
-          reject(new axios.CanceledError('canceled')),
+          reject(new HttpError({ type: 'cancel', message: 'canceled', code: 'ERR_CANCELED' })),
         )
         resolvers.push(resolve)
       })
@@ -83,11 +84,48 @@ describe('HTTP middleware core', () => {
     resolvers[2]!(response({ id: '1' }))
     await expect(sharedA).resolves.toEqual({ id: '1' })
   })
+
+  it('auto-dedupes concurrent identical GETs and caches TTL responses until mutation', async () => {
+    let calls = 0
+    const resolvers: Array<(value: HttpResponse) => void> = []
+    const adapter: HttpAdapter = (config) => {
+      calls += 1
+      if (config.method === 'post') return Promise.resolve(response({ saved: true }))
+      return new Promise((resolve) => resolvers.push(resolve))
+    }
+    const client = createHttpClient({
+      defaults: { baseURL: '/api', adapter },
+      middlewares: [errorNormalizerMiddleware()],
+    })
+
+    // 并发相同 GET 自动复用同一在途 Promise
+    const p1 = client.get('/settings', { params: { tab: 'a' }, meta: { cacheTtlMs: 10_000 } })
+    const p2 = client.get('/settings', { params: { tab: 'a' }, meta: { cacheTtlMs: 10_000 } })
+    expect(p1).toBe(p2)
+    expect(calls).toBe(1)
+    resolvers[0]!(response({ v: 1 }))
+    await expect(p1).resolves.toEqual({ v: 1 })
+
+    // TTL 内二次读取直接命中缓存(零新请求)
+    await expect(
+      client.get('/settings', { params: { tab: 'a' }, meta: { cacheTtlMs: 10_000 } }),
+    ).resolves.toEqual({ v: 1 })
+    expect(calls).toBe(1)
+
+    // 任意写操作后自动失效缓存
+    await client.post('/settings', { v: 2 })
+    expect(calls).toBe(2)
+
+    const p3 = client.get('/settings', { params: { tab: 'a' }, meta: { cacheTtlMs: 10_000 } })
+    expect(calls).toBe(3)
+    resolvers[1]!(response({ v: 2 }))
+    await expect(p3).resolves.toEqual({ v: 2 })
+  })
 })
 
 describe('business methods', () => {
   it('transforms a declared business response type', async () => {
-    const adapter: AxiosAdapter = async () =>
+    const adapter: HttpAdapter = async () =>
       response({ code: 0, data: { id: '1' }, message: 'ok' })
     const middleware = defineBusinessResponseMiddleware<
       { code: number; data: { id: string }; message: string },
@@ -113,7 +151,7 @@ describe('business methods', () => {
 describe('createRequest compatibility facade', () => {
   it('injects the latest token and accepts business success codes 0 and 200', async () => {
     let token = 'old'
-    const adapter = vi.fn<AxiosAdapter>(async (config) => {
+    const adapter = vi.fn<HttpAdapter>(async (config) => {
       expect(config.headers?.Authorization).toBe(`Bearer ${token}`)
       expect(config.method).toBe('get')
       return response({ code: 200, data: { token }, message: 'ok' })
@@ -132,7 +170,7 @@ describe('createRequest compatibility facade', () => {
   it('normalizes business and HTTP errors while preserving callbacks', async () => {
     const onUnauthorized = vi.fn()
     const onError = vi.fn()
-    const businessAdapter: AxiosAdapter = async () =>
+    const businessAdapter: HttpAdapter = async () =>
       response({ code: 4001, data: null, message: 'invalid' })
     const business = createRequest({
       baseURL: '/api',
@@ -146,14 +184,8 @@ describe('createRequest compatibility facade', () => {
     })
     expect(onError).toHaveBeenCalledWith('invalid')
 
-    const unauthorizedAdapter: AxiosAdapter = async (config) => {
-      throw new AxiosError(
-        'unauthorized',
-        'ERR_BAD_RESPONSE',
-        { ...config, headers: new AxiosHeaders(config.headers) },
-        undefined,
-        response({}, 401),
-      )
+    const unauthorizedAdapter: HttpAdapter = async () => {
+      throw new HttpError({ type: 'http', message: 'unauthorized', status: 401 })
     }
     const unauthorized = createRequest({
       baseURL: '/api',
@@ -167,7 +199,7 @@ describe('createRequest compatibility facade', () => {
 
   it('carries error_code and maps envelope code to status for auth flows', async () => {
     const onUnauthorized = vi.fn()
-    const adapter: AxiosAdapter = async () =>
+    const adapter: HttpAdapter = async () =>
       response({ code: 401, data: null, message: 'Invalid username or password', error_code: 'INVALID_CREDENTIALS' })
     const { request } = createRequest({
       baseURL: '/api',
@@ -187,15 +219,13 @@ describe('createRequest compatibility facade', () => {
 
   it('falls back to onError when unauthorized is skipped or unhandled', async () => {
     const onError = vi.fn()
-    const adapter: AxiosAdapter = async () =>
+    const adapter: HttpAdapter = async () =>
       response({ code: 401, data: null, message: 'Invalid username or password', error_code: 'INVALID_CREDENTIALS' })
 
-    // 未注入 onUnauthorized 时,401 回退为 onError 消息提示
     const unhandled = createRequest({ baseURL: '/api', getToken: () => '', onError, adapter })
     await expect(unhandled.request({ url: '/login' })).rejects.toMatchObject({ status: 401 })
     expect(onError).toHaveBeenCalledWith('Invalid username or password')
 
-    // meta.skipUnauthorized 显式跳过 401 处理,同样回退 onError
     const onUnauthorized = vi.fn()
     const skipped = createRequest({
       baseURL: '/api',

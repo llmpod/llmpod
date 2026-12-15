@@ -59,11 +59,21 @@ export interface EndpointModelItem {
   served_model: string
   /** 端点展示名；留空=后端取 served_model */
   name: string
+  /** 可选支持操作（空/未设置时提交省略 operations 键） */
+  operations?: string[]
 }
 
 /** 造一行空模型（每次新对象，避免多行共享同一引用） */
-export function createModelItem(servedModel = '', name = ''): EndpointModelItem {
-  return { served_model: servedModel, name }
+export function createModelItem(
+  servedModel = '',
+  name = '',
+  operations?: string[],
+): EndpointModelItem {
+  return {
+    served_model: servedModel,
+    name,
+    ...(operations && operations.length > 0 ? { operations: [...operations] } : {}),
+  }
 }
 
 /** 表单模型 */
@@ -80,6 +90,8 @@ export interface EndpointFormValues {
   provider_name: string
   path: string
   operations: string[]
+  /** 跳过上游探测；仅勾选时下发 skip_probe: true */
+  skip_probe?: boolean
 }
 
 /**
@@ -97,7 +109,17 @@ export function normalizeModels(
     if (!servedModel || seen.has(servedModel)) continue
     seen.add(servedModel)
     const name = String(item?.name ?? '').trim()
-    result.push(name ? { served_model: servedModel, name } : { served_model: servedModel })
+    const operations = Array.isArray(item?.operations)
+      ? Array.from(
+          new Set(
+            item.operations
+              .map((op) => String(op ?? '').trim())
+              .filter((op) => op !== ''),
+          ),
+        )
+      : []
+    const base = name ? { served_model: servedModel, name } : { served_model: servedModel }
+    result.push(operations.length > 0 ? { ...base, operations } : base)
   }
   return result
 }
@@ -131,6 +153,7 @@ export function useStore() {
       provider_name: model.provider_name || null,
       path: model.path || null,
       models: normalizeModels(model.models),
+      ...(model.skip_probe ? { skip_probe: true } : {}),
     })
     notify()
     return created
@@ -160,6 +183,12 @@ export function useStore() {
       name: model.name || null,
       provider_name: model.provider_name || null,
       path: model.path || null,
+    }
+    if (Array.isArray(model.operations)) {
+      payload.operations = [...model.operations]
+    }
+    if (model.skip_probe) {
+      payload.skip_probe = true
     }
     // 「不填=不修改」契约:api_key 留空时不下发该键——显式 null 会被后端视为改动(可能清空已存 Key)
     if (model.api_key.trim() !== '') payload.api_key = model.api_key

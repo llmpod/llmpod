@@ -340,7 +340,7 @@ function resetFilters(): void {
   </div>
 </template>
 
-<style scoped lang="scss">
+<style scoped>
 .bench-ep-card {
   &:hover {
     border-color: var(--c-primary-edge);

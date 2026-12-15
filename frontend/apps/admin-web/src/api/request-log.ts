@@ -6,6 +6,14 @@ export type RequestLogStatus = 'success' | 'error' | 'interrupted'
 /** 上游流向：local=本地部署 | external=外部供应商（null=未尝试转发，如无候选端点） */
 export type RequestLogUpstreamType = 'local' | 'external'
 
+/** 多模态用量来源 */
+export type RequestLogUsageSource =
+  | 'delivered'
+  | 'upstream'
+  | 'estimated'
+  | 'media'
+  | 'missing'
+
 /** 调用日志列表项（对应后端 RequestLogAdminOut，管理员全字段视图） */
 export interface RequestLogData {
   id: number
@@ -63,6 +71,22 @@ export interface RequestLogData {
   error_message: string | null
   /** 上游错误原文直存（500 字符截断；仅管理员视图返回，租户侧不返回；可空） */
   error_detail: string | null
+  /** 多模态用量来源 */
+  usage_source?: RequestLogUsageSource | null
+  /** 用量是否为本地估算 */
+  usage_estimated?: boolean
+  /** 图片张数 */
+  image_count?: number | null
+  /** 图片尺寸（如 1024x1024） */
+  image_size?: string | null
+  /** 图片长边计费档位（px） */
+  image_size_tier?: number | null
+  /** 语音识别时长（秒，Decimal 字符串） */
+  stt_seconds?: string | null
+  /** 上游原始 usage */
+  upstream_usage?: Record<string, unknown> | null
+  /** 路由选择原因 */
+  route_reason?: string | null
   /** 请求时间（ISO8601） */
   created_at: string
 }

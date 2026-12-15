@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import TrendBarChart from './TrendBarChart.vue'
 import { useController } from './useController'
 
 const {
@@ -8,7 +9,8 @@ const {
   quickActions,
   goRoute,
   statCards,
-  trendChartEl,
+  trendDays,
+  trendCalls,
   myModels,
   recentCalls,
   wallet,
@@ -98,7 +100,7 @@ const {
           <span v-else class="stat-card-title">近7日调用趋势</span>
         </div>
         <n-skeleton v-if="loading" :sharp="false" style="width: 100%; height: 300px" />
-        <div v-show="!loading" ref="trendChartEl" class="stat-chart" />
+        <TrendBarChart v-else :labels="trendDays" :values="trendCalls" />
       </LmCard>
 
       <div class="flex flex-col gap-[.75rem]">

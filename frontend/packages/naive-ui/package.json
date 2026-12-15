@@ -7,9 +7,16 @@
   "sideEffects": false,
   "exports": {
     ".": "./src/index.ts",
-    "./styles": "./src/styles/index.scss",
+    "./styles": "./src/styles/index.css",
     "./provider": "./src/provider/index.ts",
-    "./nps-feedback": "./src/nps-feedback.ts"
+    "./nps-feedback": "./src/nps-feedback.ts",
+    "./components/dialog": "./src/components/dialog/index.ts",
+    "./components/message": "./src/components/message/index.ts",
+    "./components/form": "./src/components/form/index.ts",
+    "./components/form/lazy": "./src/components/form/lazy.ts",
+    "./components/table": "./src/components/table/index.ts",
+    "./components/*": "./src/components/*",
+    "./utils/clipboard": "./src/utils/clipboard.ts"
   },
   "scripts": {
     "lint": "eslint --config ../../eslint.config.js src",
@@ -22,8 +29,6 @@
     "lottie-web": "^5.13.0",
     "marked": "^18.0.11",
     "naive-ui": "catalog:",
-    "openai": "^6.48.0",
-    "pinyin-pro": "^3.26.0",
     "vue": "catalog:",
     "vue-router": "catalog:"
   },
@@ -31,7 +36,6 @@
     "@vitejs/plugin-vue": "catalog:",
     "@vue/test-utils": "catalog:",
     "happy-dom": "catalog:",
-    "sass": "catalog:",
     "typescript": "catalog:",
     "vitest": "catalog:",
     "vue-tsc": "catalog:"

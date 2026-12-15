@@ -1,8 +1,13 @@
 import {
-  PLAYGROUND_CHAT_MODEL_TYPES,
+  PLAYGROUND_MODES,
+  createAudioSender,
   createChatSender,
+  createImageSender,
+  createVideoSender,
+  resolvePlaygroundMode,
   toOpenAIBaseURL,
   type PlaygroundApiKeyOption,
+  type PlaygroundMode,
   type PlaygroundModelOption,
 } from '@repo/naive-ui'
 import { useDialog, message } from '@repo/hooks'
@@ -16,22 +21,48 @@ export function useController() {
   const models = ref<PlaygroundModelOption[]>([])
   /** 路由携带的初始模型(模型市场「在线调试」跳转);不在可选列表时由组件回退第一个 */
   const route = useRoute()
+  const router = useRouter()
   const initialModel = typeof route.query.model === 'string' ? route.query.model : null
+
+  /** 当前激活工坊:与 URL ?tab= 双向同步(默认 chat 不写 query,保持地址栏干净) */
+  const activeMode = computed<PlaygroundMode>({
+    get: () => {
+      const tab = route.query.tab
+      return typeof tab === 'string' && (PLAYGROUND_MODES as readonly string[]).includes(tab)
+        ? (tab as PlaygroundMode)
+        : 'chat'
+    },
+    set: (val) => {
+      const query = { ...route.query }
+      if (val === 'chat') delete query.tab
+      else query.tab = val
+      void router.replace({ query })
+    },
+  })
+
   const apiKeys = ref<PlaygroundApiKeyOption[]>([])
-  /** 当前选中的 API Key(key id 字符串,v-model 绑定到组件下拉) */
+  /** 当前选中的 API Key(key id 字符串,v-model 绑定到组件下拉,跨模态共享) */
   const apiKey = ref<string | null>(null)
   /** key id -> 明文,发送时按当前选中解析(明文只留在闭包,不进模板) */
   const keyPlaintexts = new Map<string, string>()
   /** 数据面 OpenAI 兼容 baseURL(= proxy base_url + /v1,端点加载前为空) */
   const proxyBaseURL = ref('')
-  /** 本租户全量模型别名(创建 Key 弹窗授权模型候选,不按可对话类别过滤) */
+  /** 本租户全量模型别名(创建 Key 弹窗授权模型候选,不按可调试类别过滤) */
   const modelAliases = ref<string[]>([])
 
-  // 直连数据面:端点与 API Key 均按发送时刻动态解析(用户可随时切换 Key)
-  const sender = createChatSender({
+  const clientOptions = {
     baseURL: () => proxyBaseURL.value,
     apiKey: () => (apiKey.value ? keyPlaintexts.get(apiKey.value) : undefined),
-  })
+  }
+
+  // 直连数据面:文本对话 / 图像生成 / 语音调试共享同一动态端点与 API Key 解析器
+  const sender = createChatSender(clientOptions)
+  const imageSender = createImageSender(clientOptions)
+  // 租户端直连数据面网关(支持按模型查预置音色与删除自定义音色)
+  const audioSender = createAudioSender({ ...clientOptions, forwardedProxy: false })
+  const videoSender = createVideoSender(clientOptions)
+
+  const codeBaseUrl = computed(() => proxyBaseURL.value || 'https://your-gateway/v1')
 
   /** 拉取可用 Key 列表:仅启用状态的 key 可用于调试,label 带明文尾号区分同名 */
   async function loadKeys() {
@@ -49,7 +80,6 @@ export function useController() {
   }
 
   // 订阅 api-key 数据变更:签发/吊销/调整完成后自动刷新 Key 下拉
-  // (选中项回退/默认选第一个由 LmPlayground 对 apiKeys 的 watch 处理)
   const unsubscribeKeys = useApiKeyStore().subscribe(() => {
     void loadKeys()
   })
@@ -67,6 +97,11 @@ export function useController() {
     })
   }
 
+  /** 无生图/视频模型时的引导跳转:前往模型市场查看可用模型 */
+  function goModelMarket() {
+    void router.push({ name: 'model-mark' })
+  }
+
   onMounted(async () => {
     await loadKeys()
 
@@ -77,23 +112,43 @@ export function useController() {
       message.error('数据面接入地址加载失败,请稍后重试')
     }
 
-    // 模型列表:本租户可用全集(已发布 − 封禁)中可对话调试的类别(llm/multimodal);
-    // 全量别名另存,供创建 Key 弹窗的授权模型候选
+    // 模型列表:本租户可用全集中可在线调试的类别(llm/multimodal → chat, image → image, stt/tts → audio)
     try {
       const routes = await listTenantModels()
-      models.value = routes
-        .filter((route) => PLAYGROUND_CHAT_MODEL_TYPES.includes(route.model_type))
-        .map((route) => ({
-          label: route.name,
-          value: route.name,
-          // 模型元数据:切换模型时自动填充思考强度
-          reasoning: route.tags.includes('思考'),
-        }))
-      modelAliases.value = routes.map((route) => route.name)
+      const debuggable: PlaygroundModelOption[] = []
+      for (const item of routes) {
+        const mode = resolvePlaygroundMode(item.model_type)
+        if (!mode) continue
+        debuggable.push({
+          label: item.name,
+          value: item.name,
+          mode,
+          modelType: item.model_type,
+          reasoning: item.tags.includes('思考'),
+          tags: item.tags,
+          healthStatus: 'healthy',
+          ...(item.origin ? { framework: item.origin === 'auto' ? '自部署' : '托管路由' } : {}),
+        })
+      }
+      models.value = debuggable
+      modelAliases.value = routes.map((item) => item.name)
     } catch {
       message.error('模型列表加载失败,请稍后重试')
     }
   })
 
-  return { models, apiKeys, apiKey, sender, openCreateApiKey, initialModel }
+  return {
+    activeMode,
+    models,
+    apiKeys,
+    apiKey,
+    sender,
+    imageSender,
+    audioSender,
+    videoSender,
+    codeBaseUrl,
+    openCreateApiKey,
+    goModelMarket,
+    initialModel,
+  }
 }

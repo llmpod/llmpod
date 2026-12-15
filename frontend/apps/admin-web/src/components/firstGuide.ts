@@ -1,7 +1,6 @@
 import type { Router } from 'vue-router'
 import { useDialog } from '@repo/hooks'
 import { QUICK_SETUP_PROMPT_KEY, QUICK_SETUP_SKIP_KEY } from '@/api/quick-setup'
-import FirstGuideDialog from './FirstGuideDialog.vue'
 
 /**
  * 首次部署引导弹窗入口。
@@ -19,7 +18,7 @@ export function maybeShowFirstGuide(router: Router): void {
   const handle = useDialog({
     // 引导窗标题放大一号(走 #header 插槽,LmDialog 默认标题 1.6rem 偏小)
     title: () => h('span', { class: 'text-[2.4rem] font-semibold' }, '欢迎使用'),
-    component: FirstGuideDialog,
+    component: () => import('./FirstGuideDialog.vue'),
     area: 60,
     btn: false,
     dialogProps: { maskClosable: false },

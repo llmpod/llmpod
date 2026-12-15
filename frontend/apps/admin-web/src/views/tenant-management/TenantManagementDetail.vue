@@ -264,15 +264,14 @@ async function onDelete() {
   </n-spin>
 </template>
 
-<style scoped lang="scss">
+<style scoped>
 .tenant-detail {
   display: flex;
   flex-direction: column;
   gap: 12px;
-
-  &--loading {
-    min-height: 320px;
-  }
+}
+.tenant-detail--loading {
+  min-height: 320px;
 }
 
 .detail-actions {
@@ -286,9 +285,7 @@ async function onDelete() {
   display: inline-block;
 }
 
-.panel {
-  :deep(.n-card__content) {
-    padding: 12px 16px;
-  }
+.panel :deep(.n-card__content) {
+  padding: 12px 16px;
 }
 </style>

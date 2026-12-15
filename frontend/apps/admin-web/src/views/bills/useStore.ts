@@ -1,14 +1,31 @@
 import type { TableRequestContext } from '@repo/hooks'
+import { formatDecimal } from '@repo/hooks'
 import {
   listRequestLogs,
   getRequestLog,
   type RequestLogData,
   type RequestLogStatus,
   type RequestLogUpstreamType,
+  type RequestLogUsageSource,
   type RequestLogDetailData,
 } from '@/api/request-log'
 
-export type { RequestLogData, RequestLogStatus, RequestLogUpstreamType, RequestLogDetailData }
+export type {
+  RequestLogData,
+  RequestLogStatus,
+  RequestLogUpstreamType,
+  RequestLogUsageSource,
+  RequestLogDetailData,
+}
+
+/** 多模态用量来源文案映射 */
+export const usageSourceMap: Record<RequestLogUsageSource, string> = {
+  delivered: '已交付统计',
+  upstream: '上游返回',
+  estimated: '本地估算',
+  media: '媒体计费',
+  missing: '缺失',
+}
 
 /** 日志状态文案与标签类型映射 */
 export const logStatusMap: Record<
@@ -48,7 +65,25 @@ export const statusFilterOptions = [
 export const disableFutureDate = (ts: number) => ts > new Date().setHours(23, 59, 59, 999)
 
 /** Decimal 字符串去尾零展示("12.500000" → "12.5","0.0000005" → "0.0000005" 不进科学计数法);空值显示 — */
-export { formatDecimal } from '@repo/hooks'
+export { formatDecimal }
+
+/** 多模态用量摘要（图片张数/尺寸档位优先，其次 STT 时长；非多模态返回 null） */
+export function formatMediaUsageSummary(
+  row: Pick<RequestLogData, 'image_count' | 'image_size' | 'image_size_tier' | 'stt_seconds'>,
+): string | null {
+  if (row.image_count != null) {
+    const parts = [`${row.image_count} 张`]
+    const size = typeof row.image_size === 'string' ? row.image_size.trim() : ''
+    if (size) parts.push(size)
+    else if (row.image_size_tier != null) parts.push(`≤${row.image_size_tier}px`)
+    return parts.join(' · ')
+  }
+  if (row.stt_seconds != null && String(row.stt_seconds).trim() !== '') {
+    const numeric = Number(row.stt_seconds)
+    return `${Number.isFinite(numeric) ? formatDecimal(String(row.stt_seconds)) : String(row.stt_seconds)} 秒`
+  }
+  return null
+}
 
 /** 千分位格式化数字;空值显示 — */
 export function formatNumber(value: number | null): string {

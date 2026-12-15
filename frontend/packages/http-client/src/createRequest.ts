@@ -1,5 +1,3 @@
-import type { AxiosAdapter } from 'axios'
-
 import {
   createBusinessHttpClient,
   createBusinessResponseMiddlewares,
@@ -7,7 +5,7 @@ import {
 } from './business'
 import { createHttpClient } from './core/client'
 import { errorNormalizerMiddleware, retryMiddleware } from './core/middlewares'
-import type { HttpRequestConfig } from './core/types'
+import type { HttpAdapter, HttpRequestConfig } from './core/types'
 import { authMiddleware, errorFeedbackMiddleware } from './middlewares'
 
 /** 创建应用请求实例所需依赖。 */
@@ -19,7 +17,7 @@ export interface CreateRequestOptions {
   onError?: (message: string) => void
   timeout?: number
   withCredentials?: boolean
-  adapter?: AxiosAdapter
+  adapter?: HttpAdapter
   successCodes?: number[]
 }
 
@@ -28,7 +26,6 @@ export type Request = <T = unknown>(config: HttpRequestConfig) => Promise<T>
 
 /** 创建兼容请求函数和完整业务客户端。 */
 export function createRequest(options: CreateRequestOptions): {
-  instance: BusinessHttpClient['instance']
   request: Request
   http: BusinessHttpClient
 } {
@@ -55,5 +52,5 @@ export function createRequest(options: CreateRequestOptions): {
   const http = createBusinessHttpClient(core)
   const request: Request = <T = unknown>(config: HttpRequestConfig) =>
     http.request<T>({ ...config, businessType: 'data' })
-  return { instance: http.instance, request, http }
+  return { request, http }
 }

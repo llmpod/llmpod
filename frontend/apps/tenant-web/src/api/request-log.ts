@@ -6,6 +6,14 @@ export type RequestLogStatus = 'success' | 'error' | 'interrupted'
 /** 上游流向：local=本地部署 | external=外部供应商（null=未尝试转发，如无候选端点） */
 export type RequestLogUpstreamType = 'local' | 'external'
 
+/** 多模态用量来源 */
+export type RequestLogUsageSource =
+  | 'delivered'
+  | 'upstream'
+  | 'estimated'
+  | 'media'
+  | 'missing'
+
 /** 调用日志列表项（对应后端 RequestLogOut，租户视图；provider_name/endpoint_id 仅管理端可见） */
 export interface RequestLogData {
   id: number
@@ -57,6 +65,18 @@ export interface RequestLogData {
   snapshot_disabled: boolean
   /** 失败原因（status=error 时，可空） */
   error_message: string | null
+  /** 多模态用量来源 */
+  usage_source?: RequestLogUsageSource | null
+  /** 用量是否为本地估算 */
+  usage_estimated?: boolean
+  /** 图片张数 */
+  image_count?: number | null
+  /** 图片尺寸（如 1024x1024） */
+  image_size?: string | null
+  /** 图片长边计费档位（px） */
+  image_size_tier?: number | null
+  /** 语音识别时长（秒，Decimal 字符串） */
+  stt_seconds?: string | null
   /** 请求时间（ISO8601） */
   created_at: string
 }

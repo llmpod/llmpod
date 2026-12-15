@@ -178,4 +178,29 @@ describe('useTable LmTable 视口自适应 max-height', () => {
     wrapper.unmount()
     addListenerSpy.mockRestore()
   })
+
+  it('忽略非布局属性(如按钮 hover background-color)的 transitionend,不触发强制回流测量', async () => {
+    const rafSpy = vi.spyOn(window, 'requestAnimationFrame')
+    const { wrapper } = await mountTable({
+      request: async () => ({ data: [], total: 0 }),
+      columns: [],
+    })
+    rafSpy.mockClear()
+    const btn = document.createElement('button')
+    document.body.appendChild(btn)
+    const colorEvt = new Event('transitionend', { bubbles: true }) as TransitionEvent
+    Object.defineProperty(colorEvt, 'propertyName', { value: 'background-color' })
+    btn.dispatchEvent(colorEvt)
+    expect(rafSpy).not.toHaveBeenCalled()
+
+    // 非祖先兄弟节点的 transform 同样忽略
+    const siblingEvt = new Event('transitionend', { bubbles: true }) as TransitionEvent
+    Object.defineProperty(siblingEvt, 'propertyName', { value: 'transform' })
+    btn.dispatchEvent(siblingEvt)
+    expect(rafSpy).not.toHaveBeenCalled()
+
+    btn.remove()
+    wrapper.unmount()
+    rafSpy.mockRestore()
+  })
 })

@@ -1,43 +1,13 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { h, unref, type Component, type VNodeChild } from 'vue'
 import { NButton, NSpace, type FormItemRule } from 'naive-ui'
-import {
-  LmFormItem,
-  LmInput,
-  LmTextarea,
-  LmPassword,
-  LmInputNumber,
-  LmSelect,
-  LmRadioGroup,
-  LmCheckboxGroup,
-  LmSwitch,
-  // 低频重字段走异步入口:把 date-fns / 树检索依赖挡在表单首屏之外。
-  // LmInputNumber 不参与:切走的仅是包装层(约 0.5KB),却是表单最高频字段
-  LmTreeSelectAsync,
-  LmDatePickerAsync,
-} from '@repo/naive-ui'
-import type { FormComponentName, FormFieldSchema, FormRenderContext, FormSchema } from './types'
+import { LmFormItem } from '@repo/naive-ui/components/form'
+import type { FormFieldSchema, FormRenderContext, FormSchema } from './types'
 
-// 惰性构建:hooks ↔ naive-ui 存在循环引用(LmLayout/LmDevThemeToggle 反向引用 @repo/hooks),
-// 模块求值期读取 naive-ui 导出可能拿到未初始化值(视入口 import 顺序而定),
-// 推迟到渲染期首次调用时构建,此时两侧模块均已完全初始化
-let componentMap: Record<FormComponentName, Component> | null = null
-
-function resolveFieldComponent(component: FormComponentName | Component): Component {
-  if (typeof component !== 'string') return component
-  componentMap ??= {
-    LmInput,
-    LmTextarea,
-    LmPassword,
-    LmInputNumber,
-    LmSelect,
-    LmTreeSelect: LmTreeSelectAsync,
-    LmRadioGroup,
-    LmCheckboxGroup,
-    LmSwitch,
-    LmDatePicker: LmDatePickerAsync,
-  }
-  return componentMap[component]
+function resolveFieldComponent(schema: FormFieldSchema): Component {
+  if (typeof schema.component !== 'string') return schema.component
+  if (schema.resolveComponent) return schema.resolveComponent()
+  throw new Error(`[useForm] 未找到字段控件: ${schema.component}`)
 }
 
 /** 存在 rules 时查询是否包含 required,有则返回 true。 */
@@ -65,7 +35,7 @@ function renderField<T extends object>(
   schema: FormFieldSchema,
   ctx: FormRenderContext<T>,
 ): VNodeChild {
-  const comp = resolveFieldComponent(schema.component)
+  const comp = resolveFieldComponent(schema)
   const { valueKey, updateKey } = resolveDateValueKeys(schema)
   return h(
     LmFormItem,

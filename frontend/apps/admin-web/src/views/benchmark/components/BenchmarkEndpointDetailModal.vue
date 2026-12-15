@@ -219,7 +219,7 @@ function formatTokenCount(value: number | null): string {
   </div>
 </template>
 
-<style scoped lang="scss">
+<style scoped>
 .bench-ep-detail-dot--ok {
   background: rgb(var(--n-success-color));
 }

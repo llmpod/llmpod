@@ -6,6 +6,7 @@ import Components from 'unplugin-vue-components/vite'
 import { NaiveUiResolver } from 'unplugin-vue-components/resolvers'
 import type { ComponentResolver } from 'unplugin-vue-components/types'
 import { defineConfig } from 'vitest/config'
+import { createStaticPinyinPlugin } from '../../vite.plugins.ts'
 
 /** 对齐 vite.plugins.ts 的 LmResolver:<Lm*> 解析到 @repo/naive-ui 具名导出 */
 function LmResolver(): ComponentResolver {
@@ -24,6 +25,7 @@ export default defineConfig({
   plugins: [
     vue(),
     vueJsx(),
+    createStaticPinyinPlugin([fileURLToPath(new URL('./src', import.meta.url))]),
     AutoImport({ imports: ['vue', 'vue-router', 'pinia'], dts: false }),
     Components({ resolvers: [NaiveUiResolver(), LmResolver()], dts: false }),
   ],

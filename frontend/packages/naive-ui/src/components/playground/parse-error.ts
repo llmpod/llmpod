@@ -8,6 +8,10 @@ interface ApiErrorLike {
   type?: string | null
   code?: string | null
   param?: string | null
+  /** OpenAI SDK APIError 解析出的 x-request-id。 */
+  requestID?: string | null
+  request_id?: string | null
+  headers?: Headers | Record<string, string> | null
   /** OpenAI 标准错误体的内层对象(SDK APIError 与 chat-sender 的 GatewayError 均挂载)。 */
   error?: unknown
   /** 网络错误(SDK APIConnectionError)的底层原因,如 Failed to fetch。 */
@@ -31,9 +35,31 @@ function toText(value: unknown): string | undefined {
   return typeof value === 'string' && value !== '' ? value : undefined
 }
 
+/** 从错误对象或响应头中提取 Request ID。 */
+function extractRequestId(api: ApiErrorLike, body?: Record<string, unknown>): string | undefined {
+  const direct =
+    toText(api.requestID) ??
+    toText(api.request_id) ??
+    toText(body?.request_id) ??
+    toText(body?.requestId)
+  if (direct) return direct
+  const headers = api.headers
+  if (!headers) return undefined
+  if (typeof (headers as Headers).get === 'function') {
+    return (
+      toText((headers as Headers).get('x-request-id')) ??
+      toText((headers as Headers).get('request-id'))
+    )
+  }
+  if (isRecord(headers)) {
+    return toText(headers['x-request-id']) ?? toText(headers['request-id'])
+  }
+  return undefined
+}
+
 /**
  * 从抛出的错误中解析 OpenAI 标准错误信息:
- * - SDK APIError:标准错误体已提升出 status/type/code/param,message 为 `${status} ${内层 message}`;
+ * - SDK APIError:标准错误体已提升出 status/type/code/param/requestID,message 为 `${status} ${内层 message}`;
  * - 网关 200/SSE 错误帧:错误体挂在 error 字段(chat-sender 的 GatewayError);
  * - 网络错误:文案固定为 Connection error.,把 cause 底层原因并入文案;
  * - 其余按普通 Error 的 message 处理。
@@ -54,8 +80,34 @@ export function parsePlaygroundError(error: unknown): PlaygroundErrorInfo {
   const type = toText(api.type) ?? toText(body?.type)
   const code = toText(api.code) ?? toText(body?.code)
   const param = toText(api.param) ?? toText(body?.param)
+  const requestId = extractRequestId(api, body)
+  const stack = toText(api.stack)
 
-  const hasDetail =
-    status !== undefined || type !== undefined || code !== undefined || param !== undefined
-  return { message, detail: hasDetail ? { status, type, code, param } : null }
+  const hasStructuredApiDetail =
+    status !== undefined ||
+    type !== undefined ||
+    code !== undefined ||
+    param !== undefined ||
+    requestId !== undefined
+
+  const raw: Record<string, unknown> | undefined =
+    body || hasStructuredApiDetail
+      ? {
+          ...(status !== undefined ? { status } : {}),
+          ...(requestId ? { request_id: requestId } : {}),
+          error: body ?? {
+            message,
+            ...(type ? { type } : {}),
+            ...(code ? { code } : {}),
+            ...(param ? { param } : {}),
+          },
+        }
+      : undefined
+
+  return {
+    message,
+    detail: hasStructuredApiDetail
+      ? { status, type, code, param, requestId, stack, raw }
+      : null,
+  }
 }

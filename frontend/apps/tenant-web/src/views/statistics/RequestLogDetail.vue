@@ -6,6 +6,7 @@ import {
   formatDecimal,
   formatNumber,
   formatDateTime,
+  usageSourceMap,
   type RequestLogDetailData,
 } from './useStore'
 
@@ -142,6 +143,42 @@ onBeforeUnmount(() => {
           </n-descriptions-item>
           <n-descriptions-item label="缓存 Token">
             {{ formatNumber(detail.cached_tokens) }}
+          </n-descriptions-item>
+          <n-descriptions-item label="用量来源">
+            {{
+              detail.usage_source
+                ? (usageSourceMap[detail.usage_source] ?? detail.usage_source)
+                : '—'
+            }}
+          </n-descriptions-item>
+          <n-descriptions-item label="用量估算">
+            <n-tag
+              v-if="detail.usage_estimated"
+              size="small"
+              type="warning"
+              :bordered="false"
+            >
+              估算
+            </n-tag>
+            <span v-else>否</span>
+          </n-descriptions-item>
+          <n-descriptions-item v-if="detail.image_count != null" label="图片张数">
+            {{ detail.image_count }}
+          </n-descriptions-item>
+          <n-descriptions-item v-if="detail.image_size" label="图片尺寸">
+            {{ detail.image_size }}
+          </n-descriptions-item>
+          <n-descriptions-item
+            v-if="detail.image_size_tier != null"
+            label="长边计费档位"
+          >
+            {{ detail.image_size_tier }} px
+          </n-descriptions-item>
+          <n-descriptions-item
+            v-if="detail.stt_seconds != null && String(detail.stt_seconds).trim() !== ''"
+            label="识别时长"
+          >
+            {{ formatDecimal(String(detail.stt_seconds)) }} 秒
           </n-descriptions-item>
           <n-descriptions-item label="费用">
             {{ formatDecimal(detail.cost) }}

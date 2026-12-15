@@ -1,7 +1,7 @@
 import { h, type Ref } from 'vue'
 import type { DataTableRowData } from 'naive-ui'
-import { LmTableSelect, resolveOperateWidth } from '@repo/naive-ui'
-import type { LmBatchAction, LmSelectAction } from '@repo/naive-ui'
+import { LmTableSelect, resolveOperateWidth } from '@repo/naive-ui/components/table'
+import type { LmBatchAction, LmSelectAction } from '@repo/naive-ui/components/table'
 import type { TableColumnPlugin, TableExtension } from './table-types'
 
 /**

@@ -9,6 +9,12 @@ export type RouteOrigin = 'auto' | 'manual'
 /** 模型类别（对应后端 model_type） */
 export type ModelType = 'llm' | 'multimodal' | 'embedding' | 'rerank' | 'image' | 'stt' | 'tts'
 
+/** 图片长边分档定价项（until_edge 空=兜底档位“不限/以上”） */
+export interface ImagePriceTier {
+  until_edge?: number | null
+  price: number | string
+}
+
 /** 可用模型路由（对应后端 RouteSchema；= 已发布(published) − 被封禁(blocked)，无需前端再过滤） */
 export interface RouteData {
   id: number
@@ -32,6 +38,10 @@ export interface RouteData {
   output_price_per_mtok: string | null
   /** 缓存命中输入定价（每百万，null=未配置按全价计，Decimal 字符串） */
   cached_input_price_per_mtok: string | null
+  /** 语音识别单价（元/秒，Decimal 字符串；null=不计费） */
+  stt_price_per_second?: string | null
+  /** 图片长边分档定价（null/空=免费） */
+  image_tiers?: ImagePriceTier[] | null
   /** 选中端点失败后是否切换到同协议其他成员 */
   failover_enabled: boolean
   /** failover 切换次数上限（0=不切换） */

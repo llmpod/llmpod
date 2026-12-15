@@ -18,7 +18,7 @@ export default defineConfig({
       '@repo/naive-ui/nps-feedback': fileURLToPath(
         new URL('../naive-ui/src/nps-feedback.ts', import.meta.url),
       ),
-      '@repo/naive-ui': fileURLToPath(new URL('../naive-ui/src/index.ts', import.meta.url)),
+      '@repo/naive-ui': fileURLToPath(new URL('../naive-ui/src', import.meta.url)),
       '@repo/http-client': fileURLToPath(new URL('../http-client/src/index.ts', import.meta.url)),
     },
   },

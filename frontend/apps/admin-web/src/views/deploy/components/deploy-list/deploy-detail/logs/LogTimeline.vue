@@ -6,7 +6,12 @@ import {
   type DeployLogItem,
   type ListDeploymentLogsParams,
 } from '@/api/deployment'
-import { buildDisplayRows, firstLoadPage, mergeLogsById, type DisplayRow } from './logUtils'
+import {
+  buildStaticDisplayRows,
+  firstLoadPage,
+  formatRelativeTimeFromTs,
+  type StaticDisplayRow,
+} from './logUtils'
 
 /**
  * 部署结构化时间线(GET /{id}/logs,文档 §3),以弹窗形式打开(入口:部署/物理节点卡片「日志」按钮):
@@ -26,12 +31,15 @@ const props = defineProps<{
 }>()
 
 const logs = shallowRef<DeployLogItem[]>([])
-/** 渲染行:文本预计算进对象;读 timeTick 建立依赖,30s 心跳触发重算(一次 computed 全量重建) */
-const timeTick = ref(0)
-const displayRows = computed<DisplayRow[]>(() => {
-  void timeTick.value
-  return buildDisplayRows(logs.value, Date.now())
-})
+/** 已加载日志 ID 增量集合:避免每次 5s 轮询全量 new Set(logs.map(id)) 扫描两次 */
+const seenLogIds = new Set<string | number>()
+/** 静态渲染行(与 now 无关,30s 心跳不再重建 5000 行对象数组;仅视口内 ~25 行实时格式化相对时间) */
+const displayRows = computed<StaticDisplayRow[]>(() => buildStaticDisplayRows(logs.value))
+const nowMs = ref(Date.now())
+
+function formatRowTime(row: Extract<StaticDisplayRow, { kind: 'log' }>): string {
+  return row.folded ? '·' : formatRelativeTimeFromTs(row.ts, row.item.created_at, nowMs.value)
+}
 
 /** 相对时间重算节拍:30s 一次;页面不可见时暂停,恢复可见立即刷一次 */
 let timeTimer: ReturnType<typeof setInterval> | null = null
@@ -45,7 +53,7 @@ function startTimeTimer() {
   clearTimeTimer()
   if (document.hidden) return
   timeTimer = setInterval(() => {
-    timeTick.value += 1
+    nowMs.value = Date.now()
   }, 30_000)
 }
 
@@ -124,6 +132,9 @@ async function loadFirst() {
     }
     const prev = logs.value.length
     logs.value = target.items
+    seenLogIds.clear()
+    for (const item of target.items) seenLogIds.add(item.id)
+    nowMs.value = Date.now()
     afterAppend(target.items.length - prev)
   } catch {
     // HTTP 层已统一提示;保留已有行
@@ -145,10 +156,24 @@ async function loadIncrement() {
       since: last.created_at,
       page_size: 500,
     })
-    const seenIds = new Set(logs.value.map((item) => item.id))
-    const fresh = page.items.filter((item) => !seenIds.has(item.id)).length
-    logs.value = mergeLogsById(logs.value, page.items, MAX_LOGS)
-    afterAppend(fresh)
+    const freshItems: DeployLogItem[] = []
+    for (const item of page.items) {
+      if (!seenLogIds.has(item.id)) {
+        seenLogIds.add(item.id)
+        freshItems.push(item)
+      }
+    }
+    if (freshItems.length) {
+      const merged = [...logs.value, ...freshItems]
+      if (merged.length > MAX_LOGS) {
+        const dropCount = merged.length - MAX_LOGS
+        for (let i = 0; i < dropCount; i += 1) seenLogIds.delete(merged[i]!.id)
+        logs.value = merged.slice(dropCount)
+      } else {
+        logs.value = merged
+      }
+    }
+    afterAppend(freshItems.length)
   } catch {
     // 增量失败静默,下轮再试
   }
@@ -181,7 +206,7 @@ function onVisibilityChange() {
     clearTimeTimer()
   } else {
     scheduleNext()
-    timeTick.value += 1
+    nowMs.value = Date.now()
     startTimeTimer()
   }
 }
@@ -292,10 +317,10 @@ const LEVEL_TAG_TYPE: Record<string, 'default' | 'info' | 'warning' | 'error'> =
             >
               <span
                 class="text-tertiary shrink-0 w-[6.5em] text-right tabular-nums"
-                :class="{ 'opacity-30': item.timeText === '·' }"
+                :class="{ 'opacity-30': item.folded }"
                 :title="item.timeTitle"
               >
-                {{ item.timeText }}
+                {{ formatRowTime(item) }}
               </span>
               <!-- 时间线:竖线贯穿整行,圆点与时间文本垂直居中对齐 -->
               <span class="absolute left-[7.3em] top-0 bottom-0 w-px bg-line" aria-hidden="true" />

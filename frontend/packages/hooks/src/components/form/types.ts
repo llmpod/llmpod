@@ -38,6 +38,8 @@ export interface FormFieldSchema extends FormItemConfig {
   field: string
   label?: string
   component: FormComponentName | Component
+  /** 按需控件解析器:由 Form* 工厂注入对应控件引用,使未调用的控件(如 LmSelect)可被完全 tree-shake */
+  resolveComponent?: () => Component
 }
 
 export interface FormGroupSchema {

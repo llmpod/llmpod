@@ -115,6 +115,28 @@ export function useController() {
         { title: '转发基址', key: 'api_base', minWidth: 200, ellipsis: { tooltip: true } },
         { title: '上游模型', key: 'served_model', minWidth: 120, ellipsis: { tooltip: true } },
         {
+          title: '支持操作',
+          key: 'operations',
+          minWidth: 180,
+          render: (row) => {
+            const operations = Array.isArray(row.operations) ? row.operations : []
+            if (operations.length === 0) {
+              return '自动'
+            }
+            return h(
+              'div',
+              { class: 'flex flex-wrap gap-[.3rem]' },
+              operations.map((operation) =>
+                h(
+                  NTag,
+                  { key: operation, size: 'small', bordered: false },
+                  { default: () => operation },
+                ),
+              ),
+            )
+          },
+        },
+        {
           title: '供应商',
           key: 'provider_name',
           width: 120,

@@ -584,7 +584,7 @@ onBeforeUnmount(() => {
   </div>
 </template>
 
-<style scoped lang="scss">
+<style scoped>
 .bench-chart-canvas:focus-visible {
   outline: .2rem solid var(--c-primary-edge);
   outline-offset: .2rem;

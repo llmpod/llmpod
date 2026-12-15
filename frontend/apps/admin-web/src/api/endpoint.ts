@@ -3,6 +3,67 @@ import { request } from './request'
 /** 端点协议：openai | anthropic（一协议一条端点记录） */
 export type EndpointProtocol = 'openai' | 'anthropic'
 
+/** OpenAI 协议标准支持操作（与多模态网关操作命名对齐） */
+export const OPENAI_ENDPOINT_OPERATIONS: readonly string[] = [
+  'openai.chat',
+  'openai.responses',
+  'openai.embeddings',
+  'openai.rerank',
+  'openai.images_generations',
+  'openai.images_edits',
+  'openai.audio_speech',
+  'openai.audio_transcriptions',
+  'openai.audio_translations',
+]
+
+/** Anthropic 协议标准支持操作 */
+export const ANTHROPIC_ENDPOINT_OPERATIONS: readonly string[] = ['anthropic.messages']
+
+/** 按协议区分的标准支持操作列表 */
+export const ENDPOINT_OPERATIONS: Record<EndpointProtocol, readonly string[]> = {
+  openai: OPENAI_ENDPOINT_OPERATIONS,
+  anthropic: ANTHROPIC_ENDPOINT_OPERATIONS,
+}
+
+/** 标准操作中文说明（表单下拉展示用） */
+export const ENDPOINT_OPERATION_LABELS: Record<string, string> = {
+  'openai.chat': '对话补全',
+  'openai.responses': 'Responses 响应',
+  'openai.embeddings': '文本向量',
+  'openai.rerank': '重排',
+  'openai.images_generations': '文生图',
+  'openai.images_edits': '图像编辑',
+  'openai.audio_speech': '语音合成',
+  'openai.audio_transcriptions': '语音转写',
+  'openai.audio_translations': '语音翻译',
+  'anthropic.messages': '消息接口',
+}
+
+/** 操作下拉选项 */
+export interface EndpointOperationOption {
+  label: string
+  value: string
+  [key: string]: unknown
+}
+
+/** 按协议提供的标准操作选项（支持 tag 自定义输入） */
+export const ENDPOINT_OPERATION_OPTIONS: Record<EndpointProtocol, EndpointOperationOption[]> = {
+  openai: OPENAI_ENDPOINT_OPERATIONS.map((value) => ({
+    value,
+    label: `${ENDPOINT_OPERATION_LABELS[value] ?? value} (${value})`,
+  })),
+  anthropic: ANTHROPIC_ENDPOINT_OPERATIONS.map((value) => ({
+    value,
+    label: `${ENDPOINT_OPERATION_LABELS[value] ?? value} (${value})`,
+  })),
+}
+
+/** 按协议取标准操作选项；未知协议回退 OpenAI 标准操作 */
+export function getEndpointOperationOptions(protocol: string | null | undefined): EndpointOperationOption[] {
+  const key: EndpointProtocol = protocol === 'anthropic' ? 'anthropic' : 'openai'
+  return [...ENDPOINT_OPERATION_OPTIONS[key]]
+}
+
 /** 端点健康状态 */
 export type EndpointHealthStatus = 'healthy' | 'degraded' | 'down' | 'stopped'
 
@@ -103,6 +164,10 @@ export interface UpdateEndpointPayload {
   enabled?: boolean | null
   /** 健康状态，不传则不改 */
   health_status?: EndpointHealthStatus | null
+  /** 支持操作整数组替换：undefined/null 保持不变，[] 清空为只查模型清单 */
+  operations?: string[] | null
+  /** 跳过上游探测（仅 true 时下发） */
+  skip_probe?: boolean
 }
 
 /** 列出全部来源端点（GET /api/v1/admin/endpoints，无分页，全量返回） */
@@ -142,6 +207,8 @@ export interface TestEndpointPayload {
   api_key?: string | null
   /** 协议端点子路径；不传则用已存行的 */
   path?: string | null
+  /** 探测首个操作；不传则按端点已存配置探测 */
+  operations?: string[] | null
 }
 
 /** 连通性探测结论（对应后端 EndpointProbeOut） */

@@ -5,9 +5,7 @@ import type { LmSelectAction } from '@repo/naive-ui'
 import { useTable, useOperate, useDialog, useConfirm, useEntryAction, message } from '@repo/hooks'
 import type { TableRequest } from '@repo/hooks'
 import { usePolling } from '@/analytics/usePolling'
-import GpuInfoModal from './GpuInfoModal.vue'
 import NodeGpuExpand from './NodeGpuExpand.vue'
-import NodeRegisterModal from './NodeRegisterModal.vue'
 import {
   useStore,
   nodeStatusMap,
@@ -67,7 +65,7 @@ export function useController() {
   function openGpuInfo(row: ComputeNode) {
     useDialog({
       title: 'GPU详细信息',
-      component: GpuInfoModal,
+      component: () => import('./GpuInfoModal.vue'),
       area: 42,
       props: { node: row },
       btn: { confirmText: '确认', showCancel: false },
@@ -423,7 +421,7 @@ export function useController() {
   function openRegister() {
     useDialog({
       title: '注册节点',
-      component: NodeRegisterModal,
+      component: () => import('./NodeRegisterModal.vue'),
       area: 56,
       btn: false,
     })

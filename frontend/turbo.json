@@ -10,6 +10,8 @@
     "dev": { "cache": false, "persistent": true },
     "lint": {},
     "test": {},
-    "typecheck": {}
+    "typecheck": {
+      "outputs": ["node_modules/.cache/tsconfig.tsbuildinfo"]
+    }
   }
 }

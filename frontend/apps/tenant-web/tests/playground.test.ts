@@ -4,27 +4,53 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { NMessageProvider } from 'naive-ui'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
+const routerState = vi.hoisted(() => ({
+  query: {} as Record<string, unknown>,
+  replace: vi.fn(),
+  push: vi.fn(),
+}))
+
 vi.mock('@repo/naive-ui', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@repo/naive-ui')>()
-  return { ...actual, createChatSender: vi.fn(() => ({ send: vi.fn() })) }
+  return {
+    ...actual,
+    createChatSender: vi.fn(() => ({ send: vi.fn() })),
+    createImageSender: vi.fn(() => vi.fn()),
+    createAudioSender: vi.fn(() => ({
+      transcribe: vi.fn(),
+      synthesize: vi.fn(),
+      designVoice: vi.fn(),
+      cloneVoice: vi.fn(),
+    })),
+    createVideoSender: vi.fn(() => vi.fn()),
+  }
 })
 vi.mock('@repo/hooks', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@repo/hooks')>()
   return { ...actual, useDialog: vi.fn(), message: { error: vi.fn() } }
 })
-vi.mock('vue-router', () => ({ useRoute: () => ({ query: {} }) }))
+vi.mock('vue-router', () => ({
+  useRoute: () => ({ query: routerState.query }),
+  useRouter: () => ({ replace: routerState.replace, push: routerState.push }),
+}))
 vi.mock('@/api/api-key', () => ({ listTenantKeys: vi.fn(), createTenantKey: vi.fn() }))
 vi.mock('@/api/proxy-endpoint', () => ({ getProxyEndpoint: vi.fn() }))
 vi.mock('@/api/model', () => ({ listTenantModels: vi.fn() }))
 vi.mock('@/views/api-key/ApiKeyForm.vue', () => ({ default: {} }))
 
-import { createChatSender, LmPlayground } from '@repo/naive-ui'
+import {
+  createAudioSender,
+  createChatSender,
+  createImageSender,
+  LmPlayground,
+} from '@repo/naive-ui'
 import { useDialog, message } from '@repo/hooks'
 import { listTenantKeys, createTenantKey } from '@/api/api-key'
 import { getProxyEndpoint } from '@/api/proxy-endpoint'
 import { listTenantModels } from '@/api/model'
 import ApiKeyForm from '@/views/api-key/ApiKeyForm.vue'
 import { useStore } from '@/views/api-key/useStore'
+import { searchTabs } from '@/views/playground/tabs'
 import { useController } from '@/views/playground/useController'
 
 const keyFixtures = [
@@ -33,9 +59,9 @@ const keyFixtures = [
 ]
 
 const modelFixtures = [
-  { name: 'deepseek-v3', model_type: 'llm', context_length: 65536, tags: ['思考'] },
-  { name: 'qwen-vl', model_type: 'multimodal', context_length: null, tags: [] },
-  { name: 'bge-m3', model_type: 'embedding', tags: [] },
+  { name: 'deepseek-v3', model_type: 'llm', origin: 'auto', context_length: 65536, tags: ['思考'] },
+  { name: 'qwen-vl', model_type: 'multimodal', origin: 'manual', context_length: null, tags: [] },
+  { name: 'bge-m3', model_type: 'embedding', origin: 'auto', tags: [] },
 ]
 
 const endpointFixture = {
@@ -47,6 +73,7 @@ const endpointFixture = {
 
 beforeEach(() => {
   vi.clearAllMocks()
+  routerState.query = {}
   vi.mocked(listTenantKeys).mockResolvedValue(keyFixtures as never)
   vi.mocked(getProxyEndpoint).mockResolvedValue(endpointFixture as never)
   vi.mocked(listTenantModels).mockResolvedValue(modelFixtures as never)
@@ -122,8 +149,14 @@ describe('playground useController', () => {
     expect(controller.models.value.map((item) => item.value)).toEqual(['deepseek-v3', 'qwen-vl'])
     expect(controller.models.value[0]).toMatchObject({
       reasoning: true,
+      healthStatus: 'healthy',
+      framework: '自部署',
     })
-    expect(controller.models.value[1]).toMatchObject({ reasoning: false })
+    expect(controller.models.value[1]).toMatchObject({
+      reasoning: false,
+      healthStatus: 'healthy',
+      framework: '托管路由',
+    })
 
     expect(message.error).not.toHaveBeenCalled()
     wrapper.unmount()
@@ -226,5 +259,61 @@ describe('playground useController', () => {
       ]),
     )
     wrapper.unmount()
+  })
+
+  it('多模态扩展:装载图像与语音(stt/tts)模型及发送器,隐藏视频页签并按 ?tab= 同步工坊', async () => {
+    routerState.query = { tab: 'audio' }
+    vi.mocked(listTenantModels).mockResolvedValue([
+      ...modelFixtures,
+      { name: 'flux-pro', model_type: 'image', context_length: null, tags: ['图像生成'] },
+      { name: 'whisper-v3', model_type: 'stt', context_length: null, tags: [] },
+      { name: 'qwen3-tts', model_type: 'tts', context_length: null, tags: [] },
+      { name: 'wan2.2', model_type: 'video', context_length: null, tags: [] },
+    ] as never)
+
+    const { controller, wrapper } = mountController()
+    await flushPromises()
+
+    expect(controller.activeMode.value).toBe('audio')
+    expect(controller.models.value.map((m) => `${m.value}:${m.mode}`)).toEqual([
+      'deepseek-v3:chat',
+      'qwen-vl:chat',
+      'flux-pro:image',
+      'whisper-v3:audio',
+      'qwen3-tts:audio',
+    ])
+    expect(createImageSender).toHaveBeenCalledTimes(1)
+    expect(createAudioSender).toHaveBeenCalledTimes(1)
+    expect(createAudioSender).toHaveBeenCalledWith(
+      expect.objectContaining({ forwardedProxy: false }),
+    )
+
+    controller.activeMode.value = 'image'
+    expect(routerState.replace).toHaveBeenCalledWith({ query: { tab: 'image' } })
+
+    controller.activeMode.value = 'chat'
+    expect(routerState.replace).toHaveBeenCalledWith({ query: {} })
+
+    controller.goModelMarket()
+    expect(routerState.push).toHaveBeenCalledWith({ name: 'model-mark' })
+
+    wrapper.unmount()
+
+    // 视频生成页已隐藏:?tab=video 挂载时自动回退到 chat,且全局搜索不含 video
+    routerState.query = { tab: 'video' }
+    const hidden = mountController()
+    await flushPromises()
+    expect(hidden.controller.activeMode.value).toBe('chat')
+    expect(searchTabs.map((t) => t.tab)).toEqual(['image', 'audio'])
+    const audioTab = searchTabs.find((t) => t.tab === 'audio')
+    const imageTab = searchTabs.find((t) => t.tab === 'image')
+    expect(audioTab?.keywords).toEqual(
+      expect.arrayContaining(['语音翻译', '音色管理']),
+    )
+    expect(audioTab?.keywords).not.toEqual(
+      expect.arrayContaining(['realtime', '实时转录', '实时语音转录', '实时语音通话']),
+    )
+    expect(imageTab?.keywords).toEqual(expect.arrayContaining(['图生图', '图片编辑']))
+    hidden.wrapper.unmount()
   })
 })

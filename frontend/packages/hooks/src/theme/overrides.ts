@@ -1,6 +1,6 @@
-import { kebabCase, upperFirst } from 'lodash-es'
-import { commonDark, commonLight, type GlobalThemeOverrides } from 'naive-ui'
+import type { GlobalThemeOverrides } from 'naive-ui'
 
+import { NAIVE_COMMON_DARK, NAIVE_COMMON_LIGHT, toKebabCase, upperFirst } from './color-math'
 import { THEME_COLOR_TYPES } from './constants'
 import { getTextColor, getThemeColors } from './palette'
 import type { ButtonColorSceneCase, ThemeColorTypeCase, ThemeConfig } from './types'
@@ -112,11 +112,11 @@ function getOtherColor(darkMode: boolean) {
  * primary 另需补齐关闭按钮(Naive self 无对应默认键,取 common 明暗值)。
  * 注:GlobalThemeOverrides.Alert 类型不含 *Primary 键,故经 Record 断言后注入,运行时按 key 命中。 */
 function getAlertOverrides(darkMode: boolean): GlobalThemeOverrides['Alert'] {
-  const common = darkMode ? commonDark : commonLight
+  const common = darkMode ? NAIVE_COMMON_DARK : NAIVE_COMMON_LIGHT
   const alertOverrides: Record<string, string> = {}
   const types: ThemeColorTypeCase[] = ['Primary', 'Info', 'Success', 'Warning', 'Error']
   for (const type of types) {
-    const rgb = `var(--n-${kebabCase(type)}-color)`
+    const rgb = `var(--n-${toKebabCase(type)}-color)`
     alertOverrides[`color${type}`] = `rgba(${rgb}, 0.08)`
     alertOverrides[`border${type}`] = `1px solid rgba(${rgb}, 0.25)`
     alertOverrides[`iconColor${type}`] = `rgb(${rgb})`

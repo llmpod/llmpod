@@ -28,3 +28,239 @@ export const PLAYGROUND_PRESETS: PlaygroundPreset[] = [
     prompt: '你是一名创意写作助手,思维活跃,擅长头脑风暴、文案创作与故事构思,回答富有想象力。',
   },
 ]
+
+/** 图像调试冒烟测试用例(按模型能力验收维度归类,用于单行轻量测试 Chips 与「填入测试用例」)。 */
+export interface PlaygroundImagePreset {
+  title: string
+  tag: string
+  aspectRatio: string
+  prompt: string
+}
+
+export const PLAYGROUND_IMAGE_PRESETS: PlaygroundImagePreset[] = [
+  {
+    title: '人像细节',
+    tag: '人像细节',
+    aspectRatio: '3:4',
+    prompt:
+      '影棚中景人像特写，亚洲年轻女性工程师自然微笑，清晰真实的皮肤纹理、发丝细节与眼神光，柔光箱 45 度侧逆光，浅景深 85mm 定焦摄影',
+  },
+  {
+    title: '中文文字渲染',
+    tag: '中文文字渲染',
+    aspectRatio: '16:9',
+    prompt:
+      '现代科技峰会主视觉海报，深蓝灰极简几何背景，画面中央清晰醒目的无衬线中文大字“企业级大模型推理平台”，下方小字“低延迟 · 高吞吐 · 弹性部署”，字体工整无错别字',
+  },
+  {
+    title: '复杂光影',
+    tag: '复杂光影',
+    aspectRatio: '16:9',
+    prompt:
+      '黄昏时分的现代玻璃幕墙实验室中庭，斜射暖金色夕阳与室内冷白照明交错，透明玻璃与拉丝金属表面呈现精确折射与倒影层次，高动态范围实景摄影',
+  },
+  {
+    title: '产品白底图',
+    tag: '产品白底图',
+    aspectRatio: '1:1',
+    prompt:
+      '哑光阳极氧化铝材质极简蓝牙音箱，45 度商业产品视角，纯净 #FFFFFF 无缝白底棚拍，精准轮廓边缘与底部柔和自然接触阴影，高清工业产品主图',
+  },
+]
+
+/** 视频调试冒烟测试用例(按模型能力验收维度归类,用于单行轻量测试 Chips 与「填入测试用例」)。 */
+export interface PlaygroundVideoPreset {
+  title: string
+  tag: string
+  aspectRatio: string
+  duration: number
+  prompt: string
+}
+
+export const PLAYGROUND_VIDEO_PRESETS: PlaygroundVideoPreset[] = [
+  {
+    title: '航拍大场景',
+    tag: '航拍大场景',
+    aspectRatio: '16:9',
+    duration: 5,
+    prompt:
+      '无人机高空平稳航拍掠过清晨雪山脊线与辽阔翻涌云海，远景山脉轮廓稳定连续，柔和金色晨光逐渐照亮峰顶，自然写实纪录片画质',
+  },
+  {
+    title: '高速运镜',
+    tag: '高速运镜',
+    aspectRatio: '16:9',
+    duration: 5,
+    prompt:
+      '低机位高速跟拍一辆银色新能源跑车驶过雨后城市高架桥，镜头平滑推进并绕车头半周，湿润路面反射车灯与高楼霓虹，主体边缘清晰无拖影畸变',
+  },
+  {
+    title: '微距细节',
+    tag: '微距细节',
+    aspectRatio: '9:16',
+    duration: 5,
+    prompt:
+      '超微距慢动作固定机位，清晨翠绿叶片表面的晶莹露珠在重力作用下缓缓汇聚滑落，焦平面细腻过渡，阳光折射出清晰液滴高光与叶脉纹理',
+  },
+  {
+    title: '复杂物理动态',
+    tag: '复杂物理动态',
+    aspectRatio: '16:9',
+    duration: 8,
+    prompt:
+      '高速摄影机拍摄透明玻璃杯中倒入冰镇苏打水与冰块的全过程，水花四溅、气泡不断上升破裂，流体动力学运动轨迹自然连贯，柔和棚拍背光',
+  },
+]
+
+// ============================================================
+// 语音调试预设数据(内置音色 / 语种 / 冒烟测试用例 / 音色设计特征标签)
+// ============================================================
+
+/** 内置预设发音音色(兼容 OpenAI Audio & 主流开源 TTS 网关)。 */
+export const PLAYGROUND_AUDIO_VOICES: readonly {
+  label: string
+  value: string
+  description: string
+}[] = [
+  { label: 'Alloy · 中性平衡', value: 'alloy', description: '通用中性音色，适合问答与播报' },
+  { label: 'Ash · 沉稳磁性', value: 'ash', description: '偏低沉稳重的男声，适合解说' },
+  { label: 'Coral · 温暖亲切', value: 'coral', description: '温和自然的女声，适合客服与陪伴' },
+  { label: 'Echo · 清朗干练', value: 'echo', description: '清晰利落的男声，适合会议与汇报' },
+  { label: 'Fable · 叙事表现', value: 'fable', description: '富有故事感与起伏的中性声音' },
+  { label: 'Nova · 活力明快', value: 'nova', description: '明朗轻快的青年女声' },
+  { label: 'Onyx · 深沉播音', value: 'onyx', description: '厚重有力的播音腔男声' },
+  { label: 'Sage · 知性冷静', value: 'sage', description: '沉静理性的知性声线' },
+  { label: 'Shimmer · 柔和细腻', value: 'shimmer', description: '轻柔细腻、低噪温和的女声' },
+]
+
+/** 语音识别与音色设计/复刻语种选项。 */
+export const PLAYGROUND_AUDIO_LANGUAGES: readonly { label: string; value: string }[] = [
+  { label: '自动检测', value: 'auto' },
+  { label: '中文 (zh)', value: 'zh' },
+  { label: '英文 (en)', value: 'en' },
+  { label: '粤语 (yue)', value: 'yue' },
+  { label: '日语 (ja)', value: 'ja' },
+  { label: '韩语 (ko)', value: 'ko' },
+  { label: '法语 (fr)', value: 'fr' },
+  { label: '德语 (de)', value: 'de' },
+  { label: '西班牙语 (es)', value: 'es' },
+]
+
+/** 语音合成冒烟测试用例。 */
+export interface PlaygroundTtsPreset {
+  title: string
+  voice?: string
+  instructions?: string
+  input: string
+}
+
+export const PLAYGROUND_TTS_PRESETS: PlaygroundTtsPreset[] = [
+  {
+    title: '新闻播报',
+    voice: 'onyx',
+    instructions: '语速平稳、吐字清晰，保持专业新闻播音员的停顿节奏。',
+    input:
+      '各位观众大家好，欢迎收看今天的科技简报。最新一代多模态大模型推理平台已完成弹性扩容，单集群吞吐性能提升百分之四十。',
+  },
+  {
+    title: '中英混读',
+    voice: 'nova',
+    instructions: '自然流畅的中英文切换，专有名词发音准确清晰。',
+    input:
+      '通过 OpenAI 兼容的 Audio API，开发者只需几行 Python 或 TypeScript 代码，即可快速接入低延迟 Streaming TTS 与 Whisper ASR 服务。',
+  },
+  {
+    title: '智能客服',
+    voice: 'coral',
+    instructions: '亲切温和、带一点微笑感，语速适中不急躁。',
+    input:
+      '您好，很高兴为您服务！您的 API Key 额度已刷新生效，如需进一步调整并发上限或绑定私有模型路由，请随时告诉我。',
+  },
+  {
+    title: '有声叙事',
+    voice: 'fable',
+    instructions: '富有画面感与情绪起伏，句尾柔和收束。',
+    input:
+      '深秋的傍晚，细雨敲打着玻璃幕墙，远处的灯火在暮色中次第亮起，整座城市仿佛在一瞬间放慢了呼吸。',
+  },
+]
+
+/** 音色设计快捷特征标签(点击可快速拼装音色描述)。 */
+export const PLAYGROUND_VOICE_DESIGN_TRAITS: readonly { group: string; items: readonly string[] }[] = [
+  { group: '声线', items: ['男声', '女声', '青年', '中年', '温和磁性', '清亮通透'] },
+  { group: '风格', items: ['知性播客', '新闻播音', '温暖客服', '纪录片旁白', '轻松活泼', '沉稳专业'] },
+  { group: '节奏', items: ['语速适中', '舒缓从容', '干练利落', '带轻微笑意'] },
+]
+
+/** 音色设计冒烟测试用例。 */
+export interface PlaygroundVoiceDesignPreset {
+  title: string
+  voiceName: string
+  language: string
+  voiceDescription: string
+  previewText: string
+}
+
+export const PLAYGROUND_VOICE_DESIGN_PRESETS: PlaygroundVoiceDesignPreset[] = [
+  {
+    title: '知性播客女声',
+    voiceName: '知性播客女声',
+    language: 'zh',
+    voiceDescription:
+      '30岁左右知性女性声音，音色温暖通透，略带亲和笑意，吐字清晰，语速从容不迫，适合科技播客与深度访谈。',
+    previewText:
+      '欢迎来到今天的深度对谈，这一期我们一起来聊聊，当语音交互进入百毫秒级实时时代，人机协作会发生哪些意想不到的变化。',
+  },
+  {
+    title: '磁性纪录片男声',
+    voiceName: '磁性纪录片男声',
+    language: 'zh',
+    voiceDescription:
+      '35岁以上低沉磁性男声，胸腔共鸣厚实，情绪克制而富有张力，停顿富有节奏感，适合自然纪录片与品牌宣传片旁白。',
+    previewText:
+      '在海拔四千五百米的冰川边缘，风雪雕刻了亿万年的沉默，而每一缕晨光，都在为这片土地重新书写时间的刻度。',
+  },
+  {
+    title: '元气客服助理',
+    voiceName: '元气客服助理',
+    language: 'zh',
+    voiceDescription:
+      '22岁青年女声，音色明亮清脆、富有朝气，语调上扬友好，发音标准干脆，适合智能语音助手与产品引导。',
+    previewText:
+      '你好呀！我已经帮你整理好了本周的模型调用账单和延迟统计，需要我现在为你逐项播报重点数据吗？',
+  },
+  {
+    title: '双语演讲男声',
+    voiceName: '双语演讲男声',
+    language: 'en',
+    voiceDescription:
+      'Confident male keynote speaker in his early 30s, crisp articulation, warm baritone resonance, steady energetic pacing suitable for product launches.',
+    previewText:
+      'Welcome to the LLMPod Audio Studio. With unified voice design and realtime streaming, every application can speak with its own signature voice.',
+  },
+]
+
+/** 音色复刻冒烟试听文本用例。 */
+export interface PlaygroundVoiceClonePreset {
+  title: string
+  previewText: string
+}
+
+export const PLAYGROUND_VOICE_CLONE_PRESETS: PlaygroundVoiceClonePreset[] = [
+  {
+    title: '日常问候',
+    previewText: '你好，这是我刚刚复刻完成的新音色，听起来是不是和原始样本非常自然贴近？',
+  },
+  {
+    title: '产品播报',
+    previewText: '欢迎体验企业级大模型推理平台，现已全面支持低延迟语音识别、语音合成与专属音色复刻。',
+  },
+  {
+    title: '情感朗读',
+    previewText: '山川异域，风月同天。每一次认真倾听与回应，都能让技术的温度跨越屏幕传递到彼此身边。',
+  },
+  {
+    title: '中英双语',
+    previewText: '这套 Voice Cloning 链路支持零样本参考音频输入，仅需十秒左右清晰人声即可生成稳定自然的音色。',
+  },
+]
