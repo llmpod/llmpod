@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import pytest
 
-from llmpod.apps.manager.benchmark.contract import BenchmarkInterval, IntervalStats
+from llmpod.apps.manager.benchmark.contract import BenchmarkInterval, IntervalStats, RequestSample
+from llmpod.apps.manager.benchmark.stats import RunCollector
 from llmpod.core.exceptions import Conflict, NotFound
 from llmpod.models import BenchmarkRun
 from llmpod.services import benchmark_service as svc
@@ -189,6 +190,59 @@ class TestIntervals:
         window = svc.intervals_of(run)[0]
         assert isinstance(window, BenchmarkInterval)
         assert window.stats.requests == 0
+
+    def test_stream_resumes_after_two_empty_windows(self):
+        collector = RunCollector(window_ms=10_000)
+        sample = RequestSample(request_uid="a", dispatch_ms=900)
+        observe = collector.stream_observer(sample)
+        observe(1000, 1)
+        observe(2000, 10)
+        observe(31_000, 20)
+        run = _run(
+            config={"stream": True},
+            statistics_version="v3",
+            timeline=[w.model_dump() for w in collector.timeline(32_000)],
+        )
+        windows = svc.intervals_of(run)
+        assert [w.stats.live_avg_generation_speed for w in windows] == [10, 0, 0, 1]
+        assert [w.stats.live_ttft_ms.p95 for w in windows] == [100, 0, 0, 0]
+        assert [w.stats.live_output_tokens for w in windows] == [11, 0, 0, 20]
+        assert svc.intervals_of(run, after_sequence=0) == windows[1:]
+        assert run.timeline[1]["stats"]["live_avg_generation_speed"] is None
+        assert run.timeline[1]["stats"]["live_ttft_ms"]["p95"] is None
+
+        sample.first_content_ms = 1000
+        sample.last_content_ms = 31_000
+        sample.end_ms = 32_000
+        sample.output_tokens = 31
+        collector.record(sample)
+        run.status = "completed"
+        run.timeline = [w.model_dump() for w in collector.timeline(32_000)]
+        report = svc.build_report(run)["intervals"]
+        assert [w.stats.avg_generation_speed for w in report] == [0, 0, 0, 1]
+        assert report[1].stats.ttft_ms.model_dump() == dict.fromkeys(("p50", "p90", "p95", "p99"), 0)
+        assert report[1].stats.output_throughput == 1  # 保留成功请求跨窗摊分的吞吐量
+        assert report[1].stats.success_rate is None
+        assert report[1].stats.mean_total_ms is None
+        assert report[-1].stats.ttft_ms.p95 == 100
+
+    def test_missing_live_metrics_are_only_filled_for_snapshots_that_collect_them(self):
+        run = _run(config={"stream": True}, statistics_version="v2", timeline=[_window(0)])
+        legacy = svc.intervals_of(run)[0].stats
+        assert legacy.live_ttft_ms is None
+        assert legacy.live_avg_generation_speed is None
+        assert legacy.output_throughput == 0
+
+        run.statistics_version = "v3"
+        current = svc.intervals_of(run)[0].stats
+        assert current.live_ttft_ms.p95 == 0
+        assert current.live_avg_generation_speed == 0
+
+    def test_nonstream_and_zero_duration_windows_keep_missing_metrics(self):
+        tail = {**_window(1), "end_ms": 10_000}
+        for stream, window in [(False, _window(0)), (True, tail)]:
+            run = _run(config={"stream": stream}, statistics_version="v3", timeline=[window])
+            assert svc.intervals_of(run)[0].model_dump() == window
 
 
 class TestProgress:

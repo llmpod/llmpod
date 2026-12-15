@@ -30,6 +30,7 @@ from llmpod.apps.manager.benchmark.contract import (
     GpuModelCount,
     LoadgenSpec,
     LocalDeploymentCard,
+    Percentiles,
     changed_rows,
 )
 from llmpod.apps.manager.benchmark.loadgen import LOADGEN_VERSION, TOKEN_ESTIMATE_NOTE
@@ -652,18 +653,41 @@ async def list_benchmark_runs(db, *, page: int, page_size: int) -> tuple[list[Be
     return list(rows.scalars()), int(total or 0)
 
 
+def _display_ttft(values: Percentiles) -> Percentiles:
+    return Percentiles(
+        p50=values.p50 or 0.0,
+        p90=values.p90 or 0.0,
+        p95=values.p95 or 0.0,
+        p99=values.p99 or 0.0,
+    )
+
+
 def intervals_of(run: BenchmarkRun, *, after_sequence: int = -1) -> list[BenchmarkInterval]:
     """时间窗口数组里序号大于 ``after_sequence`` 的部分。
 
     前端要跟踪尾窗变化时，把 ``after_sequence`` 传「最后一个已关闭窗口的序号」：尾窗
     的序号大于它，每次都会被重新带回（带新的 revision），已关闭的窗口不会重传。
+
+    流式折线缺少样本时仅在窗口响应中补 0，避免连续多个窗口无内容到达时断线。
+    这些展示值不写回快照，也不参与全程汇总。
     """
     timeline = run.timeline or []
+    stream = run.config.get("stream", True)
     out: list[BenchmarkInterval] = []
     for element in timeline:
         window = BenchmarkInterval.model_validate(element)
-        if window.sequence > after_sequence:
-            out.append(window)
+        if window.sequence <= after_sequence:
+            continue
+        if stream and window.end_ms > window.start_ms:
+            stats = window.stats
+            stats.ttft_ms = _display_ttft(stats.ttft_ms)
+            stats.avg_generation_speed = stats.avg_generation_speed or 0.0
+            stats.output_throughput = stats.output_throughput or 0.0
+            # 旧快照没有采集实时延迟和速度，保留缺失状态。
+            if run.statistics_version == "v3":
+                stats.live_ttft_ms = _display_ttft(stats.live_ttft_ms or Percentiles())
+                stats.live_avg_generation_speed = stats.live_avg_generation_speed or 0.0
+        out.append(window)
     return out
 
 
