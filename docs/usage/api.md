@@ -51,6 +51,8 @@ curl --fail-with-body "$LLMPOD_BASE_URL/v1/chat/completions" \
 
 ## 图片与语音
 
+完整的请求字段、流式事件、错误码、管理端转发限制及定价见[多模态网关 API 对接文档](../development/multimodal-gateway.md)。
+
 以下命令沿用上面的环境变量，可在任意工作目录执行。替换模型别名，并在当前目录准备好示例中用到的文件。网关按接口限制**整个请求体**，包括表单边界、文本字段和文件。JSON 内嵌图片按 base64 编码后的体积计算。超限返回 HTTP 413 和 `body_too_large`。
 
 | 接口 | 默认上限 | 环境变量（字节） |
@@ -75,10 +77,21 @@ curl --fail-with-body "$LLMPOD_BASE_URL/v1/images/generations" \
   -H "Content-Type: application/json" \
   -d '{"model":"<image-alias>","prompt":"雨后的山谷","n":1,"size":"1024x1024"}'
 
+# 编辑图片，多图时重复传 -F 'image[]=@文件名'
+curl --fail-with-body "$LLMPOD_BASE_URL/v1/images/edits" \
+  -H "Authorization: Bearer $LLMPOD_API_KEY" \
+  --form-string 'model=<image-alias>' --form-string 'prompt=把背景改为雪山' \
+  -F 'image=@source.png'
+
 # 上传本地音频进行转写
 curl --fail-with-body "$LLMPOD_BASE_URL/v1/audio/transcriptions" \
   -H "Authorization: Bearer $LLMPOD_API_KEY" \
   --form-string 'model=<stt-alias>' -F 'file=@sample.wav' -F 'response_format=json'
+
+# 将音频翻译为英文，返回纯文本
+curl --fail-with-body "$LLMPOD_BASE_URL/v1/audio/translations" \
+  -H "Authorization: Bearer $LLMPOD_API_KEY" \
+  --form-string 'model=<stt-alias>' -F 'file=@sample.wav' -F 'response_format=text'
 ```
 
 ### 图片计费
@@ -98,7 +111,7 @@ curl -N --fail-with-body "$LLMPOD_BASE_URL/v1/images/generations" \
   -d '{"model":"<image-alias>","prompt":"雨后的山谷","stream":true,"partial_images":2}'
 ```
 
-当响应为 `text/event-stream` 时，按 SSE 事件解析 `data` 中的 JSON。收到 `image_generation.partial_image` 时用 `b64_json` 更新预览，收到 `image_generation.completed` 时保存终图。网关按交付的终图计张，预览不计张。如果上游忽略流式参数并返回整包 JSON 或文件，网关会按实际格式返回，客户端应检查响应的 `Content-Type`。
+当响应为 `text/event-stream` 时，SSE 事件的 `data` 为 JSON。`image_generation.partial_image` 表示预览，`image_generation.completed` 表示终图。网关按交付的终图计张，预览不计张。如果上游忽略流式参数并返回整包 JSON 或文件，网关会按实际格式返回，以响应的 `Content-Type` 为准。
 
 ## 注册与使用音色
 
@@ -117,4 +130,17 @@ curl --fail-with-body "$LLMPOD_BASE_URL/v1/audio/speech" \
   -o preview.wav
 ```
 
-`GET /v1/audio/voices` 在 `uploaded_voices` 中返回当前 Key 注册的音色。带上 `?model=<tts-alias>` 时，网关还会尝试从上游获取预置音色并放入 `voices`。删除时使用音色的 `id`，成功返回 `{"success":true}`。
+`GET /v1/audio/voices` 在 `uploaded_voices` 中返回当前 Key 注册的全部音色。带上 `?model=<tts-alias>` 时，网关还会尝试从上游获取预置音色并放入 `voices`。
+
+```bash
+curl --fail-with-body -G "$LLMPOD_BASE_URL/v1/audio/voices" \
+  -H "Authorization: Bearer $LLMPOD_API_KEY" \
+  --data-urlencode 'model=<tts-alias>'
+```
+
+删除已注册音色时，将 `<voice-id>` 替换为该音色的 `id`。成功返回 `{"success":true}`。
+
+```bash
+curl --fail-with-body -X DELETE "$LLMPOD_BASE_URL/v1/audio/voices/<voice-id>" \
+  -H "Authorization: Bearer $LLMPOD_API_KEY"
+```

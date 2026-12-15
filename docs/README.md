@@ -9,7 +9,7 @@
 | 使用 | [部署指南](usage/deployment.md) | Docker Compose 安装、配置、升级与运维 |
 | 使用 | [API 接入](usage/api.md) | 接口列表、鉴权与调用示例 |
 | 开发 | [后端开发指南](development/README.md) | 技术架构、环境搭建、常用命令与项目结构 |
-| 开发 | [多模态网关对接](development/multimodal-gateway.md) | 在线调试接口、端点登记与音色接入 |
+| 开发 | [多模态网关 API 对接](development/multimodal-gateway.md) | 图片、语音与音色接口，端点探测、发布定价、调用日志和错误码 |
 
 ## 目录约定
 
