@@ -111,7 +111,7 @@ function handleDrop(event: DragEvent) {
   align-items: center;
   justify-content: center;
   width: 100%;
-  height: 11.2rem;
+  min-height: 11.2rem;
   overflow: hidden;
   cursor: pointer;
   background: var(--c-fill-4);
@@ -120,7 +120,7 @@ function handleDrop(event: DragEvent) {
   transition: border-color 0.2s ease, background-color 0.2s ease;
 }
 .lm-upload-slot--compact {
-  height: 8.6rem;
+  min-height: 8.6rem;
 }
 .lm-upload-slot:hover:not(.lm-upload-slot--disabled), .lm-upload-slot--dragging {
   background: var(--c-primary-tint);
@@ -131,8 +131,12 @@ function handleDrop(event: DragEvent) {
   opacity: 0.55;
 }
 .lm-upload-slot--filled {
+  height: 11.2rem;
   border-style: solid;
   background: var(--c-terminal-bg);
+}
+.lm-upload-slot--compact.lm-upload-slot--filled {
+  height: 8.6rem;
 }
 .lm-upload-slot__input {
   display: none;
@@ -142,7 +146,7 @@ function handleDrop(event: DragEvent) {
   flex-direction: column;
   align-items: center;
   gap: 0.3rem;
-  padding: 0.8rem;
+  padding: 0.9rem 1rem;
   text-align: center;
 }
 .lm-upload-slot__icon {
@@ -152,10 +156,12 @@ function handleDrop(event: DragEvent) {
 .lm-upload-slot__title {
   font-size: 1.3rem;
   font-weight: 500;
+  line-height: 1.35;
   color: var(--c-default);
 }
 .lm-upload-slot__sub {
   font-size: 1.1rem;
+  line-height: 1.45;
   color: var(--c-tertiary);
 }
 .lm-upload-slot__img {

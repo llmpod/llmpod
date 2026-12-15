@@ -159,13 +159,6 @@ const QUALITY_OPTIONS: { value: PlaygroundImageQuality; label: string }[] = [
   { value: 'hd', label: '高清' },
 ]
 
-/** 无可用模型时滑块禁用态覆写:去掉亮蓝进度轨,统一收敛为中性灰。 */
-const DISABLED_SLIDER_THEME = {
-  fillColor: 'var(--c-line-strong)',
-  fillColorHover: 'var(--c-line-strong)',
-  dotBorder: '1px solid var(--c-line-strong)',
-}
-
 // ===== 生成校验 =====
 const generateDisabledReason = computed<string | null>(() => {
   if (!hasModels.value || params.model === '') return NO_MODEL_TIP
@@ -222,7 +215,6 @@ function handlePromptKeydown(event: KeyboardEvent) {
 }
 
 function handleReset() {
-  if (!hasModels.value) return
   resetParams()
   message.success('调试参数已重置')
 }
@@ -338,17 +330,11 @@ defineExpose({ getCodeSnapshot })
 
 <template>
   <div class="lm-image-studio">
-    <!-- 左侧:固定宽参数配置栏(无可用模型时整栏进入禁用态) -->
-    <aside
-      class="lm-playground__panel"
-      :class="{
-        'lm-playground__panel--open': panelOpen,
-        'lm-playground__panel--disabled': !hasModels,
-      }"
-    >
+    <!-- 左侧:固定宽参数配置栏 -->
+    <aside class="lm-playground__panel" :class="{ 'lm-playground__panel--open': panelOpen }">
       <div class="lm-playground__panel-head">
         <h3 class="lm-playground__panel-title">参数配置</h3>
-        <n-button quaternary size="tiny" :disabled="!hasModels" @click="handleReset">
+        <n-button quaternary size="tiny" @click="handleReset">
           <template #icon>
             <n-icon :component="ArrowUndoOutline" />
           </template>
@@ -356,293 +342,265 @@ defineExpose({ getCodeSnapshot })
         </n-button>
       </div>
 
-      <n-tooltip :disabled="hasModels" placement="right">
-        <template #trigger>
-          <div class="lm-playground__panel-body">
-            <!-- 子模式切换:文生图 / 图生图(暂隐藏图生图/编辑能力时整栏不渲染) -->
-            <div
-              v-if="enableImageEdit"
-              class="lm-image-studio__segment"
-              :class="{ 'is-disabled': !hasModels }"
+      <div class="lm-playground__panel-body">
+        <!-- 子模式切换:文生图 / 图生图(暂隐藏图生图/编辑能力时整栏不渲染) -->
+        <div v-if="enableImageEdit" class="lm-image-studio__segment">
+          <button
+            v-for="item in SUB_MODES"
+            :key="item.value"
+            type="button"
+            class="lm-image-studio__segment-btn"
+            :class="{ 'lm-image-studio__segment-btn--active': params.subMode === item.value }"
+            @click="params.subMode = item.value"
+          >
+            {{ item.label }}
+          </button>
+        </div>
+
+        <!-- 模型选择(含部署实例健康圆点与框架标识) -->
+        <div class="lm-playground__field">
+          <span class="lm-playground__label lm-playground__label--required">推理模型</span>
+          <LmSelect
+            v-model:value="params.model"
+            :options="models"
+            :render-label="renderModelOptionLabel"
+            :status="modelInvalid ? 'error' : undefined"
+            :placeholder="hasModels ? '请选择图像生成模型' : '暂无可用图像模型'"
+            filterable
+          />
+          <div v-if="currentModelWarning" class="lm-image-studio__health-warn">
+            <n-icon :component="AlertCircleOutline" />
+            <span>{{ currentModelWarning }}</span>
+          </div>
+          <div v-if="currentModelOption?.tags?.length" class="lm-image-studio__caps">
+            <span
+              v-for="tag in currentModelOption.tags"
+              :key="tag"
+              class="lm-image-studio__cap-tag"
             >
+              {{ tag }}
+            </span>
+          </div>
+        </div>
+
+        <!-- 图生图多参考图 + 可选遮罩图 -->
+        <div v-if="enableImageEdit && params.subMode === 'i2i'" class="lm-playground__field">
+          <div class="lm-playground__label-row">
+            <span class="lm-playground__label lm-playground__label--required">参考图（可多张）</span>
+            <span v-if="params.referenceImages.length > 0" class="lm-playground__value">
+              {{ params.referenceImages.length }} 张
+            </span>
+          </div>
+          <div class="lm-image-studio__ref-grid">
+            <div
+              v-for="(url, idx) in params.referenceImages"
+              :key="`${idx}-${url}`"
+              class="lm-image-studio__ref-item"
+            >
+              <img :src="url" alt="参考图" class="lm-image-studio__ref-img" decoding="async" />
               <button
-                v-for="item in SUB_MODES"
-                :key="item.value"
                 type="button"
-                :disabled="!hasModels"
-                class="lm-image-studio__segment-btn"
-                :class="{ 'lm-image-studio__segment-btn--active': params.subMode === item.value }"
-                @click="params.subMode = item.value"
+                class="lm-image-studio__ref-remove"
+                title="移除这张参考图"
+                @click="removeReferenceImage(idx)"
               >
-                {{ item.label }}
+                <n-icon :component="CloseOutline" />
               </button>
             </div>
+            <MediaUploadSlot
+              class="lm-image-studio__ref-add"
+              :class="{ 'lm-image-studio__ref-add--full': params.referenceImages.length === 0 }"
+              :preview-url="null"
+              compact
+              :title="params.referenceImages.length > 0 ? '继续添加' : '参考图'"
+              :subtitle="
+                params.referenceImages.length > 0
+                  ? '可继续添加多张'
+                  : '点击、拖拽，或在结果卡片悬停「设为参考图」'
+              "
+              @select="
+                params.referenceImages.length > 0 ? addReferenceFile($event) : setReferenceFile($event)
+              "
+            />
+          </div>
+          <div v-if="params.referenceImages.length > 0" class="lm-image-studio__ref-hint">
+            <span>支持多张原图编辑（单次请求体上限 64MB）</span>
+            <n-button text size="tiny" @click="clearReferenceImages">
+              清空参考图
+            </n-button>
+          </div>
 
-            <!-- 模型选择(含部署实例健康圆点与框架标识) -->
-            <div class="lm-playground__field">
-              <span class="lm-playground__label lm-playground__label--required">推理模型</span>
-              <LmSelect
-                v-model:value="params.model"
-                :options="models"
-                :render-label="renderModelOptionLabel"
-                :disabled="!hasModels"
-                :status="modelInvalid ? 'error' : undefined"
-                :placeholder="hasModels ? '请选择图像生成模型' : '暂无可用图像模型'"
-                filterable
-              />
-              <div v-if="currentModelWarning" class="lm-image-studio__health-warn">
-                <n-icon :component="AlertCircleOutline" />
-                <span>{{ currentModelWarning }}</span>
-              </div>
-              <div v-if="currentModelOption?.tags?.length" class="lm-image-studio__caps">
-                <span
-                  v-for="tag in currentModelOption.tags"
-                  :key="tag"
-                  class="lm-image-studio__cap-tag"
-                >
-                  {{ tag }}
-                </span>
-              </div>
-            </div>
+          <div class="lm-image-studio__mask-field">
+            <span class="lm-playground__label">遮罩图 Mask（可选）</span>
+            <MediaUploadSlot
+              :preview-url="params.maskImage"
+              compact
+              title="遮罩图"
+              subtitle="白色区域重绘，黑色区域保留"
+              @select="setMaskFile"
+              @clear="clearMaskImage"
+            />
+          </div>
 
-            <!-- 图生图多参考图 + 可选遮罩图 -->
-            <div v-if="enableImageEdit && params.subMode === 'i2i'" class="lm-playground__field">
-              <div class="lm-playground__label-row">
-                <span class="lm-playground__label lm-playground__label--required">
-                  参考图（可多张）
-                </span>
-                <span v-if="params.referenceImages.length > 0" class="lm-playground__value">
-                  {{ params.referenceImages.length }} 张
-                </span>
-              </div>
-              <div class="lm-image-studio__ref-grid">
-                <div
-                  v-for="(url, idx) in params.referenceImages"
-                  :key="`${idx}-${url}`"
-                  class="lm-image-studio__ref-item"
-                >
-                  <img :src="url" alt="参考图" class="lm-image-studio__ref-img" decoding="async" />
-                  <button
-                    v-if="hasModels"
-                    type="button"
-                    class="lm-image-studio__ref-remove"
-                    title="移除这张参考图"
-                    @click="removeReferenceImage(idx)"
-                  >
-                    <n-icon :component="CloseOutline" />
-                  </button>
-                </div>
-                <MediaUploadSlot
-                  class="lm-image-studio__ref-add"
-                  :preview-url="null"
-                  :disabled="!hasModels"
-                  compact
-                  :title="params.referenceImages.length > 0 ? '继续添加' : '参考图'"
-                  :subtitle="
-                    params.referenceImages.length > 0
-                      ? '可继续添加多张'
-                      : '点击、拖拽，或在结果卡片悬停「设为参考图」'
-                  "
-                  @select="
-                    params.referenceImages.length > 0 ? addReferenceFile($event) : setReferenceFile($event)
-                  "
-                />
-              </div>
-              <div v-if="params.referenceImages.length > 0" class="lm-image-studio__ref-hint">
-                <span>支持多张原图编辑（单次请求体上限 64MB）</span>
-                <n-button text size="tiny" :disabled="!hasModels" @click="clearReferenceImages">
-                  清空参考图
-                </n-button>
-              </div>
+          <div class="lm-playground__label-row lm-image-studio__strength-row">
+            <span class="lm-playground__label">重绘幅度 Strength</span>
+            <span class="lm-playground__value">{{ params.strength.toFixed(2) }}</span>
+          </div>
+          <n-slider
+            v-model:value="params.strength"
+            class="lm-playground__slider"
+            :min="0.1"
+            :max="1"
+            :step="0.05"
+          />
+        </div>
 
-              <div class="lm-image-studio__mask-field">
-                <span class="lm-playground__label">遮罩图 Mask（可选）</span>
-                <MediaUploadSlot
-                  :preview-url="params.maskImage"
-                  :disabled="!hasModels"
-                  compact
-                  title="遮罩图"
-                  subtitle="白色区域重绘，黑色区域保留"
-                  @select="setMaskFile"
-                  @clear="clearMaskImage"
-                />
-              </div>
+        <!-- 画幅比例可视化选择器 -->
+        <div class="lm-playground__field">
+          <div class="lm-playground__label-row">
+            <span class="lm-playground__label">画幅比例</span>
+            <span class="lm-playground__value">{{ currentRatioMeta.caption }}</span>
+          </div>
+          <AspectRatioPicker
+            :model-value="params.aspectRatio"
+            :options="PLAYGROUND_IMAGE_ASPECT_RATIOS"
+            :columns="6"
+            @update:model-value="setAspectRatio"
+          />
+        </div>
 
-              <div class="lm-playground__label-row lm-image-studio__strength-row">
-                <span class="lm-playground__label">重绘幅度 Strength</span>
-                <span class="lm-playground__value">{{ params.strength.toFixed(2) }}</span>
-              </div>
-              <n-slider
-                v-model:value="params.strength"
-                :disabled="!hasModels"
-                :theme-overrides="!hasModels ? DISABLED_SLIDER_THEME : undefined"
-                class="lm-playground__slider"
-                :min="0.1"
-                :max="1"
-                :step="0.05"
-              />
-            </div>
+        <!-- 流式生成与预览张数 -->
+        <div class="lm-playground__field lm-image-studio__switch-row">
+          <span class="lm-playground__label">流式生成 (stream)</span>
+          <n-switch
+            v-model:value="params.stream"
+            size="small"
+          />
+        </div>
 
-            <!-- 画幅比例可视化选择器 -->
-            <div class="lm-playground__field">
-              <div class="lm-playground__label-row">
-                <span class="lm-playground__label">画幅比例</span>
-                <span class="lm-playground__value">{{ currentRatioMeta.caption }}</span>
-              </div>
-              <AspectRatioPicker
-                :model-value="params.aspectRatio"
-                :options="PLAYGROUND_IMAGE_ASPECT_RATIOS"
-                :columns="6"
-                :disabled="!hasModels"
-                @update:model-value="setAspectRatio"
-              />
-            </div>
+        <div v-if="params.stream" class="lm-playground__field">
+          <span class="lm-playground__label">预览张数 (partial_images)</span>
+          <div class="lm-image-studio__mini-seg">
+            <button
+              v-for="partial in [0, 1, 2, 3]"
+              :key="partial"
+              type="button"
+              class="lm-image-studio__mini-btn"
+              :class="{ 'lm-image-studio__mini-btn--active': params.partialImages === partial }"
+              @click="params.partialImages = partial"
+            >
+              {{ partial }}
+            </button>
+          </div>
+        </div>
 
-            <!-- 流式生成与预览张数 -->
-            <div class="lm-playground__field lm-image-studio__switch-row">
-              <span class="lm-playground__label">流式生成 (stream)</span>
-              <n-switch
-                v-model:value="params.stream"
-                size="small"
-                :disabled="!hasModels"
-              />
-            </div>
+        <!-- 独立纵向表单项:生成张数 -->
+        <div class="lm-playground__field">
+          <span class="lm-playground__label">生成张数</span>
+          <div class="lm-image-studio__mini-seg">
+            <button
+              v-for="count in COUNT_OPTIONS"
+              :key="count"
+              type="button"
+              class="lm-image-studio__mini-btn"
+              :class="{ 'lm-image-studio__mini-btn--active': params.count === count }"
+              @click="params.count = count"
+            >
+              {{ count }} 张
+            </button>
+          </div>
+        </div>
 
-            <div v-if="params.stream" class="lm-playground__field">
-              <span class="lm-playground__label">预览张数 (partial_images)</span>
-              <div class="lm-image-studio__mini-seg" :class="{ 'is-disabled': !hasModels }">
-                <button
-                  v-for="partial in [0, 1, 2, 3]"
-                  :key="partial"
-                  type="button"
-                  :disabled="!hasModels"
-                  class="lm-image-studio__mini-btn"
-                  :class="{ 'lm-image-studio__mini-btn--active': params.partialImages === partial }"
-                  @click="params.partialImages = partial"
-                >
-                  {{ partial }}
-                </button>
-              </div>
-            </div>
+        <!-- 独立纵向表单项:画质档位 -->
+        <div class="lm-playground__field">
+          <span class="lm-playground__label">画质档位</span>
+          <div class="lm-image-studio__mini-seg">
+            <button
+              v-for="opt in QUALITY_OPTIONS"
+              :key="opt.value"
+              type="button"
+              class="lm-image-studio__mini-btn"
+              :class="{ 'lm-image-studio__mini-btn--active': params.quality === opt.value }"
+              @click="params.quality = opt.value"
+            >
+              {{ opt.label }}
+            </button>
+          </div>
+        </div>
 
-            <!-- 独立纵向表单项:生成张数 -->
-            <div class="lm-playground__field">
-              <span class="lm-playground__label">生成张数</span>
-              <div class="lm-image-studio__mini-seg" :class="{ 'is-disabled': !hasModels }">
-                <button
-                  v-for="count in COUNT_OPTIONS"
-                  :key="count"
-                  type="button"
-                  :disabled="!hasModels"
-                  class="lm-image-studio__mini-btn"
-                  :class="{ 'lm-image-studio__mini-btn--active': params.count === count }"
-                  @click="params.count = count"
-                >
-                  {{ count }} 张
-                </button>
-              </div>
-            </div>
+        <!-- 常驻展开的核心工程参数:Seed(锁定/随机) / CFG / 负向词 -->
+        <div class="lm-playground__group-title">工程参数</div>
 
-            <!-- 独立纵向表单项:画质档位 -->
-            <div class="lm-playground__field">
-              <span class="lm-playground__label">画质档位</span>
-              <div class="lm-image-studio__mini-seg" :class="{ 'is-disabled': !hasModels }">
-                <button
-                  v-for="opt in QUALITY_OPTIONS"
-                  :key="opt.value"
-                  type="button"
-                  :disabled="!hasModels"
-                  class="lm-image-studio__mini-btn"
-                  :class="{ 'lm-image-studio__mini-btn--active': params.quality === opt.value }"
-                  @click="params.quality = opt.value"
-                >
-                  {{ opt.label }}
-                </button>
-              </div>
-            </div>
-
-            <!-- 常驻展开的核心工程参数:Seed(锁定/随机) / CFG / 负向词 -->
-            <div class="lm-playground__group-title">工程参数</div>
-
-            <div class="lm-playground__field">
-              <div class="lm-playground__label-row">
-                <span class="lm-playground__label">随机种子 Seed</span>
-                <div class="lm-image-studio__seed-ops">
-                  <n-tooltip placement="top">
-                    <template #trigger>
-                      <n-button
-                        text
-                        size="tiny"
-                        :type="seedLocked ? 'primary' : 'default'"
-                        :disabled="!hasModels"
-                        class="lm-image-studio__seed-action"
-                        @click="toggleSeedLock"
-                      >
-                        <template #icon>
-                          <n-icon :component="seedLocked ? LockClosedOutline : LockOpenOutline" />
-                        </template>
-                        {{ seedLocked ? '已锁定' : '锁定' }}
-                      </n-button>
-                    </template>
-                    {{
-                      seedLocked
-                        ? '已锁定固定 Seed 便于 AB 对照，点击解锁'
-                        : '锁定当前 Seed（为空时自动生成）'
-                    }}
-                  </n-tooltip>
+        <div class="lm-playground__field">
+          <div class="lm-playground__label-row">
+            <span class="lm-playground__label">随机种子 Seed</span>
+            <div class="lm-image-studio__seed-ops">
+              <n-tooltip placement="top">
+                <template #trigger>
                   <n-button
                     text
                     size="tiny"
-                    :disabled="!hasModels"
+                    :type="seedLocked ? 'primary' : 'default'"
                     class="lm-image-studio__seed-action"
-                    @click="randomizeSeed"
+                    @click="toggleSeedLock"
                   >
                     <template #icon>
-                      <n-icon :component="ShuffleOutline" />
+                      <n-icon :component="seedLocked ? LockClosedOutline : LockOpenOutline" />
                     </template>
-                    随机
+                    {{ seedLocked ? '已锁定' : '锁定' }}
                   </n-button>
-                </div>
-              </div>
-              <n-input
-                v-model:value="params.seed"
-                :disabled="!hasModels"
-                :readonly="seedLocked"
-                placeholder="留空则每次随机生成"
-                clearable
-              />
-            </div>
-
-            <div class="lm-playground__field">
-              <div class="lm-playground__label-row">
-                <span class="lm-playground__label">引导系数 CFG</span>
-                <span class="lm-playground__value">{{ params.guidanceScale.toFixed(1) }}</span>
-              </div>
-              <n-slider
-                v-model:value="params.guidanceScale"
-                :disabled="!hasModels"
-                :theme-overrides="!hasModels ? DISABLED_SLIDER_THEME : undefined"
-                class="lm-playground__slider"
-                :min="1"
-                :max="15"
-                :step="0.5"
-              />
-            </div>
-
-            <div class="lm-playground__field">
-              <span class="lm-playground__label">反向提示词</span>
-              <n-input
-                v-model:value="params.negativePrompt"
-                type="textarea"
-                :disabled="!hasModels"
-                :autosize="{ minRows: 2, maxRows: 4 }"
-                placeholder="排除画面缺陷，如：模糊、畸变、低画质、水印..."
-              />
+                </template>
+                {{
+                  seedLocked
+                    ? '已锁定固定 Seed 便于 AB 对照，点击解锁'
+                    : '锁定当前 Seed（为空时自动生成）'
+                }}
+              </n-tooltip>
+              <n-button
+                text
+                size="tiny"
+                class="lm-image-studio__seed-action"
+                @click="randomizeSeed"
+              >
+                <template #icon>
+                  <n-icon :component="ShuffleOutline" />
+                </template>
+                随机
+              </n-button>
             </div>
           </div>
-        </template>
-        {{ NO_MODEL_TIP }}
-      </n-tooltip>
+          <n-input
+            v-model:value="params.seed"
+            :readonly="seedLocked"
+            placeholder="留空则每次随机生成"
+            clearable
+          />
+        </div>
+
+        <div class="lm-playground__field">
+          <div class="lm-playground__label-row">
+            <span class="lm-playground__label">引导系数 CFG</span>
+            <span class="lm-playground__value">{{ params.guidanceScale.toFixed(1) }}</span>
+          </div>
+          <n-slider
+            v-model:value="params.guidanceScale"
+            class="lm-playground__slider"
+            :min="1"
+            :max="15"
+            :step="0.5"
+          />
+        </div>
+
+        <div class="lm-playground__field">
+          <span class="lm-playground__label">反向提示词</span>
+          <n-input
+            v-model:value="params.negativePrompt"
+            type="textarea"
+            :autosize="{ minRows: 2, maxRows: 4 }"
+            placeholder="排除画面缺陷，如：模糊、畸变、低画质、水印..."
+          />
+        </div>
+      </div>
     </aside>
 
     <!-- 右侧:浅灰主调试输出画布 -->
@@ -1248,7 +1206,7 @@ defineExpose({ getCodeSnapshot })
 .lm-image-studio__strength-row {
   margin-top: 0.4rem;
 }
-.lm-image-studio__switch-row {
+.lm-playground__field.lm-image-studio__switch-row {
   flex-direction: row;
   align-items: center;
   justify-content: space-between;
@@ -1294,7 +1252,10 @@ defineExpose({ getCodeSnapshot })
   background: rgba(0, 0, 0, 0.82);
 }
 .lm-image-studio__ref-add {
-  height: 8.6rem;
+  min-height: 8.6rem;
+}
+.lm-image-studio__ref-add--full {
+  grid-column: 1 / -1;
 }
 .lm-image-studio__ref-hint {
   display: flex;
@@ -2046,16 +2007,6 @@ defineExpose({ getCodeSnapshot })
   background: var(--c-fill-1);
   border-right: 1px solid var(--c-line-strong);
   border-radius: 0;
-}
-.lm-playground__panel--disabled .lm-playground__panel-body {
-  cursor: not-allowed;
-}
-.lm-playground__panel--disabled .lm-playground__label {
-  color: var(--c-secondary);
-}
-.lm-playground__panel--disabled .lm-playground__slider {
-  --n-fill-color: var(--c-line-strong);
-  --n-fill-color-hover: var(--c-line-strong);
 }
 .lm-playground__panel-head {
   display: flex;

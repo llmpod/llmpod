@@ -406,7 +406,7 @@ describe('LmPlayground 多模态工坊切换与路由自动定位', () => {
     // 切到无模型的语音识别子能力，能力选择器按钮仍保持可点击切换
     await wrapper.find('.lm-audio-studio__subtab[data-submode="asr"]').trigger('click')
     await nextTick()
-    expect(wrapper.find('.lm-playground__panel--disabled').exists()).toBe(true)
+    expect(wrapper.find('.lm-playground__panel--disabled').exists()).toBe(false)
     expect(wrapper.find('.lm-audio-studio__hero-title').text()).toBe('暂无已发布的语音识别 (STT) 模型')
     // 语音识别侧栏含 转写/翻译为英文 任务切换与流式开关
     expect(wrapper.find('.lm-playground__panel').text()).toContain('翻译为英文')
@@ -566,7 +566,7 @@ describe('LmPlayground 多模态工坊切换与路由自动定位', () => {
     wrapper.unmount()
   })
 
-  it('无可用图像/语音/视频模型时:隐藏冒烟测试 Chips,左侧参数栏与底部输入框统一进入禁用态', async () => {
+  it('无可用图像/语音/视频模型时:隐藏冒烟测试 Chips,左侧参数栏保持可交互,底部输入框仍禁用', async () => {
     const { wrapper } = mountPlayground({
       modes: ['chat', 'image', 'audio', 'video'],
       models: [{ label: 'deepseek-r1', value: 'deepseek-r1', mode: 'chat' }],
@@ -575,25 +575,145 @@ describe('LmPlayground 多模态工坊切换与路由自动定位', () => {
     await wrapper.find('.n-tabs-tab[data-name="image"]').trigger('click')
     await nextTick()
     expect(wrapper.find('.lm-image-studio__smoke-bar').exists()).toBe(false)
-    expect(wrapper.find('.lm-playground__panel--disabled').exists()).toBe(true)
+    expect(wrapper.find('.lm-playground__panel--disabled').exists()).toBe(false)
     expect(wrapper.find('.lm-image-studio__composer-box--disabled').exists()).toBe(true)
     expect(wrapper.find('.lm-image-studio__hero-svg').exists()).toBe(true)
     expect(wrapper.find('.lm-image-studio__hero-title').text()).toBe('暂无已发布的图像生成模型')
     expect(wrapper.find('.lm-image-studio__hero-desc').exists()).toBe(false)
 
+    // 图像：无模型时仍可切换图生图、调整生成张数并重置回默认值
+    const i2iBtn = wrapper
+      .findAll('.lm-image-studio__segment-btn')
+      .find((btn) => btn.text().trim() === '图生图 / 编辑')
+    expect(i2iBtn).toBeTruthy()
+    await i2iBtn!.trigger('click')
+    expect(i2iBtn!.classes()).toContain('lm-image-studio__segment-btn--active')
+    expect(wrapper.find('.lm-image-studio__ref-add').exists()).toBe(true)
+    expect(wrapper.find('.lm-image-studio__ref-add').classes()).not.toContain(
+      'lm-upload-slot--disabled',
+    )
+    // 空态参考图上传槽占满整行，上传后展示缩略图并退出整行态
+    expect(wrapper.find('.lm-image-studio__ref-add').classes()).toContain(
+      'lm-image-studio__ref-add--full',
+    )
+    const createSpy = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:mock-ref-1')
+    const revokeSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+    try {
+      const fileInput = wrapper.find('.lm-image-studio__ref-add input[type="file"]')
+      const file = new File(['png'], 'ref.png', { type: 'image/png' })
+      Object.defineProperty(fileInput.element, 'files', {
+        value: [file],
+        configurable: true,
+      })
+      await fileInput.trigger('change')
+      await nextTick()
+      expect(wrapper.findAll('.lm-image-studio__ref-item')).toHaveLength(1)
+      expect(wrapper.find('.lm-image-studio__ref-add').classes()).not.toContain(
+        'lm-image-studio__ref-add--full',
+      )
+    } finally {
+      createSpy.mockRestore()
+      revokeSpy.mockRestore()
+    }
+
+    const imageCountBtn = (label: string) =>
+      wrapper.findAll('.lm-image-studio__mini-btn').find((btn) => btn.text().trim() === label)
+    await imageCountBtn('1 张')!.trigger('click')
+    expect(imageCountBtn('1 张')!.classes()).toContain('lm-image-studio__mini-btn--active')
+
+    await wrapper.find('.lm-playground__panel-head button').trigger('click')
+    await nextTick()
+    expect(wrapper.find('.lm-image-studio__segment-btn--active').text().trim()).toBe('文生图')
+    expect(imageCountBtn('2 张')!.classes()).toContain('lm-image-studio__mini-btn--active')
+    expect(imageCountBtn('1 张')!.classes()).not.toContain('lm-image-studio__mini-btn--active')
+
+    // 重置参数清空参考图，重新切回图生图时上传槽恢复整行空态
+    const i2iBtnAfterReset = wrapper
+      .findAll('.lm-image-studio__segment-btn')
+      .find((btn) => btn.text().trim() === '图生图 / 编辑')
+    await i2iBtnAfterReset!.trigger('click')
+    await nextTick()
+    expect(wrapper.findAll('.lm-image-studio__ref-item')).toHaveLength(0)
+    expect(wrapper.find('.lm-image-studio__ref-add').classes()).toContain(
+      'lm-image-studio__ref-add--full',
+    )
+
     await wrapper.find('.n-tabs-tab[data-name="audio"]').trigger('click')
     await nextTick()
-    expect(wrapper.find('.lm-playground__panel--disabled').exists()).toBe(true)
+    expect(wrapper.find('.lm-playground__panel--disabled').exists()).toBe(false)
     expect(wrapper.find('.lm-audio-studio__hero-title').text()).toBe('暂无已发布的语音识别 (STT) 模型')
+
+    // 语音识别：无 STT 模型时仍可切换任务类型并重置回转写
+    const asrTaskBtn = (label: string) =>
+      wrapper.findAll('.lm-audio-studio__mini-btn').find((btn) => btn.text().trim() === label)
+    await asrTaskBtn('翻译为英文')!.trigger('click')
+    expect(asrTaskBtn('翻译为英文')!.classes()).toContain('lm-audio-studio__mini-btn--active')
+    await wrapper.find('.lm-playground__panel-head button').trigger('click')
+    await nextTick()
+    expect(asrTaskBtn('转写')!.classes()).toContain('lm-audio-studio__mini-btn--active')
+    expect(asrTaskBtn('翻译为英文')!.classes()).not.toContain(
+      'lm-audio-studio__mini-btn--active',
+    )
+
+    // 语音合成：语速预设芯片可点击
+    await wrapper.find('.lm-audio-studio__subtab[data-submode="tts"]').trigger('click')
+    await nextTick()
+    expect(wrapper.find('.lm-playground__panel--disabled').exists()).toBe(false)
+    const speedChip = wrapper
+      .findAll('.lm-audio-studio__speed-chips .lm-audio-studio__chip-btn')
+      .find((btn) => btn.text().trim() === '1.25x')
+    expect(speedChip).toBeTruthy()
+    expect((speedChip!.element as HTMLButtonElement).disabled).toBe(false)
+    await speedChip!.trigger('click')
+    expect(speedChip!.classes()).toContain('lm-audio-studio__chip-btn--active')
+
+    // 音色设计：展开快捷声线标签后特征芯片可点击
+    await wrapper.find('.lm-audio-studio__subtab[data-submode="voice-design"]').trigger('click')
+    await nextTick()
+    expect(wrapper.find('.lm-playground__panel--disabled').exists()).toBe(false)
+    await wrapper.find('.lm-audio-studio__collapse-trigger').trigger('click')
+    await nextTick()
+    const traitChip = wrapper.find('.lm-audio-studio__trait-chips .lm-audio-studio__chip-btn')
+    expect(traitChip.exists()).toBe(true)
+    expect((traitChip.element as HTMLButtonElement).disabled).toBe(false)
+    await traitChip.trigger('click')
+    expect(traitChip.classes()).toContain('lm-audio-studio__chip-btn--active')
+
+    // 音色复刻：参考音频上传槽不处于禁用态
+    await wrapper.find('.lm-audio-studio__subtab[data-submode="voice-clone"]').trigger('click')
+    await nextTick()
+    expect(wrapper.find('.lm-playground__panel--disabled').exists()).toBe(false)
+    expect(wrapper.find('.lm-audio-slot').exists()).toBe(true)
+    expect(wrapper.find('.lm-audio-slot--disabled').exists()).toBe(false)
 
     await wrapper.find('.n-tabs-tab[data-name="video"]').trigger('click')
     await nextTick()
     expect(wrapper.find('.lm-video-studio__smoke-bar').exists()).toBe(false)
-    expect(wrapper.find('.lm-playground__panel--disabled').exists()).toBe(true)
+    expect(wrapper.find('.lm-playground__panel--disabled').exists()).toBe(false)
     expect(wrapper.find('.lm-video-studio__composer-box--disabled').exists()).toBe(true)
     expect(wrapper.find('.lm-video-studio__hero-svg').exists()).toBe(true)
     expect(wrapper.find('.lm-video-studio__hero-title').text()).toBe('暂无已发布的视频生成模型')
     expect(wrapper.find('.lm-video-studio__hero-desc').exists()).toBe(false)
+
+    // 视频：无模型时仍可切换图生视频与分辨率，并重置回默认 1080p
+    const i2vBtn = wrapper
+      .findAll('.lm-video-studio__segment-btn')
+      .find((btn) => btn.text().trim() === '图生视频')
+    expect(i2vBtn).toBeTruthy()
+    await i2vBtn!.trigger('click')
+    expect(i2vBtn!.classes()).toContain('lm-video-studio__segment-btn--active')
+    expect(wrapper.findAll('.lm-video-studio__frames .lm-upload-slot')).toHaveLength(2)
+    expect(wrapper.find('.lm-video-studio__frames .lm-upload-slot--disabled').exists()).toBe(false)
+
+    const videoMiniBtn = (label: string) =>
+      wrapper.findAll('.lm-video-studio__mini-btn').find((btn) => btn.text().trim() === label)
+    await videoMiniBtn('720p')!.trigger('click')
+    expect(wrapper.find('.lm-video-studio .lm-playground__value').text()).toBe('1280x720')
+    expect(videoMiniBtn('720p')!.classes()).toContain('lm-video-studio__mini-btn--active')
+    await wrapper.find('.lm-playground__panel-head button').trigger('click')
+    await nextTick()
+    expect(wrapper.find('.lm-video-studio .lm-playground__value').text()).toBe('1920x1080')
+    expect(videoMiniBtn('1080p')!.classes()).toContain('lm-video-studio__mini-btn--active')
 
     wrapper.unmount()
   })

@@ -142,17 +142,6 @@ const SUB_MODES: { value: PlaygroundVideoSubMode; label: string }[] = [
 const DURATION_OPTIONS = [5, 8, 10] as const
 const RESOLUTION_OPTIONS: PlaygroundVideoResolution[] = ['720p', '1080p']
 
-/** 无可用模型时滑块与开关禁用态覆写:去掉亮色轨,统一收敛为中性灰。 */
-const DISABLED_SLIDER_THEME = {
-  fillColor: 'var(--c-line-strong)',
-  fillColorHover: 'var(--c-line-strong)',
-  dotBorder: '1px solid var(--c-line-strong)',
-}
-
-const DISABLED_SWITCH_THEME = {
-  railColorActive: 'var(--c-line-strong)',
-}
-
 const motionLabel = computed(() => {
   if (params.motionLevel <= 3) return `轻柔 (${params.motionLevel})`
   if (params.motionLevel <= 7) return `适中 (${params.motionLevel})`
@@ -223,7 +212,6 @@ function handlePromptKeydown(event: KeyboardEvent) {
 }
 
 function handleReset() {
-  if (!hasModels.value) return
   resetParams()
   message.success('调试参数已重置')
 }
@@ -387,17 +375,11 @@ defineExpose({ getCodeSnapshot })
 
 <template>
   <div class="lm-video-studio">
-    <!-- 左侧:固定宽参数配置栏(无可用模型时整栏进入禁用态) -->
-    <aside
-      class="lm-playground__panel"
-      :class="{
-        'lm-playground__panel--open': panelOpen,
-        'lm-playground__panel--disabled': !hasModels,
-      }"
-    >
+    <!-- 左侧:固定宽参数配置栏 -->
+    <aside class="lm-playground__panel" :class="{ 'lm-playground__panel--open': panelOpen }">
       <div class="lm-playground__panel-head">
         <h3 class="lm-playground__panel-title">参数配置</h3>
-        <n-button quaternary size="tiny" :disabled="!hasModels" @click="handleReset">
+        <n-button quaternary size="tiny" @click="handleReset">
           <template #icon>
             <n-icon :component="ArrowUndoOutline" />
           </template>
@@ -405,247 +387,225 @@ defineExpose({ getCodeSnapshot })
         </n-button>
       </div>
 
-      <n-tooltip :disabled="hasModels" placement="right">
-        <template #trigger>
-          <div class="lm-playground__panel-body">
-            <!-- 子模式切换:文生视频 / 图生视频 -->
-            <div class="lm-video-studio__segment" :class="{ 'is-disabled': !hasModels }">
-              <button
-                v-for="item in SUB_MODES"
-                :key="item.value"
-                type="button"
-                :disabled="!hasModels"
-                class="lm-video-studio__segment-btn"
-                :class="{ 'lm-video-studio__segment-btn--active': params.subMode === item.value }"
-                @click="params.subMode = item.value"
-              >
-                {{ item.label }}
-              </button>
-            </div>
+      <div class="lm-playground__panel-body">
+        <!-- 子模式切换:文生视频 / 图生视频 -->
+        <div class="lm-video-studio__segment">
+          <button
+            v-for="item in SUB_MODES"
+            :key="item.value"
+            type="button"
+            class="lm-video-studio__segment-btn"
+            :class="{ 'lm-video-studio__segment-btn--active': params.subMode === item.value }"
+            @click="params.subMode = item.value"
+          >
+            {{ item.label }}
+          </button>
+        </div>
 
-            <!-- 模型选择(含实例健康状态圆点与框架标识) -->
-            <div class="lm-playground__field">
-              <span class="lm-playground__label lm-playground__label--required">推理模型</span>
-              <LmSelect
-                v-model:value="params.model"
-                :options="models"
-                :render-label="renderModelOptionLabel"
-                :disabled="!hasModels"
-                :status="modelInvalid ? 'error' : undefined"
-                :placeholder="hasModels ? '请选择视频生成模型' : '暂无可用视频模型'"
-                filterable
-              />
-              <div v-if="currentModelWarning" class="lm-video-studio__health-warn">
-                <n-icon :component="AlertCircleOutline" />
-                <span>{{ currentModelWarning }}</span>
-              </div>
-              <div v-if="currentModelOption?.tags?.length" class="lm-video-studio__caps">
-                <span
-                  v-for="tag in currentModelOption.tags"
-                  :key="tag"
-                  class="lm-video-studio__cap-tag"
-                >
-                  {{ tag }}
-                </span>
-              </div>
-            </div>
+        <!-- 模型选择(含实例健康状态圆点与框架标识) -->
+        <div class="lm-playground__field">
+          <span class="lm-playground__label lm-playground__label--required">推理模型</span>
+          <LmSelect
+            v-model:value="params.model"
+            :options="models"
+            :render-label="renderModelOptionLabel"
+            :status="modelInvalid ? 'error' : undefined"
+            :placeholder="hasModels ? '请选择视频生成模型' : '暂无可用视频模型'"
+            filterable
+          />
+          <div v-if="currentModelWarning" class="lm-video-studio__health-warn">
+            <n-icon :component="AlertCircleOutline" />
+            <span>{{ currentModelWarning }}</span>
+          </div>
+          <div v-if="currentModelOption?.tags?.length" class="lm-video-studio__caps">
+            <span
+              v-for="tag in currentModelOption.tags"
+              :key="tag"
+              class="lm-video-studio__cap-tag"
+            >
+              {{ tag }}
+            </span>
+          </div>
+        </div>
 
-            <!-- 首尾帧双槽位(图生视频) -->
-            <div v-if="params.subMode === 'i2v'" class="lm-playground__field">
-              <div class="lm-playground__label-row">
-                <span class="lm-playground__label lm-playground__label--required">关键帧控制</span>
-                <n-button
-                  v-if="params.firstFrame || params.lastFrame"
-                  text
-                  size="tiny"
-                  type="primary"
-                  :disabled="!hasModels"
-                  @click="swapFrames"
-                >
-                  <template #icon>
-                    <n-icon :component="SwapHorizontalOutline" />
-                  </template>
-                  互换首尾帧
-                </n-button>
-              </div>
-              <div class="lm-video-studio__frames">
-                <MediaUploadSlot
-                  compact
-                  :disabled="!hasModels"
-                  :preview-url="params.firstFrame"
-                  title="首帧"
-                  subtitle="必填"
-                  @select="setFirstFrameFile"
-                  @clear="clearFirstFrame"
-                />
-                <MediaUploadSlot
-                  compact
-                  :disabled="!hasModels"
-                  :preview-url="params.lastFrame"
-                  title="尾帧"
-                  subtitle="可选"
-                  @select="setLastFrameFile"
-                  @clear="clearLastFrame"
-                />
-              </div>
-            </div>
+        <!-- 首尾帧双槽位(图生视频) -->
+        <div v-if="params.subMode === 'i2v'" class="lm-playground__field">
+          <div class="lm-playground__label-row">
+            <span class="lm-playground__label lm-playground__label--required">关键帧控制</span>
+            <n-button
+              v-if="params.firstFrame || params.lastFrame"
+              text
+              size="tiny"
+              type="primary"
+              @click="swapFrames"
+            >
+              <template #icon>
+                <n-icon :component="SwapHorizontalOutline" />
+              </template>
+              互换首尾帧
+            </n-button>
+          </div>
+          <div class="lm-video-studio__frames">
+            <MediaUploadSlot
+              compact
+              :preview-url="params.firstFrame"
+              title="首帧"
+              subtitle="必填"
+              @select="setFirstFrameFile"
+              @clear="clearFirstFrame"
+            />
+            <MediaUploadSlot
+              compact
+              :preview-url="params.lastFrame"
+              title="尾帧"
+              subtitle="可选"
+              @select="setLastFrameFile"
+              @clear="clearLastFrame"
+            />
+          </div>
+        </div>
 
-            <!-- 独立纵向表单项:视频时长 -->
-            <div class="lm-playground__field">
-              <span class="lm-playground__label">视频时长</span>
-              <div class="lm-video-studio__mini-seg" :class="{ 'is-disabled': !hasModels }">
-                <button
-                  v-for="sec in DURATION_OPTIONS"
-                  :key="sec"
-                  type="button"
-                  :disabled="!hasModels"
-                  class="lm-video-studio__mini-btn"
-                  :class="{ 'lm-video-studio__mini-btn--active': params.duration === sec }"
-                  @click="params.duration = sec"
-                >
-                  {{ sec }}s
-                </button>
-              </div>
-            </div>
+        <!-- 独立纵向表单项:视频时长 -->
+        <div class="lm-playground__field">
+          <span class="lm-playground__label">视频时长</span>
+          <div class="lm-video-studio__mini-seg">
+            <button
+              v-for="sec in DURATION_OPTIONS"
+              :key="sec"
+              type="button"
+              class="lm-video-studio__mini-btn"
+              :class="{ 'lm-video-studio__mini-btn--active': params.duration === sec }"
+              @click="params.duration = sec"
+            >
+              {{ sec }}s
+            </button>
+          </div>
+        </div>
 
-            <!-- 独立纵向表单项:分辨率 -->
-            <div class="lm-playground__field">
-              <span class="lm-playground__label">输出分辨率</span>
-              <div class="lm-video-studio__mini-seg" :class="{ 'is-disabled': !hasModels }">
-                <button
-                  v-for="res in RESOLUTION_OPTIONS"
-                  :key="res"
-                  type="button"
-                  :disabled="!hasModels"
-                  class="lm-video-studio__mini-btn"
-                  :class="{ 'lm-video-studio__mini-btn--active': params.resolution === res }"
-                  @click="setResolution(res)"
-                >
-                  {{ res }}
-                </button>
-              </div>
-            </div>
+        <!-- 独立纵向表单项:分辨率 -->
+        <div class="lm-playground__field">
+          <span class="lm-playground__label">输出分辨率</span>
+          <div class="lm-video-studio__mini-seg">
+            <button
+              v-for="res in RESOLUTION_OPTIONS"
+              :key="res"
+              type="button"
+              class="lm-video-studio__mini-btn"
+              :class="{ 'lm-video-studio__mini-btn--active': params.resolution === res }"
+              @click="setResolution(res)"
+            >
+              {{ res }}
+            </button>
+          </div>
+        </div>
 
-            <!-- 画幅比例可视化选择器(与当前分辨率严格联动) -->
-            <div class="lm-playground__field">
-              <div class="lm-playground__label-row">
-                <span class="lm-playground__label">画幅比例</span>
-                <span class="lm-playground__value">{{ params.size }}</span>
-              </div>
-              <AspectRatioPicker
-                :model-value="params.aspectRatio"
-                :options="videoAspectRatioOptions"
-                :columns="3"
-                :disabled="!hasModels"
-                @update:model-value="setAspectRatio"
-              />
-            </div>
+        <!-- 画幅比例可视化选择器(与当前分辨率严格联动) -->
+        <div class="lm-playground__field">
+          <div class="lm-playground__label-row">
+            <span class="lm-playground__label">画幅比例</span>
+            <span class="lm-playground__value">{{ params.size }}</span>
+          </div>
+          <AspectRatioPicker
+            :model-value="params.aspectRatio"
+            :options="videoAspectRatioOptions"
+            :columns="3"
+            @update:model-value="setAspectRatio"
+          />
+        </div>
 
-            <!-- 音效开关 + 运镜动态幅度 -->
-            <div class="lm-playground__field lm-playground__field--row">
-              <div class="lm-playground__label-row">
-                <span class="lm-playground__label">同步生成音效</span>
-                <n-switch
-                  v-model:value="params.generateAudio"
-                  :disabled="!hasModels"
-                  :theme-overrides="!hasModels ? DISABLED_SWITCH_THEME : undefined"
-                  size="small"
-                />
-              </div>
-              <span class="lm-playground__hint">按画面节奏同步生成环境音与声效</span>
-            </div>
+        <!-- 音效开关 + 运镜动态幅度 -->
+        <div class="lm-playground__field lm-playground__field--row">
+          <div class="lm-playground__label-row">
+            <span class="lm-playground__label">同步生成音效</span>
+            <n-switch
+              v-model:value="params.generateAudio"
+              size="small"
+            />
+          </div>
+          <span class="lm-playground__hint">按画面节奏同步生成环境音与声效</span>
+        </div>
 
-            <div class="lm-playground__field">
-              <div class="lm-playground__label-row">
-                <span class="lm-playground__label">运动幅度</span>
-                <span class="lm-playground__value">{{ motionLabel }}</span>
-              </div>
-              <n-slider
-                v-model:value="params.motionLevel"
-                :disabled="!hasModels"
-                :theme-overrides="!hasModels ? DISABLED_SLIDER_THEME : undefined"
-                class="lm-playground__slider"
-                :min="1"
-                :max="10"
-                :step="1"
-              />
-            </div>
+        <div class="lm-playground__field">
+          <div class="lm-playground__label-row">
+            <span class="lm-playground__label">运动幅度</span>
+            <span class="lm-playground__value">{{ motionLabel }}</span>
+          </div>
+          <n-slider
+            v-model:value="params.motionLevel"
+            class="lm-playground__slider"
+            :min="1"
+            :max="10"
+            :step="1"
+          />
+        </div>
 
-            <!-- 常驻展开的核心工程参数:运镜 / Seed(锁定/随机) / 负向词 -->
-            <div class="lm-playground__group-title">工程参数</div>
+        <!-- 常驻展开的核心工程参数:运镜 / Seed(锁定/随机) / 负向词 -->
+        <div class="lm-playground__group-title">工程参数</div>
 
-            <div class="lm-playground__field">
-              <span class="lm-playground__label">运镜控制</span>
-              <LmSelect
-                v-model:value="params.cameraMotion"
-                :options="PLAYGROUND_VIDEO_CAMERA_OPTIONS"
-                :disabled="!hasModels"
-              />
-            </div>
+        <div class="lm-playground__field">
+          <span class="lm-playground__label">运镜控制</span>
+          <LmSelect
+            v-model:value="params.cameraMotion"
+            :options="PLAYGROUND_VIDEO_CAMERA_OPTIONS"
+          />
+        </div>
 
-            <div class="lm-playground__field">
-              <div class="lm-playground__label-row">
-                <span class="lm-playground__label">随机种子 Seed</span>
-                <div class="lm-video-studio__seed-ops">
-                  <n-tooltip placement="top">
-                    <template #trigger>
-                      <n-button
-                        text
-                        size="tiny"
-                        :type="seedLocked ? 'primary' : 'default'"
-                        :disabled="!hasModels"
-                        class="lm-video-studio__seed-action"
-                        @click="toggleSeedLock"
-                      >
-                        <template #icon>
-                          <n-icon :component="seedLocked ? LockClosedOutline : LockOpenOutline" />
-                        </template>
-                        {{ seedLocked ? '已锁定' : '锁定' }}
-                      </n-button>
-                    </template>
-                    {{
-                      seedLocked
-                        ? '已锁定固定 Seed 便于 AB 对照，点击解锁'
-                        : '锁定当前 Seed（为空时自动生成）'
-                    }}
-                  </n-tooltip>
+        <div class="lm-playground__field">
+          <div class="lm-playground__label-row">
+            <span class="lm-playground__label">随机种子 Seed</span>
+            <div class="lm-video-studio__seed-ops">
+              <n-tooltip placement="top">
+                <template #trigger>
                   <n-button
                     text
                     size="tiny"
-                    :disabled="!hasModels"
+                    :type="seedLocked ? 'primary' : 'default'"
                     class="lm-video-studio__seed-action"
-                    @click="randomizeSeed"
+                    @click="toggleSeedLock"
                   >
                     <template #icon>
-                      <n-icon :component="ShuffleOutline" />
+                      <n-icon :component="seedLocked ? LockClosedOutline : LockOpenOutline" />
                     </template>
-                    随机
+                    {{ seedLocked ? '已锁定' : '锁定' }}
                   </n-button>
-                </div>
-              </div>
-              <n-input
-                v-model:value="params.seed"
-                :disabled="!hasModels"
-                :readonly="seedLocked"
-                placeholder="留空则每次随机生成"
-                clearable
-              />
-            </div>
-
-            <div class="lm-playground__field">
-              <span class="lm-playground__label">反向提示词</span>
-              <n-input
-                v-model:value="params.negativePrompt"
-                type="textarea"
-                :disabled="!hasModels"
-                :autosize="{ minRows: 2, maxRows: 4 }"
-                placeholder="排除画面缺陷，如：画面闪烁、畸变、字幕水印..."
-              />
+                </template>
+                {{
+                  seedLocked
+                    ? '已锁定固定 Seed 便于 AB 对照，点击解锁'
+                    : '锁定当前 Seed（为空时自动生成）'
+                }}
+              </n-tooltip>
+              <n-button
+                text
+                size="tiny"
+                class="lm-video-studio__seed-action"
+                @click="randomizeSeed"
+              >
+                <template #icon>
+                  <n-icon :component="ShuffleOutline" />
+                </template>
+                随机
+              </n-button>
             </div>
           </div>
-        </template>
-        {{ NO_MODEL_TIP }}
-      </n-tooltip>
+          <n-input
+            v-model:value="params.seed"
+            :readonly="seedLocked"
+            placeholder="留空则每次随机生成"
+            clearable
+          />
+        </div>
+
+        <div class="lm-playground__field">
+          <span class="lm-playground__label">反向提示词</span>
+          <n-input
+            v-model:value="params.negativePrompt"
+            type="textarea"
+            :autosize="{ minRows: 2, maxRows: 4 }"
+            placeholder="排除画面缺陷，如：画面闪烁、畸变、字幕水印..."
+          />
+        </div>
+      </div>
     </aside>
 
     <!-- 右侧:浅灰异步任务队列主区 -->
@@ -1940,16 +1900,6 @@ defineExpose({ getCodeSnapshot })
   background: var(--c-fill-1);
   border-right: 1px solid var(--c-line-strong);
   border-radius: 0;
-}
-.lm-playground__panel--disabled .lm-playground__panel-body {
-  cursor: not-allowed;
-}
-.lm-playground__panel--disabled .lm-playground__label {
-  color: var(--c-secondary);
-}
-.lm-playground__panel--disabled .lm-playground__slider {
-  --n-fill-color: var(--c-line-strong);
-  --n-fill-color-hover: var(--c-line-strong);
 }
 .lm-playground__panel-head {
   display: flex;
