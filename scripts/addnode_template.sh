@@ -48,6 +48,26 @@ valid_mount() {
         && { [ -z "$mode" ] || [[ "$mode" =~ ^[A-Za-z][A-Za-z,]{0,15}$ ]]; }
 }
 
+# 设备不可用时的统一确认口：交互输入 y 继续，其余退出。位置须在首次调用之前。
+bootstrap_confirm_or_exit() {
+    local title="$1"; shift
+    echo "警告: $title"
+    local line
+    for line in "$@"; do echo "  $line"; done
+    # 只屏蔽打开 tty 的报错，保留后续命令的 stderr。
+    if [ -n "${LLMPOD_BOOTSTRAP_ASSUME_YES:-}" ] || ! { [ -t 1 ] && { exec 3<>/dev/tty; } 2>/dev/null; }; then
+        echo "  无法交互确认。修复后重试。"
+        exit 1
+    fi
+    local ans
+    IFS= read -r -p "  是否继续安装？[y/N]: " -t 60 -u 3 ans || ans=""
+    case "$ans" in
+        y|Y|yes|YES) ;;
+        *) echo "已退出。修复后重试。"; exit 1 ;;
+    esac
+    echo "已按当前配置继续。"
+}
+
 detect_cpu_arch() {
     case "$1" in
         x86_64|amd64) printf 'amd64\n' ;;
@@ -144,10 +164,14 @@ if ! docker info > /dev/null 2>&1; then
 fi
 
 # 只识别显示设备，避免将 NVIDIA 网卡误判为 GPU。
+# NVIDIA_HW_PROBED 区分「探测过且没有」与「压根没探测」：lspci 缺失时不能断言无卡。
 NVIDIA_HW_PRESENT=0
-if command -v lspci &> /dev/null \
-   && lspci 2>/dev/null | grep -Eqi '(vga compatible controller|3d controller|display controller).*nvidia'; then
-    NVIDIA_HW_PRESENT=1
+NVIDIA_HW_PROBED=0
+if command -v lspci &> /dev/null; then
+    NVIDIA_HW_PROBED=1
+    if lspci 2>/dev/null | grep -Eqi '(vga compatible controller|3d controller|display controller).*nvidia'; then
+        NVIDIA_HW_PRESENT=1
+    fi
 fi
 
 # 检测到 NVIDIA GPU 但没有驱动：交互确认后用官网脚本安装；损坏驱动仍走人工。
@@ -229,6 +253,13 @@ if command -v nvidia-smi &> /dev/null; then
     if nvidia-smi -L &> /dev/null; then
         NVIDIA_DRIVER_OK=1
         echo "NVIDIA 驱动已就绪。"
+    elif [ "$NVIDIA_HW_PROBED" = "1" ] && [ "$NVIDIA_HW_PRESENT" != "1" ]; then
+        # 探测过、确认没有 NVIDIA 显示设备：nvidia-smi 是残留（如磁盘从 GPU 机器搬来），
+        # 由用户确认是否按纯 CPU 继续，不静默降级。
+        bootstrap_confirm_or_exit \
+            "未检测到 NVIDIA 显示设备，但存在 nvidia-smi（驱动残留）。" \
+            "输入 y 按纯 CPU（无 GPU）继续安装。"
+        GPU_SKIP_REASON="无 NVIDIA 显示设备，忽略驱动残留"
     else
         bootstrap_confirm_or_exit \
             "NVIDIA 驱动不可用（nvidia-smi -L 失败）。" \
@@ -280,26 +311,6 @@ echo "LLMPod 节点引导"
 echo "集群 $CLUSTER_ID · 节点 $NODE_NAME · 容器 $CONTAINER_NAME"
 echo "镜像 $IMAGE"
 echo ""
-
-bootstrap_confirm_or_exit() {
-    local title="$1"; shift
-    echo "警告: $title"
-    local line
-    for line in "$@"; do echo "  $line"; done
-    # 只屏蔽打开 tty 的报错，保留后续命令的 stderr。
-    if [ -n "${LLMPOD_BOOTSTRAP_ASSUME_YES:-}" ] || ! { [ -t 1 ] && { exec 3<>/dev/tty; } 2>/dev/null; }; then
-        echo "  无法交互确认。修复后重试。"
-        exit 1
-    fi
-    local ans
-    IFS= read -r -p "  输入 c 跳过该设备，回车退出: " -t 60 -u 3 ans || ans=""
-    if [ "$ans" != "c" ] && [ "$ans" != "C" ]; then
-        echo "已退出。修复后重试。"
-        exit 1
-    fi
-    echo "已跳过该设备。"
-}
-
 
 # NVIDIA 官方仓库：仅在驱动正常、Docker 缺少 nvidia 运行时时安装。
 install_nvidia_toolkit() {
