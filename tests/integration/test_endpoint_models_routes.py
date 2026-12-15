@@ -3,10 +3,8 @@
 覆盖 ``POST /admin/endpoints``（统一登记：模型数组，单条即长度 1）与
 ``POST /admin/endpoints/models``（拉清单）两条路由的契约：
 
-- 登记：验证分两层——第一个模型 chat 强验证（真生成，验 Key/地址/path），其余
-  模型清单成员资格（一次 GET /models）；N=1 只剩 chat 层。全过才写（请求内重名 /
-  库内已登记 / 探测不通 / 其余模型不在清单 → 422 点名且一行不落）；跳过校验
-  （全局开关 / skip_probe）时零上游调用；name 缺省回 served_model；
+- 登记默认通过一次 GET /models 校验模型，未指定操作时不触发真实推理。
+  请求内重名、已登记、鉴权失败、清单缺项均不写入。跳过校验时不访问上游。
 - 拉清单：200 带去重排序 id；上游拒绝 422 带原文（区别于 /test 的恒 200——
   本接口的产物就是清单，失败即无法履约）；
 - 两条路由均受 ``require_permission`` 保护（无会话 401）。
@@ -111,9 +109,9 @@ class TestFetchModelsRoute:
 class TestCreateRoute:
     """``POST /admin/endpoints``：统一登记（模型数组），全过才写，一行不落。"""
 
-    async def test_single_model_chats_only(self, client: AsyncClient, session, monkeypatch):
-        """单条（长度 1）：只发一次 chat 强验证，不拉清单——与旧单条登记行为一致。"""
-        seen = install_probe_transport(monkeypatch, replies(200))
+    async def test_single_model_without_operations_only_checks_catalog(self, client: AsyncClient, session, monkeypatch):
+        """无操作声明时，登记不会要求模型支持对话。"""
+        seen = install_probe_transport(monkeypatch, replies(200, models_payload("m1")))
 
         response = await client.post(
             BASE,
@@ -130,15 +128,15 @@ class TestCreateRoute:
         assert [row["served_model"] for row in data] == ["m1"]
         assert data[0]["name"] == "展示名"
         assert data[0]["upstream_type"] == "external"
-        # 只有一次上游调用：chat 探测（POST 主路径），没有 GET /models
+        assert data[0]["operations"] == []
         assert len(seen) == 1
-        assert seen[0].method == "POST"
-        assert seen[0].url == "https://api.example.com/v1/chat/completions"
+        assert seen[0].method == "GET"
+        assert seen[0].url == "https://api.example.com/v1/models"
         rows = session.all(ModelEndpoint)
         assert len(rows) == 1 and rows[0].api_key == "sk-1" and rows[0].enabled
 
     async def test_creates_all_models(self, client: AsyncClient, session, monkeypatch):
-        """多模型：第一个 chat 强验证 + 一次 GET /models 成员资格，建 N 行。"""
+        """批量登记所有模型共用一次清单查询。"""
         seen = install_probe_transport(monkeypatch, replies(200, models_payload("m1", "m2")))
 
         response = await client.post(
@@ -156,16 +154,13 @@ class TestCreateRoute:
         assert [row["served_model"] for row in data] == ["m1", "m2"]  # 请求序
         assert data[0]["name"] == "m1"  # 缺省回模型名
         assert data[1]["name"] == "展示名"
-        # 两次上游调用：chat 探第一个（POST 主路径）+ 一次 GET /models（非逐模型 chat）
-        assert [r.method for r in seen] == ["POST", "GET"]
-        assert seen[0].url == "https://api.example.com/v1/chat/completions"
-        assert seen[1].url == "https://api.example.com/v1/models"
+        assert [(r.method, r.url.path) for r in seen] == [("GET", "/v1/models")]
         rows = session.all(ModelEndpoint)
         assert sorted(r.served_model for r in rows) == ["m1", "m2"]
         assert all(r.api_key == "sk-1" and r.enabled for r in rows)
 
     async def test_first_model_probe_failure_rejects_without_writing(self, client: AsyncClient, session, monkeypatch):
-        """chat 强验证不通（Key 错/地址错）：422 带上游原文，一行不落。"""
+        """模型清单拉取失败（Key 错/地址错）：422 带上游原文，一行不落。"""
         upstream_error = '{"error":{"message":"Incorrect API key"}}'
         seen = install_probe_transport(monkeypatch, replies(401, upstream_error))
 
@@ -181,10 +176,10 @@ class TestCreateRoute:
         assert response.status_code == 422
         assert upstream_error in response.json()["message"]
         assert session.all(ModelEndpoint) == []
-        assert len(seen) == 1  # chat 失败即止，不再拉清单
+        assert len(seen) == 1
 
     async def test_missing_model_rejected_without_writing(self, client: AsyncClient, session, monkeypatch):
-        """其余模型不在上游清单：422 点名缺失项，一行不落（chat 只覆盖第一个）。"""
+        """模型不在上游清单时 422 点名缺失项，一行不落。"""
         install_probe_transport(monkeypatch, replies(200, models_payload("m1")))
 
         response = await client.post(
@@ -199,6 +194,21 @@ class TestCreateRoute:
         assert response.status_code == 422
         assert "m-gone" in response.json()["message"]
         assert session.all(ModelEndpoint) == []
+
+    @pytest.mark.parametrize("status", [404, 405])
+    async def test_manual_registration_without_catalog(self, client, session, monkeypatch, status):
+        seen = install_probe_transport(monkeypatch, replies(status))
+        response = await client.post(
+            BASE,
+            json={"protocol": "openai", "api_base": "https://image.test/v1", "models": [{"served_model": "image1"}]},
+        )
+        assert response.status_code == 200
+        (row,) = session.all(ModelEndpoint)
+        assert row.operations == []
+        report = await client.post(f"{BASE}/test", json={"endpoint_id": row.id})
+        assert report.json()["data"]["status_code"] == status
+        assert row.health_status == "healthy"
+        assert [(r.method, r.url.path) for r in seen] == [("GET", "/v1/models")] * 2
 
     async def test_existing_registration_rejected(self, client: AsyncClient, session, monkeypatch):
         """库内已有同 (api_base, protocol, served_model) 外部端点：422 点名，不重复建。"""
@@ -221,7 +231,7 @@ class TestCreateRoute:
     async def test_existing_other_base_not_rejected(self, client: AsyncClient, session, monkeypatch):
         """不同 api_base 的同名模型不算重复（同一模型多供应商接入是正当需求）。"""
         session.preload(endpoint_row(api_base="https://other.example.com/v1", served_model="m1"))
-        install_probe_transport(monkeypatch, replies(200))
+        install_probe_transport(monkeypatch, replies(200, models_payload("m1")))
 
         response = await client.post(
             BASE,
@@ -251,7 +261,7 @@ class TestCreateRoute:
         assert session.all(ModelEndpoint) == []
 
     async def test_skip_probe_skips_upstream_call(self, client: AsyncClient, session, monkeypatch):
-        """skip_probe=true：chat 与清单两层全跳，不连上游直接登记（探到桩即红）。"""
+        """skip_probe=true：跳过清单校验，不连上游直接登记（探到桩即红）。"""
         seen = install_probe_transport(
             monkeypatch,
             lambda request: pytest.fail("skip_probe=true 不应连上游"),

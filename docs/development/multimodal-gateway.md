@@ -2,11 +2,11 @@
 
 [文档目录](../README.md) · [curl 调用示例](../usage/api.md#图片与语音) · [推理接口](#推理请求与响应) · [音色管理](#音色管理) · [端点与发布](#端点与发布) · [计量与日志](#计量与日志) · [网关错误](#网关错误)
 
-2026-12-15，覆盖 `b0016e29` 至 `96daf872`（含首尾，共 4 个提交）。本期提供 5 个推理操作和 3 个音色管理接口，使用 HTTP，流式响应支持 SSE 或音频字节流。无 Realtime WebSocket、视频生成或 Files API。
+2026-12-15 更新。本期提供 5 个推理操作和 3 个音色管理接口，使用 HTTP，流式响应支持 SSE 或音频字节流。无 Realtime WebSocket、视频生成或 Files API。
 
 ## 接口一览
 
-| 方法与网关路径 | 模型类别 `model_type` | 端点 `operations` 声明 | 请求 | 成功响应 |
+| 方法与网关路径 | 模型类别 `model_type` | 网关操作标识 `operation` | 请求 | 成功响应 |
 | --- | --- | --- | --- | --- |
 | `POST /v1/images/generations` | `image` | `openai.images_generations` | JSON | 图片 JSON、文件或 SSE |
 | `POST /v1/images/edits` | `image` | `openai.images_edits` | multipart 或 JSON | 同图片生成 |
@@ -35,7 +35,13 @@
 | `GET /api/v1/tenant/models` | `data[]` 为已发布且未被本租户封禁的路由，含类别和定价，未按某个 Key 过滤 |
 | `GET /v1/models` | `data[].id` 为当前 API Key 可见的别名，含 Key 授权过滤，不返回类别、定价或 `operations` |
 
-`model_type` 表示类别。实际调用要求路由绑定已启用、端点已启用且健康，端点的 `operations` 包含对应操作。模型可见但没有可用端点时返回 `503 no_available_endpoint`。
+`model_type` 表示类别。请求路径决定网关操作和计费方式。发布别名决定可用的绑定，绑定和端点均须启用，端点须健康且与请求协议族相同。模型可见但没有可用端点时返回 `503 no_available_endpoint`。
+
+**外部供应商按发布的分流策略选择。** 网关不按 `model_type` 或供应商的 `operations` 筛选外部模型。即使历史记录只有 `openai.chat`，也可以收到同一发布下的生图、语音等 OpenAI 请求。本地部署仍按引擎支持的操作筛选。
+
+例如，`image1` 发布为 `image2` 后，调用 `POST /v1/images/generations` 传 `model:"image2"`，网关向该上游发送 `model:"image1"`。若同一别名绑定了多个同协议供应商，网关按优先级、会话亲和与权重选路。
+
+**混合绑定对话、生图、语音模型时，无法保证按 URL 选中支持该功能的供应商。** 例如，`default` 下的语音合成请求可能先发给对话模型，收到上游错误后再按发布的失败切换策略尝试其他模型。同一请求的内容可能发送给多个供应商。
 
 ## 推理请求与响应
 
@@ -48,7 +54,7 @@ JSON 使用 `application/json`，multipart 使用带 `boundary` 的 `multipart/f
 `POST /v1/images/generations` 使用 JSON，传 `model` 和生成提示词 `prompt`。
 
 ```json
-{"model":"image-demo","prompt":"雨后的山谷","size":"1024x1024","n":1}
+{"model":"image2","prompt":"雨后的山谷","size":"1024x1024","n":1}
 ```
 
 编辑请求（`POST /v1/images/edits`）同样传 `model`、`prompt`，另提供原图和可选遮罩。
@@ -139,9 +145,9 @@ JSON 使用 `application/json`，multipart 使用带 `boundary` 的 `multipart/f
 
 | 方法与路径 | 入参和返回值 |
 | --- | --- |
-| `POST /endpoints` | `protocol:"openai"`、`api_base`、`models`（1～100 项），可选上游 `api_key`。每项传 `served_model` 和对应 `operations`。返回 `data[]` 端点数组 |
+| `POST /endpoints` | `protocol:"openai"`、`api_base`、`models`（1～100 项），可选上游 `api_key`。每项必填 `served_model`，可选 `name`、`operations`。返回 `data[]` 端点数组 |
 | `GET /endpoints` | `data[]` 含 `id`、`served_model`、`protocol`、`operations`、`enabled`、`health_status` 等，不返回上游密钥 |
-| `POST /endpoints/{endpoint_id}/update` | 顶层 `operations` 为完整替换数组，省略或传 `null` 表示不改，`[]` 表示不承接任何操作。返回 `data` 端点对象 |
+| `POST /endpoints/{endpoint_id}/update` | 顶层 `operations` 为完整替换数组，省略或传 `null` 表示不改，`[]` 表示清除探测操作，改用模型清单。返回 `data` 端点对象 |
 | `POST /endpoints/{endpoint_id}/delete` | 删除端点及其路由绑定 |
 | `POST /endpoints/test` | 传 `endpoint_id` 复用已存配置，或直接传 `protocol`、`api_base`、`served_model` 及可选 `api_key`。顶层 `operations` 可覆盖本次探测操作，取首项 |
 
@@ -152,15 +158,16 @@ JSON 使用 `application/json`，multipart 使用带 `boundary` 的 `multipart/f
   "protocol": "openai",
   "api_base": "https://engine.example.com/v1",
   "models": [
-    {"served_model":"image-engine","operations":["openai.images_generations","openai.images_edits"]}
+    {"served_model":"image1"}
   ]
 }
 ```
 
-- 新建时省略 `operations`，OpenAI 端点默认只声明 `openai.chat`。未知操作或协议族不匹配返回 422。多模态请求与探测均按 `api_base` 拼接标准操作路径，忽略主路径字段 `path`。
+- 外部端点省略 `operations` 时保存为 `[]`。此字段仅用于指定探测操作，未知操作或协议族不匹配返回 422。多模态请求与探测均按 `api_base` 拼接标准操作路径，忽略主路径字段 `path`。
 - 外部端点仍有自定义音色时，更换 `api_base` 或删除端点会返回 409。请先删除相关音色。停用端点和轮换密钥仍可进行。
-- 启用自动探测时，登记会对第一个模型的首个操作发起真实推理，可能产生上游费用。其余模型只核对上游模型清单。校验失败返回 422。仅修改 `operations` 不触发自动探测。登记和更新可用 `skip_probe:true` 跳过自动探测。
-- `/endpoints/test` 的探测结论以 HTTP 200 返回，`data` 含 `endpoint_id`、`healthy`、`url`、`status_code`、`detail`、`elapsed_ms`。上游不可达时 `status_code` 为 `null`。按已存配置及首个操作探测时，收到上游 HTTP 响应可更新端点健康状态。参数错误或本地部署端点返回 422，端点不存在返回 404。
+- 登记默认通过一次上游 `GET /models` 核对全部模型，无需发起推理。清单缺项、鉴权失败或连接失败返回 422。清单接口返回 404 或 405 时允许手动登记、更新，诊断接口仍报告该状态，但不会据此将端点标为不可用。
+- 第一个模型指定了非空 `operations` 时，改为真实调用其首项，可能产生上游费用。其余模型仍共用一次清单查询。编辑连接配置或手动诊断时沿用已存探测操作。仅修改 `operations` 不触发自动探测。登记和更新可用 `skip_probe:true` 跳过自动探测。
+- `/endpoints/test` 的探测结论以 HTTP 200 返回，`data` 含 `endpoint_id`、`healthy`、`url`、`status_code`、`detail`、`elapsed_ms`。上游不可达时 `status_code` 为 `null`。按已存配置和探测方式检查时，收到上游 HTTP 响应可更新端点健康状态。参数错误或本地部署端点返回 422，端点不存在返回 404。
 
 ### 发布与定价
 
@@ -170,16 +177,18 @@ JSON 使用 `application/json`，multipart 使用带 `boundary` 的 `multipart/f
 | `GET /publishes` | 返回 `data[].route` 和 `data[].bindings[]`，可用 `status=published` 筛选 |
 | `POST /publishes/{route_id}/update` | 顶层传变更字段，返回的 `data` 直接是路由对象。定价字段省略表示不变，`null` 表示清空 |
 
-示例中 `17` 为登记接口返回的端点 `id`。发布后，网关请求使用 `model:"image-demo"`。
+示例中 `17` 为登记接口返回的端点 `id`。发布后，网关请求使用 `model:"image2"`。
 
 ```json
 {
-  "name": "image-demo",
+  "name": "image2",
   "model_type": "image",
   "bindings": [{"endpoint_id":17}],
   "image_tiers": [{"until_edge":1024,"price":"0.10"},{"price":"0.25"}]
 }
 ```
+
+每个绑定可设置 `priority`（默认 0，数值大的优先）、`weight`（默认 1，同优先级内分流）。推理请求由发布级 `failover_enabled`（默认 `true`）和 `failover_max_retries`（默认 2）控制失败切换。上游在响应开始前拒绝请求时，策略允许则改用其他候选的地址、密钥和模型名重试。没有可重试的候选或次数耗尽时，按最后一次失败返回[网关错误](#网关错误)。开始流式输出后不再换端，音色注册也不换端。
 
 | 定价字段 | 适用范围和单位 |
 | --- | --- |

@@ -33,13 +33,13 @@ from llmpod.core.exceptions import ErrorCode
 from llmpod.db import get_db
 from llmpod.models import ModelEndpoint, VoiceMapping
 
-from _endpoint_probe_helpers import endpoint_row, install_probe_transport, replies, unreachable
+from _endpoint_probe_helpers import endpoint_row, install_probe_transport, models_payload, replies, unreachable
 from _fakes import admin_session
 from _op_session import OpSession
 
 BASE = "/api/v1/admin/endpoints"
 
-_OK_BODY = '{"choices":[]}'
+_OK_BODY = models_payload("gpt-4o", "gpt-4o-mini")
 _UPSTREAM_ERROR = '{"error":{"message":"Incorrect API key provided: sk-***"}}'
 
 
@@ -88,7 +88,7 @@ class TestProbeRoute:
         assert response.status_code == 200
         data = response.json()["data"]
         assert data["healthy"] is True
-        assert data["url"] == "https://api.openai.com/v1/chat/completions"
+        assert data["url"] == "https://api.openai.com/v1/models"
         assert data["status_code"] == 200
         assert data["detail"] is None
         assert seen[0].headers["authorization"] == "Bearer sk-live"
@@ -110,15 +110,16 @@ class TestProbeRoute:
     async def test_falls_back_to_stored_row(self, client: AsyncClient, session, monkeypatch):
         """编辑弹窗拿不到已存 Key：地址不动、只换模型名时，Key 与地址都用库里那份。"""
         session.preload(endpoint_row(api_key="sk-stored", served_model="gpt-4o"))
-        seen = install_probe_transport(monkeypatch, replies(200))
+        seen = install_probe_transport(monkeypatch, replies(200, models_payload("gpt-4o-mini")))
 
         response = await client.post(f"{BASE}/test", json={"endpoint_id": 7, "served_model": "gpt-4o-mini"})
 
         assert response.status_code == 200
         assert response.json()["data"]["endpoint_id"] == 7  # 审计 resource_id 的来源字段
-        assert response.json()["data"]["url"] == "https://api.example.com/v1/chat/completions"
+        assert response.json()["data"]["healthy"] is True
+        assert response.json()["data"]["url"] == "https://api.example.com/v1/models"
         assert seen[0].headers["authorization"] == "Bearer sk-stored"
-        assert '"model":"gpt-4o-mini"' in seen[0].read().decode()
+        assert seen[0].method == "GET"
 
     async def test_changed_base_does_not_carry_stored_key(self, client: AsyncClient, session, monkeypatch):
         """换地址不带走存储 Key（防 Key 外发）：探测无凭据照发，结论仍真实。"""
@@ -128,7 +129,7 @@ class TestProbeRoute:
         response = await client.post(f"{BASE}/test", json={"endpoint_id": 7, "api_base": "https://evil.example.com/v1"})
 
         assert response.status_code == 200
-        assert response.json()["data"]["url"] == "https://evil.example.com/v1/chat/completions"
+        assert response.json()["data"]["url"] == "https://evil.example.com/v1/models"
         assert "authorization" not in seen[0].headers
 
     async def test_rejects_local_endpoint(self, client: AsyncClient, session, monkeypatch):
@@ -232,7 +233,7 @@ class TestProbeRoute:
 
 
 class TestCreateGate:
-    """接入前置闸门：第一个模型 chat 探测不通即 422 且不落库。
+    """接入前置闸门：模型清单查询失败即 422 且不落库。
 
     通过路径 / 跳过档（skip_probe / 全局开关）的行为由
     ``test_endpoint_models_routes.py`` 的登记套件覆盖（断言更强），此处只留
@@ -332,8 +333,8 @@ class TestUpdateGate:
 
         assert response.status_code == 200
         assert seen[0].headers["authorization"] == "Bearer sk-stored"
-        assert str(seen[0].url) == "https://api.example.com/v1/chat/completions"
-        assert '"model":"gpt-4o-mini"' in seen[0].read().decode()
+        assert str(seen[0].url) == "https://api.example.com/v1/models"
+        assert seen[0].method == "GET"
 
     async def test_local_endpoint_never_probed(self, client: AsyncClient, session, monkeypatch):
         """本地部署端点改地址不探测：其健康归部署状态投影。"""
@@ -417,8 +418,8 @@ class TestSchemaContract:
 
 @pytest.mark.parametrize("protocol", ["openai", "anthropic"])
 async def test_protocol_paths(client: AsyncClient, session, monkeypatch, protocol):
-    """两种协议各走各的缺省主路径（协议是登记必填字段，形状由探测地址体现）。"""
-    seen = install_probe_transport(monkeypatch, replies(200, '{"ok":true}'))
+    """未声明操作时，两种协议都查询模型清单。"""
+    seen = install_probe_transport(monkeypatch, replies(200, models_payload("m")))
 
     response = await client.post(
         f"{BASE}/test",
@@ -426,7 +427,8 @@ async def test_protocol_paths(client: AsyncClient, session, monkeypatch, protoco
     )
 
     assert response.status_code == 200
-    assert str(seen[0].url).endswith("/v1/messages" if protocol == "anthropic" else "/v1/chat/completions")
+    assert response.json()["data"]["healthy"] is True
+    assert seen[0].url.path == "/v1/models" and seen[0].method == "GET"
 
 
 @pytest.mark.parametrize(

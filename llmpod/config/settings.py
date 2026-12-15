@@ -127,7 +127,7 @@ class Settings(BaseSettings):
     upstream_cooldown_seconds: int = 60
 
     # ===== 管理端 → 来源端点连通性探测（接入/编辑前置闸门 + /admin/endpoints/test）=====
-    # 外部端点登记时真发一次最小 chat 请求验证 Key / 地址 / 模型名 / 路径；不通即 422 不落库。
+    # 外部端点登记默认核对模型清单，指定探测操作时调用相应推理接口。
     # 关掉只关准入闸门，不影响 /admin/endpoints/test（运维手动诊断不该被连坐）——留作
     # 「容器无外网出口，所有外部端点都登记不进来」这类环境故障的兜底开关。
     endpoint_probe_enabled: bool = True

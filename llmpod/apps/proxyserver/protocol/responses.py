@@ -109,8 +109,7 @@ def _delta_billable(dumped: dict) -> str | None:
 class OpenAIResponsesAdapter(ProtocolAdapter):
     """Responses API 原生直通（不翻译），usage/文本增量在流式逐事件抽出。
 
-    Responses 是 openai 族的面（与 chat 同属一个 openai 族端点行）——protocol 属性
-    是族值，候选过滤按行声明的承接面（operations）判，族等值不再是判据。
+    Responses 与 Chat 同属 OpenAI 协议族，使用独立的标准请求路径。
     """
 
     protocol = "openai"

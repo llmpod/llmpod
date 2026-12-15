@@ -3,8 +3,7 @@
 仅 GET/POST：写操作一律 POST 动作路径（/{id}/update、/{id}/delete），
 不使用 PATCH/PUT/DELETE。
 
-路由清单：``POST /admin/endpoints`` 登记（收模型数组，单条录入即长度 1；验证两层
-分工见 ``post_endpoint`` 文档）、``GET`` 列表、``/models`` 拉上游清单（多选流程的
+路由清单：``POST /admin/endpoints`` 登记（收模型数组，单条录入即长度 1，验证方式见 ``post_endpoint`` 文档）、``GET`` 列表、``/models`` 拉上游清单（多选流程的
 发现出口）、``/test`` 连通性诊断（探测方法的诊断出口，供前端「测一下」与运维
 排查）、``/{id}/update``、``/{id}/delete``。
 """
@@ -32,7 +31,7 @@ from llmpod.apps.webserver.services.endpoint_probe import (
     probe_endpoint,
 )
 from llmpod.core.exceptions import LLMPodValidationError
-from llmpod.config.operations import ALL_OPERATIONS, ANTHROPIC_COUNT_TOKENS, ANTHROPIC_MESSAGES, OPENAI_CHAT
+from llmpod.config.operations import ALL_OPERATIONS
 from llmpod.db import get_db
 from llmpod.models import AuditLog, ModelEndpoint
 from llmpod.permission.permissions import ENDPOINT_READ, ENDPOINT_UPDATE
@@ -51,20 +50,9 @@ log = logging.getLogger("llmpod.apps.webserver.admin.endpoints")
 
 router = APIRouter()
 
-# 登记时的承接面缺省（按协议族）：openai 探 chat（登记探测即 chat 强验证）、
-# anthropic 探 messages。声明别的面（如 responses-only 外部端点）由请求显式给出。
-_FAMILY_DEFAULT_OPERATIONS: dict[str, list[str]] = {
-    "openai": [OPENAI_CHAT],
-    "anthropic": [ANTHROPIC_MESSAGES, ANTHROPIC_COUNT_TOKENS],
-}
-
 
 def _validate_operations(operations: list[str] | None, protocol: str) -> list[str] | None:
-    """承接面声明校验：每项须是操作常量且族段与行的协议族一致（None = 缺省由调用方定）。
-
-    族段校验是网关过滤的前置一致位：openai 族行声明 anthropic.messages 这种组合
-    在运行时永远选不中（过滤按 operation ∈ operations），登记期就该拒。
-    """
+    """可选探测操作必须属于端点的协议族。"""
     if operations is None:
         return None
     unknown = [op for op in operations if op not in ALL_OPERATIONS]
@@ -81,14 +69,16 @@ class CreateEndpointItem(BaseModel):
 
     served_model: str = Field(..., min_length=1, max_length=255, description="上游模型名（如 gpt-4o）")
     name: str | None = Field(None, min_length=1, max_length=255, description="端点展示名；缺省=served_model")
-    operations: list[str] | None = Field(None, description="承接的操作面（openai.chat 等操作常量；缺省按协议族主面）")
+    operations: list[str] | None = Field(
+        None, description="可选探测操作，省略或空数组时只查模型清单，不限制外部端点分流"
+    )
 
 
 class CreateEndpointRequest(BaseModel):
     """登记入参：共享一份连接配置，收模型数组（1..100；单条录入即长度 1 的数组）。"""
 
     protocol: str = Field(
-        ..., pattern="^(openai|anthropic)$", description="协议族：openai | anthropic（承接面见各模型 operations）"
+        ..., pattern="^(openai|anthropic)$", description="协议族：openai | anthropic（网关按协议族匹配外部端点）"
     )
     api_base: str = Field(..., min_length=1, max_length=512, description="转发基址（如 https://api.openai.com/v1）")
     api_key: str | None = Field(None, max_length=255, description="外部 API Key")
@@ -113,9 +103,7 @@ class UpdateEndpointRequest(BaseModel):
         max_length=255,
         description="主面端点子路径（不含版本根 /v1）；不传则不改",
     )
-    operations: list[str] | None = Field(
-        None, description="承接的操作面（openai.chat 等操作常量）；不传则不改——错声明的修正入口"
-    )
+    operations: list[str] | None = Field(None, description="可选探测操作，不传则不改，空数组改用模型清单")
     enabled: bool | None = Field(None, description="启用开关，不传则不改")
     health_status: str | None = Field(None, pattern="^(healthy|degraded|down)$", description="健康状态")
     skip_probe: bool = Field(False, description="连接配置变更时跳过连通性探测")
@@ -124,7 +112,7 @@ class UpdateEndpointRequest(BaseModel):
 class TestEndpointRequest(BaseModel):
     """探测入参：任一项不传就回落 ``endpoint_id`` 那行的存储值（编辑弹窗不回传已存 Key）。"""
 
-    operations: list[str] | None = Field(None, description="探测首个声明操作，不传则沿用已存声明或协议族默认操作")
+    operations: list[str] | None = Field(None, description="探测首个操作，不传沿用已存配置，无操作则查模型清单")
     endpoint_id: int | None = Field(None, description="已登记端点 ID；不传则全部字段由本次入参给出")
     protocol: str | None = Field(None, pattern="^(openai|anthropic)$", description="协议族；不传则用已存行的")
     api_base: str | None = Field(None, min_length=1, max_length=512, description="转发基址；不传则用已存行的")
@@ -186,11 +174,8 @@ async def post_endpoint(
     端点是「可调用的上游」，与发布解耦：登记后需经 /admin/publishes 绑定到
     某个 Route 才会实际承接流量。任一校验不过则一行不写，按请求序返回新建行。
 
-    验证分两层（都受全局 ``endpoint_probe_enabled`` 与请求体 ``skip_probe`` 控制，
-    集中在探测模块判定）：
-
-    - 第一个模型按首个声明操作真调用一次，可能产生上游费用。
-    - 其余模型共用一次 GET /models 清单校验，未列出的模型拒绝登记。
+    默认只核对上游模型清单。第一个模型指定了探测操作时，改为真实调用该操作
+    （可能产生上游费用），其余模型仍共用一次清单查询。可通过 skip_probe 跳过。
 
     其余本地校验：请求内 ``served_model`` 重复 → 422 点名；库内已存在同
     ``(api_base, protocol, served_model)`` 外部端点 → 422 列出已登记名（按入参
@@ -211,27 +196,27 @@ async def post_endpoint(
     for item in body.models:
         _validate_operations(item.operations, body.protocol)
     first = body.models[0]
-    defaults = _FAMILY_DEFAULT_OPERATIONS[body.protocol]
     # 探测前结束读事务（权限门在请求 session 上的 SELECT 已借出连接）：上游往返最长
     # 可走满墙钟时限，拿借出的池连接 idle-in-transaction 等于用一次登记把连接按住——
     # /test 与 update 两个入口同款处理
     await db.commit()
-    await ensure_reachable(
-        ProbeTarget(
-            protocol=body.protocol,
-            api_base=body.api_base,
-            path=body.path,
-            served_model=first.served_model,
-            operation=(first.operations or defaults)[0],
-            api_key=body.api_key,
-        ),
-        skip_probe=body.skip_probe,
-    )
+    if first.operations:
+        await ensure_reachable(
+            ProbeTarget(
+                protocol=body.protocol,
+                api_base=body.api_base,
+                path=body.path,
+                served_model=first.served_model,
+                operation=first.operations[0],
+                api_key=body.api_key,
+            ),
+            skip_probe=body.skip_probe,
+        )
     await ensure_models_present(
         protocol=body.protocol,
         api_base=body.api_base,
         api_key=body.api_key,
-        served_models=requested[1:],
+        served_models=requested[1:] if first.operations else requested,
         skip_probe=body.skip_probe,
     )
 
@@ -246,7 +231,7 @@ async def post_endpoint(
             api_key=body.api_key,
             provider_name=body.provider_name,
             path=body.path,
-            operations=item.operations if item.operations is not None else defaults,
+            operations=item.operations,
         )
         endpoints.append(endpoint)
     await db.commit()
@@ -297,7 +282,7 @@ async def test_endpoint(
     db: AsyncSession = Depends(get_db),
     user: SessionData = Depends(get_current_user),
 ):
-    """按首个声明操作向端点真发一次最小请求，回报「通不通 + 上游原话」。
+    """默认查模型清单，有探测操作时按首项发一次最小推理请求。
 
     结论恒走 200：本接口的契约是**报告结论**——把「Key 错」做成 4xx 会让调用方分不清
     「你的请求写错了」与「上游拒绝了你」。只有三种真错误：入参不足/地址无法解析 422 /
@@ -343,7 +328,11 @@ async def test_endpoint(
     # 写回前先 commit 结束当前事务、再 populate_existing 重读：探测最长可走满墙钟时限，
     # 期间行可能被并发改过（换 Key/改健康），同一 session 的 identity-map 旧对象看不见
     # 外部提交——拿旧快照覆写会把别人刚修好的行打回去；重读后配置仍匹配才写。
-    if target.matches(current, check_operation=True) and result.status_code is not None:
+    if (
+        target.matches(current, check_operation=True)
+        and result.status_code is not None
+        and not result.catalog_unsupported
+    ):
         fresh = await db.get(ModelEndpoint, stored.id, populate_existing=True)
         fresh_target = ProbeTarget.from_stored(fresh) if fresh is not None else None
         if (
@@ -376,9 +365,9 @@ async def update_endpoint_route(
     ``enabled=false`` 或 ``health_status!=healthy`` 会让该端点退出网关候选集
     （快照轮询热更新，无需重启）。
 
-    **连接配置真的有变**时先真连一次上游：不通则 422 且不落库。按值比较（而非「字段传了
-    没有」），故改名、改开关、改健康状态都不触发探测；未传的字段按「不传=不改」契约回落
-    该行存储值——编辑弹窗不回传已存 API Key，不回落的探测必然 401，会把改个名字也拦死。
+    连接配置变更时探测上游，清单接口返回 404 或 405 时允许保存，其他失败返回 422。
+    仅修改名称、开关或健康状态不触发探测。未传的连接字段沿用已存值，
+    更换地址时须另传密钥，避免将已存密钥发往新地址。
     本地部署端点（deployment_id 非空）从不探测：其健康归部署状态投影。
 
     探测通过即把**探测写回的那档** ``down`` 拨回 ``healthy``（显式传了 ``health_status``

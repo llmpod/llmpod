@@ -1,17 +1,7 @@
 """来源端点连通性探测与上游模型清单拉取（管理端专用）。
 
-探测：接入/编辑前置闸门 + ``/admin/endpoints/test`` 诊断。
-模型清单拉取：``/admin/endpoints/models`` 的发现出口 + 登记时其余模型的成员资格
-校验（共用 :func:`fetch_upstream_models`）。
-
-管理端此前从不验证来源端点：登记外部端点时 ``health_status`` 无条件写死 healthy
-（``services/endpoint_service.py``），全仓没有一处连过上游；而网关拿
-``health_status != "healthy"`` 当候选闸门（``apps/proxyserver/snapshot.py:101``）。
-状态不可信，这道准入闸门即形同虚设——Key 填错、地址写错的端点照样进池，直到真跑业务
-流量才炸。本模块把「真的连一次」补上。
-
-按首个声明操作发送最小真实请求。沿用网关的地址和鉴权规则，JSON、文件上传和音频
-响应分别按对应协议处理。所有响应均受墙钟和字节数限制。
+外部端点默认通过 GET /models 核对模型名，避免向非对话模型发送 Chat 请求。
+指定探测操作时，按首项发送最小推理请求。诊断、登记和更新共用探测结果。
 
 **探测失败只是「此刻不通」**：本模块不写任何库、不打任何标记——写回与否是路由层的决定
 （见 ``routes/admin/endpoints.py`` 的 ``/test``）。
@@ -25,7 +15,7 @@ import io
 import json
 import time
 import wave
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import httpx
 
@@ -82,8 +72,6 @@ _PROBE_PNG = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAgAAAAIAAQAAAADcA+lXAAAANklEQVR4nO3BAQEAAACCIP+vbkhA"
     "AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB8G4IAAAHSeInwAAAAAElFTkSuQmCC"
 )
-# 族缺省探测面：行未声明 operations 时按族探主面（openai→chat、anthropic→messages）
-_FAMILY_FACE = {"openai": OPENAI_CHAT, "anthropic": ANTHROPIC_MESSAGES}
 # anthropic 版本缺省值：适配器里那份是 ``protocol/anthropic.py`` 的模块私有常量，管理端
 # 不去把它公开化（那是别人的文件），手抄一份 + 守卫测试比对适配器实际发出的请求。
 _ANTHROPIC_VERSION = "2023-06-01"
@@ -121,12 +109,12 @@ class ProbeTarget:
     path: str | None
     served_model: str
     api_key: str | None
-    # 探测的承接面（操作常量）：决定探测地址与请求体形状。行未声明时按族缺省主面
-    operation: str = field(compare=False, default=OPENAI_CHAT)
+    # 未指定操作时仅核对模型清单。
+    operation: str | None = field(compare=False, default=None)
 
     @classmethod
     def from_stored(cls, endpoint: ModelEndpoint) -> ProbeTarget:
-        """已存行的连接配置（探测的回落来源与同一性基准）；探测面取声明的首个承接面。"""
+        """读取已存连接配置，未指定探测操作时默认查模型清单。"""
         declared = endpoint.operations or []
         return cls(
             protocol=endpoint.protocol,
@@ -134,7 +122,7 @@ class ProbeTarget:
             path=endpoint.path,
             served_model=endpoint.served_model,
             api_key=endpoint.api_key,
-            operation=declared[0] if declared else _FAMILY_FACE.get(endpoint.protocol, OPENAI_CHAT),
+            operation=declared[0] if declared else None,
         )
 
     def matches(self, stored: ProbeTarget | None, *, check_operation: bool = False) -> bool:
@@ -159,6 +147,8 @@ class EndpointProbeResult:
     status_code: int | None = None  # 上游 HTTP 状态；连接/超时类失败为 None
     detail: str | None = None  # 上游响应体原文或连接异常文案；健康时为 None
     elapsed_ms: int = 0
+    # 上游未提供模型清单时，无法据此判定推理不可用。
+    catalog_unsupported: bool = False
 
 
 def probe_applies(endpoint: ModelEndpoint) -> bool:
@@ -205,14 +195,9 @@ def merge_target(
     else:
         merged_api_key = api_key if api_key else base.api_key
     merged_protocol = protocol if protocol is not None else base.protocol
-    # 显式换了族 → 探测面回落该族缺省主面（原面属于旧族，地址/请求体形状都不对）
-    merged_operation = (
-        _FAMILY_FACE.get(merged_protocol, OPENAI_CHAT)
-        if protocol is not None and protocol != base.protocol
-        else base.operation
-    )
+    merged_operation = base.operation if merged_protocol == base.protocol else None
     if operations is not None:
-        merged_operation = operations[0] if operations else _FAMILY_FACE.get(merged_protocol, OPENAI_CHAT)
+        merged_operation = operations[0] if operations else None
     return ProbeTarget(
         protocol=merged_protocol,
         api_base=api_base if api_base is not None else base.api_base,
@@ -224,7 +209,7 @@ def merge_target(
 
 
 async def probe_endpoint(target: ProbeTarget) -> EndpointProbeResult:
-    """按声明的操作向该端点发一次最小请求并回报结论。
+    """默认查询模型清单，指定操作时发送一次最小推理请求。
 
     除入参问题（协议无法推导探测地址）外**从不抛异常**：探测失败是「此刻不通」这个业务
     结论，不是本函数的异常——调用方（闸门 / 诊断接口）各自决定怎么表达它。
@@ -238,6 +223,13 @@ async def probe_endpoint(target: ProbeTarget) -> EndpointProbeResult:
     同类。解析发生在两处、抛两种异常，分别拦——URL 规则层 urlsplit 抛裸 ValueError
     （构造期），httpx.InvalidURL 也不是 HTTPError 子类（发请求时）。
     """
+    if target.operation is None:
+        return await _check_catalog(
+            protocol=target.protocol,
+            api_base=target.api_base,
+            api_key=target.api_key,
+            served_models=[target.served_model],
+        )
     try:
         url = _probe_url(target)
         request_args = _probe_request(target)
@@ -319,11 +311,9 @@ async def ensure_reachable(
     stored: ProbeTarget | None = None,
     skip_probe: bool = False,
 ) -> bool:
-    """接入/编辑前置闸门：探测不通即 422，调用方据此**不落库**（行未被触碰）。
+    """登记或编辑时检查上游。仅实际通过探测才返回 True，供调用方恢复健康状态。
 
-    返回**本次是否真的探过并通过**（False = 被下面三档跳过；不通则抛异常，不会返回
-    False）——即「这份配置此刻被上游验证过」。调用方据此把该行健康拨回 healthy：配置被
-    探通就说明它此刻真能用，不必等下一次调用去自愈。
+    上游未提供清单接口时返回 False，允许保存但不恢复健康状态。其他探测失败返回 422。
 
     三档跳过集中在此一处，路由层不必各自记得：
 
@@ -340,6 +330,8 @@ async def ensure_reachable(
     if target.matches(stored):
         return False
     result = await probe_endpoint(target)
+    if result.catalog_unsupported:
+        return False
     if not result.healthy:
         raise LLMPodValidationError(_reject_message(result))
     return True
@@ -357,6 +349,7 @@ def _probe_url(target: ProbeTarget) -> str:
     声明了别的面的端点，探的是错地址，结论要么是假健康、要么是假 422——正是本能力
     要消灭的那类信号。这是本模块唯一的「入参问题」抛错。
     """
+    assert target.operation is not None
     default_path = _FACE_PATH.get(target.operation)
     if default_path is None or target.operation.split(".", 1)[0] != target.protocol:
         raise LLMPodValidationError(
@@ -473,7 +466,7 @@ def _reject_message(result: EndpointProbeResult) -> str:
     """
     if result.status_code:
         where = f"{result.url} → HTTP {result.status_code}"
-    elif result.detail and (result.detail.startswith("探测超时") or result.detail.startswith("响应体超过")):
+    elif result.detail and result.detail.startswith(("探测超时", "拉取超时", "响应体超过")):
         # 「响应体超上限」也是上游已应答的结论（地址指到了文件服务/大 blob 一类），
         # 归连接失败同样自相矛盾
         where = f"{result.url} → 响应异常"
@@ -502,24 +495,47 @@ def _ms(started: float) -> int:
 
 
 async def fetch_upstream_models(*, protocol: str, api_base: str, api_key: str | None) -> list[str]:
-    """向上游 ``GET {api_base}/models`` 拉模型清单，返回去重排序后的模型 id。
+    """主动拉取模型清单。失败时保留上游错误，供调用者诊断。"""
+    result, models = await _request_catalog(protocol=protocol, api_base=api_base, api_key=api_key)
+    if not result.healthy:
+        where = f"{result.url} → HTTP {result.status_code}" if result.status_code else result.url
+        raise _fetch_fail(where, result.detail)
+    return models
 
-    前端「填完 Key/地址 → 多选模型」的发现出口（/admin/endpoints/models）与批量
-    登记的成员资格校验（ensure_models_present）共用本函数。入参只有连接三元组：
-    清单发现发生在端点登记之前，没有 path / served_model 可言。
 
-    清单地址固定 ``normalize_api_base(api_base) + "/models"``（openai/anthropic
-    两协议同形），**不走** ``resolve_url``：端点登记的 ``path`` 是 chat 主路径
-    （如 chat/completions），拿它拼 /models 会拼出错误地址。
+async def _check_catalog(
+    *, protocol: str, api_base: str, api_key: str | None, served_models: list[str]
+) -> EndpointProbeResult:
+    """一次清单查询验证所有模型，保留 HTTP 状态供诊断接口决定是否写回健康。"""
+    result, models = await _request_catalog(protocol=protocol, api_base=api_base, api_key=api_key)
+    if not result.healthy:
+        return result
+    missing = sorted(set(served_models) - set(models))
+    if missing:
+        return replace(result, healthy=False, detail=_clamp(f"上游模型清单中没有以下模型：{'、'.join(missing)}"))
+    return result
 
-    失败（非 2xx / 连不上 / 超时 / 非 JSON / 形状不对 / 体超限）抛 422：中文标题 +
-    上游原文，与探测闸门同款表达。上游返回空清单是如实回答，返回 ``[]``。连接
-    分段超时与墙钟双层时限同 ``probe_endpoint``（同 ``settings.endpoint_probe_timeout``）。
-    """
+
+async def _request_catalog(
+    *, protocol: str, api_base: str, api_key: str | None
+) -> tuple[EndpointProbeResult, list[str]]:
+    """发现、登记、编辑与诊断共用同一份有界清单请求。"""
+    started = time.perf_counter()
     try:
         url = normalize_api_base(api_base).rstrip("/") + "/models"
     except ValueError as e:
         raise LLMPodValidationError(f"端点地址无法解析（api_base={api_base!r}）：{e}") from e
+
+    def failure(detail: str, status: int | None = None) -> tuple[EndpointProbeResult, list[str]]:
+        return EndpointProbeResult(
+            healthy=False,
+            url=url,
+            status_code=status,
+            detail=detail,
+            elapsed_ms=_ms(started),
+            catalog_unsupported=status in (404, 405),
+        ), []
+
     params = {"limit": _ANTHROPIC_MODELS_LIMIT} if protocol == "anthropic" else None
     try:
         async with asyncio.timeout(settings.endpoint_probe_timeout):
@@ -540,24 +556,20 @@ async def fetch_upstream_models(*, protocol: str, api_base: str, api_key: str | 
                     status_code = resp.status_code
     except httpx.InvalidURL as e:
         raise LLMPodValidationError(f"端点地址无法解析（api_base={api_base!r}）：{e}") from e
-    except httpx.TimeoutException as e:
-        raise _fetch_fail(
-            f"{url} → 拉取超时", f"超过 {settings.endpoint_probe_timeout:g}s（{type(e).__name__}）"
-        ) from e
-    except TimeoutError as e:
-        raise _fetch_fail(f"{url} → 拉取超时", f"超过 {settings.endpoint_probe_timeout:g}s") from e
+    except (httpx.TimeoutException, TimeoutError) as e:
+        return failure(f"拉取超时，超过 {settings.endpoint_probe_timeout:g}s（{type(e).__name__}）")
     except httpx.HTTPError as e:
-        raise _fetch_fail(f"{url} → 连接失败", _exc_detail(e)) from e
+        return failure(f"连接失败，{_exc_detail(e)}")
 
     text = body_bytes[:_DETAIL_BYTES].decode("utf-8", "replace")
     if 200 <= status_code < 300 and not overflow:
         try:
             payload = json.loads(body_bytes)
         except ValueError:
-            raise _fetch_fail(f"{url} → 响应异常", f"响应体不是 JSON：{_clamp(text)}") from None
+            return failure(f"响应体不是 JSON：{_clamp(text)}", status_code)
         data = payload.get("data") if isinstance(payload, dict) else None
         if not isinstance(data, list):
-            raise _fetch_fail(f"{url} → 响应异常", '响应体缺少 data 数组（应为形如 {"data": [{"id": ...}]} 的对象）')
+            return failure("响应体缺少 data 数组", status_code)
         # 条目缺 id / id 非字符串的跳过（个别网关混入杂项条目），全缺才算形状不对
         ids: set[str] = set()
         for item in data:
@@ -567,11 +579,12 @@ async def fetch_upstream_models(*, protocol: str, api_base: str, api_key: str | 
             if isinstance(model_id, str) and model_id:
                 ids.add(model_id)
         if data and not ids:
-            raise _fetch_fail(f"{url} → 响应异常", "data 数组里解析不出任何模型 id（条目均缺少字符串 id）")
-        return sorted(ids)
+            return failure("data 数组里解析不出任何模型 id（条目均缺少字符串 id）", status_code)
+        result = EndpointProbeResult(healthy=True, url=url, status_code=status_code, elapsed_ms=_ms(started))
+        return result, sorted(ids)
     if overflow:
-        raise _fetch_fail(f"{url} → 响应异常", f"响应体超过 {_MODELS_BODY_BYTES} 字节，不是模型清单的形状")
-    raise _fetch_fail(f"{url} → HTTP {status_code}", _clamp(text))
+        return failure(f"响应体超过 {_MODELS_BODY_BYTES} 字节，不是模型清单的形状")
+    return failure(_clamp(text), status_code)
 
 
 def _models_headers(*, protocol: str, api_key: str | None) -> dict:
@@ -597,21 +610,12 @@ async def ensure_models_present(
     served_models: list[str],
     skip_probe: bool = False,
 ) -> None:
-    """登记的成员资格闸门：拉一次上游清单，请求的模型缺任何一个即 422。
-
-    调用方传**未被 chat 探测覆盖的模型**（登记路由只对第一个模型做 chat 强验证，
-    其余模型的存在性由这里把关）；空清单直接返回（单条登记没有其余模型，不发
-    这次 ``GET /models``）。跳过条件与 ``ensure_reachable`` 的前两档同源、也集中
-    在本模块：全局 ``settings.endpoint_probe_enabled`` 或请求体 ``skip_probe``。
-    """
-    if not served_models:
+    """上游没有清单接口时允许手动登记；明确的鉴权失败或清单缺项仍拒绝。"""
+    if not served_models or not settings.endpoint_probe_enabled or skip_probe:
         return
-    if not settings.endpoint_probe_enabled or skip_probe:
-        return
-    upstream_models = await fetch_upstream_models(protocol=protocol, api_base=api_base, api_key=api_key)
-    missing = sorted(set(served_models) - set(upstream_models))
-    if missing:
-        raise LLMPodValidationError(f"上游模型清单中没有以下模型：{'、'.join(missing)}")
+    result = await _check_catalog(protocol=protocol, api_base=api_base, api_key=api_key, served_models=served_models)
+    if not result.healthy and not result.catalog_unsupported:
+        raise LLMPodValidationError(_reject_message(result))
 
 
 def _fetch_fail(where: str, detail: str | None) -> LLMPodValidationError:

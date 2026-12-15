@@ -347,10 +347,12 @@ class TestEnsureReachable:
         assert seen == []
 
     async def test_probes_when_config_changed(self, monkeypatch):
-        seen = install_probe_transport(monkeypatch, replies(200))
+        seen = install_probe_transport(monkeypatch, replies(200, '{"data":[{"id":"gpt-4o"}]}'))
         row = _stored()
 
         await ensure_reachable(merge_target(stored=row, api_key="sk-rotated"), stored=row)
+
+        assert seen[0].url.path == "/v1/models"
 
         assert len(seen) == 1
         assert seen[0].headers["authorization"] == "Bearer sk-rotated"

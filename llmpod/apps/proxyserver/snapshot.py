@@ -7,7 +7,7 @@
 - 路由全集进快照（unpublished 也在——路由层据此返回 403（model_not_published），
   与「路由不存在」的 404 区分开，不把「下架」与「不存在」混同）；
 - 每个路由的候选来源 = RouteBinding（enabled）+ ModelEndpoint（enabled + healthy）展开；
-- RouteTarget 带 protocol/operations/api_key：转发按声明的承接面过滤、api_key 设
+- RouteTarget 带 protocol/operations/api_key：转发按协议族与本地引擎能力过滤、api_key 设
   header（网关零部署感知）；
 - 维护态随快照下发（全局设置的 maintenance 字段），管道据此拦租户 Key——
   复用既有轮询周期热更新，不新增轮询任务。
@@ -41,9 +41,7 @@ class RouteTarget:
     priority: int
     protocol: str = "openai"
     api_key: str | None = None
-    # 承接的操作（openai.chat 等操作常量；候选过滤判据——operation ∈ operations）。
-    # 端点行的真实「面」由本清单承载，protocol 只是族。缺省 () 仅供 wire/测试构造
-    # （迁移保证存量全表非空；空清单的行不承接任何面，fail-closed）。
+    # 本地部署按引擎能力限制操作。外部供应商的声明仅用于管理端探测。
     operations: tuple[str, ...] = ()
     # 上游展示名（快照自端点 ``name``：本地端点是部署名、外部端点是登记名，恒非空）。
     # 字段名沿用 provider_name 只为对齐 request_log 列名与前端 JSON 契约，语义已不是

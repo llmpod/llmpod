@@ -22,6 +22,7 @@ import httpx
 from llmpod.apps.proxyserver.snapshot import RouteTarget
 from llmpod.apps.webserver.services import endpoint_probe
 from llmpod.apps.webserver.services.endpoint_probe import ProbeTarget
+from llmpod.config.operations import OPENAI_CHAT
 from llmpod.models import ModelEndpoint
 
 
@@ -101,7 +102,12 @@ def endpoint_row(**overrides) -> ModelEndpoint:
 def probe_target(**overrides) -> ProbeTarget:
     """探测输入（关键字工厂：五个字段按位置写极易错位，且各用例都只关心其中一两个）。"""
     base = dict(
-        protocol="openai", api_base="https://api.example.com/v1", path=None, served_model="gpt-4o", api_key="sk-1"
+        protocol="openai",
+        api_base="https://api.example.com/v1",
+        path=None,
+        served_model="gpt-4o",
+        api_key="sk-1",
+        operation=OPENAI_CHAT,
     )
     base.update(overrides)
     return ProbeTarget(**base)

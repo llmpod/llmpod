@@ -6,10 +6,7 @@
 首个写审计的面：管理动作无 request_log 计量行可落，归属变更必须留痕，见
 ``_audit_voice``）。
 
-端点选择：注册/列举路由到声明承接 ``openai.audio_speech`` 的候选（音色是
-speech 能力的附属资源，voices 无独立操作面——引擎端点按 speech 面声明承接
-即视为可管音色）。注册不做 failover：引擎名网关生成、映射行记的是实际落
-到的端点，换端注册会让「名字」与「位置」脱节，失败直接回错误。
+注册和预置音色查询复用语音合成候选池。注册不做失败切换，映射记录实际注册端点。
 """
 
 from __future__ import annotations
@@ -163,13 +160,7 @@ async def _admit(runtime, request, db, redis, *, model: str | None):
 
 
 def _speech_capable_target(entry):
-    """路由下声明承接 speech 面的端点（音色注册/预置列举的定向目标）。
-
-    候选过滤复用推理管道的 ``_face_candidates``（同一面级口径，两条路径不会
-    各自漂移）。音色无会话语义：不喂亲和 hash，取最高优先级组的第一候选
-    （priority 大者优先；音色操作的量级远低于推理，选择精度不重要，确定性
-    优先——注册结果记端点，可预测排障）。
-    """
+    """按合成请求的候选规则，取最高优先级组的第一个端点。"""
     candidates = _face_candidates(entry, OPENAI_AUDIO_SPEECH)
     if not candidates:
         return None

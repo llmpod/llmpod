@@ -239,6 +239,66 @@ def _add_failover_endpoint(db):
     )
 
 
+@pytest.mark.parametrize(
+    ("first_status", "failover", "second_status", "expected"),
+    [(200, True, None, 200), (404, True, 200, 200), (400, True, 422, 422), (404, False, None, 502)],
+)
+async def test_external_image_routing(client, monkeypatch, tmp_path, first_status, failover, second_status, expected):
+    """外部模型同协议按优先级分流，兼容旧默认 chat 和未填操作的新记录。"""
+    c, db, _, app = client
+    _add_failover_endpoint(db)
+    _attach_logger(app, db, tmp_path)
+    route = db.all(Route)[0]
+    route.name, route.model_type, route.failover_enabled = "image2", "image", failover
+    db.all(ApiKey)[0].allowed_models = [route.name]
+    for endpoint in db.all(ModelEndpoint):
+        endpoint.deployment_id = None
+        endpoint.engine_type = "external"
+        endpoint.path = None
+        endpoint.served_model = "image1" if endpoint.id == 11 else "backup"
+        endpoint.api_key = f"key-{endpoint.id}"
+        endpoint.operations = [OPENAI_CHAT] if endpoint.id == 11 else []
+
+    seen = []
+
+    def handler(request):
+        assert request.url.path == "/v1/images/generations"
+        seen.append((request.url.host, json.loads(request.content)["model"], request.headers["authorization"]))
+        status = first_status if len(seen) == 1 else second_status
+        if status == 200:
+            return httpx.Response(200, json={"data": [{"url": "https://images.test/result.png"}]})
+        return httpx.Response(status, json={"error": {"message": "unsupported model"}})
+
+    async with AsyncClient(transport=httpx.MockTransport(handler)) as upstream:
+        monkeypatch.setattr(app_mod, "get_images_client", lambda *_: upstream)
+        response = await c.post("/v1/images/generations", json={"model": "image2", "prompt": "mountain"}, headers=AUTH)
+    assert response.status_code == expected
+    expected_calls = [("engine-fail.test", "image1", "Bearer key-11")]
+    if second_status is not None:
+        expected_calls.append(("engine.test", "backup", "Bearer key-10"))
+    assert seen == expected_calls
+    await asyncio.gather(*app.state.proxy.log_tasks)
+    (row,) = db.all(RequestLog)
+    assert row.model_alias == "image2" and row.served_model == seen[-1][1]
+    assert row.retry_count == len(seen) - 1
+    assert row.status == ("success" if expected == 200 else "error")
+
+
+async def test_image_routing_keeps_protocol_and_local_engine_limits(client, monkeypatch):
+    """无兼容候选时，不把图片交给 Anthropic 供应商或仅支持文本的本地部署。"""
+    c, db, _, _ = client
+    _add_failover_endpoint(db)
+    external = await db.get(ModelEndpoint, 11)
+    external.deployment_id = None
+    external.engine_type = "external"
+    external.protocol = "anthropic"
+    external.operations = []
+    monkeypatch.setattr(app_mod, "get_images_client", lambda *_: pytest.fail("unexpected upstream"))
+    response = await c.post("/v1/images/generations", json={"model": "m1", "prompt": "mountain"}, headers=AUTH)
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "no_available_endpoint"
+
+
 class TestRequestIdHeader:
     """所有推理出口统一带 x-request-id：客户端贴号报障，平台按号反查计量/流水/冻结单。
 

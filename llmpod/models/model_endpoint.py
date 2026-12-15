@@ -45,7 +45,7 @@ class ModelEndpoint(Base, IntIdMixin, TimestampMixin):
         String(50),
         nullable=False,
         server_default="openai",
-        comment="协议族：openai | anthropic（一族一条记录；承接哪些面见 operations）",
+        comment="协议族：openai | anthropic（一族一条记录）",
     )
     api_base: Mapped[str] = mapped_column(
         String(512), nullable=False, comment="当前实际转发地址（快照；本地由部署同步，外部写死）"
@@ -73,7 +73,7 @@ class ModelEndpoint(Base, IntIdMixin, TimestampMixin):
         nullable=False,
         default=list,
         server_default=text("'[]'::jsonb"),
-        comment="承接的操作列表（openai.chat 等操作常量数组，运行时候选过滤判据；族段须等于 protocol）",
+        comment="操作列表（外部端点可选探测操作，本地部署为引擎支持的操作）",
     )
     capabilities: Mapped[list] = mapped_column(
         JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb"), comment="能力标签（JSON 数组）"

@@ -244,14 +244,13 @@ def _failure_counts_toward_cooldown(e: Exception, candidate_count: int) -> bool:
 
 
 def _face_candidates(entry: RouteEntry, operation: str) -> tuple[RouteTarget, ...]:
-    """该路由下声明承接本次操作的候选端点（面级过滤，不做协议转换）。
-
-    端点行的 operations 是承接面清单（openai.chat 等操作常量），成员判断即过滤——
-    族段蕴含在操作常量里，protocol 等值不再单独判。选路与失败分类共用同一份候选集——
-    候选数是「本次实际可选范围」的度量，用未过滤的全部绑定会让混合面路由（同一条
-    路由同时挂 chat 与 embeddings 端点）下的「唯一候选不熔断」判定翻转。
-    """
-    return tuple(t for t in entry.targets if operation in t.operations)
+    """外部供应商按协议族分流，本地部署还须符合引擎实际支持的操作。"""
+    protocol = ADAPTERS[operation].protocol
+    return tuple(
+        t
+        for t in entry.targets
+        if t.protocol == protocol and (t.engine_type == "external" or operation in t.operations)
+    )
 
 
 def _note_endpoint_success(runtime, target: RouteTarget, hashes: list[str] | None, scope: str) -> None:
@@ -1394,7 +1393,7 @@ async def _forward_with_failover(
     """
     if log_body is None:
         log_body = body
-    # 面级过滤（不做协议转换）：/v1/chat/completions 只选声明承接 openai.chat 的端点
+    # 首次分流与失败切换共用同一候选池，不跨协议族。
     candidates = _face_candidates(entry, operation)
     if not candidates:
         return reject_response(

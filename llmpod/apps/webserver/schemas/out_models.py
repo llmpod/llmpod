@@ -292,10 +292,10 @@ class EndpointProbeOut(BaseModel):
     endpoint_id: int | None = Field(
         None, description="探测的端点 ID（未传 endpoint_id、纯字段探测时为 null；审计 resource_id 取自这里）"
     )
-    healthy: bool = Field(..., description="探测是否通过（最小 chat 请求回 2xx 且响应体可解析 JSON）")
-    url: str = Field(..., description="实际探测地址（= 真实流量会走到的那个地址）")
+    healthy: bool = Field(..., description="探测是否通过（模型清单存在该模型，或指定的推理请求成功）")
+    url: str = Field(..., description="实际探测的模型清单或推理接口地址")
     status_code: int | None = Field(None, description="上游 HTTP 状态；连接失败/超时为 null")
-    detail: str | None = Field(None, description="上游响应体原文（截断 500 字）或连接异常文案；原样返回，不做翻译")
+    detail: str | None = Field(None, description="探测失败原因，包括上游响应摘要、模型清单校验或连接错误")
     elapsed_ms: int = Field(0, description="探测耗时（毫秒）")
 
 
