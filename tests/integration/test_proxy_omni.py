@@ -708,6 +708,72 @@ def _images_upstream_b64(captured: dict | None = None):
     return handler
 
 
+@pytest.mark.parametrize("chunked", [False, True])
+@pytest.mark.parametrize(
+    ("path", "multipart", "cap"),
+    [
+        ("images/generations", False, 256),
+        ("images/edits", False, 1024),
+        ("images/edits", True, 1024),
+        ("audio/speech", False, 256),
+        ("audio/transcriptions", True, 512),
+        ("audio/translations", True, 512),
+        ("audio/voices", True, 512),
+        ("audio/voices", False, 512),
+    ],
+)
+async def test_request_limit_by_operation(monkeypatch, path, multipart, cap, chunked):
+    from llmpod.config.settings import settings
+
+    monkeypatch.setattr(settings, "proxy_max_body_bytes", 256)
+    monkeypatch.setattr(settings, "proxy_max_audio_body_bytes", 512)
+    monkeypatch.setattr(settings, "proxy_max_image_edit_body_bytes", 1024)
+    if multipart:
+        req = httpx.Request("POST", "http://test", files={"file": ("x.bin", bytes(cap))})
+        data = req.read()
+        mime = req.headers["content-type"]
+    else:
+        data = json.dumps({"prompt": "a" * cap}).encode()
+        mime = "application/json"
+
+    async def chunks():
+        yield data[:cap]
+        yield data[cap:]
+
+    async for c, *_ in _proxy_app_client([OPENAI_AUDIO_SPEECH]):
+        resp = await c.post(
+            f"/v1/{path}", headers={**AUTH, "Content-Type": mime}, content=chunks() if chunked else data
+        )
+        assert resp.status_code == 413
+        assert resp.json()["error"]["code"] == "body_too_large"
+        assert f"max {cap} bytes" in resp.json()["error"]["message"]
+
+
+@pytest.mark.parametrize("path", ["images/edits", "audio/transcriptions"])
+async def test_large_media_upload_reaches_engine(monkeypatch, path):
+    # 超过原 10 MiB 整包限制，图片由两个文件合并超限。
+    image = path == "images/edits"
+    files = (
+        [("image[]", ("a.png", bytes(5 << 20))), ("image[]", ("b.png", bytes(5 << 20)))]
+        if image
+        else {"file": ("a.wav", bytes(10 << 20))}
+    )
+
+    def handler(request):
+        assert len(request.content) > 10 << 20
+        assert b"internal-m1" in request.content
+        if image:
+            assert request.content.count(b'name="image[]"') == 2
+            return httpx.Response(200, json={"data": [{"b64_json": _IMAGE_PNG}]})
+        return httpx.Response(200, json={"text": "hello"})
+
+    async with AsyncClient(transport=httpx.MockTransport(handler)) as upstream:
+        monkeypatch.setattr(app_mod, "get_images_client" if image else "get_transcriptions_client", lambda *_: upstream)
+        async for c, *_ in _proxy_app_client([OPENAI_IMAGES_EDITS, OPENAI_AUDIO_TRANSCRIPTIONS]):
+            resp = await c.post(f"/v1/{path}", data={"model": "m1", "prompt": "cat"}, files=files, headers=AUTH)
+            assert resp.status_code == 200
+
+
 class TestImages:
     @pytest.fixture
     async def client(self):
@@ -777,6 +843,77 @@ class TestImages:
         assert first.status_code == (200 if stream else 502)
         second = await c.post(url, json={"model": "m1", "prompt": "cat"}, headers=AUTH)
         assert second.status_code == 200
+
+    @pytest.mark.parametrize(
+        ("mode", "requested", "sizes", "tier", "cost"),
+        [
+            ("json", "auto", {"1536x1024": 1}, 2048, "0.4"),
+            ("stream", "auto", {"768x512": 1, "1536x1024": 1}, None, "0.5"),
+            ("file", None, {"1x1": 1}, 512, "0.02"),
+            ("url", "auto", {"": 1}, 1024, "0.1"),
+            ("edit", "auto", {"1536x1024": 1}, 2048, "0.4"),
+            ("json", "800x800", None, 1024, "0.1"),
+        ],
+    )
+    async def test_image_hold_and_settlement(self, client, monkeypatch, tmp_path, mode, requested, sizes, tier, cost):
+        import base64
+        from unittest.mock import AsyncMock, Mock
+
+        from llmpod.apps.proxyserver.billing import HeldReservation
+
+        c, db, _, app = client
+        _attach_logger(app, db, tmp_path)
+        db.all(ModelEndpoint)[0].operations = [OPENAI_IMAGES_GENERATIONS, OPENAI_IMAGES_EDITS]
+        db.all(Route)[0].image_tiers = [
+            {"until_edge": 512, "price": "0.02"},
+            {"until_edge": 1024, "price": "0.1"},
+            {"until_edge": 2048, "price": "0.4"},
+            {"price": "0.2"},
+        ]
+        held = Mock(spec=HeldReservation)
+        app.state.proxy.billing = AsyncMock()
+        app.state.proxy.billing.hold.return_value = held
+
+        def handler(request):
+            image = {"url": "https://example.org/final.png"}
+            if mode == "stream":
+                final = {"type": "image_generation.completed", **image}
+                events = [
+                    {"type": "image_generation.partial_image", "size": "4096x4096", **image},
+                    {**final, "index": 0, "size": "768x512"},
+                    {**final, "index": 0, "size": "768x512"},
+                    {**final, "index": 1, "size": "1536x1024"},
+                    {**final, "index": 2, "size": "4096x4096"},
+                ]
+                wire = "".join(f"data: {json.dumps(event)}\n\n" for event in events)
+                return httpx.Response(200, text=wire, headers={"content-type": "text/event-stream"})
+            if mode == "file":
+                return httpx.Response(200, content=base64.b64decode(_IMAGE_PNG), headers={"content-type": "image/png"})
+            if mode == "url":
+                return httpx.Response(200, json={"data": [image], "usage": {"image_sizes": {"4096x4096": 2}}})
+            if mode == "edit":
+                return httpx.Response(200, json={"data": [{**image, "size": "1536x1024"}], "size": "auto"})
+            return httpx.Response(200, json={"size": "1536x1024", "data": [image]})
+
+        async with AsyncClient(transport=httpx.MockTransport(handler)) as upstream:
+            monkeypatch.setattr(app_mod, "get_images_client", lambda *_: upstream)
+            body = {"model": "m1", "prompt": "a cat", "n": 2, "stream": mode == "stream"}
+            if requested:
+                body["size"] = requested
+            if mode == "edit":
+                resp = await c.post("/v1/images/edits", data=body, files={"image": ("x.png", b"png")}, headers=AUTH)
+            else:
+                resp = await c.post("/v1/images/generations", json=body, headers=AUTH)
+        assert resp.status_code == 200
+        await asyncio.gather(*app.state.proxy.log_tasks)
+        (row,) = db.all(RequestLog)
+        assert app.state.proxy.billing.hold.await_args.args[2] == Decimal("0.8" if sizes else "0.2")
+        held.settle.assert_awaited_once()
+        assert held.settle.await_args.args[0] == row.cost == Decimal(cost)
+        assert held.settle.await_args.kwargs["meta"].get("image_sizes") == sizes
+        assert (row.image_size, row.image_size_tier) == (requested, tier)
+        assert row.usage_estimated == (mode == "url")
+        assert row.image_count == (2 if mode == "stream" else 1)
 
     async def test_short_batch_bills_delivered_images(self, client, monkeypatch, tmp_path):
         c, db, redis, app = client

@@ -226,3 +226,34 @@ class TestForwardUnavailable:
     async def test_requires_auth(self, client: AsyncClient):
         resp = await client.post(f"{BASE}/chat/completions", json={})
         assert resp.status_code == 401
+
+
+@pytest.mark.parametrize("declared", [False, True])
+async def test_multipart_streams_before_upload_finishes(client: AsyncClient, session, monkeypatch, declared):
+    mime = "multipart/form-data; boundary=upload"
+    parts = [b'--upload\r\nContent-Disposition: form-data; name="model"\r\n\r\n', b"m1\r\n--upload--\r\n"]
+    headers = {"Content-Type": mime}
+    if declared:
+        headers["Content-Length"] = str(sum(map(len, parts)))
+    received = []
+
+    class Gateway(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request):
+            assert request.headers["content-type"] == mime
+            assert request.headers.get("content-length") == headers.get("Content-Length")
+            assert ("transfer-encoding" in request.headers) == (not declared)
+            async for chunk in request.stream:
+                if chunk:
+                    received.append(chunk)
+            return _upstream_response(json_body={"ok": True})
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **_: _REAL_ASYNC_CLIENT(transport=Gateway()))
+
+    async def upload():
+        yield parts[0]
+        assert received == parts[:1]
+        yield parts[1]
+
+    response = await client.post(f"{BASE}/images/edits", headers=headers, content=upload())
+    assert response.status_code == 200
+    assert received == parts

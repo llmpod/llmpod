@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import json
 import logging
 import time
 import uuid
@@ -54,6 +53,7 @@ from llmpod.apps.proxyserver.protocol import (
     collect_passthrough_headers,
 )
 from llmpod.apps.proxyserver import metrics as proxy_metrics
+from llmpod.apps.proxyserver.request_body import BodyTooLargeError, read_json_bounded
 from llmpod.apps.proxyserver.request_logger import RequestLogRecord
 from llmpod.apps.proxyserver.routing import compute_boundary_hashes, route_reason
 from llmpod.apps.proxyserver.snapshot import MaintenanceState, RouteEntry, RouteTarget
@@ -574,6 +574,8 @@ def _billing_meta(target: RouteTarget | None, operation: str, protocol: str, usa
     if target is not None:
         meta["served_model"] = target.served_model
     if usage:
+        if operation in IMAGE_OPERATIONS and usage.get("image_sizes"):
+            meta["image_sizes"] = usage["image_sizes"]
         meta["prompt_tokens"] = usage.get("prompt_tokens") or usage.get("input_tokens")
         meta["completion_tokens"] = usage.get("completion_tokens") or usage.get("output_tokens")
     return meta
@@ -653,6 +655,8 @@ def build_record(
     cost = compute_cost(entry, operation, usage) if entry is not None else None
     # 多模态计量列的推导收在 pricing（计费与计量同源），管道不持图档/秒数知识
     stt_seconds, image_count, image_size_tier, image_size = metering_columns(entry, usage)
+    if operation in IMAGE_OPERATIONS and usage and "" in usage.get("image_sizes", {}):
+        usage_estimated = True
     return RequestLogRecord(
         request_id=request_id or uuid.uuid4().hex,
         api_key_id=(ctx.key_id if ctx is not None else api_key_id),
@@ -684,30 +688,6 @@ def build_record(
         image_size_tier=image_size_tier,
         image_size=image_size,
     )
-
-
-class _BodyTooLargeError(Exception):
-    """请求体超过 proxy_max_body_bytes（读 body 阶段抛给上层出 413）。"""
-
-    def __init__(self, cap: int):
-        super().__init__(f"request body exceeds {cap} bytes")
-        self.cap = cap
-
-
-async def _read_json_bounded(request: Request) -> dict:
-    """流式读取请求体并解析 JSON，累计字节超上限即中断。
-
-    Content-Length 只在头存在时预判（提前拒，省得白读）；chunked 传输没有
-    该头，靠读取途中的累计上限兜底。
-    """
-    cap = settings.proxy_max_body_bytes
-    buf = bytearray()
-    async for chunk in request.stream():
-        received = len(buf) + len(chunk)
-        if received > cap:
-            raise _BodyTooLargeError(cap)
-        buf.extend(chunk)
-    return json.loads(bytes(buf))
 
 
 def maintenance_reject(
@@ -810,8 +790,19 @@ async def _images_edits_json_entry(runtime, request: Request, db, redis, *, oper
     request_id = uuid.uuid4().hex
     adapter: ProtocolAdapter = ADAPTERS[operation]
     try:
-        body = await _read_json_bounded(request)
-    except (_BodyTooLargeError, ValueError):
+        body = await read_json_bounded(request, settings.proxy_max_image_edit_body_bytes)
+    except BodyTooLargeError as e:
+        return _stamp_request_id(
+            reject_response(
+                None,
+                operation,
+                error_response(adapter.protocol, 413, str(e), "invalid_request_error", "body_too_large"),
+                "body_too_large",
+            ),
+            operation,
+            request_id,
+        )
+    except ValueError:
         return _stamp_request_id(
             reject_response(
                 None,
@@ -1065,7 +1056,12 @@ async def _multipart_entry(
         # 大小上限的预判与流式累计都在 read_multipart 内（Content-Length 预判 +
         # 累计撞限都抛 too_large 的 FormReadError），这里只按出参映射出 413/400
         try:
-            fields, files = await read_multipart(request)
+            cap = (
+                settings.proxy_max_image_edit_body_bytes
+                if operation == OPENAI_IMAGES_EDITS
+                else settings.proxy_max_audio_body_bytes
+            )
+            fields, files = await read_multipart(request, cap)
         except FormReadError as e:
             status, code = form_reject_parts(e)
             return _stamp_request_id(
@@ -1160,39 +1156,17 @@ async def _handle_inference_request(
     """
     adapter: ProtocolAdapter = ADAPTERS[operation]
     if payload is None:
-        # JSON 入站路径：请求体上限先于解析与鉴权（无上限时匿名请求即可让服务
-        # 全量缓冲超大 body——内存放大 + 事件循环阻塞）。Content-Length 头缺失/
-        # 异常按无上限走流式累计。
-        content_length = request.headers.get("content-length")
-        if content_length is not None:
-            try:
-                declared_len = int(content_length)
-            except ValueError:
-                declared_len = -1
-            if declared_len > settings.proxy_max_body_bytes:
-                return reject_response(
-                    None,
-                    operation,
-                    error_response(
-                        adapter.protocol,
-                        413,
-                        f"request body too large (max {settings.proxy_max_body_bytes} bytes)",
-                        "invalid_request_error",
-                        "body_too_large",
-                    ),
-                    "body_too_large",
-                )
         try:
-            body = await _read_json_bounded(request)
-        except (_BodyTooLargeError, ValueError) as e:
-            detail = "request body too large" if isinstance(e, _BodyTooLargeError) else "invalid json body"
-            code = "body_too_large" if isinstance(e, _BodyTooLargeError) else "invalid_json"
+            body = await read_json_bounded(request, settings.proxy_max_body_bytes)
+        except (BodyTooLargeError, ValueError) as e:
+            detail = str(e) if isinstance(e, BodyTooLargeError) else "invalid json body"
+            code = "body_too_large" if isinstance(e, BodyTooLargeError) else "invalid_json"
             return reject_response(
                 None,
                 operation,
                 error_response(
                     adapter.protocol,
-                    413 if isinstance(e, _BodyTooLargeError) else 400,
+                    413 if isinstance(e, BodyTooLargeError) else 400,
                     detail,
                     "invalid_request_error",
                     code,

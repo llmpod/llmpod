@@ -20,6 +20,7 @@ import math
 import re
 from decimal import Decimal
 
+from llmpod.apps.proxyserver.image_size import normalized_size
 from llmpod.apps.proxyserver.snapshot import RouteEntry
 from llmpod.apps.proxyserver.usage_cache import extract_cached_tokens, normalize_anthropic_usage, usage_totals
 from llmpod.models.request_log import IMAGE_SIZE_MAX_CHARS
@@ -47,8 +48,7 @@ def compute_cost(entry: RouteEntry, operation: str, usage: dict | None) -> Decim
     - 转写/翻译：按秒（usage 的 ``seconds`` 键，× ``stt_price_per_second``）；
     - speech：token 双段（input=文本+参考音频条件帧，output=生成音频 token），
       复用 per_mtok 两列——TTS 已归 GENERATIVE_OPERATIONS，走 LLM 档；
-    - images：按张 × 尺寸档（usage 的 ``images``/``image_size`` 键由适配器按
-      成品张数（最多 n）和请求 size 填入；档表列 ``image_tiers``）。
+    - images：按成品张数 × 尺寸档，自动尺寸按实际交付分组。
     """
     if not usage:
         return None
@@ -127,22 +127,8 @@ def stt_settle_seconds(operation: str, entry: RouteEntry, usage: dict | None, pa
     return stt_usage_seconds(files[0]) if len(files) == 1 else None
 
 
-# 尺寸缺失时的最长边假定：官方 images API 的缺省尺寸是 1024x1024（调用方不传
-# size 时上游按模型默认走，网关无从得知——按官方缺省所在档计价，配置侧可用
-# 档表把 1024 归入想要的档）
+# 请求和成品都没有可用尺寸时，沿用原有的 1024 档估算。
 _DEFAULT_LONGEST_EDGE = 1024
-
-
-def _longest_edge(size) -> int:
-    """尺寸串 → 最长边像素（``"1024x768"`` → 1024）；缺失/不可解析按官方缺省 1024。"""
-    if isinstance(size, str) and size:
-        parts = size.replace("X", "x").split("x")
-        if len(parts) == 2:
-            try:
-                return max(int(parts[0]), int(parts[1]))
-            except ValueError:
-                pass
-    return _DEFAULT_LONGEST_EDGE
 
 
 def match_image_tier(tiers, size) -> tuple[dict | None, int | None]:
@@ -156,7 +142,8 @@ def match_image_tier(tiers, size) -> tuple[dict | None, int | None]:
     """
     if not isinstance(tiers, list) or not tiers:
         return None, None
-    edge = _longest_edge(size)
+    dimensions = normalized_size(size)
+    edge = max(map(int, dimensions.split("x"))) if dimensions else _DEFAULT_LONGEST_EDGE
     best: dict | None = None
     top: dict | None = None
     for tier in tiers:
@@ -181,38 +168,40 @@ def _tier_price(tier: dict | None) -> Decimal | None:
         price = Decimal(str(tier.get("price")))
     except Exception:
         return None
-    return price if price >= 0 else None
+    return price if price.is_finite() and price >= 0 else None
+
+
+def _image_groups(usage: dict) -> dict:
+    # 显式尺寸和旧版 usage 只有请求尺寸，自动尺寸由适配器按终图分组。
+    sizes = usage.get("image_sizes")
+    if isinstance(sizes, dict) and sizes:
+        return sizes
+    return {normalized_size(usage.get("image_size")): usage["images"]}
 
 
 def _images_cost(tiers, usage: dict) -> Decimal | None:
-    """按有效成品张数和请求尺寸档计费。"""
     count = usage.get("images")
     if not isinstance(count, int) or count <= 0:
         return None
-    tier, _ = match_image_tier(tiers, usage.get("image_size"))
-    price = _tier_price(tier)
-    if price is None:
-        return None
-    return Decimal(count) * price
+    total: Decimal | None = None
+    for size, delivered in _image_groups(usage).items():
+        tier, _ = match_image_tier(tiers, size)
+        price = _tier_price(tier)
+        if price is not None:
+            total = (total or Decimal(0)) + delivered * price
+    return total
 
 
 def metering_columns(entry: RouteEntry | None, usage: dict | None):
-    """多模态计量四元组 (stt_seconds, image_count, image_size_tier, image_size)。
-
-    request_log 多模态计量列的落账口径唯一定义处，与 :func:`compute_cost`
-    同源：图档命中只 match 一次（计费与计量同一档、同一上界），管道零图档/
-    秒数知识。非多模态操作的 usage 没有这些键，四值全 None。
-
-    image_size 落**请求侧原始 size 串**（如 ``1024x768``；缺省/非字符串记
-    None）——对账据此区分「没传尺寸（计费按官方缺省 1024x1024 折档）」与
-    「显式传了尺寸」；畸形串原样保留（折档归一是计费侧的事，落账留原值）。
-    """
+    """计量列保留请求原始 size。成品跨多个档时单一档位列留空。"""
     seconds = stt_usage_seconds(usage)
     stt_seconds = Decimal(str(seconds)) if seconds else None
     image_count = usage.get("images") if usage and isinstance(usage.get("images"), int) else None
     image_size_tier = None
-    if image_count is not None and entry is not None:
-        _, image_size_tier = match_image_tier(entry.image_tiers, usage.get("image_size") if usage else None)
+    if image_count is not None and entry is not None and usage:
+        bounds = {match_image_tier(entry.image_tiers, size)[1] for size in _image_groups(usage)}
+        if len(bounds) == 1:
+            image_size_tier = bounds.pop()
     raw_size = usage.get("image_size") if usage else None
     # 客户端可控的原始 size 串按 request_log 列宽截断：落账 fire-and-forget，
     # 超宽 INSERT 被拒会丢整行计量（钱包已扣）——宁可串截断，不可丢计量
@@ -284,8 +273,13 @@ def estimate_cost(entry: RouteEntry, operation: str, payload: dict | None, est_p
     if operation in TRANSCRIPTION_OPERATIONS and entry.stt_price_per_second is not None:
         return Decimal(str(estimate_stt_seconds(payload))) * entry.stt_price_per_second
     if operation in IMAGE_OPERATIONS:
-        tier, _ = match_image_tier(entry.image_tiers, payload.get("size"))
-        price = _tier_price(tier)
+        if normalized_size(payload.get("size")):
+            tier, _ = match_image_tier(entry.image_tiers, payload["size"])
+            price = _tier_price(tier)
+        else:
+            # 自动尺寸下最高单价未必在最大尺寸档。
+            prices = (_tier_price(t) for t in entry.image_tiers or [] if isinstance(t, dict))
+            price = max((p for p in prices if p is not None), default=None)
         if price is None:
             return Decimal(0)
         return Decimal(image_request_count(payload)) * price

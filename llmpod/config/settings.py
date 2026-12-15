@@ -61,7 +61,9 @@ class Settings(BaseSettings):
     redis_fail_mode: str = "open"  # open=限流在降级窗口放行（鉴权始终回源 PG）；closed=维持硬失败 500
     # 推理请求体大小上限（字节）：读 body 前先按 Content-Length 拒绝、流式读取时
     # 累计超限中断。防匿名大 body 打满内存（鉴权在读 body 之后才发生）。
-    proxy_max_body_bytes: int = 10485760  # 10 MB
+    proxy_max_body_bytes: int = Field(default=10 * 1024**2, gt=0)
+    proxy_max_image_edit_body_bytes: int = Field(default=64 * 1024**2, gt=0)
+    proxy_max_audio_body_bytes: int = Field(default=32 * 1024**2, gt=0)
     # STT 流式镜像事件开关（transcriptions 面）：上游 chat 式 ``transcription.chunk``
     # 事件原样透传后，追加同内容的 OpenAI 官方形状 ``transcript.text.delta/done``
     # 镜像事件，让按官方词汇消费的 SDK 流式可读。默认关（带宽优先：镜像只复制

@@ -15,6 +15,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from llmpod.apps.proxyserver.image_size import MAX_HEADER_BYTES, header_size, normalized_size
 from llmpod.apps.proxyserver.pricing import image_request_count
 from llmpod.apps.proxyserver.protocol.base import (
     ForwardResult,
@@ -38,18 +39,6 @@ _FAILED = ("error", "image_generation.failed", "image_edit.failed", "image_gener
 _IMAGE_EVENTS = _COMPLETED + _FAILED + ("image_generation.partial_image", "image_edit.partial_image")
 
 
-def _images_usage(payload: dict, delivered: int, upstream: object = None) -> dict:
-    size = payload.get("size")
-    usage = {
-        "images": min(delivered, image_request_count(payload)),
-        "image_size": size if isinstance(size, str) else "",
-    }
-    if isinstance(upstream, dict):
-        # 上游 token 只用于对账；顶层 token 会影响 Key 配额和 Redis 重建。
-        usage["upstream_usage"] = upstream
-    return usage
-
-
 def _is_image(content: bytes, *, file_size: int | None = None) -> bool:
     """检查图像文件标识，整包还检查尾标记。ZIP 只读成员头，不展开整张图。"""
     size = file_size if file_size is not None else len(content)
@@ -67,61 +56,104 @@ def _is_image(content: bytes, *, file_size: int | None = None) -> bool:
     )
 
 
-def _count_file_images(content: bytes, limit: int) -> int:
-    if not content.startswith(b"PK"):
-        return int(_is_image(content))
-    count = 0
-    try:
-        with zipfile.ZipFile(io.BytesIO(content)) as archive:
-            for member in archive.infolist():
-                if member.is_dir() or member.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
-                    continue
-                with archive.open(member) as part:
-                    count += _is_image(part.read(32), file_size=member.file_size)
-                if count >= limit:
-                    break
-    except (zipfile.BadZipFile, EOFError, RuntimeError, zlib.error):
-        return 0
-    return count
-
-
-def has_image(item: object) -> bool:
+def _item_size(item: object, default: str) -> str | None:
+    """None 表示无有效成品，空串表示有成品但尺寸未知。"""
     if not isinstance(item, dict) or item.get("error") is not None:
-        return False
+        return None
+    size = normalized_size(item.get("size")) or default
     encoded = item.get("b64_json")
     if isinstance(encoded, str) and encoded:
         try:
-            if _is_image(base64.b64decode(encoded, validate=True)):
-                return True
+            content = base64.b64decode(encoded, validate=True)
+            if _is_image(content):
+                return size or header_size(content)
         except ValueError:
             pass
     url = item.get("url")
     if isinstance(url, str):
         try:
             ref = urlsplit(url)
-            return ref.scheme in ("http", "https") and bool(ref.hostname)
+            if ref.scheme in ("http", "https") and ref.hostname:
+                return size
         except ValueError:
             pass
-    return False
+    return None
 
 
-def _count_images(data: object, seen: set[int]) -> int | None:
-    """返回新交付张数。上游重发同一编号记 0，没有任何有效成品则返回 None。"""
-    if not isinstance(data, list):
-        return None
-    count = None
-    for item in data:
-        if not has_image(item):
-            continue
-        if count is None:
-            count = 0
-        index = item.get("image_index", item.get("index"))
-        if type(index) is int and index >= 0:
-            if index in seen:
+def has_image(item: object) -> bool:
+    return _item_size(item, "") is not None
+
+
+class _ImageDelivery:
+    """按终图累计用量。只在请求未指定明确尺寸时按实际尺寸分组。"""
+
+    def __init__(self, payload: dict):
+        self.limit = image_request_count(payload)
+        self.count = 0
+        self.seen: set[int] = set()
+        size = payload.get("size")
+        self.raw_size = size if isinstance(size, str) else ""
+        self.request_size = normalized_size(size)
+        self.sizes: dict[str, int] = {}
+
+    def _add(self, size: str):
+        self.count += 1
+        if not self.request_size:
+            self.sizes[size] = self.sizes.get(size, 0) + 1
+
+    def add_batch(self, data: object, size: object) -> bool:
+        """重发同一编号是有效完成事件，但不重复计费。"""
+        if not isinstance(data, list):
+            return False
+        default = self.request_size or normalized_size(size)
+        valid = False
+        for item in data:
+            actual = _item_size(item, default)
+            if actual is None:
                 continue
-            seen.add(index)
-        count += 1
-    return count
+            valid = True
+            if self.count >= self.limit:
+                break
+            index = item.get("image_index", item.get("index"))
+            if type(index) is int and index >= 0:
+                if index in self.seen:
+                    continue
+                self.seen.add(index)
+            self._add(actual)
+        return valid
+
+    def add_file(self, content: bytes) -> bool:
+        if not content.startswith(b"PK"):
+            if not _is_image(content):
+                return False
+            self._add(self.request_size or header_size(content))
+            return True
+        try:
+            with zipfile.ZipFile(io.BytesIO(content)) as archive:
+                for member in archive.infolist():
+                    if member.is_dir() or member.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+                        continue
+                    with archive.open(member) as part:
+                        head = part.read(32)
+                        if not _is_image(head, file_size=member.file_size):
+                            continue
+                        if not self.request_size and head.startswith(b"\xff\xd8"):
+                            head += part.read(MAX_HEADER_BYTES - len(head))
+                    self._add(self.request_size or header_size(head))
+                    if self.count >= self.limit:
+                        break
+        except (zipfile.BadZipFile, EOFError, RuntimeError, zlib.error):
+            return False
+        return self.count > 0
+
+    def usage(self, upstream: object = None) -> dict:
+        usage = {"images": self.count, "image_size": self.raw_size}
+        if self.sizes:
+            usage["image_sizes"] = self.sizes.copy()
+        if isinstance(upstream, dict):
+            # 上游 token 只用于对账，不能覆盖按终图统计的字段。
+            usage["upstream_usage"] = upstream
+        return usage
 
 
 def _stream_error(message: str) -> StreamEvent:
@@ -183,6 +215,7 @@ class ImagesAdapter(ProtocolAdapter):
         finally:
             await resp.aclose()
         resp.raise_for_status()
+        delivery = _ImageDelivery(payload)
         if mime == "application/json" or mime.endswith("+json"):
             try:
                 dumped = resp.json()
@@ -190,17 +223,15 @@ class ImagesAdapter(ProtocolAdapter):
                 raise InvalidImageResponse("invalid upstream image JSON") from exc
             if not isinstance(dumped, dict) or dumped.get("error") is not None:
                 raise InvalidImageResponse("upstream image response failed")
-            count = _count_images(dumped.get("data"), set())
-            if not count:
+            if not delivery.add_batch(dumped.get("data"), dumped.get("size")):
                 raise InvalidImageResponse("no image in upstream response")
-            usage = _images_usage(payload, count, dumped.get("usage"))
+            usage = delivery.usage(dumped.get("usage"))
             if "model" in dumped:
                 return ForwardResult(body=rewrite_model_if_present(dumped, alias_name), usage=usage)
             # 多 MB 的 b64_json 不需改写时保留原始字节。
             return ForwardResult(raw=resp.content, raw_content_type=content_type, usage=usage)
         # file 模式：二进制（单图或 zip）——Content-Disposition 随体透传
-        count = _count_file_images(resp.content, image_request_count(payload))
-        if not count:
+        if not delivery.add_file(resp.content):
             raise InvalidImageResponse("invalid upstream image file")
         raw_headers: dict[str, str] = {}
         disposition = resp.headers.get("content-disposition")
@@ -210,13 +241,12 @@ class ImagesAdapter(ProtocolAdapter):
             raw=resp.content,
             raw_content_type=content_type or "application/octet-stream",
             raw_headers=raw_headers or None,
-            usage=_images_usage(payload, count),
+            usage=delivery.usage(),
         )
 
     async def _stream_images_sse(self, resp: httpx.Response, payload: dict, alias_name: str):
         """官方 completed 与 vLLM-Omni image.edit.chunk 终图累加，预览不参与结算。"""
-        delivered = 0
-        seen: set[int] = set()
+        delivery = _ImageDelivery(payload)
         try:
             async for event, data in iter_sse_frames(resp):
                 if data.strip() == "[DONE]":
@@ -253,15 +283,13 @@ class ImagesAdapter(ProtocolAdapter):
                 if not terminal:
                     yield StreamEvent(wire=wire)
                     continue
-                count = _count_images(parsed.get("data") or [parsed], seen)
-                if count is None:
+                if not delivery.add_batch(parsed.get("data") or [parsed], parsed.get("size")):
                     yield _stream_error("no image in upstream completion")
                     return
-                delivered += count
                 yield StreamEvent(
                     wire=wire,
                     finish_reason="stop",
-                    usage=_images_usage(payload, delivered, parsed.get("usage")),
+                    usage=delivery.usage(parsed.get("usage")),
                 )
         finally:
             await resp.aclose()

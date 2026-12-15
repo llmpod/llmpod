@@ -106,12 +106,12 @@ class RequestLog(Base, IntIdMixin):
     image_size_tier: Mapped[int | None] = mapped_column(
         Integer,
         nullable=True,
-        comment="文生图计费档最长边上界（像素；NULL 与 image_count 联读：image_count 有值时 NULL=命中无上界末档，image_count 亦空=非图片操作）",
+        comment="图片计费档最长边上界（像素）。跨档、无上界、未命中或非图片操作时为空",
     )
     image_size: Mapped[str | None] = mapped_column(
         String(IMAGE_SIZE_MAX_CHARS),
         nullable=True,
-        comment="文生图请求原始 size 串（如 1024x768，畸形原样保留、超列宽截断；NULL=未传 size（计费按官方缺省 1024x1024 折档）或非图片操作，与 image_count 联读区分）",
+        comment="文生图请求原始 size 串（如 1024x768，畸形原样保留、超列宽截断；NULL=未传 size或非图片操作，与 image_count 联读区分）",
     )
     cost: Mapped[Decimal | None] = mapped_column(Numeric(12, 6), nullable=True, comment="费用（usage × 定价）")
     latency_ms: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="端到端延迟（毫秒）")

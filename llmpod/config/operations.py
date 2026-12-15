@@ -57,7 +57,7 @@ TRANSCRIPTION_OPERATIONS: tuple[str, ...] = (
     OPENAI_AUDIO_TRANSLATIONS,
 )
 
-# 生图和编辑按张及请求尺寸档计费。按 n 预扣，按有效成品数结算，最多 n 张。
+# 生图和编辑按张及尺寸档计费。按 n 预扣，按有效成品数结算，最多 n 张。
 IMAGE_OPERATIONS: tuple[str, ...] = (
     OPENAI_IMAGES_GENERATIONS,
     OPENAI_IMAGES_EDITS,

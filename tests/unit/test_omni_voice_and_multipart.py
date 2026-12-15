@@ -285,7 +285,7 @@ class TestReadMultipartFields:
                 ("timestamp_granularities[]", "segment"),
             ]
         )
-        fields, files = await read_multipart(req)
+        fields, files = await read_multipart(req, cap=1024)
         assert fields["model"] == "m1"
         assert fields["timestamp_granularities[]"] == ["word", "segment"]
         assert files == []
@@ -296,7 +296,7 @@ class TestReadMultipartFields:
         from llmpod.apps.proxyserver.multipart_in import read_multipart
 
         req = self._request([("model", "m1"), ("model", "nope"), ("stream", "true"), ("stream", "false")])
-        fields, files = await read_multipart(req)
+        fields, files = await read_multipart(req, cap=1024)
         assert fields["model"] == "nope"
         # stream 后值 false：归一后是 bool False（不被前面的 true 污染）
         assert fields["stream"] is False

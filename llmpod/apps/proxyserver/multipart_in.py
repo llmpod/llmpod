@@ -1,11 +1,7 @@
 """multipart 入站读取（transcriptions / translations / images edits / voices）。
 
-现有管道的入站体恒 JSON（``request.json()``）；这几个面是 multipart 表单，且
-body 大小上限口径要复用 ``proxy_max_body_bytes``（同一匿名大 body 内存放大
-防线）。实现直接调 starlette 的 ``MultiPartParser``：与 FastAPI 依赖注入的
-表单解析同一条代码路径（同一分界解析器），但不经过它依赖链（请求对象级
-``request.form()`` 会挂 scope 缓存，且超参默认值与我们要的不一致——文件
-spool 落盘阈值是类属性，实例上按体上限抬高，音频文件全部走内存缓存）。
+使用 Starlette 的 MultiPartParser，超过内存阈值的上传文件暂存磁盘。
+解析结束后读取文件字节，以便改写表单和故障重试。
 
 解析产物两件套：
 - ``fields: dict[str, str | list[str]]``：普通表单字段（model / language /
@@ -20,15 +16,11 @@ spool 落盘阈值是类属性，实例上按体上限抬高，音频文件全�
 
 from __future__ import annotations
 
-import logging
-
 from starlette.formparsers import MultiPartException, MultiPartParser
 
 from llmpod.apps.proxyserver.audio_duration import mp3_duration_seconds, mp4_duration_seconds, ogg_duration_seconds
 from llmpod.apps.proxyserver.protocol.base import UploadPart
-from llmpod.config.settings import settings
-
-log = logging.getLogger("llmpod.proxyserver")
+from llmpod.apps.proxyserver.request_body import BodyTooLargeError, bounded_body
 
 
 class FormReadError(Exception):
@@ -54,40 +46,15 @@ def form_reject_parts(e: FormReadError) -> tuple[int, str]:
     return 400, "invalid_form"
 
 
-async def read_multipart(request) -> tuple[dict[str, str | list[str]], list[UploadPart]]:
-    """读入站 multipart 表单，返回 (普通字段, 文件件清单)。
-
-    大小上限沿用 ``proxy_max_body_bytes``：Content-Length 预判 + 流式累计
-    （同 JSON 路径的 ``_read_json_bounded`` 口径，两处共用一个防线常量）。
-    解析器自身的 max_part_size 只管**单字段**上限（普通字段 1MB 默认足够，
-    文件件走 file 分支不受它限制——上限由读入总字节数兜）。
-    """
-    content_length = request.headers.get("content-length")
-    if content_length is not None:
-        try:
-            declared_len = int(content_length)
-        except ValueError:
-            declared_len = -1
-        if declared_len > settings.proxy_max_body_bytes:
-            raise FormReadError(f"request body too large (max {settings.proxy_max_body_bytes} bytes)", too_large=True)
-
-    cap = settings.proxy_max_body_bytes
-    received = 0
-
-    async def bounded_stream():
-        nonlocal received
-        async for chunk in request.stream():
-            received += len(chunk)
-            if received > cap:
-                raise FormReadError(f"request body too large (max {cap} bytes)", too_large=True)
-            yield chunk
-
-    parser = MultiPartParser(headers=request.headers, stream=bounded_stream())
-    # spool 阈值抬到体上限：>1MB 的文件不再落盘再读回（读入内存的总量本就由
-    # 上限把守，磁盘往返纯多余）；类属性在此实例上覆盖，不影响进程内其他使用方
-    parser.spool_max_size = settings.proxy_max_body_bytes
+async def read_multipart(request, cap: int) -> tuple[dict[str, str | list[str]], list[UploadPart]]:
+    """按整包上限读取表单，普通字段仍受解析器的单字段大小限制。"""
     try:
-        form = await parser.parse()
+        stream = bounded_body(request, cap)
+        if "content-type" not in request.headers:
+            raise FormReadError("missing multipart content-type")
+        form = await MultiPartParser(headers=request.headers, stream=stream).parse()
+    except BodyTooLargeError as e:
+        raise FormReadError(str(e), too_large=True) from e
     except (MultiPartException, OSError) as e:
         raise FormReadError(str(e)) from e
 

@@ -25,9 +25,7 @@ from sqlalchemy.exc import IntegrityError
 from llmpod.apps.proxyserver.authz import AuthorizationError, authorize
 from llmpod.apps.proxyserver.inference_handler import (
     HandledError,
-    _BodyTooLargeError,
     _face_candidates,
-    _read_json_bounded,
     authenticate_http,
     error_response,
     maintenance_reject,
@@ -41,6 +39,7 @@ from llmpod.apps.proxyserver.protocol.base import (
     multipart_args,
     normalize_api_base,
 )
+from llmpod.apps.proxyserver.request_body import BodyTooLargeError, read_json_bounded
 from llmpod.apps.proxyserver.voice import (
     VOICE_NOT_FOUND_MESSAGE,
     consent_placeholder,
@@ -50,6 +49,7 @@ from llmpod.apps.proxyserver.voice import (
     looks_like_engine_name,
 )
 from llmpod.config.operations import OPENAI_AUDIO_SPEECH
+from llmpod.config.settings import settings
 from llmpod.models import ModelEndpoint, VoiceMapping
 from llmpod.models.voice_mapping import VOICE_NAME_MAX_CHARS
 from llmpod.services.audit_service import build_audit_row
@@ -161,10 +161,12 @@ async def _voice_create_fields(request: Request) -> tuple[dict, list]:
     """
     content_type = (request.headers.get("content-type") or "").split(";")[0].strip().lower()
     if content_type != "application/json":
-        return await read_multipart(request)
+        return await read_multipart(request, settings.proxy_max_audio_body_bytes)
     try:
-        body = await _read_json_bounded(request)
-    except (_BodyTooLargeError, ValueError) as e:
+        body = await read_json_bounded(request, settings.proxy_max_audio_body_bytes)
+    except BodyTooLargeError as e:
+        raise FormReadError(str(e), too_large=True) from e
+    except ValueError as e:
         raise FormReadError("invalid json body") from e
     if not isinstance(body, dict):
         raise FormReadError("request body must be a json object")

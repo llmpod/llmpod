@@ -60,14 +60,17 @@ async def forward_inference(
     db: AsyncSession = Depends(get_db),
 ):
     """透传 AI 调用到 proxyserver：注入平台 Key，字节级回传（含 SSE 流式）。"""
-    body = await request.body()
     key = await ensure_active_platform_key(db, name=_PLATFORM_PROXY_KEY_NAME)
     await db.commit()
     url = f"{_proxy_base()}/v1/{path}"
 
     headers = {"Authorization": f"Bearer {key.plaintext}"}
-    if body:
+    # 上传直接分块送网关，保留 multipart 边界，避免在控制面再缓冲一份大文件。
+    body = request.stream() if request.method == "POST" else None
+    if body is not None:
         headers["Content-Type"] = request.headers.get("content-type", "application/json")
+        if "content-length" in request.headers:
+            headers["Content-Length"] = request.headers["content-length"]
 
     client = httpx.AsyncClient(timeout=httpx.Timeout(connect=10.0, read=600.0, write=30.0, pool=10.0))
     try:
@@ -82,6 +85,10 @@ async def forward_inference(
             status_code=502,
             content={"error": {"message": "API gateway unreachable", "type": "api_error", "code": "bad_gateway"}},
         )
+    except BaseException:
+        # 上传中途客户端断开或请求被取消，此时尚未安装响应的 BackgroundTask。
+        await client.aclose()
+        raise
 
     response_headers = {
         k: v

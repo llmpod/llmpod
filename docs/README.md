@@ -9,6 +9,7 @@
 | 使用 | [部署指南](usage/deployment.md) | Docker Compose 安装、配置、升级与运维 |
 | 使用 | [API 接入](usage/api.md) | 接口列表、鉴权与调用示例 |
 | 开发 | [后端开发指南](development/README.md) | 技术架构、环境搭建、常用命令与项目结构 |
+| 开发 | [多模态网关对接](development/multimodal-gateway.md) | 在线调试接口、端点登记与音色接入 |
 
 ## 目录约定
 
@@ -19,7 +20,8 @@ docs/
 │   ├── deployment.md
 │   └── api.md
 └── development/            # 后端环境、架构、开发流程
-    └── README.md
+    ├── README.md
+    └── multimodal-gateway.md
 ```
 
 根目录的 `README.md` 保留项目介绍与快速开始，部署、API 与后端开发文档统一放在以上目录。

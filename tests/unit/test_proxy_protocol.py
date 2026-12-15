@@ -607,7 +607,7 @@ class TestImagesAdapter:
             await client.aclose()
         assert result.raw == payload_bytes
         assert result.raw_content_type == "application/json"
-        assert result.usage == {"images": 1, "image_size": ""}  # size 未传按空串口径
+        assert result.usage == {"images": 1, "image_size": "", "image_sizes": {"1x1": 1}}
         assert captured["content"]  # 请求体已发出
 
     @pytest.mark.parametrize("stream", [False, True])
@@ -652,6 +652,7 @@ class TestImagesAdapter:
         assert result.usage == {
             "images": 1,
             "image_size": "",
+            "image_sizes": {"": 1},
             "upstream_usage": upstream_usage,
         }
 
@@ -742,7 +743,8 @@ class TestImagesAdapter:
         assert result.raw == payload
         assert result.raw_content_type == mime
         assert result.raw_headers == {"content-disposition": disposition}
-        assert result.usage == {"images": 2 if zipped else 1, "image_size": ""}
+        count = 2 if zipped else 1
+        assert result.usage == {"images": count, "image_size": "", "image_sizes": {"1x1": count}}
 
     @pytest.mark.parametrize(
         ("mime", "content"),
