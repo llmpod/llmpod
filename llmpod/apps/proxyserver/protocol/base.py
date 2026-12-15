@@ -216,6 +216,21 @@ def face_url(target: RouteTarget, face_path: str) -> str:
     return normalize_api_base(target.api_base).rstrip("/") + face_path
 
 
+async def iter_sse_frames(resp: httpx.Response) -> AsyncIterator[tuple[str, str]]:
+    """SSE 以空行分帧，合并同一事件的多行 data。未结束的尾帧不计交付。"""
+    event = ""
+    lines = []
+    async for line in resp.aiter_lines():
+        if not line:
+            if lines:
+                yield event, "\n".join(lines)
+            event, lines = "", []
+        elif line.startswith("event:"):
+            event = line[6:].strip()
+        elif line.startswith("data:"):
+            lines.append(line[5:].lstrip())
+
+
 async def eager_stream(gen: AsyncIterator[StreamEvent]) -> ForwardResult:
     """eager 取首事件：在 forward 返回前建立上游连接并校验响应头。
 

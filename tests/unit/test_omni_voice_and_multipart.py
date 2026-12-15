@@ -104,8 +104,8 @@ class TestResolveVoice:
         # 注册侧 strip+小写归一落库；解析侧同口径——大小写/空格差异命中同一音色
         db = FakeSession()
         db.preload(_voice_row(id=1, display_name="xiaoming", engine_name="t0k1abcdef"))
-        assert await resolve_voice(db, 1, "XiaoMing") == "t0k1abcdef"
-        assert await resolve_voice(db, 1, " xiaoming ") == "t0k1abcdef"
+        assert (await resolve_voice(db, 1, "XiaoMing")).engine_name == "t0k1abcdef"
+        assert (await resolve_voice(db, 1, " xiaoming ")).engine_name == "t0k1abcdef"
 
     async def test_engine_name_shape_variants_rejected(self):
         """形状守卫认归一化后的值：引擎真名的大小写/空格变体同样拒收。
@@ -129,22 +129,22 @@ class TestVoiceCache:
     async def test_key_names_cached_until_invalidated(self):
         db = FakeSession()
         db.preload(_voice_row(id=1, display_name="xiaoming", engine_name="t0k1abcdef"))
-        assert await resolve_voice(db, 1, "xiaoming") == "t0k1abcdef"
+        assert (await resolve_voice(db, 1, "xiaoming")).engine_name == "t0k1abcdef"
         # 换一套数据但不失效：仍是缓存值（证明读侧没回源）
         db2 = FakeSession()
         db2.preload(_voice_row(id=2, display_name="xiaoming", engine_name="t0k1zzzzzz"))
-        assert await resolve_voice(db2, 1, "xiaoming") == "t0k1abcdef"
+        assert (await resolve_voice(db2, 1, "xiaoming")).engine_name == "t0k1abcdef"
         # 写侧失效（注册/删除同款入口）：下一请求即读到新数据
         invalidate_voice_cache(1)
-        assert await resolve_voice(db2, 1, "xiaoming") == "t0k1zzzzzz"
+        assert (await resolve_voice(db2, 1, "xiaoming")).engine_name == "t0k1zzzzzz"
 
     async def test_platform_id_positive_cached_and_invalidated(self):
         db = FakeSession()
         db.preload(_voice_row(id=3, display_name="v3", engine_name="t0k3abcdef", api_key_id=3))
-        assert await resolve_voice(db, 3, "voice_000000000003") == "t0k3abcdef"
+        assert (await resolve_voice(db, 3, "voice_000000000003")).engine_name == "t0k3abcdef"
         # 命中后换库（行没了）但缓存仍在：归属判定走缓存
         db2 = FakeSession()
-        assert await resolve_voice(db2, 3, "voice_000000000003") == "t0k3abcdef"
+        assert (await resolve_voice(db2, 3, "voice_000000000003")).engine_name == "t0k3abcdef"
         # 删除路径的失效口径：Key 名表 + 平台 id 表一起清
         invalidate_voice_cache(3, platform_id="voice_000000000003")
         with pytest.raises(VoiceError):

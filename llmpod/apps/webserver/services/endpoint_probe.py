@@ -10,24 +10,8 @@
 状态不可信，这道准入闸门即形同虚设——Key 填错、地址写错的端点照样进池，直到真跑业务
 流量才炸。本模块把「真的连一次」补上。
 
-**判据只有一条**：最小 chat 请求回 2xx **且响应体是 JSON** = 通，其余（非 2xx / 2xx 但
-不是 JSON / 连不上 / 超时）都算不通。JSON 判据与网关对齐——真实转发会 ``resp.json()``，
-打错端口拿到 200+HTML（网关默认页/SPA 兜底）时照常放行就会是假健康。不做错误分类、
-不翻译上游文案：不通时把上游原始回复（响应体原文 / 连接异常文案）原样
-交给调用方，怎么表达由调用方决定（闸门 422、诊断接口 200 带结论）——在网关里再维护一层
-会与上游文案漂移的翻译表，是上一版实现被删掉的原因。
-
-**只探 chat**：``operations`` 仅含 embeddings / rerank 的端点（``CreateEndpointRequest``
-允许）用 chat 探会拿到 4xx，属本口径下的**已知假阴性**——那种端点登记时用 ``skip_probe``
-放行（或在全局开关关掉时登记）。刻意不做「按 operations 挑探测动作」：一个端点可能同时
-声明多种操作，挑哪一个都是猜，而按协议查表会在适配器之外再养第二份操作→路径映射。
-
-**地址与鉴权头都对齐网关**（``protocol.base`` 的 ``resolve_url`` / ``bearer_headers``）：
-探的地址与头必须与真实流量走的、发的一模一样，否则「探 A 的结论写去 B 的健康」又是一版
-假健康。适配器的 ``forward()`` 刻意不走——那是转发路径，牵着 model 别名回写与流式整形，
-探测要的不是那些。也刻意不改网关任何文件（``resolve_url`` 的签名、anthropic 头的私有
-实现都原样不动，那是别人的模块）：复用它现成的公共 API，手抄的那几行由测试对着**适配器
-实际发出的请求**比对，抄错就红。
+按首个声明操作发送最小真实请求。沿用网关的地址和鉴权规则，JSON、文件上传和音频
+响应分别按对应协议处理。所有响应均受墙钟和字节数限制。
 
 **探测失败只是「此刻不通」**：本模块不写任何库、不打任何标记——写回与否是路由层的决定
 （见 ``routes/admin/endpoints.py`` 的 ``/test``）。
@@ -36,33 +20,63 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import io
 import json
 import time
+import wave
 from dataclasses import dataclass, field
 
 import httpx
 
 from llmpod.apps.proxyserver.protocol.base import (
+    bearer_auth_headers,
     bearer_headers,
     face_url,
     json_payload,
     normalize_api_base,
     resolve_url,
 )
+from llmpod.apps.proxyserver.protocol.images import has_image
 from llmpod.apps.proxyserver.snapshot import RouteTarget
 from llmpod.config.operations import (
+    ANTHROPIC_COUNT_TOKENS,
     ANTHROPIC_MESSAGES,
+    IMAGE_OPERATIONS,
+    OPENAI_AUDIO_SPEECH,
+    OPENAI_AUDIO_TRANSCRIPTIONS,
+    OPENAI_AUDIO_TRANSLATIONS,
     OPENAI_CHAT,
+    OPENAI_EMBEDDINGS,
+    OPENAI_IMAGES_EDITS,
+    OPENAI_IMAGES_GENERATIONS,
+    OPENAI_RERANK,
     OPENAI_RESPONSES,
+    TRANSCRIPTION_OPERATIONS,
 )
 from llmpod.config.settings import settings
 from llmpod.core.exceptions import LLMPodValidationError
 from llmpod.models import ModelEndpoint
 
-# 探测按声明的承接面发请求（面 → 缺省主路径；登记了主路径时 chat/messages 走行 path，
-# responses 恒走面标准路径——与网关适配器同规则）。与网关适配器同值，由
-# tests/unit/test_endpoint_probe.py 的一致性守卫锁住。
-_FACE_PATH = {OPENAI_CHAT: "/chat/completions", ANTHROPIC_MESSAGES: "/messages", OPENAI_RESPONSES: "/responses"}
+# 与网关使用同一地址策略，非主面忽略行上的自定义主路径。
+_FACE_PATH = {
+    OPENAI_CHAT: "/chat/completions",
+    OPENAI_RESPONSES: "/responses",
+    OPENAI_EMBEDDINGS: "/embeddings",
+    OPENAI_RERANK: "/rerank",
+    ANTHROPIC_MESSAGES: "/messages",
+    ANTHROPIC_COUNT_TOKENS: "/messages",
+    OPENAI_AUDIO_SPEECH: "/audio/speech",
+    OPENAI_AUDIO_TRANSCRIPTIONS: "/audio/transcriptions",
+    OPENAI_AUDIO_TRANSLATIONS: "/audio/translations",
+    OPENAI_IMAGES_GENERATIONS: "/images/generations",
+    OPENAI_IMAGES_EDITS: "/images/edits",
+}
+# 512×512 纯色 PNG，编辑探测不依赖外部图片或图像处理库。
+_PROBE_PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAgAAAAIAAQAAAADcA+lXAAAANklEQVR4nO3BAQEAAACCIP+vbkhA"
+    "AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB8G4IAAAHSeInwAAAAAElFTkSuQmCC"
+)
 # 族缺省探测面：行未声明 operations 时按族探主面（openai→chat、anthropic→messages）
 _FAMILY_FACE = {"openai": OPENAI_CHAT, "anthropic": ANTHROPIC_MESSAGES}
 # anthropic 版本缺省值：适配器里那份是 ``protocol/anthropic.py`` 的模块私有常量，管理端
@@ -76,9 +90,9 @@ _PROBE_PROMPT = "ping"
 _DETAIL_LIMIT = 500
 _DETAIL_BYTES = _DETAIL_LIMIT * 4
 # 探测响应体的字节上限：流式收体、超限即断——非流式会把整个响应物化进内存，错配地址
-# （文件服务/大 blob）在墙钟内可灌满管理端内存。最小 chat 应答（含错误信封）远小于此。
+# （文件服务/大 blob）在墙钟内可灌满管理端内存。最小探测应答（含错误信封）远小于此。
 _PROBE_BODY_BYTES = 64 * 1024
-# 模型清单响应体的字节上限：清单比最小 chat 应答大得多（聚合网关数百模型 × 每条
+# 模型清单响应体的字节上限：清单比最小探测应答大得多（聚合网关数百模型 × 每条
 # 百余字节），探测的 64KB 会误杀；1MiB 覆盖千级模型仍远离内存风险。
 _MODELS_BODY_BYTES = 1024 * 1024
 # anthropic /models 默认每页 20 条，不带 limit 只能看到 20 个模型；1000 是其单页
@@ -118,14 +132,17 @@ class ProbeTarget:
             operation=declared[0] if declared else _FAMILY_FACE.get(endpoint.protocol, OPENAI_CHAT),
         )
 
-    def matches(self, stored: ProbeTarget | None) -> bool:
+    def matches(self, stored: ProbeTarget | None, *, check_operation: bool = False) -> bool:
         """是否就是那份已存配置（``stored=None`` = 没有可比对的行 → False）。
 
         同一性判定的**唯一**定义处：闸门据它决定「要不要探」，``/test`` 据它决定「要不要
         把结论写回该行」。两处各写一遍 ``stored is not None and target == stored`` 时，
         改口径（比如将来不比 ``path``）只改一处就会静默分叉。
         """
-        return stored is not None and self == stored
+        if stored is None or self != stored:
+            return False
+        # 试探其他操作不应覆盖已登记操作的健康状态。
+        return not check_operation or self.operation == stored.operation
 
 
 @dataclass(frozen=True)
@@ -157,6 +174,7 @@ def merge_target(
     path: str | None = None,
     served_model: str | None = None,
     api_key: str | None = None,
+    operations: list[str] | None = None,
 ) -> ProbeTarget:
     """请求体字段优先、缺省回落已存配置（「不传=不改」契约，同 ``update_endpoint``）。
 
@@ -188,6 +206,8 @@ def merge_target(
         if protocol is not None and protocol != base.protocol
         else base.operation
     )
+    if operations is not None:
+        merged_operation = operations[0] if operations else _FAMILY_FACE.get(merged_protocol, OPENAI_CHAT)
     return ProbeTarget(
         protocol=merged_protocol,
         api_base=api_base if api_base is not None else base.api_base,
@@ -199,7 +219,7 @@ def merge_target(
 
 
 async def probe_endpoint(target: ProbeTarget) -> EndpointProbeResult:
-    """向该端点发一次最小 chat 请求并回报结论。
+    """按声明的操作向该端点发一次最小请求并回报结论。
 
     除入参问题（协议无法推导探测地址）外**从不抛异常**：探测失败是「此刻不通」这个业务
     结论，不是本函数的异常——调用方（闸门 / 诊断接口）各自决定怎么表达它。
@@ -215,23 +235,29 @@ async def probe_endpoint(target: ProbeTarget) -> EndpointProbeResult:
     """
     try:
         url = _probe_url(target)
-        body, headers = _probe_request(target)
+        request_args = _probe_request(target)
     except ValueError as e:
         raise LLMPodValidationError(f"端点地址无法解析（api_base={target.api_base!r}）：{e}") from e
+    limit = _PROBE_BODY_BYTES
+    if target.operation in IMAGE_OPERATIONS:
+        limit = 16 * 1024 * 1024
+    elif target.operation == OPENAI_AUDIO_SPEECH:
+        limit = 4 * 1024 * 1024
     started = time.perf_counter()
     try:
         async with asyncio.timeout(settings.endpoint_probe_timeout):
             async with httpx.AsyncClient(timeout=settings.endpoint_probe_timeout) as client:
                 # 流式收体并设字节上限：非流式 post 会把整个响应体物化进内存，错配地址
                 # （文件服务/模型 blob/解压炸弹）在墙钟内可轻松灌满管理端内存；上限取
-                # 判据所需的解析余量，超了就当「不像最小 chat 应答」处理
+                # 判据所需的解析余量，超了就当「不像最小探测应答」处理
                 chunks: list[bytes] = []
                 received = 0
                 overflow = False
-                async with client.stream("POST", url, content=json_payload(body), headers=headers) as resp:
+                async with client.stream("POST", url, **request_args) as resp:
+                    mime = resp.headers.get("content-type", "").partition(";")[0].strip().lower()
                     async for chunk in resp.aiter_bytes():
                         received += len(chunk)
-                        if received > _PROBE_BODY_BYTES:
+                        if received > limit:
                             overflow = True
                             break
                         chunks.append(chunk)
@@ -261,24 +287,20 @@ async def probe_endpoint(target: ProbeTarget) -> EndpointProbeResult:
     elapsed_ms = _ms(started)
     text = body_bytes[:_DETAIL_BYTES].decode("utf-8", "replace")
     if 200 <= status_code < 300 and not overflow:
-        # 2xx 还须是 JSON：网关真实转发会对响应 resp.json()（openai/anthropic 适配器），
-        # 打错端口/网关默认页/SPA 兜底页回的是 200+HTML——只看状态码会写成假健康，真流量
-        # 一来就 502。判据与网关对齐：状态码 + 可解析的 JSON 体。
-        try:
-            json.loads(body_bytes)
-        except ValueError:
+        if not _valid_probe_response(target.operation, mime, body_bytes):
             return EndpointProbeResult(
                 healthy=False, url=url, status_code=status_code, detail=_clamp(text), elapsed_ms=elapsed_ms
             )
         return EndpointProbeResult(healthy=True, url=url, status_code=status_code, elapsed_ms=elapsed_ms)
     if overflow:
-        # 超字节上限的响应不是最小 chat 应答该有的形状（错配地址指向文件服务/大 blob）；
+        # 超字节上限的响应不是最小探测应答该有的形状（错配地址指向文件服务/大 blob）；
         # 流式收体即断，整包从未进内存。status_code 置 None：这是**我方的体量判据**
         # 不是上游的拒绝应答，/test 的写回条件（上游真的应答过）不该把它当 down 依据
+        reason = "不是最小 chat 应答的形状" if target.operation == OPENAI_CHAT else "无法验证探测结果"
         return EndpointProbeResult(
             healthy=False,
             url=url,
-            detail=f"响应体超过 {_PROBE_BODY_BYTES} 字节，不是最小 chat 应答的形状",
+            detail=f"响应体超过 {limit} 字节，{reason}",
             elapsed_ms=elapsed_ms,
         )
     return EndpointProbeResult(
@@ -336,8 +358,10 @@ def _probe_url(target: ProbeTarget) -> str:
             f"无法推导探测地址：探测面 {target.operation!r} 与协议族 {target.protocol!r} 不符"
             f"（面应为 {' / '.join(sorted(_FACE_PATH))} 且族段一致）"
         )
-    if target.operation == OPENAI_RESPONSES:
+    if target.operation in (OPENAI_RESPONSES, OPENAI_AUDIO_SPEECH, *IMAGE_OPERATIONS, *TRANSCRIPTION_OPERATIONS):
         return face_url(_route_target(target), default_path)
+    if target.operation == ANTHROPIC_COUNT_TOKENS:
+        return resolve_url(_route_target(target), default_path, sub_path="/count_tokens")
     return resolve_url(_route_target(target), default_path)
 
 
@@ -363,33 +387,73 @@ def _route_target(target: ProbeTarget) -> RouteTarget:
     )
 
 
-def _probe_request(target: ProbeTarget) -> tuple[dict, dict]:
-    """最小 chat 请求体与鉴权头（对齐网关适配器的头规则）。
+def _probe_wav() -> bytes:
+    """一秒单声道静音，走真实音频上传协议。"""
+    output = io.BytesIO()
+    with wave.open(output, "wb") as wav:
+        wav.setparams((1, 2, 16000, 0, "NONE", "NONE"))
+        wav.writeframes(bytes(32000))
+    return output.getvalue()
 
-    用真调用而非 ``GET /models``：models 列表能验出 Key 与地址，验不出模型名与主路径；
-    而一次最小真实调用就把 Key / 地址 / 模型名 / 路径四件事一起验了。
 
-    ``max_tokens`` 只在 anthropic 协议带（其 API 必填）：openai 系的推理模型
-    （o 系/gpt-5 类）会把 ``max_tokens`` 直接 400 拒掉——网关转发客户端原载荷
-    （用的是 ``max_completion_tokens``）没问题，探测却会假 422。代价是 openai 协议
-    的探测不再封顶输出长度（墙钟 ``endpoint_probe_timeout`` 兜底，外部端点单次
-    最小提问的输出开销可忽略）。
+def _probe_request(target: ProbeTarget) -> dict:
+    """构造 httpx 参数。表单的 Content-Type 由 httpx 生成，保留 boundary。"""
+    model = target.served_model
+    op = target.operation
+    if op in TRANSCRIPTION_OPERATIONS:
+        return {
+            "data": {"model": model, "response_format": "json"},
+            "files": {"file": ("probe.wav", _probe_wav(), "audio/wav")},
+            "headers": bearer_auth_headers(target.api_key),
+        }
+    if op == OPENAI_IMAGES_EDITS:
+        return {
+            "data": {"model": model, "prompt": "Add a white dot", "n": "1"},
+            "files": {"image": ("probe.png", _PROBE_PNG, "image/png")},
+            "headers": bearer_auth_headers(target.api_key),
+        }
 
-    openai 系鉴权头复用网关的 ``bearer_headers``；anthropic 的头在适配器里是私有实现，
-    三行规则在此自持（一致性守卫直接比对适配器实际发出的请求，抄错会红）。
-    """
-    body = {"model": target.served_model, "messages": [{"role": "user", "content": _PROBE_PROMPT}]}
-    if target.protocol == "anthropic":
-        body["max_tokens"] = 1  # anthropic 必填；给最小值省一次完整生成
-        headers = {"content-type": "application/json", "anthropic-version": _ANTHROPIC_VERSION}
-        if target.api_key:
-            headers["x-api-key"] = target.api_key
-        return body, headers
-    if target.operation == OPENAI_RESPONSES:
-        # responses 面：input 代替 messages（最小单轮），max_output_tokens 封顶输出
-        body = {"model": target.served_model, "input": _PROBE_PROMPT, "max_output_tokens": 16}
-        return body, bearer_headers(target.api_key)
-    return body, bearer_headers(target.api_key)
+    headers = bearer_headers(target.api_key)
+    if op == OPENAI_AUDIO_SPEECH:
+        body = {"model": model, "input": _PROBE_PROMPT, "response_format": "wav"}
+        if settings.endpoint_probe_voice:
+            body["voice"] = settings.endpoint_probe_voice
+    elif op == OPENAI_IMAGES_GENERATIONS:
+        body = {"model": model, "prompt": "A white dot", "n": 1}
+    elif op == OPENAI_RESPONSES:
+        body = {"model": model, "input": _PROBE_PROMPT, "max_output_tokens": 16}
+    elif op == OPENAI_EMBEDDINGS:
+        body = {"model": model, "input": _PROBE_PROMPT}
+    elif op == OPENAI_RERANK:
+        body = {"model": model, "query": _PROBE_PROMPT, "documents": [_PROBE_PROMPT]}
+    else:
+        body = {"model": model, "messages": [{"role": "user", "content": _PROBE_PROMPT}]}
+        if target.protocol == "anthropic":
+            if op == ANTHROPIC_MESSAGES:
+                body["max_tokens"] = 1
+            headers = {"content-type": "application/json", "anthropic-version": _ANTHROPIC_VERSION}
+            if target.api_key:
+                headers["x-api-key"] = target.api_key
+    return {"content": json_payload(body), "headers": headers}
+
+
+def _valid_probe_response(operation: str, mime: str, content: bytes) -> bool:
+    if operation == OPENAI_AUDIO_SPEECH:
+        if mime == "application/octet-stream" or not mime:
+            return content.startswith(b"RIFF") and content[8:12] == b"WAVE"
+        return mime.startswith("audio/") and bool(content)
+    try:
+        body = json.loads(content)
+    except (ValueError, RecursionError):
+        return False
+    if operation in IMAGE_OPERATIONS or operation in TRANSCRIPTION_OPERATIONS:
+        if not isinstance(body, dict) or body.get("error") is not None:
+            return False
+        if operation in TRANSCRIPTION_OPERATIONS:
+            return isinstance(body.get("text"), str)
+        data = body.get("data")
+        return isinstance(data, list) and any(has_image(item) for item in data)
+    return True
 
 
 def _reject_message(result: EndpointProbeResult) -> str:

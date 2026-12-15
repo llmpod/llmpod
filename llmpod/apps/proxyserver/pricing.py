@@ -17,6 +17,7 @@ STT（transcriptions/translations）按秒（Route.stt_price_per_second）；文
 from __future__ import annotations
 
 import math
+import re
 from decimal import Decimal
 
 from llmpod.apps.proxyserver.snapshot import RouteEntry
@@ -219,24 +220,27 @@ def metering_columns(entry: RouteEntry | None, usage: dict | None):
     return stt_seconds, image_count, image_size_tier, image_size
 
 
+def parse_image_count(value: object) -> int | None:
+    """将 JSON 和表单中的正整张数归一，计量列为 PostgreSQL integer。"""
+    if isinstance(value, str):
+        # 表单上游也接受 +3、3.0 等整数写法。不要经 float 转换丢失精度。
+        match = re.fullmatch(r"[+]?(\d+)(?:[.]0+)?", value.strip())
+        if not match:
+            return None
+        try:
+            value = int(match[1])
+        except ValueError:
+            return None
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    if type(value) is int and 0 < value <= 2_147_483_647:
+        return value
+    return None
+
+
 def image_request_count(payload: dict) -> int:
-    """文生图预扣张数及结算上限（请求侧 ``n``）：int（JSON 入站）或数字串（multipart 字段
-    恒 str）都认；缺省/非法按 1（OpenAI 官方默认张数）。
-    """
-    n = payload.get("n")
-    if isinstance(n, float) and n.is_integer() and n > 0:
-        # JSON 整数可落成 float（如 2.0）：body 原样转发，上游 pydantic 宽松解析
-        # 按 int 收、按 n 张生成——计数须与实际生成量对齐，传 10.0 不能按 1 张计费
-        return int(n)
-    if isinstance(n, int) and not isinstance(n, bool) and n > 0:
-        return n
-    if isinstance(n, str) and n.strip().isdecimal():
-        # isdecimal 而非 isdigit：isdigit 收上标/全角等 int() 拒收的字符，随后
-        # int() 抛 ValueError 打穿成 500（估算在预扣前，TPM 占位来不及归还）
-        parsed = int(n.strip())
-        if parsed > 0:
-            return parsed
-    return 1
+    """预扣和交付结算共用请求张数，缺省 1。非法显式值在入口拒绝。"""
+    return parse_image_count(payload.get("n")) or 1
 
 
 # 仅供未知格式预扣估算，约为 128 kbps 文件每秒的字节数。

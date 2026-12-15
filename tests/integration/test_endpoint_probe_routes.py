@@ -12,12 +12,23 @@
 
 from __future__ import annotations
 
+import json
+
+import httpx
 import pytest
 import pytest_asyncio
 from httpx import AsyncClient
 
 from llmpod.app import app
 from llmpod.apps.webserver.auth.deps import get_current_user
+from llmpod.config.operations import (
+    OPENAI_AUDIO_SPEECH,
+    OPENAI_AUDIO_TRANSCRIPTIONS,
+    OPENAI_AUDIO_TRANSLATIONS,
+    OPENAI_IMAGES_EDITS,
+    OPENAI_IMAGES_GENERATIONS,
+)
+from llmpod.config.settings import settings
 from llmpod.core.exceptions import ErrorCode
 from llmpod.db import get_db
 from llmpod.models import ModelEndpoint
@@ -416,3 +427,77 @@ async def test_protocol_paths(client: AsyncClient, session, monkeypatch, protoco
 
     assert response.status_code == 200
     assert str(seen[0].url).endswith("/v1/messages" if protocol == "anthropic" else "/v1/chat/completions")
+
+
+@pytest.mark.parametrize(
+    ("operation", "suffix"),
+    [
+        (OPENAI_AUDIO_SPEECH, "audio/speech"),
+        (OPENAI_AUDIO_TRANSCRIPTIONS, "audio/transcriptions"),
+        (OPENAI_AUDIO_TRANSLATIONS, "audio/translations"),
+        (OPENAI_IMAGES_GENERATIONS, "images/generations"),
+        (OPENAI_IMAGES_EDITS, "images/edits"),
+    ],
+)
+async def test_multimodal_registration_and_stored_probe(client, session, monkeypatch, operation, suffix):
+    monkeypatch.setattr(settings, "endpoint_probe_voice", "vivian")
+
+    def handler(request):
+        assert str(request.url) == f"https://engine.test/v1/{suffix}"
+        assert request.headers["authorization"] == "Bearer sk-1"
+        content = request.content
+        if operation == OPENAI_AUDIO_SPEECH:
+            body = json.loads(content)
+            assert body["voice"] == "vivian" and body["model"] == "omni" and body["input"]
+            return httpx.Response(200, content=b"sound" * 16000, headers={"content-type": "audio/wav"})
+        if operation == OPENAI_IMAGES_GENERATIONS:
+            body = json.loads(content)
+            assert body["model"] == "omni" and body["prompt"] and body["n"] == 1
+        else:
+            assert "multipart/form-data; boundary=" in request.headers["content-type"]
+            assert b'name="model"\r\n\r\nomni' in content
+            if operation == OPENAI_IMAGES_EDITS:
+                assert b'name="image"' in content and b"\x89PNG" in content and b'name="prompt"' in content
+            else:
+                assert b'name="file"' in content and b"RIFF" in content and b"WAVE" in content
+                return httpx.Response(200, json={"text": ""})
+        return httpx.Response(200, json={"data": [{"url": "https://cdn.example.com/image.png"}], "pad": "a" * 70000})
+
+    seen = install_probe_transport(monkeypatch, handler)
+    response = await client.post(
+        BASE,
+        json={
+            "protocol": "openai",
+            "api_base": "https://engine.test",
+            "path": "custom/chat",
+            "api_key": "sk-1",
+            "models": [{"served_model": "omni", "operations": [operation]}],
+        },
+    )
+    assert response.status_code == 200, response.text
+    (row,) = session.all(ModelEndpoint)
+    row.health_status = "down"
+    response = await client.post(f"{BASE}/test", json={"endpoint_id": row.id})
+    assert response.json()["data"]["healthy"] is True
+    assert row.health_status == "healthy" and len(seen) == 2
+
+
+async def test_trial_operation_cannot_overwrite_stored_health(client, session, monkeypatch):
+    row = endpoint_row(operations=[OPENAI_IMAGES_GENERATIONS])
+    session.preload(row)
+    seen = install_probe_transport(monkeypatch, replies(200, '{"error":"no audio"}'))
+    response = await client.post(f"{BASE}/test", json={"endpoint_id": row.id, "operations": [OPENAI_AUDIO_SPEECH]})
+    assert seen[0].url.path == "/v1/audio/speech"
+    assert response.json()["data"]["healthy"] is False
+    assert row.health_status == "healthy"
+
+
+async def test_update_connection_probes_new_operation(client, session, monkeypatch):
+    session.preload(endpoint_row())
+    seen = install_probe_transport(monkeypatch, replies(200, '{"text":""}'))
+    response = await client.post(
+        f"{BASE}/7/update", json={"api_key": "sk-new", "operations": [OPENAI_AUDIO_TRANSLATIONS]}
+    )
+    assert response.status_code == 200
+    assert seen[0].url.path == "/v1/audio/translations"
+    assert seen[0].headers["authorization"] == "Bearer sk-new"

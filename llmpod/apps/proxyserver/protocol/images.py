@@ -25,6 +25,7 @@ from llmpod.apps.proxyserver.protocol.base import (
     bearer_headers,
     eager_stream,
     face_url,
+    iter_sse_frames,
     json_payload,
     lenient_utf8,
     multipart_args,
@@ -84,7 +85,7 @@ def _count_file_images(content: bytes, limit: int) -> int:
     return count
 
 
-def _has_image(item: object) -> bool:
+def has_image(item: object) -> bool:
     if not isinstance(item, dict) or item.get("error") is not None:
         return False
     encoded = item.get("b64_json")
@@ -110,7 +111,7 @@ def _count_images(data: object, seen: set[int]) -> int | None:
         return None
     count = None
     for item in data:
-        if not _has_image(item):
+        if not has_image(item):
             continue
         if count is None:
             count = 0
@@ -121,21 +122,6 @@ def _count_images(data: object, seen: set[int]) -> int | None:
             seen.add(index)
         count += 1
     return count
-
-
-async def _image_frames(resp: httpx.Response):
-    """SSE 以空行分帧，合并同一事件的多行 data。未结束的尾帧不计交付。"""
-    event = ""
-    lines = []
-    async for line in resp.aiter_lines():
-        if not line:
-            if lines:
-                yield event, "\n".join(lines)
-            event, lines = "", []
-        elif line.startswith("event:"):
-            event = line[6:].strip()
-        elif line.startswith("data:"):
-            lines.append(line[5:].lstrip())
 
 
 def _stream_error(message: str) -> StreamEvent:
@@ -232,7 +218,7 @@ class ImagesAdapter(ProtocolAdapter):
         delivered = 0
         seen: set[int] = set()
         try:
-            async for event, data in _image_frames(resp):
+            async for event, data in iter_sse_frames(resp):
                 if data.strip() == "[DONE]":
                     yield StreamEvent(wire=b"data: [DONE]\n\n")
                     return

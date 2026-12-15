@@ -15,6 +15,7 @@ import json
 import logging
 import time
 import uuid
+from dataclasses import replace
 from urllib.parse import urlsplit
 
 import anyio
@@ -42,6 +43,7 @@ from llmpod.apps.proxyserver.pricing import (
     estimate_prompt_tokens,
     estimate_text_tokens,
     metering_columns,
+    parse_image_count,
     stt_settle_seconds,
     stt_usage_seconds,
 )
@@ -60,6 +62,7 @@ from llmpod.config.operations import (
     ANTHROPIC_MESSAGES,
     IMAGE_OPERATIONS,
     OPENAI_AUDIO_SPEECH,
+    OPENAI_IMAGES_EDITS,
     TRANSCRIPTION_OPERATIONS,
 )
 from llmpod.config.settings import settings
@@ -856,10 +859,15 @@ async def _images_edits_json_entry(runtime, request: Request, db, redis, *, oper
                 try:
                     files.append(_image_ref_to_part(ref, field_name))
                 except _ImageRefError as e:
-                    return _reject_json_edits(operation, e, request_id)
+                    return _reject_image_ref(operation, e, request_id)
+        elif key in ("url", "url[]"):
+            # JSON 只接受 image/images，避免与物化出的引擎表单字段冲突。
+            return _reject_image_ref(
+                operation, _ImageRefError("请通过 images 提供图片引用", "unsupported_image_ref"), request_id
+            )
         elif key == "mask":
             if _image_ref_kind(value) == "url":
-                return _reject_json_edits(
+                return _reject_image_ref(
                     operation,
                     _ImageRefError("mask 仅支持 base64 data URL（引擎 mask 只收文件件）", "unsupported_image_ref"),
                     request_id,
@@ -867,7 +875,7 @@ async def _images_edits_json_entry(runtime, request: Request, db, redis, *, oper
             try:
                 files.append(_image_ref_to_part(value, "mask"))
             except _ImageRefError as e:
-                return _reject_json_edits(operation, e, request_id)
+                return _reject_image_ref(operation, e, request_id)
         elif value is None:
             continue
         elif isinstance(value, (str, int, float, bool)):
@@ -892,38 +900,10 @@ async def _images_edits_json_entry(runtime, request: Request, db, redis, *, oper
                 request_id,
             )
     if url_refs:
-        # 远程 URL 引用批：开部署开关且（配置了名单位时）主机全在名单位内才放行。
-        # 取图发生在引擎侧，失败由引擎 400 回来——网关只管「允不允许发出」
-        if not settings.images_url_reference_enabled:
-            return _reject_json_edits(
-                operation,
-                _ImageRefError(
-                    "远程 URL 图片引用未启用（本部署 images_url_reference_enabled 关闭，可用 base64 data URL）",
-                    "unsupported_image_ref",
-                ),
-                request_id,
-            )
-        allow = settings.images_url_allowlist
-        if allow:
-            entries = [entry.strip().lower() for entry in allow.split(",") if entry.strip()]
-            for ref in url_refs:
-                host = _url_host(ref)
-                # 整词或点分后缀匹配：evil-example.com 不得借 example.com 过闸
-                if host is None or not any(host == e or host.endswith("." + e) for e in entries):
-                    return _reject_json_edits(
-                        operation,
-                        _ImageRefError(
-                            f"远程 URL 主机不在名单位内（{host}；可用 base64 data URL）",
-                            "unsupported_image_ref",
-                        ),
-                        request_id,
-                    )
-        # 引擎表单字段：vLLM-Omni 编辑端点 url / url[] 都收（Form(None) 双键）；
-        # 引用来自数组时按数组语义给 url[]，单值给 url
-        if url_field_is_array:
-            fields.setdefault("url[]", url_refs)
+        if url_field_is_array or len(url_refs) > 1:
+            fields["url[]"] = url_refs
         else:
-            fields.setdefault("url", url_refs[0])
+            fields["url"] = url_refs[0]
     if not files and not url_refs:
         return _stamp_request_id(
             reject_response(
@@ -959,8 +939,8 @@ class _ImageRefError(Exception):
         self.code = code
 
 
-def _reject_json_edits(operation: str, e: _ImageRefError, request_id: str):
-    """JSON 形态图片编辑的引用拒绝出口（指标口径与 multipart 入口一致）。"""
+def _reject_image_ref(operation: str, e: _ImageRefError, request_id: str):
+    """图片编辑的引用拒绝出口。"""
     return _stamp_request_id(
         reject_response(
             None,
@@ -998,12 +978,38 @@ def _image_ref_kind(ref) -> str:
     return "other"
 
 
-def _url_host(ref: str) -> str | None:
-    """http(s) URL 的主机名（小写）；非该形态或无主机返回 None。"""
-    parts = urlsplit(ref)
-    if parts.scheme not in ("http", "https"):
-        return None
-    return (parts.hostname or "").lower() or None
+def _validate_image_urls(fields: dict, files: list[UploadPart]) -> None:
+    """对 JSON 物化和原生表单最终发往引擎的所有 URL 执行同一策略。"""
+    if any(f.field_name in ("url", "url[]") for f in files):
+        raise _ImageRefError("图片 URL 必须是文本字段", "unsupported_image_ref")
+    allowlist = settings.images_url_allowlist
+    domains = [entry.strip().lower() for entry in allowlist.split(",") if entry.strip()]
+    for key in ("url", "url[]"):
+        if key not in fields:
+            continue
+        if not settings.images_url_reference_enabled:
+            raise _ImageRefError("远程 URL 图片引用未启用（images_url_reference_enabled）", "unsupported_image_ref")
+        values = fields[key]
+        if not isinstance(values, list):
+            values = [values]
+        for ref in values:
+            try:
+                parts = urlsplit(ref)
+                host = parts.hostname
+                # 与引擎使用的 HTTP 客户端交叉校验主机，拒绝歧义地址。
+                url = httpx.URL(ref)
+            except (ValueError, httpx.InvalidURL) as exc:
+                raise _ImageRefError("图片 URL 格式错误", "unsupported_image_ref") from exc
+            if (
+                not host
+                or parts.scheme not in ("http", "https")
+                or parts.username is not None
+                or "\\" in ref
+                or url.host.lower() != host.lower()
+            ):
+                raise _ImageRefError("图片 URL 格式错误", "unsupported_image_ref")
+            if allowlist and not any(host == domain or host.endswith("." + domain) for domain in domains):
+                raise _ImageRefError("远程 URL 主机不在域名白名单内", "unsupported_image_ref")
 
 
 def _image_ref_to_part(item, field_name: str) -> UploadPart:
@@ -1068,6 +1074,29 @@ async def _multipart_entry(
                     operation,
                     error_response(adapter.protocol, status, str(e), "invalid_request_error", code),
                     code,
+                ),
+                operation,
+                request_id,
+            )
+    if operation == OPENAI_IMAGES_EDITS:
+        try:
+            _validate_image_urls(fields, files)
+        except _ImageRefError as exc:
+            return _reject_image_ref(operation, exc, request_id)
+    if operation in TRANSCRIPTION_OPERATIONS:
+        if "file" in fields or sum(f.field_name == "file" for f in files) != 1:
+            return _stamp_request_id(
+                reject_response(
+                    None,
+                    operation,
+                    error_response(
+                        adapter.protocol,
+                        400,
+                        "expected exactly one audio file",
+                        "invalid_request_error",
+                        "invalid_file",
+                    ),
+                    "invalid_file",
                 ),
                 operation,
                 request_id,
@@ -1188,6 +1217,18 @@ async def _handle_inference_request(
             body = await asyncio.to_thread(form_loggable, payload, files or [])
         else:
             body = form_loggable(payload, files or [], parse_audio=operation in TRANSCRIPTION_OPERATIONS)
+    if operation in IMAGE_OPERATIONS and body.get("n") is not None:
+        count = parse_image_count(body["n"])
+        if count is None:
+            return reject_response(
+                None,
+                operation,
+                error_response(
+                    adapter.protocol, 400, "n must be a positive integer", "invalid_request_error", "invalid_n"
+                ),
+                "invalid_n",
+            )
+        body["n"] = count
     start = time.monotonic()
     proxy_metrics.enter_request()
     _forward_result = None
@@ -1219,7 +1260,12 @@ async def _handle_inference_request(
                     voice_arg = speech_voice_argument(body)
                     if voice_arg is not None:
                         resolved = await resolve_voice(db, ctx.key_id, voice_arg)
-                        forward_body = {**body, "voice": resolved}
+                        if resolved is not None:
+                            # 只收窄本请求的候选集，首次选择与 failover 共用，快照不变。
+                            targets = tuple(t for t in entry.targets if resolved.available_on(t))
+                            entry = replace(entry, targets=targets)
+                            voice_arg = resolved.engine_name
+                        forward_body = {**body, "voice": voice_arg}
                         forward_body.pop("speaker", None)
                         body = forward_body
                 except VoiceError as e:
@@ -1661,6 +1707,11 @@ def _complete_stream_usage(
     转写/翻译按上游时长或已解析的媒体时长计量。
     """
     if operation in TRANSCRIPTION_OPERATIONS:
+        if status == "error":
+            # 出错前只有计量帧而无文本时，保留对账明细，不结算。部分输出只认上游秒数。
+            if not billable_parts:
+                return {"upstream_usage": (usage or {}).get("upstream_usage")}, False
+            return _complete_transcription_usage(usage, body, operation, entry=None)
         return _complete_transcription_usage(usage, body, operation, entry)
     if operation in IMAGE_OPERATIONS:
         # 只有适配器确认交付的终图可以结算。预览后断流不得用预扣张数补齐。
@@ -1749,14 +1800,16 @@ async def _stream_body(
                 billable_parts.append(ev.text)
             if ev.billable_text:
                 billable_parts.append(ev.billable_text)
-            if ev.wire:  # 空 wire 是纯控制帧（裸音频流的收尾标记），不产生输出字节
-                yield ev.wire
+            # 先记错误，避免客户端读到错误帧立即断连时被当作普通中断结算。
             if ev.upstream_error:
                 status = "error"
                 error_message = ev.upstream_error
                 # 图片拒绝、坏终图与整包解析失败同口径。不能因内容拒绝摘除唯一的图片端点。
                 cooldown = operation not in IMAGE_OPERATIONS or len(_face_candidates(entry, operation)) > 1
                 runtime.selector.report_failure(target.endpoint_id, cooldown=cooldown)
+            if ev.wire:
+                yield ev.wire
+            if ev.upstream_error:
                 break
         # 正常收尾的必要条件按协议分两类（适配器 requires_terminal_event 声明，
         # 管道不枚举操作）：无 [DONE] 尾哨兵的协议（anthropic / responses /
@@ -1766,7 +1819,8 @@ async def _stream_body(
         if status == "success" and adapter.requires_terminal_event and finish_reason is None:
             status = "interrupted"
     except (GeneratorExit, asyncio.CancelledError):
-        status = "interrupted"
+        if status != "error":
+            status = "interrupted"
         raise
     except Exception as e:
         status = "error"

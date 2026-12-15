@@ -38,6 +38,7 @@ from llmpod.apps.proxyserver.protocol.base import (
     bearer_headers,
     eager_stream,
     face_url,
+    iter_sse_frames,
     json_payload,
     multipart_args,
     rewrite_model_if_present,
@@ -136,6 +137,16 @@ def _is_plain_text(content_type: str | None) -> bool:
     return content_type.split(";")[0].strip().lower() in _PLAIN_TEXT_CONTENT_TYPES
 
 
+class InvalidTranscriptionResponse(ValueError):
+    """HTTP 成功但转写服务返回错误或空事件流。"""
+
+
+def _is_transcription_error(body: object) -> bool:
+    if not isinstance(body, dict):
+        return False
+    return body.get("error") is not None or body.get("type") == "error" or body.get("object") == "error"
+
+
 class TranscriptionsAdapter(ProtocolAdapter):
     """转写/翻译适配：两面请求响应形状同构，URL 与镜像资格差异由构造参数带入。
 
@@ -145,6 +156,7 @@ class TranscriptionsAdapter(ProtocolAdapter):
     """
 
     protocol = "openai"
+    upstream_errors = ProtocolAdapter.upstream_errors + (InvalidTranscriptionResponse,)
 
     def __init__(self, *, face_path: str, mirror_eligible: bool):
         self._face_path = face_path
@@ -176,6 +188,8 @@ class TranscriptionsAdapter(ProtocolAdapter):
             # 纯文本响应没有上游用量，结算时使用解析出的媒体时长。
             return ForwardResult(raw=resp.content, raw_content_type=content_type)
         dumped = resp.json()
+        if _is_transcription_error(dumped):
+            raise InvalidTranscriptionResponse("upstream transcription failed")
         return ForwardResult(
             body=rewrite_model_if_present(dumped, alias_name),
             usage=_transcription_usage(dumped),
@@ -206,20 +220,31 @@ class TranscriptionsAdapter(ProtocolAdapter):
         parts: list[str] = []
         usage: dict | None = None
         saw_chat_style = False
+        saw_event = False
         async with client.stream("POST", url, **multipart_args(body, files), headers=headers) as resp:
             if resp.is_error:
                 # 错误体在流关闭前读入缓存（同 chat 面：raise 后再读会
                 # ResponseNotRead，错误落账与上游 4xx 透传原因都拿不到）
                 await resp.aread()
             resp.raise_for_status()
-            async for line in resp.aiter_lines():
-                line = line.strip()
-                if not line.startswith("data:"):
-                    continue
-                data = line[len("data:") :].strip()
-                if data == "[DONE]":
+            async for event, data in iter_sse_frames(resp):
+                if data.strip() == "[DONE]":
                     break
+                saw_event = True
+                prefix = f"event: {event}\n" if event else ""
+                if event == "error":
+                    # 具名错误事件的内容也可能是纯文本。
+                    lines = data.replace("\n", "\ndata: ")
+                    wire = f"{prefix}data: {lines}\n\n"
+                    yield StreamEvent(wire=lenient_utf8(wire), upstream_error=data or "error")
+                    return
                 parsed = json.loads(data)
+                if _is_transcription_error(parsed):
+                    yield StreamEvent(
+                        wire=lenient_utf8(f"{prefix}data: {json.dumps(parsed, ensure_ascii=False)}\n\n"),
+                        upstream_error=str(parsed.get("error") or parsed.get("message") or "error"),
+                    )
+                    return
                 raw = parsed.get("usage") if isinstance(parsed, dict) else None
                 if isinstance(raw, dict):
                     usage = {**(usage or {}), **raw}
@@ -228,8 +253,12 @@ class TranscriptionsAdapter(ProtocolAdapter):
                 if isinstance(parsed, dict) and (isinstance(raw, dict) or "duration" in parsed):
                     metered = _transcription_usage({**parsed, "usage": usage}, stream=True)
                 if not isinstance(parsed, dict) or "type" in parsed:
+                    text = None
+                    if isinstance(parsed, dict):
+                        text = parsed.get("delta") or parsed.get("text")
                     yield StreamEvent(
-                        wire=lenient_utf8(f"data: {json.dumps(parsed, ensure_ascii=False)}\n\n"),
+                        billable_text=text if isinstance(text, str) else None,
+                        wire=lenient_utf8(f"{prefix}data: {json.dumps(parsed, ensure_ascii=False)}\n\n"),
                         usage=metered,
                     )
                     continue
@@ -237,7 +266,7 @@ class TranscriptionsAdapter(ProtocolAdapter):
                 shaped = {**parsed, "model": alias_name}
                 text = _chunk_delta_text(shaped)
                 yield StreamEvent(
-                    wire=lenient_utf8(f"data: {json.dumps(shaped, ensure_ascii=False)}\n\n"),
+                    wire=lenient_utf8(f"{prefix}data: {json.dumps(shaped, ensure_ascii=False)}\n\n"),
                     usage=metered,
                     text=text,
                 )
@@ -245,6 +274,8 @@ class TranscriptionsAdapter(ProtocolAdapter):
                     parts.append(text)
                     mirror_event = {"type": "transcript.text.delta", "delta": text}
                     yield StreamEvent(wire=lenient_utf8(f"data: {json.dumps(mirror_event, ensure_ascii=False)}\n\n"))
+        if not saw_event:
+            raise InvalidTranscriptionResponse("empty upstream transcription stream")
         if mirror and saw_chat_style:
             # 镜像终态只在上游确有 chat 式（无 type 字段）事件时补：diarized 流
             # 自己发的已是官方形状 done，再补一个空文本 done 就是重复事件

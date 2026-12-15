@@ -67,7 +67,7 @@ class Settings(BaseSettings):
     # 镜像事件，让按官方词汇消费的 SDK 流式可读。默认关（带宽优先：镜像只复制
     # 文本事件、量级很小，但保守起步；需要 SDK 流式时打开）。
     stt_stream_mirror_enabled: bool = False
-    # 图片编辑 JSON 形态的远程 URL 引用透传（images[].image_url 为 https 地址时，
+    # 图片编辑 JSON 和表单的远程 URL 引用透传（images[].image_url 为 https 地址时，
     # 转成引擎表单的 url/url[] 字段、由引擎侧取图——网关不代下载）。默认关：
     # 引擎的取图实现不挑地址（vLLM-Omni v0.34.0 实测裸 httpx 拉任意 http* URL），
     # 开启即接受引擎从内网位置外访的风险，由部署方自担
@@ -129,6 +129,8 @@ class Settings(BaseSettings):
     # 关掉只关准入闸门，不影响 /admin/endpoints/test（运维手动诊断不该被连坐）——留作
     # 「容器无外网出口，所有外部端点都登记不进来」这类环境故障的兜底开关。
     endpoint_probe_enabled: bool = True
+    # 语音合成探测使用的上游预置音色，留空时由引擎选择默认音色。
+    endpoint_probe_voice: str = "alloy"
     # 单次探测的墙钟上限（秒）：整次探测（建连 + 发请求 + 读响应）累计到此即判超时。
     # 同一常量也作 httpx 的分段超时（快速失败），但**上限由墙钟兑现**——分段超时管的是
     # 「两次读之间」，滴答式上游能逐段续命把一次人工操作拖成分钟级。探测是同步等结论的

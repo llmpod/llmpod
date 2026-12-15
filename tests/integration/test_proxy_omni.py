@@ -26,6 +26,7 @@ from llmpod.apps.proxyserver.app import create_proxy_app
 from llmpod.config.operations import (
     OPENAI_AUDIO_SPEECH,
     OPENAI_AUDIO_TRANSCRIPTIONS,
+    OPENAI_AUDIO_TRANSLATIONS,
     OPENAI_CHAT,
     OPENAI_IMAGES_EDITS,
     OPENAI_IMAGES_GENERATIONS,
@@ -207,6 +208,88 @@ class TestTranscriptions:
     async def client(self):
         async for value in _proxy_app_client([OPENAI_AUDIO_TRANSCRIPTIONS]):
             yield value
+
+    @pytest.mark.parametrize("face", ["transcriptions", "translations"])
+    async def test_rejects_missing_or_duplicate_audio_file(self, client, monkeypatch, face):
+        c, *_ = client
+        monkeypatch.setattr(app_mod, "get_transcriptions_client", lambda *_: pytest.fail("unexpected upstream request"))
+        audio = ("file", ("a.wav", b"sample", "audio/wav"))
+        for files in ([audio, audio], [("other", audio[1])], [("file", (None, "text")), audio]):
+            resp = await c.post(f"/v1/audio/{face}", data={"model": "m1"}, files=files, headers=AUTH)
+            assert resp.status_code == 400
+            assert resp.json()["error"]["code"] == "invalid_file"
+            assert resp.headers["x-request-id"]
+
+    @pytest.mark.parametrize("face", ["transcriptions", "translations"])
+    @pytest.mark.parametrize(
+        "frame",
+        [
+            'data: {"error":{"message":"failed"}}',
+            'data: {"type":"error","message":"failed"}',
+            'data: {"usage":{"seconds":1}}\n\ndata: {"error":{"message":"failed"}}',
+            'data: {"choices":[{"delta":{"content":"part"}}]}\n\ndata: {"object":"error","message":"failed"}',
+            "event: error\ndata: failed",
+        ],
+    )
+    async def test_stream_error_never_bills_uploaded_duration(self, client, monkeypatch, tmp_path, face, frame):
+        import io
+        import wave
+        from unittest.mock import AsyncMock, Mock
+        from llmpod.config.settings import settings
+        from llmpod.apps.proxyserver.billing import HeldReservation
+
+        c, db, _, app = client
+        _attach_logger(app, db, tmp_path)
+        db.all(ModelEndpoint)[0].operations = [OPENAI_AUDIO_TRANSCRIPTIONS, OPENAI_AUDIO_TRANSLATIONS]
+        db.all(Route)[0].stt_price_per_second = Decimal("0.25")
+        monkeypatch.setattr(settings, "stt_stream_mirror_enabled", True)
+        held = Mock(spec=HeldReservation)
+        app.state.proxy.billing = AsyncMock()
+        app.state.proxy.billing.hold.return_value = held
+        sample = io.BytesIO()
+        with wave.open(sample, "wb") as wav:
+            wav.setparams((1, 2, 8000, 0, "NONE", "NONE"))
+            wav.writeframes(bytes(16000))
+
+        def handler(request):
+            return httpx.Response(
+                200, text=frame + "\n\ndata: [DONE]\n\n", headers={"content-type": "text/event-stream"}
+            )
+
+        async with AsyncClient(transport=httpx.MockTransport(handler)) as upstream:
+            monkeypatch.setattr(app_mod, "get_transcriptions_client", lambda *_: upstream)
+            resp = await c.post(
+                f"/v1/audio/{face}",
+                data={"model": "m1", "stream": "true"},
+                files={"file": ("a.wav", sample.getvalue(), "audio/wav")},
+                headers=AUTH,
+            )
+        assert "failed" in resp.text and "transcript.text.done" not in resp.text
+        await asyncio.gather(*app.state.proxy.log_tasks)
+        (row,) = db.all(RequestLog)
+        assert row.status == "error" and row.cost is None and row.stt_seconds is None
+        assert app.state.proxy.billing.hold.await_args.args[2] == Decimal("0.25")
+        held.settle.assert_awaited_once()
+        assert held.settle.await_args.args[0] is None
+
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_error_envelope_or_empty_stream_is_not_a_success(self, client, monkeypatch, stream):
+        c, *_ = client
+
+        def handler(request):
+            if stream:
+                return httpx.Response(200, text="data: [DONE]\n\n")
+            return httpx.Response(200, json={"error": {"message": "failed"}})
+
+        async with AsyncClient(transport=httpx.MockTransport(handler)) as upstream:
+            monkeypatch.setattr(app_mod, "get_transcriptions_client", lambda *_: upstream)
+            resp = await c.post(
+                "/v1/audio/transcriptions",
+                data={"model": "m1", "stream": str(stream).lower()},
+                files={"file": ("a.wav", b"audio", "audio/wav")},
+                headers=AUTH,
+            )
+        assert resp.status_code == 502
 
     async def test_route_contract_401_404(self, client):
         c, *_ = client
@@ -731,7 +814,16 @@ class TestImages:
         assert row.cost == Decimal("0.1")
         assert row.status == "success"
 
-    async def test_edits_multipart_n_string_bills_real_count(self, edits_client, monkeypatch, tmp_path):
+    @pytest.mark.parametrize("n", [False, 0, -1, "1.5", "9" * 5000])
+    async def test_invalid_count_rejected_before_forward(self, client, monkeypatch, n):
+        c, *_ = client
+        monkeypatch.setattr(app_mod, "get_images_client", lambda *_: pytest.fail("unexpected upstream request"))
+        resp = await c.post("/v1/images/generations", json={"model": "m1", "prompt": "cat", "n": n}, headers=AUTH)
+        assert resp.status_code == 400
+        assert resp.json()["error"]["code"] == "invalid_n"
+
+    @pytest.mark.parametrize("n", ["3", "+3", "3.0"])
+    async def test_edits_multipart_n_string_bills_real_count(self, edits_client, monkeypatch, tmp_path, n):
         """edits（multipart 入站）：n 是字符串字段（表单恒 str）也要按真张数计费。"""
         c, db, redis, app = edits_client
         _attach_logger(app, db, tmp_path)
@@ -752,12 +844,13 @@ class TestImages:
 
         resp = await c.post(
             "/v1/images/edits",
-            data={"model": "m1", "prompt": "a cat", "n": "3", "size": "1024x1024"},
+            data={"model": "m1", "prompt": "a cat", "n": n, "size": "1024x1024"},
             files={"image": ("a.png", b"fake-png", "image/png")},
             headers=AUTH,
         )
         assert resp.status_code == 200
-        await asyncio.sleep(0.05)
+        assert b'name="n"\r\n\r\n3\r\n' in captured["content"]
+        await asyncio.gather(*app.state.proxy.log_tasks)
         rows = db.all(RequestLog)
         assert len(rows) == 1
         row = rows[0]
@@ -947,6 +1040,63 @@ class TestVoices:
         )
         assert resp.status_code == 200
         assert resp.json()["name"] == "xiaoming"
+
+    @pytest.mark.parametrize("voice", ["xiaoming", "voice_aaa111"])
+    @pytest.mark.parametrize("deployment", ["dep-1", None])
+    async def test_voice_restricts_selection_and_retry(self, client, monkeypatch, voice, deployment):
+        from llmpod.models import VoiceMapping
+
+        c, db, *_ = client
+        route = db.all(Route)[0]
+        route.failover_enabled = True
+        route.failover_max_retries = 2
+        db.all(ModelEndpoint)[0].deployment_id = deployment
+        db.preload(
+            VoiceMapping(
+                id=1,
+                platform_id="voice_aaa111",
+                display_name="xiaoming",
+                api_key_id=1,
+                engine_name="t0k1abcdef",
+                deployment_id=deployment,
+                endpoint_id=10,
+            )
+        )
+        # 优先级更高的端点没有音色；外部端点的 deployment_id 同为 NULL。
+        db.preload(
+            ModelEndpoint(
+                id=11,
+                deployment_id="dep-2" if deployment else None,
+                protocol="openai",
+                engine_type="external",
+                api_base="http://second.test",
+                served_model="other",
+                name="other",
+                operations=[OPENAI_AUDIO_SPEECH],
+                enabled=True,
+                health_status="healthy",
+            )
+        )
+        db.preload(RouteBinding(id=2, route_id=1, endpoint_id=11, weight=1, priority=10, enabled=True))
+        seen = []
+
+        def handler(request):
+            seen.append(request.url.host)
+            if request.url.host == "engine.test":
+                assert json.loads(request.content)["voice"] == "t0k1abcdef"
+                return httpx.Response(500)
+            return httpx.Response(200, content=b"audio")
+
+        async with AsyncClient(transport=httpx.MockTransport(handler)) as upstream:
+            monkeypatch.setattr(app_mod, "get_speech_client", lambda *_: upstream)
+            body = {"model": "m1", "input": "hello", "voice": voice}
+            resp = await c.post("/v1/audio/speech", json=body, headers=AUTH)
+            assert resp.status_code == 502
+            assert seen == ["engine.test"]
+            # 预置音色仍能用原路由中其他端点。
+            resp = await c.post("/v1/audio/speech", json={**body, "voice": "vivian"}, headers=AUTH)
+            assert resp.status_code == 200
+            assert seen[-1] == "second.test"
 
     async def test_speech_resolves_display_name_to_engine_name(self, client, monkeypatch, tmp_path):
         """speech 的 voice 三级解析：填展示名 → 换引擎名转发。"""
@@ -1690,6 +1840,44 @@ class TestImagesEditsURLRef:
 
         monkeypatch.setattr(settings, "images_url_reference_enabled", True)
         monkeypatch.setattr(settings, "images_url_allowlist", allowlist)
+
+    @pytest.mark.parametrize("key", ["url", "url[]"])
+    async def test_url_policy_covers_native_form_and_json_collisions(self, edits_client, monkeypatch, key):
+        c, *_ = edits_client
+        monkeypatch.setattr(app_mod, "get_images_client", lambda *_: pytest.fail("unexpected upstream request"))
+        path = "/v1/images/edits"
+        files = {"image": ("a.png", b"sample", "image/png")}
+        allowed = "https://cdn.example.com/a.png"
+        denied = "https://other.test/b.png"
+        resp = await c.post(path, data={"model": "m1", key: allowed}, files=files, headers=AUTH)
+        assert resp.status_code == 400
+        self._enabled(monkeypatch, "example.com")
+        for ref in (denied, "https://[", "not a URL"):
+            resp = await c.post(path, data={"model": "m1", key: ref}, files=files, headers=AUTH)
+            assert resp.status_code == 400
+            assert resp.json()["error"]["code"] == "unsupported_image_ref"
+        resp = await c.post(path, json={"model": "m1", "images": [allowed], key: denied}, headers=AUTH)
+        assert resp.status_code == 400
+        resp = await c.post(path, data={"model": "m1", "url[]": [allowed, denied]}, files=files, headers=AUTH)
+        assert resp.status_code == 400
+
+    async def test_allowlisted_native_form(self, edits_client, monkeypatch):
+        c, *_ = edits_client
+        self._enabled(monkeypatch, "example.com")
+
+        def handler(request):
+            assert b"https://cdn.example.com/a.png" in request.content
+            return httpx.Response(200, json={"data": [{"b64_json": _IMAGE_PNG}]})
+
+        async with AsyncClient(transport=httpx.MockTransport(handler)) as upstream:
+            monkeypatch.setattr(app_mod, "get_images_client", lambda *_: upstream)
+            resp = await c.post(
+                "/v1/images/edits",
+                data={"model": "m1", "url[]": "https://cdn.example.com/a.png"},
+                files={"image": ("a.png", b"png", "image/png")},
+                headers=AUTH,
+            )
+        assert resp.status_code == 200
 
     async def test_url_rejected_when_disabled(self, edits_client):
         """默认关：URL 引用 400，指明部署开关与替代形态。"""

@@ -123,6 +123,7 @@ class UpdateEndpointRequest(BaseModel):
 class TestEndpointRequest(BaseModel):
     """探测入参：任一项不传就回落 ``endpoint_id`` 那行的存储值（编辑弹窗不回传已存 Key）。"""
 
+    operations: list[str] | None = Field(None, description="探测首个声明操作，不传则沿用已存声明或协议族默认操作")
     endpoint_id: int | None = Field(None, description="已登记端点 ID；不传则全部字段由本次入参给出")
     protocol: str | None = Field(None, pattern="^(openai|anthropic)$", description="协议族；不传则用已存行的")
     api_base: str | None = Field(None, min_length=1, max_length=512, description="转发基址；不传则用已存行的")
@@ -187,12 +188,8 @@ async def post_endpoint(
     验证分两层（都受全局 ``endpoint_probe_enabled`` 与请求体 ``skip_probe`` 控制，
     集中在探测模块判定）：
 
-    - **第一个模型走 chat 强验证**（同旧单条登记的最小 chat 请求）：真生成一次，
-      证明 Key、地址与「模型真的能服务」，同时覆盖自定义 ``path`` 的连通性——
-      这是单条录入场景的验证强度，也是批量的抽样验证；
-    - **数组里其余模型走清单成员资格**（一次 ``GET /models``，非逐模型 chat——
-      逐个真生成是 N×15s 墙钟，不可取）：不在清单即 422 点名。N=1 时只剩 chat 层，
-      与旧单条行为一致；清单校验层的缺席对单条场景是零损失。
+    - 第一个模型按首个声明操作真调用一次，可能产生上游费用。
+    - 其余模型共用一次 GET /models 清单校验，未列出的模型拒绝登记。
 
     其余本地校验：请求内 ``served_model`` 重复 → 422 点名；库内已存在同
     ``(api_base, protocol, served_model)`` 外部端点 → 422 列出已登记名（按入参
@@ -210,7 +207,10 @@ async def post_endpoint(
         registered = sorted({e.served_model for e in existing})
         raise LLMPodValidationError(f"以下模型已按该地址与协议登记过，请勿重复登记：{'、'.join(registered)}")
 
+    for item in body.models:
+        _validate_operations(item.operations, body.protocol)
     first = body.models[0]
+    defaults = _FAMILY_DEFAULT_OPERATIONS[body.protocol]
     # 探测前结束读事务（权限门在请求 session 上的 SELECT 已借出连接）：上游往返最长
     # 可走满墙钟时限，拿借出的池连接 idle-in-transaction 等于用一次登记把连接按住——
     # /test 与 update 两个入口同款处理
@@ -221,6 +221,7 @@ async def post_endpoint(
             api_base=body.api_base,
             path=body.path,
             served_model=first.served_model,
+            operation=(first.operations or defaults)[0],
             api_key=body.api_key,
         ),
         skip_probe=body.skip_probe,
@@ -244,11 +245,7 @@ async def post_endpoint(
             api_key=body.api_key,
             provider_name=body.provider_name,
             path=body.path,
-            operations=(
-                _validate_operations(item.operations, body.protocol)
-                if item.operations is not None
-                else _FAMILY_DEFAULT_OPERATIONS[body.protocol]
-            ),
+            operations=item.operations if item.operations is not None else defaults,
         )
         endpoints.append(endpoint)
     await db.commit()
@@ -299,7 +296,7 @@ async def test_endpoint(
     db: AsyncSession = Depends(get_db),
     user: SessionData = Depends(get_current_user),
 ):
-    """向该端点真发一次最小 chat 请求，回报「通不通 + 上游原话」。
+    """按首个声明操作向端点真发一次最小请求，回报「通不通 + 上游原话」。
 
     结论恒走 200：本接口的契约是**报告结论**——把「Key 错」做成 4xx 会让调用方分不清
     「你的请求写错了」与「上游拒绝了你」。只有三种真错误：入参不足/地址无法解析 422 /
@@ -325,7 +322,9 @@ async def test_endpoint(
         served_model=body.served_model,
         path=body.path,
         api_key=body.api_key,
+        operations=body.operations,
     )
+    _validate_operations(body.operations, target.protocol)
     if not target.api_base or not target.served_model or not target.protocol:
         raise LLMPodValidationError("探测端点需要协议、转发基址和上游模型名；未指定已有端点时请填写这些信息")
     # 结束读事务再探测：上游往返最长可走满墙钟时限，拿借出的池连接 idle-in-transaction
@@ -343,9 +342,14 @@ async def test_endpoint(
     # 写回前先 commit 结束当前事务、再 populate_existing 重读：探测最长可走满墙钟时限，
     # 期间行可能被并发改过（换 Key/改健康），同一 session 的 identity-map 旧对象看不见
     # 外部提交——拿旧快照覆写会把别人刚修好的行打回去；重读后配置仍匹配才写。
-    if target.matches(current) and result.status_code is not None:
+    if target.matches(current, check_operation=True) and result.status_code is not None:
         fresh = await db.get(ModelEndpoint, stored.id, populate_existing=True)
-        if fresh is not None and target.matches(ProbeTarget.from_stored(fresh)) and fresh.health_status != "degraded":
+        fresh_target = ProbeTarget.from_stored(fresh) if fresh is not None else None
+        if (
+            fresh is not None
+            and target.matches(fresh_target, check_operation=True)
+            and fresh.health_status != "degraded"
+        ):
             health = "healthy" if result.healthy else "down"
             if fresh.health_status != health:
                 log.info("端点健康状态按探测结论写回：endpoint_id=%s %s→%s", fresh.id, fresh.health_status, health)
@@ -383,6 +387,7 @@ async def update_endpoint_route(
     """
     stored = await get_endpoint(db, endpoint_id)
     current = ProbeTarget.from_stored(stored)
+    operations = _validate_operations(body.operations, stored.protocol)
     health_status = body.health_status
     # 停用（enabled=false）不探：停用本身就是要把它摘出候选池，「停用 + 顺手改地址」
     # 是在处理一个已知坏掉的端点——再要求上游当场通得过，会把停用操作也拦死在 422，
@@ -398,6 +403,7 @@ async def update_endpoint_route(
                 served_model=body.served_model,
                 path=body.path,
                 api_key=body.api_key,
+                operations=operations,
             ),
             stored=current,
             skip_probe=body.skip_probe,
@@ -417,7 +423,7 @@ async def update_endpoint_route(
         api_key=body.api_key or None,
         provider_name=body.provider_name,
         path=body.path or None,
-        operations=(_validate_operations(body.operations, stored.protocol) if body.operations is not None else None),
+        operations=operations,
         enabled=body.enabled,
         health_status=health_status,
     )
