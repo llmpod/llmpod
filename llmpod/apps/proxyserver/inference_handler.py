@@ -52,6 +52,7 @@ from llmpod.apps.proxyserver.protocol import (
     UploadPart,
     collect_passthrough_headers,
 )
+from llmpod.apps.proxyserver.protocol.audio import has_local_audio_reference
 from llmpod.apps.proxyserver import metrics as proxy_metrics
 from llmpod.apps.proxyserver.request_body import BodyTooLargeError, read_json_bounded
 from llmpod.apps.proxyserver.request_logger import RequestLogRecord
@@ -1194,6 +1195,19 @@ async def _handle_inference_request(
             body = await asyncio.to_thread(form_loggable, payload, files or [])
         else:
             body = form_loggable(payload, files or [], parse_audio=operation in TRANSCRIPTION_OPERATIONS)
+    if operation == OPENAI_AUDIO_SPEECH and has_local_audio_reference(body):
+        return reject_response(
+            None,
+            operation,
+            error_response(
+                adapter.protocol,
+                400,
+                "local audio references are not allowed",
+                "invalid_request_error",
+                "invalid_audio_ref",
+            ),
+            "invalid_audio_ref",
+        )
     if operation in IMAGE_OPERATIONS and body.get("n") is not None:
         count = parse_image_count(body["n"])
         if count is None:

@@ -423,3 +423,37 @@ async def _forward_via_adapter(adapter, cfg: ProbeTarget) -> httpx.Request:
             payload={"model": "x", "messages": [{"role": "user", "content": "hi"}]},
         )
     return captured[0]
+
+
+@pytest.mark.parametrize("mode", ["VoiceDesign", "Base"])
+async def test_speech_probe_retries_checkpoint_specific_parameters(monkeypatch, mode):
+    from llmpod.config.operations import OPENAI_AUDIO_SPEECH
+
+    monkeypatch.setattr(endpoint_probe.settings, "endpoint_probe_voice", "alloy")
+
+    def handler(request):
+        body = json.loads(request.content)
+        if body.get("task_type") != mode:
+            return httpx.Response(400, json={"error": "unsupported task_type"})
+        assert "voice" not in body
+        if mode == "VoiceDesign":
+            assert body["instructions"]
+        else:
+            assert "instructions" not in body and body["x_vector_only_mode"]
+            assert body["ref_audio"].startswith("data:audio/wav;base64,UklGR")
+        return httpx.Response(200, content=endpoint_probe._probe_wav(), headers={"content-type": "audio/wav"})
+
+    seen = install_probe_transport(monkeypatch, handler)
+    result = await probe_endpoint(probe_target(operation=OPENAI_AUDIO_SPEECH))
+    assert result.healthy
+    assert len(seen) == (3 if mode == "VoiceDesign" else 4)
+
+
+@pytest.mark.parametrize("status", [401, 429, 500])
+async def test_speech_probe_does_not_retry_service_errors(monkeypatch, status):
+    from llmpod.config.operations import OPENAI_AUDIO_SPEECH
+
+    seen = install_probe_transport(monkeypatch, replies(status))
+    result = await probe_endpoint(probe_target(operation=OPENAI_AUDIO_SPEECH))
+    assert result.status_code == status and not result.healthy
+    assert len(seen) == 1

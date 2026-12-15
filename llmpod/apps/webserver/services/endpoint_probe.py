@@ -208,8 +208,38 @@ def merge_target(
     )
 
 
+async def _read_probe(
+    client: httpx.AsyncClient, url: str, request_args: dict, limit: int
+) -> tuple[int, str, bytes, bool]:
+    """流式限制响应体大小，避免错误地址返回大文件时耗尽内存。"""
+    body = bytearray()
+    async with client.stream("POST", url, **request_args) as resp:
+        mime = resp.headers.get("content-type", "").partition(";")[0].strip().lower()
+        async for chunk in resp.aiter_bytes():
+            if len(body) + len(chunk) > limit:
+                return resp.status_code, mime, bytes(body), True
+            body.extend(chunk)
+        return resp.status_code, mime, bytes(body), False
+
+
+def _probe_variants(target: ProbeTarget, request_args: dict):
+    yield request_args
+    if target.operation != OPENAI_AUDIO_SPEECH:
+        return
+
+    # 部分模型不认识平台预设音色。之后按 Qwen3-TTS 的两种专用 checkpoint 补齐必填字段。
+    body = json.loads(request_args["content"])
+    if body.pop("voice", None):
+        yield {**request_args, "content": json_payload(body)}
+    design = {**body, "task_type": "VoiceDesign", "instructions": "a calm, neutral speaking voice"}
+    yield {**request_args, "content": json_payload(design)}
+    reference = base64.b64encode(_probe_wav(24000)).decode("ascii")
+    clone = {**body, "task_type": "Base", "x_vector_only_mode": True, "ref_audio": f"data:audio/wav;base64,{reference}"}
+    yield {**request_args, "content": json_payload(clone)}
+
+
 async def probe_endpoint(target: ProbeTarget) -> EndpointProbeResult:
-    """默认查询模型清单，指定操作时发送一次最小推理请求。
+    """默认查询模型清单，指定操作时发送最小推理请求。
 
     除入参问题（协议无法推导探测地址）外**从不抛异常**：探测失败是「此刻不通」这个业务
     结论，不是本函数的异常——调用方（闸门 / 诊断接口）各自决定怎么表达它。
@@ -244,22 +274,11 @@ async def probe_endpoint(target: ProbeTarget) -> EndpointProbeResult:
     try:
         async with asyncio.timeout(settings.endpoint_probe_timeout):
             async with httpx.AsyncClient(timeout=settings.endpoint_probe_timeout) as client:
-                # 流式收体并设字节上限：非流式 post 会把整个响应体物化进内存，错配地址
-                # （文件服务/模型 blob/解压炸弹）在墙钟内可轻松灌满管理端内存；上限取
-                # 判据所需的解析余量，超了就当「不像最小探测应答」处理
-                chunks: list[bytes] = []
-                received = 0
-                overflow = False
-                async with client.stream("POST", url, **request_args) as resp:
-                    mime = resp.headers.get("content-type", "").partition(";")[0].strip().lower()
-                    async for chunk in resp.aiter_bytes():
-                        received += len(chunk)
-                        if received > limit:
-                            overflow = True
-                            break
-                        chunks.append(chunk)
-                    body_bytes = b"".join(chunks)
-                    status_code = resp.status_code
+                for args in _probe_variants(target, request_args):
+                    status_code, mime, body_bytes, overflow = await _read_probe(client, url, args, limit)
+                    # 仅参数不兼容时尝试另一种语音请求。所有尝试共用墙钟上限。
+                    if overflow or status_code not in (400, 422):
+                        break
     except httpx.InvalidURL as e:
         raise LLMPodValidationError(f"端点地址无法解析（api_base={target.api_base!r}）：{e}") from e
     except httpx.TimeoutException as e:
@@ -385,12 +404,12 @@ def _route_target(target: ProbeTarget) -> RouteTarget:
     )
 
 
-def _probe_wav() -> bytes:
+def _probe_wav(rate: int = 16000) -> bytes:
     """一秒单声道静音，走真实音频上传协议。"""
     output = io.BytesIO()
     with wave.open(output, "wb") as wav:
-        wav.setparams((1, 2, 16000, 0, "NONE", "NONE"))
-        wav.writeframes(bytes(32000))
+        wav.setparams((1, 2, rate, 0, "NONE", "NONE"))
+        wav.writeframes(bytes(rate * 2))
     return output.getvalue()
 
 
@@ -417,7 +436,7 @@ def _probe_request(target: ProbeTarget) -> dict:
         if settings.endpoint_probe_voice:
             body["voice"] = settings.endpoint_probe_voice
     elif op == OPENAI_IMAGES_GENERATIONS:
-        body = {"model": model, "prompt": "A white dot", "n": 1}
+        body = {"model": model, "prompt": "A white dot", "n": 1, "response_format": "b64_json"}
     elif op == OPENAI_RESPONSES:
         body = {"model": model, "input": _PROBE_PROMPT, "max_output_tokens": 16}
     elif op == OPENAI_EMBEDDINGS:

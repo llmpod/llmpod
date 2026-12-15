@@ -2611,3 +2611,20 @@ class TestImagesEditsURLRef:
         assert len(rows) == 1
         assert rows[0].image_count == 1
         assert rows[0].cost == Decimal("0.1")
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"ref_audio": "file:///example.wav"},
+        {"ref_audio_2": ["data:audio/wav;base64,AA==", " FiLe:/example.wav"]},
+        {"references": [{"audio_path": "https://example.test/voice"}, {"audio_path": "file:///example.wav"}]},
+    ],
+)
+async def test_speech_rejects_local_audio_before_forwarding(monkeypatch, billed_audio, extra):
+    c, _, _, _, held = billed_audio
+    monkeypatch.setattr(app_mod, "get_speech_client", lambda *_: pytest.fail("unexpected upstream call"))
+    resp = await c.post("/v1/audio/speech", json={"model": "m1", "input": "hi", **extra}, headers=AUTH)
+    assert resp.status_code == 400
+    assert resp.json()["error"]["code"] == "invalid_audio_ref"
+    held.settle.assert_not_awaited()

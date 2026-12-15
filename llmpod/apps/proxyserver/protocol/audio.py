@@ -333,6 +333,21 @@ class TranscriptionsAdapter(ProtocolAdapter):
         yield StreamEvent(wire=b"data: [DONE]\n\n", finish_reason="stop")
 
 
+def has_local_audio_reference(payload: dict) -> bool:
+    """语音克隆允许内联音频和网络 URL，禁止让租户通过 file: 读取推理主机文件。"""
+
+    def local(value: Any) -> bool:
+        items = value if isinstance(value, list) else [value]
+        return any(isinstance(item, str) and item.lstrip()[:5].lower() == "file:" for item in items)
+
+    if local(payload.get("ref_audio")) or local(payload.get("ref_audio_2")):
+        return True
+    references = payload.get("references")
+    return isinstance(references, list) and any(
+        isinstance(ref, dict) and local(ref.get("audio_path")) for ref in references
+    )
+
+
 class InvalidSpeechResponse(ValueError):
     """上游 HTTP 成功但未返回音频。"""
 
