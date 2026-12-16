@@ -162,6 +162,11 @@ class MemoryEstimate(BaseModel):
     kv_source: str = Field("formula", description="KV 口径来源：formula（真公式）| heuristic（元数据缺失兜底）")
 
 
+def cpu_claim_gb(weight_gb: float, kv_gb: float) -> float:
+    """纯 CPU 档内存预留（创建、编辑和强制部署共用）。"""
+    return round(weight_gb + kv_gb, 2)
+
+
 def _tier_at(weight_gb: float, kv_gb: float, total: int, n: int, parallel: int = 1) -> OffloadTier:
     """第 n 档的（内存, 每卡显存）需求。
 
@@ -174,7 +179,7 @@ def _tier_at(weight_gb: float, kv_gb: float, total: int, n: int, parallel: int =
     ratio = n / total
     kv_on_gpu = n > 0
     vram = (ratio * weight_gb + (kv_gb if kv_on_gpu else 0.0)) / max(1, int(parallel))
-    ram = (1 - ratio) * weight_gb + (0.0 if kv_on_gpu else kv_gb)
+    ram = (1 - ratio) * weight_gb if kv_on_gpu else cpu_claim_gb(weight_gb, kv_gb)
     return OffloadTier(offload_layers=n, ram_gb=round(ram, 2), vram_gb=round(vram, 2), feasible=False)
 
 
@@ -390,7 +395,9 @@ def lane_candidates(nodes, gpus, ledger, *, gpu_archs=None, pinned: str | None =
         if archs is not None and getattr(g, "arch", None) not in archs:
             continue
         # 账本可用量按该卡默认占比折（统一内存卡如 GB10 上限 0.8，独显 0.9）
-        avail = ledger.get_available(g.uuid, g.total_vram_gb, vram_utilization_for(getattr(g, "name", None), DEFAULT_HEADROOM))
+        avail = ledger.get_available(
+            g.uuid, g.total_vram_gb, vram_utilization_for(getattr(g, "name", None), DEFAULT_HEADROOM)
+        )
         # 物理闸同式（total − 心跳已用，不乘利用率上限——used 是实况，叠乘会双重折让）
         used = getattr(g, "used_vram_gb", None)
         if used is not None:

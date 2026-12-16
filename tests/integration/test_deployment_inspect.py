@@ -96,3 +96,25 @@ class TestInspectDeploymentEndpoint:
             json={"model_id": 1, "kv_cache": {"mode": "cpu"}},
         )
         assert resp.status_code == 422
+
+
+class TestDeploymentEditEndpoint:
+    url = "/api/v1/admin/model-deployments/dep-1/edit"
+
+    async def test_no_auth(self, client):
+        assert (await client.get(self.url)).status_code == 401
+        for url in (self.url, self.url + "/inspect"):
+            assert (await client.post(url, json={"version": 0, "max_model_len": 8192})).status_code == 401
+
+    async def test_protected_fields_rejected(self, client):
+        app.dependency_overrides[get_current_user] = _admin_user
+        for url in (self.url, self.url + "/inspect"):
+            resp = await client.post(url, json={"version": 0, "force": True, "topology": {"tp": 2}})
+            assert resp.status_code == 422
+
+    async def test_missing_deployment(self, client):
+        app.dependency_overrides[get_current_user] = _admin_user
+        assert (await client.get(self.url)).status_code == 404
+        for url in (self.url, self.url + "/inspect"):
+            resp = await client.post(url, json={"version": 0, "max_model_len": 8192})
+            assert resp.status_code == 404

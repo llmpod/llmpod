@@ -21,6 +21,7 @@ from llmpod.apps.manager.deployment.ascend_compat import resolve_legacy_devices
 from llmpod.apps.manager.deployment.category import category_to_path
 from llmpod.apps.manager.deployment.command import (
     render_command_template,
+    resource_params,
     validate_command_for_topology,
 )
 from llmpod.apps.manager.deployment.engine import get_adapter
@@ -73,7 +74,7 @@ from llmpod.apps.manager.deployment import parallel
 from llmpod.apps.manager.deployment import resource
 from llmpod.apps.manager import dispatch
 from llmpod.config.settings import settings
-from llmpod.core.exceptions import Conflict, ErrorCode, LLMPodError, LLMPodValidationError
+from llmpod.core.exceptions import Conflict, LLMPodError, LLMPodValidationError
 from llmpod.db import get_db_context
 from llmpod.models.instance import Instance
 from llmpod.models.model import Model
@@ -439,7 +440,16 @@ class DeploymentOrchestrator:
 
     # ---- 启动（重启）已停止/失败的部署 ----
 
-    async def restart(self, deployment_id: str, *, force: bool = False, trigger: str = "system") -> None:
+    async def restart(
+        self,
+        deployment_id: str,
+        *,
+        force: bool = False,
+        trigger: str = "system",
+        edited: DeploymentConfig | None = None,
+        expected_version: int | None = None,
+        edited_utilization: float | None = None,
+    ) -> None:
         """启动（重启）已停止/失败的部署：在原卡重新预留 VRAM → 重置 → 交控制器重部署。
 
         与首次 deploy 的区别：复用既有 Instance 规划（assigned_gpu_uuids 已落 spec），不重新调度；
@@ -458,23 +468,24 @@ class DeploymentOrchestrator:
         # 第一步（短事务）：占住状态——置 CREATING 并 commit，把部署移出 converge 的
         # 终态扫描集合，后续重预留窗口不再与 converge 竞态。预留失败时回滚为原终态。
         async with get_db_context() as db:
+            # 启动、编辑共用行锁，预检后再次检查状态和编辑版本。
+            await db.execute(
+                select(ModelDeployment).where(ModelDeployment.deployment_id == deployment_id).with_for_update()
+            )
             dep, _model = await deployment_service.load_deployment(db, deployment_id)
+            if edited is not None and (dep.version or 0) != expected_version:
+                raise Conflict("部署已变更，请刷新后再编辑")
             # 节点目录模型：至少要还有一台节点持有副本（副本删光后不可重启；实例落在
             # 已无副本的节点上时由 _restart_redeploy 的清规划重排兜底）
             await deployment_service.require_model_copy_present(db, _model)
             if dep.status not in DEPLOYMENT_RESTARTABLE_STATUSES:
                 raise Conflict(f"部署当前状态 {dep.status}，无法启动（仅 stopped/failed 可启动）")
-            # 旧版停止记录可能保留历史分配，沿用原有的启动时重建机制。
-            if (
-                dep.status == DeploymentStatus.STOPPED
-                and dep.phase == DeploymentPhase.STOPPING
-                and await deployment_service.pending_stops(db, [deployment_id])
-            ):
-                raise Conflict(
-                    "部署正在停止，等待实例退出并释放显卡后再启动",
-                    error_code=ErrorCode.DEPLOYMENT_STOP_PENDING,
-                )
+            await deployment_service.require_stop_complete(db, dep)
             restart_from = dep.status
+            old_phase, old_error, old_health = dep.phase, dep.last_error, dep.health_status
+            if edited is not None:
+                # 预留事务提交前，防止控制器提前按上一轮失败的 phase 下发旧参数。
+                dep.phase = DeploymentPhase.STOPPING
             dep.status = DeploymentStatus.CREATING
             dep.health_status = None
             dep.last_error = None
@@ -482,7 +493,14 @@ class DeploymentOrchestrator:
             await db.flush()
 
         try:
-            await self._restart_redeploy(deployment_id, restart_from, force=force, trigger=trigger)
+            await self._restart_redeploy(
+                deployment_id,
+                restart_from,
+                force=force,
+                trigger=trigger,
+                edited=edited,
+                edited_utilization=edited_utilization,
+            )
         except Exception:
             # 重预留/重置失败：回滚到原终态（保留 last_error 供前端展示原因），并清掉
             # 第一步可能已做的任何账本动作（_reserve_restart 入口的 release 是幂等的，
@@ -491,16 +509,40 @@ class DeploymentOrchestrator:
                 dep = await db.get(ModelDeployment, deployment_id)
                 if dep is not None and dep.status == DeploymentStatus.CREATING:
                     dep.status = restart_from
+                    dep.phase, dep.last_error, dep.health_status = old_phase, old_error, old_health
+                    if edited is not None:
+                        await self.ledger.release(deployment_id)
                     await db.flush()
             raise
 
-    async def _restart_redeploy(self, deployment_id: str, restart_from: str, *, force: bool, trigger: str) -> None:
+    async def _restart_redeploy(
+        self,
+        deployment_id: str,
+        restart_from: str,
+        *,
+        force: bool,
+        trigger: str,
+        edited: DeploymentConfig | None = None,
+        edited_utilization: float | None = None,
+    ) -> None:
         """restart 第二步：实例规划复用下的重预留 + 状态重置 + 交控制器（须已置 CREATING）。"""
         from llmpod.apps.manager.deployment.controller import get_controller
 
         async with get_db_context() as db:
             dep, model = await deployment_service.load_deployment(db, deployment_id)
-            config = DeploymentConfig.model_validate(dep.spec or {})
+            config = edited or DeploymentConfig.model_validate(dep.spec or {})
+            if edited is not None:
+                if dep.status != DeploymentStatus.CREATING:
+                    raise Conflict("部署已取消")
+                # 与实例、分配记录在同一事务落库，预留失败时保留原配置。
+                await deployment_service.sync_deployment_context(
+                    db,
+                    deployment_id,
+                    (dep.spec or {}).get("topology", {}).get("max_model_len"),
+                    config.topology.max_model_len,
+                )
+                dep.spec = config.model_dump()
+                dep.version = (dep.version or 0) + 1
             # 节点目录模型：校验持久化 spec（副本仍在、选择器未越界），并取回副本节点
             # 集合判定实例是否仍可原地重启。不再往空选择器注入节点——调度池由 _plan
             # 按集合收缩，spec 无需写回。
@@ -511,12 +553,14 @@ class DeploymentOrchestrator:
             if not irows or (copy_nodes is not None and any(r.assigned_node not in copy_nodes for r in irows)):
                 if dep.legacy_ascend:
                     raise Conflict("旧昇腾部署缺少原实例或原节点的模型副本，已保留原配置，请核查后再启动")
+                if edited is not None and irows:
+                    raise Conflict("原节点已无模型副本，无法原地编辑")
                 # 规划期失败的部署没有实例行（``_plan`` 在持久化前抛错）——不是「不可启动」，
                 # 而是规划从未落盘：清空规划状态后交控制器重跑 _plan（spec 里的 force 原样带过去）。
                 # 先释放账本旧预留：重规划会重新记账（累加），残留会让新预留凭空多出一份。
                 await self.ledger.release(deployment_id)
                 await deployment_service.clear_planning_slate(db, deployment_id)
-                if copy_nodes is not None:
+                if copy_nodes is not None or edited is not None:
                     # phase 回 PENDING（STAGING_PHASES 之一），否则停 STOPPING 子态的部署不会被驱动
                     await deployment_service.set_phase(db, deployment_id, DeploymentPhase.PENDING, trigger=trigger)
                 await deploy_log_service.append_log(
@@ -544,6 +588,20 @@ class DeploymentOrchestrator:
             # 旧结构数据补建副本/引擎行：restart 不经过 _plan（模型在盘时 phase 直落
             # PULL_IMAGE），不补的话 finalize 查不到份、端点计划为空，部署停在 finalizing
             await _backfill_legacy_topology_rows(db, dep, instances, irows, adapter)
+
+            if edited is not None:
+                for inst in instances:
+                    # 历史占比可能只保存在实例上，修改其它参数时仍按原值重启。
+                    if edited_utilization is not None:
+                        inst.vram_percent = edited_utilization
+                    if inst.gpu_arch == "cpu":
+                        kv = adapter.kv_gb_for(
+                            model,
+                            resource_params(config),
+                            context_size=config.topology.max_model_len,
+                            n_parallel=config.kv_cache.n_parallel,
+                        )
+                        inst.ram_claim_gb = resource.cpu_claim_gb(model.size_gb, kv)
 
             # 原卡重新预留 VRAM（冲突检测 + force）
             gpu_pool = await deployment_service.load_online_gpus(db)
@@ -663,8 +721,12 @@ class DeploymentOrchestrator:
                 step=DeployStep.START,
                 level=LogLevel.WARN,
                 status=LogStatus.RUNNING,
-                message="启动部署" if is_start else "重启部署",
-                extra={"trigger": trigger, "force": force, "action": "start" if is_start else "restart"},
+                message="编辑配置并启动部署" if edited is not None else ("启动部署" if is_start else "重启部署"),
+                extra={
+                    "trigger": trigger,
+                    "force": force,
+                    "action": "edit" if edited is not None else ("start" if is_start else "restart"),
+                },
             )
             await db.flush()
 
@@ -700,11 +762,11 @@ class DeploymentOrchestrator:
         # 统一内存卡登记表先刷：restart 的原卡再预留同样走跨形态互扣（同 _plan 口径）
         await self.ledger.refresh_unified_cards(db)
         vram_per_gpu = adapter.vram_per_gpu(
-            model, config.topology, engine_params=config.engine_params, kv_cache=config.kv_cache
+            model, config.topology, engine_params=resource_params(config), kv_cache=config.kv_cache
         )
         # 异构副本逐份每卡需求（重启预留同 _plan 口径；同形 None 走单值）
         per_replica_vram = adapter.vram_per_gpu_by_copy(
-            model, config.topology, engine_params=config.engine_params, kv_cache=config.kv_cache
+            model, config.topology, engine_params=resource_params(config), kv_cache=config.kv_cache
         )
         # 生效占比：存量实例 spec 已落盘的 vram_percent 优先于 config 重解（口径见
         # effective_memory_utilization）——重启复用存量实例，账本必须与引擎参数同源
@@ -950,12 +1012,12 @@ class DeploymentOrchestrator:
             if lane is not None and lane.scenario == resource.SCENARIO_CPU_ONLY:
                 validate_cpu_lane(config.topology)
         vram_per_gpu = adapter.vram_per_gpu(
-            model, config.topology, engine_params=config.engine_params, kv_cache=config.kv_cache
+            model, config.topology, engine_params=resource_params(config), kv_cache=config.kv_cache
         )
         # 异构副本逐份每卡需求（同形 None，assign 走单值口径；各份 tp/pp 不同 → 每卡显存
         # 不同，容量过滤与记账都按各自份的口径）
         per_replica_vram = adapter.vram_per_gpu_by_copy(
-            model, config.topology, engine_params=config.engine_params, kv_cache=config.kv_cache
+            model, config.topology, engine_params=resource_params(config), kv_cache=config.kv_cache
         )
         # 生效显存占比：用户引擎 flag(--gpu-memory-utilization/--mem-fraction-static)，未设则引擎默认
         util = adapter.memory_utilization_from(config.engine_params, config.command)
@@ -1099,7 +1161,7 @@ class DeploymentOrchestrator:
         arch_meta = resource.KVArchMeta.from_model(model)
         kv_gb = adapter.kv_gb_for(
             model,
-            config.engine_params,
+            resource_params(config),
             context_size=config.topology.max_model_len,
             n_parallel=config.kv_cache.n_parallel,
         )

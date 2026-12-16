@@ -30,6 +30,7 @@ import time
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from llmpod.apps.manager.deployment.command import resource_params
 from llmpod.apps.manager import dispatch
 from llmpod.apps.manager.deployment import task_ops
 from llmpod.apps.manager.deployment.ascend_compat import legacy_pool
@@ -298,7 +299,7 @@ async def preview_scale(db, deployment_id: str) -> dict:
     util = adapter.effective_memory_utilization(
         config.engine_params, [(s.spec or {}).get("vram_percent") for s in existing], config.command
     )
-    vram_per_gpu = adapter.vram_per_gpu(model, topo, engine_params=config.engine_params, kv_cache=config.kv_cache)
+    vram_per_gpu = adapter.vram_per_gpu(model, topo, engine_params=resource_params(config), kv_cache=config.kv_cache)
     arch = infer_selection_arch(gpu_pool, None, adapter.default_arch)
     # 容量谓词与 assign 同源（账本可用量 ≥ 本卡预留上限，且占比上限装得下模型）
     sched = GpuScheduler(get_orchestrator().ledger)
@@ -631,7 +632,7 @@ async def _scale_up(deployment_id: str, target: int, trigger: str) -> None:
                 db, dep, existing_shards, copy_nodes, adapter, config, topo, model.model_type
             )
             vram_per_gpu = adapter.vram_per_gpu(
-                model, topo, engine_params=config.engine_params, kv_cache=config.kv_cache
+                model, topo, engine_params=resource_params(config), kv_cache=config.kv_cache
             )
             # 生效占比：存量份 spec 落盘的 vram_percent 优先于 config 引擎 flag（口径见
             # effective_memory_utilization）——新份与存量份必须同占比，否则引擎实际行为

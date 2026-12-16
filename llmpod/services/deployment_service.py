@@ -54,7 +54,7 @@ from llmpod.apps.manager.deployment.constants import (
 )
 from llmpod.config.constants import GpuStatus, InstanceStatus, NodeStatus
 from llmpod.config.enums import ModelSource
-from llmpod.core.exceptions import Conflict, LLMPodError, LLMPodValidationError, NotFound
+from llmpod.core.exceptions import Conflict, ErrorCode, LLMPodError, LLMPodValidationError, NotFound
 from llmpod.apps.manager.deployment.engine import get_adapter
 from llmpod.apps.manager.deployment.resource_ledger import DEFAULT_GPU_MEMORY_UTILIZATION
 from llmpod.models.deployment_gpu_assignment import DeploymentGpuAssignment
@@ -313,6 +313,19 @@ async def pending_stops(db: AsyncSession, deployment_ids: list[str]) -> set[str]
     pending = {i.deployment_id for i in (await db.execute(instances)).scalars() if i.status != InstanceStatus.STOPPED}
     pending.update(a.deployment_id for a in (await db.execute(assignments)).scalars())
     return pending
+
+
+async def require_stop_complete(db: AsyncSession, dep: ModelDeployment) -> None:
+    """编辑和启动共用停止检查。旧版停止记录允许在启动时重建历史分配。"""
+    if (
+        dep.status == DeploymentStatus.STOPPED
+        and dep.phase == DeploymentPhase.STOPPING
+        and await pending_stops(db, [dep.deployment_id])
+    ):
+        raise Conflict(
+            "部署正在停止，等待实例退出并释放显卡后再启动",
+            error_code=ErrorCode.DEPLOYMENT_STOP_PENDING,
+        )
 
 
 async def list_deployments(
@@ -801,6 +814,40 @@ async def delete_deployment_cascade(db: AsyncSession, deployment_id: str) -> Non
                 await delete_route(db, route_id=route_id)
 
 
+async def _exclusive_route_ids(db: AsyncSession, deployment_id: str) -> set[int]:
+    endpoints = list(
+        (await db.execute(select(ModelEndpoint).where(ModelEndpoint.deployment_id == deployment_id))).scalars()
+    )
+    endpoint_ids = [e.id for e in endpoints]
+    if not endpoint_ids:
+        return set()
+    affected = {
+        b.route_id
+        for b in (await db.execute(select(RouteBinding).where(RouteBinding.endpoint_id.in_(endpoint_ids)))).scalars()
+    }
+    if not affected:
+        return set()
+    # 仍被其它端点绑定的路由（其它部署仍服务）→ 排除；Python 过滤（FakeSession 不支持 not_in）
+    externally_bound = {
+        b.route_id
+        for b in (await db.execute(select(RouteBinding).where(RouteBinding.route_id.in_(affected)))).scalars()
+        if b.endpoint_id not in endpoint_ids
+    }
+    return affected - externally_bound
+
+
+async def sync_deployment_context(
+    db: AsyncSession, deployment_id: str, previous: int | None, current: int | None
+) -> None:
+    """仅同步本部署独占、仍沿用上次上下文的自动路由，保留共享和手工配置。"""
+    if previous == current:
+        return
+    for route_id in await _exclusive_route_ids(db, deployment_id):
+        route = await db.get(Route, route_id)
+        if route is not None and route.origin == "auto" and route.context_length == previous:
+            route.context_length = current
+
+
 async def unpublish_deployment_routes(db: AsyncSession, deployment_id: str) -> None:
     """stop 联动下架：本部署唯一来源的自动发布路由 → unpublished（调用 404 而非 503）。
 
@@ -808,25 +855,7 @@ async def unpublish_deployment_routes(db: AsyncSession, deployment_id: str) -> N
     unpublished；仍被其它端点绑定的路由（共享/其它部署服务）不动；manual 路由不动。
     restart 走 ensure_route + republish_route 恢复 published。
     """
-    endpoints = list(
-        (await db.execute(select(ModelEndpoint).where(ModelEndpoint.deployment_id == deployment_id))).scalars()
-    )
-    endpoint_ids = [e.id for e in endpoints]
-    if not endpoint_ids:
-        return
-    affected = {
-        b.route_id
-        for b in (await db.execute(select(RouteBinding).where(RouteBinding.endpoint_id.in_(endpoint_ids)))).scalars()
-    }
-    if not affected:
-        return
-    # 仍被其它端点绑定的路由（其它部署仍服务）→ 排除；Python 过滤（FakeSession 不支持 not_in）
-    externally_bound = {
-        b.route_id
-        for b in (await db.execute(select(RouteBinding).where(RouteBinding.route_id.in_(affected)))).scalars()
-        if b.endpoint_id not in endpoint_ids
-    }
-    for route_id in affected - externally_bound:
+    for route_id in await _exclusive_route_ids(db, deployment_id):
         route = await db.get(Route, route_id)
         if route is not None and route.origin == "auto" and route.status == "published":
             route.status = "unpublished"

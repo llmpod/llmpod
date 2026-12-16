@@ -37,7 +37,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from llmpod.apps.manager.deployment import image_catalog, parallel, resource
 from llmpod.apps.manager.deployment.assess import assess_per_gpu, check_protected_overlap
-from llmpod.apps.manager.deployment.command import validate_command_for_topology
+from llmpod.apps.manager.deployment.command import resource_params, validate_command_for_topology
+from llmpod.apps.manager.deployment.edit import sync_command_context
 from llmpod.apps.manager.deployment.engine import get_adapter
 from llmpod.apps.manager.deployment.engine.base import trust_remote_code_arg
 from llmpod.apps.manager.deployment.feasibility import (
@@ -298,12 +299,13 @@ def _prepare_baseline(c: InspectState) -> None:
     c.engine = engine
     adapter = get_adapter(engine)
     c.adapter = adapter
+    sync_command_context(c.request, engine)
     # 生效显存占比：**只用于回显**「启动命令长什么样」（用户自己填的 flag 属于他的输入，
     # 照旧出现在预览里）。inspect 的一切判定都按平台默认口径算——一张卡只推荐一个部署，
     # 不看用户覆盖：改显存占比是「我知道要共享这张卡」的显式表达，只在 create 落账本时生效。
     c.util = adapter.memory_utilization_from(c.request.engine_params, c.request.command)
     # 生效 KV 精度档（字节数）与模型架构形状：KV 估算的唯一定义处，贯穿推荐/预检/逐卡/推导
-    c.kv_dtype_bytes = adapter.kv_cache_dtype_bytes_from(c.request.engine_params)
+    c.kv_dtype_bytes = adapter.kv_cache_dtype_bytes_from(resource_params(c.request))
     c.arch_meta = resource.KVArchMeta.from_model(c.model)
     # 模型 head 形状（tp 整除校验的输入）：预检/调度/推导三处共用，只取一次。
     # 经 shape_for 取值——引擎不按 head 切 tp（llama.cpp 走 layer 切分）时得空形状，下游不约束
@@ -661,7 +663,7 @@ async def _solve_lane(db: AsyncSession, c: InspectState) -> None:
     if model.size_gb and model.num_layers:
         kv_gb_est = adapter.kv_gb_for(
             model,
-            request.engine_params,
+            resource_params(request),
             context_size=topo.max_model_len,
             n_parallel=request.kv_cache.n_parallel,
         )

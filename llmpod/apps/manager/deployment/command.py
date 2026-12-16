@@ -226,3 +226,15 @@ def command_needs_shell(rendered: str) -> bool:
     # 只认「纯运算符」token（``>`` / ``&&`` / ``>&``）；引号里的 ``a&b`` 不是
     # 运算符，``shlex`` 会把它保持成单个普通 token
     return any(token and all(ch in _SHELL_PUNCTUATION for ch in token) for token in tokens)
+
+
+def resource_params(spec) -> dict:
+    """资源估算读取实际执行的参数。命令模板接管时不使用已失效的 extra_args。"""
+    if not spec.command:
+        return spec.engine_params
+    try:
+        args = command_argv(spec.command)
+    except LLMPodValidationError:
+        # 命令校验单独给出原因，预检仍可返回其余检查项。
+        args = []
+    return {**spec.engine_params, "extra_args": args}

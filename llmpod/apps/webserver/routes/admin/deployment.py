@@ -2,7 +2,7 @@
 
 全部挂在 ``/admin/model-deployments`` 下，不再散落在 model / deploy_log 两处：
 
-- 生命周期：预检 inspect / 创建 / 列出 / 详情 / 停止 / 启动 / 删除。
+- 生命周期：预检 inspect / 创建 / 列出 / 详情 / 停止 / 启动 / 编辑 / 删除。
 - 部署日志（嵌套子资源）：``/{deployment_id}/logs`` 全流程日志、``/{deployment_id}/logs/nodes``
   每节点摘要。日志天然 per-deployment，故 deployment_id 走 path。
 
@@ -22,9 +22,11 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from llmpod.apps.manager.deployment import resource
-from llmpod.apps.manager.deployment.command import validate_command_for_topology
+from llmpod.apps.manager.deployment.ascend_compat import resolve_legacy_devices
+from llmpod.apps.manager.deployment.command import resource_params, validate_command_for_topology
+from llmpod.apps.manager.deployment.edit import DeploymentEdit, EditForm, edit_form, edited_config, sync_command_context
 from llmpod.apps.manager.deployment.feasibility import assess_feasibility
-from llmpod.apps.manager.deployment.schemas import DeploymentConfig
+from llmpod.apps.manager.deployment.schemas import DeploymentConfig, GpuCandidate, GpuSelector, InstanceSpec
 from llmpod.apps.webserver.auth.deps import get_current_user, require_permission
 from llmpod.apps.webserver.auth.session import SessionData
 from llmpod.apps.webserver.schemas import Result, success
@@ -38,6 +40,7 @@ from llmpod.apps.webserver.schemas.out_models import (
 from llmpod.apps.webserver.schemas.response import PaginatedResponse
 from llmpod.apps.manager.deployment.constants import (
     DEPLOYMENT_ACTIVE_STATUSES,
+    DEPLOYMENT_RESTARTABLE_STATUSES,
     DEPLOYMENT_STOPPABLE_STATUSES,
     DeployStep,
     DeploymentPhase,
@@ -165,19 +168,16 @@ async def inspect_deployment(request: InspectDeploymentRequest, db: AsyncSession
     return success(await run_inspect(db, request))
 
 
-@deployment_router.post(
-    "",
-    response_model=Result[ModelDeploymentOut],
-    summary="创建部署（触发异步部署）",
-    dependencies=[Depends(require_permission(MODEL_DEPLOYMENT_CREATE))],
-)
-@audit_action(action="create", resource="model_deployment")
-async def create_deployment(
+async def _validate_deployment(
+    db: AsyncSession,
     request: CreateDeploymentRequest,
-    db: AsyncSession = Depends(get_db),
-    user: SessionData = Depends(get_current_user),
-):
-    """创建部署。"""
+    *,
+    preview: bool = False,
+    manual_pool: list[GpuCandidate] | None = None,
+    pinned_util: dict[str, float] | None = None,
+) -> list[str]:
+    """新建和原地编辑共用的提交检查。仅可强制的检查进入 warnings，硬约束始终抛错。"""
+    warnings = []
     # 引擎-类别校验（引擎知识，非 DB；先于落库）。需 model_type → 取 model
     from llmpod.apps.manager.deployment.engine import get_adapter
 
@@ -186,6 +186,7 @@ async def create_deployment(
     if model is None:
         raise NotFound("Model", request.model_id)
     adapter.validate_category(model.model_type)
+    sync_command_context(request.spec, request.engine)
 
     # 节点目录模型的部署硬限制（副本集合非空/单机/显式选择在副本节点上），必须先于
     # validate_topology：后续结构校验与调度池收缩都基于副本节点集合
@@ -234,8 +235,10 @@ async def create_deployment(
         validate_cpu_lane(request.spec.topology)
 
     # 并行能力校验（pp>1 须引擎声明 + 模型侧门槛；force 放行——引擎最终裁决）
-    if not request.force:
+    try:
         adapter.validate_parallel(request.spec.topology, architecture=model.architecture, model_type=model.model_type)
+    except LLMPodValidationError as exc:
+        warnings.append(str(exc))
 
     # 手选卡 / 指定节点的 arch×拓扑同步硬拒（判据与文案唯一定义处在
     # adapter.assert_arch_serves_topology，编排器 _plan / inspect 校验同源）：cann 这类
@@ -246,14 +249,14 @@ async def create_deployment(
     # 池只加载这一次：下方占用预检的 totals 复用同一份（原先各加载一遍全平台在线卡）。
     sel_uuids = request.spec.gpu_selector.gpu_uuids if request.spec.gpu_selector else None
     node_scope = selection_node_ids(request.spec.gpu_selector, request.spec.offload_preference)
-    manual_pool: list | None = None
     if sel_uuids or node_scope:
         from llmpod.apps.manager.deployment.scheduler.gpu import (
             assert_render_nodes_for_selection,
             infer_selection_arch,
         )
 
-        manual_pool = await deployment_service.load_online_gpus(db)
+        if manual_pool is None:
+            manual_pool = await deployment_service.load_online_gpus(db)
         arch = infer_selection_arch(manual_pool, sel_uuids, adapter.default_arch, node_ids=node_scope)
         if sel_uuids:
             # 手选卡缺渲染节点 → 同步 422：异步路径会一路走到容器阶段才 fail-closed，
@@ -267,7 +270,7 @@ async def create_deployment(
 
     # 可部署性预检（读 DB model + 指定 cluster + max_model_len）：不可部署立即 422，避免落 creating 后异步 failed。
     # force=True 跳过（启发式预检，最终由调度器/NCCL 兜底）；best-effort：feasibility 自身异常不阻塞 deploy。
-    if not request.force:
+    if not request.force or preview:
         from llmpod.apps.manager.deployment.scheduler.topology import unit_parallel
 
         try:
@@ -278,7 +281,7 @@ async def create_deployment(
                 model_format=model.format,
                 cluster_id=request.cluster_id,
                 context_size=request.spec.topology.max_model_len,
-                kv_dtype_bytes=adapter.kv_cache_dtype_bytes_from(request.spec.engine_params),
+                kv_dtype_bytes=adapter.kv_cache_dtype_bytes_from(resource_params(request.spec)),
                 arch_meta=resource.KVArchMeta.from_model(model),
                 n_parallel=request.spec.kv_cache.n_parallel,
                 total_layers=model.num_layers,
@@ -288,11 +291,14 @@ async def create_deployment(
                 ngram_table_gb=getattr(model, "ngram_table_gb", None),
             )
             if not report.deployable:
-                raise LLMPodValidationError(f"部署预检不通过：{report.message}")
+                warnings.append(f"部署预检不通过：{report.message}")
         except LLMPodValidationError:
             raise
         except Exception as e:
             log.warning("create_deployment feasibility precheck failed for model %s: %s", request.model_id, e)
+
+    if warnings and not (request.force or preview):
+        raise LLMPodValidationError(warnings[0])
 
     # 模型带自定义代码（auto_map）且引擎有信任 flag → 自动补进 extra_args（引擎缺它必拒启）。
     # 完整命令模式下参数已由用户写死，不再补（补了也不会参与执行）。
@@ -328,7 +334,7 @@ async def create_deployment(
                 if not e or not e.occupied_by:
                     continue
                 total = totals.get(uuid, 0.0)
-                need = clamp_vram_utilization(util, names.get(uuid)) * total
+                need = clamp_vram_utilization((pinned_util or {}).get(uuid, util), names.get(uuid)) * total
                 remaining = e.remaining_gb(
                     total, vram_utilization_for(names.get(uuid), adapter.default_gpu_memory_utilization)
                 )
@@ -352,6 +358,23 @@ async def create_deployment(
         except Exception as e:
             log.warning("create_deployment occupancy precheck failed for model %s: %s", request.model_id, e)
 
+    return warnings
+
+
+@deployment_router.post(
+    "",
+    response_model=Result[ModelDeploymentOut],
+    summary="创建部署（触发异步部署）",
+    dependencies=[Depends(require_permission(MODEL_DEPLOYMENT_CREATE))],
+)
+@audit_action(action="create", resource="model_deployment")
+async def create_deployment(
+    request: CreateDeploymentRequest,
+    db: AsyncSession = Depends(get_db),
+    user: SessionData = Depends(get_current_user),
+):
+    """创建部署。"""
+    await _validate_deployment(db, request)
     dep = await deployment_service.create_deployment(
         db,
         cluster_id=request.cluster_id,
@@ -555,6 +578,182 @@ async def start_deployment(
     from llmpod.apps.manager.deployment.orchestrator import get_orchestrator
 
     await get_orchestrator().restart(deployment_id, force=force, trigger=f"user:{user.user_id}")
+    return success(DeploymentActionData(deployment_id=deployment_id, status=DeploymentStatus.CREATING))
+
+
+async def _load_editable(db: AsyncSession, deployment_id: str):
+    dep, model = await deployment_service.load_deployment(db, deployment_id)
+    if dep.status not in DEPLOYMENT_RESTARTABLE_STATUSES:
+        raise Conflict("仅已停止或失败的部署可以编辑")
+    await deployment_service.require_stop_complete(db, dep)
+    rows = await deployment_service.list_instances(db, deployment_id)
+    if dep.legacy_ascend and not rows:
+        raise Conflict("旧昇腾部署缺少原实例，无法原地编辑")
+    return dep, model, rows
+
+
+@deployment_router.get(
+    "/{deployment_id}/edit",
+    response_model=Result[EditForm],
+    summary="编辑部署时回填当前参数",
+    dependencies=[
+        Depends(require_permission(MODEL_DEPLOYMENT_UPDATE)),
+        Depends(require_permission(MODEL_DEPLOYMENT_READ)),
+    ],
+)
+async def get_edit_form(deployment_id: str, db: AsyncSession = Depends(get_db)):
+    dep, model, rows = await _load_editable(db, deployment_id)
+    return success(edit_form(dep, model, stamped_values=[(row.spec or {}).get("vram_percent") for row in rows]))
+
+
+class EditPreview(BaseModel):
+    version: int
+    max_model_len: int | None
+    kv_cache_gb: float
+    required_vram_gb: dict[str, float]
+    reserved_vram_gb: dict[str, float]
+    reserved_ram_gb: dict[str, float]
+    warnings: list[str]
+
+
+async def _prepare_edit(db, deployment_id, edit: DeploymentEdit, *, preview: bool):
+    from llmpod.apps.manager.deployment.engine import get_adapter
+    from llmpod.apps.manager.deployment.orchestrator import get_orchestrator
+    from llmpod.apps.manager.deployment.scheduler.gpu import GpuScheduler, card_reserve
+
+    dep, model, rows = await _load_editable(db, deployment_id)
+    if edit.version != (dep.version or 0):
+        raise Conflict("部署已变更，请刷新后再编辑")
+    config = edited_config(dep, model, edit)
+    adapter = get_adapter(dep.engine)
+    instances = [InstanceSpec.model_validate(row.spec) for row in rows]
+    # 自动调度和在线扩缩后的原卡集合以已落盘的实例为准。只给预检钉卡，保留原调度配置。
+    gpu_pool = await deployment_service.load_online_gpus(db) if any(i.gpu_arch != "cpu" for i in instances) else []
+    util = edit.gpu_memory_utilization or adapter.effective_memory_utilization(
+        config.engine_params, [i.vram_percent for i in instances], config.command
+    )
+    pinned = {}
+    pinned_util = {}
+    for row, inst in zip(rows, instances):
+        devices = inst.assigned_gpu_uuids or []
+        instance_util = util
+        if inst.legacy_ascend:
+            if inst.assigned_node != row.assigned_node or inst.instance_id != row.instance_id:
+                raise Conflict("旧昇腾实例与原节点或实例记录不符，已保留原配置")
+            devices = resolve_legacy_devices(inst, gpu_pool)
+            instance_util = edit.gpu_memory_utilization or inst.vram_percent or util
+        for uuid in devices:
+            if uuid in pinned:
+                raise Conflict("原部署的多个分片指向同一设备，请核查原设备绑定")
+            pinned[uuid] = inst
+            pinned_util[uuid] = instance_util
+    check = config.model_copy()
+    if pinned:
+        check.gpu_selector = GpuSelector(gpu_uuids=list(pinned))
+        check.allow_cpu = False
+        check.offload_preference = "gpu_only"
+    elif instances:
+        if any(i.gpu_arch != "cpu" or not i.assigned_node for i in instances):
+            raise Conflict("原实例缺少算力分配信息，无法原地编辑")
+        check.allow_cpu = True
+        check.offload_preference = "cpu_only"
+        check.gpu_selector = GpuSelector(node_ids=[i.assigned_node for i in instances])
+    request = CreateDeploymentRequest(
+        cluster_id=dep.cluster_id, name=dep.name, model_id=model.id, engine=dep.engine, spec=check, force=edit.force
+    )
+    warnings = await _validate_deployment(
+        db, request, preview=preview, manual_pool=gpu_pool if pinned else None, pinned_util=pinned_util
+    )
+    config.engine_params = request.spec.engine_params
+    params = resource_params(config)
+    context = config.topology.max_model_len
+    if model.max_context and context and context > model.max_context:
+        warnings.append(f"最大上下文 {context} 超过模型上限 {model.max_context}，引擎可能拒绝启动")
+    kv_gb = adapter.kv_gb_for(model, params, context_size=context, n_parallel=config.kv_cache.n_parallel)
+    result = EditPreview(
+        version=edit.version,
+        max_model_len=context,
+        kv_cache_gb=kv_gb,
+        required_vram_gb={},
+        reserved_vram_gb={},
+        reserved_ram_gb={},
+        warnings=warnings,
+    )
+    ledger = get_orchestrator().ledger
+    nodes = {n.node_id: n for n in await deployment_service.load_online_nodes(db, dep.cluster_id)} if instances else {}
+    if any(i.assigned_node not in nodes for i in instances):
+        raise Conflict("原节点已离线或不在当前集群，无法原地编辑")
+    if pinned:
+        pool = {g.uuid: g for g in gpu_pool}
+        raw = adapter.raw_memory_utilization(config.engine_params, config.command)
+        scheduler = GpuScheduler(ledger)
+        need = adapter.vram_per_gpu(model, config.topology, engine_params=params, kv_cache=config.kv_cache)
+        by_copy = adapter.vram_per_gpu_by_copy(model, config.topology, engine_params=params, kv_cache=config.kv_cache)
+        for uuid, inst in pinned.items():
+            util = pinned_util[uuid]
+            card = pool.get(uuid)
+            if not card or card.node_id != inst.assigned_node or card.arch != (inst.gpu_arch or adapter.default_arch):
+                raise Conflict(f"原卡 {uuid} 已不可用，无法原地编辑")
+            if raw and raw > vram_utilization_for(card.name, adapter.default_gpu_memory_utilization):
+                raise LLMPodValidationError(f"显存占比超过原卡 {uuid} 的平台上限")
+            required = (by_copy or {}).get(str(inst.replica_idx or 0), need)
+            result.required_vram_gb[uuid] = required
+            result.reserved_vram_gb[uuid] = card_reserve(card, util)
+            if not scheduler.card_fits(card, required, util):
+                result.warnings.append(
+                    f"原卡 {uuid} 预计需求 {required:.2f} GB，预留 {result.reserved_vram_gb[uuid]:.2f} GB，显存检查未通过"
+                )
+    elif instances:
+        if not model.size_gb:
+            raise LLMPodValidationError("模型大小未知，无法重算内存预留")
+        for inst in instances:
+            node = inst.assigned_node
+            result.reserved_ram_gb[node] = result.reserved_ram_gb.get(node, 0) + resource.cpu_claim_gb(
+                model.size_gb, kv_gb
+            )
+        for node, amount in result.reserved_ram_gb.items():
+            if amount > ledger.get_available_ram(node, nodes[node].memory_gb):
+                result.warnings.append(f"原节点 {node} 可用内存不足，需 {amount:.2f} GB")
+    if result.warnings and not (preview or edit.force):
+        raise LLMPodValidationError(result.warnings[0])
+    return config, result
+
+
+@deployment_router.post(
+    "/{deployment_id}/edit/inspect",
+    response_model=Result[EditPreview],
+    summary="预检编辑后的部署（不预留资源）",
+    dependencies=[Depends(require_permission(MODEL_DEPLOYMENT_UPDATE))],
+)
+async def inspect_edit(deployment_id: str, request: DeploymentEdit, db: AsyncSession = Depends(get_db)):
+    _, result = await _prepare_edit(db, deployment_id, request, preview=True)
+    return success(result)
+
+
+@deployment_router.post(
+    "/{deployment_id}/edit",
+    response_model=Result[DeploymentActionData],
+    summary="编辑部署并在原算力上重新启动",
+    dependencies=[Depends(require_permission(MODEL_DEPLOYMENT_UPDATE))],
+)
+@audit_action(action="update", resource="model_deployment", resource_id="deployment_id", params_exclude_unset=True)
+async def edit_deployment(
+    deployment_id: str,
+    request: DeploymentEdit,
+    db: AsyncSession = Depends(get_db),
+    user: SessionData = Depends(get_current_user),
+):
+    from llmpod.apps.manager.deployment.orchestrator import get_orchestrator
+
+    config, _ = await _prepare_edit(db, deployment_id, request, preview=False)
+    await get_orchestrator().restart(
+        deployment_id,
+        force=request.force,
+        trigger=f"user:{user.user_id}",
+        edited=config,
+        expected_version=request.version,
+        edited_utilization=request.gpu_memory_utilization,
+    )
     return success(DeploymentActionData(deployment_id=deployment_id, status=DeploymentStatus.CREATING))
 
 
