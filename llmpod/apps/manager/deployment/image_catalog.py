@@ -14,11 +14,15 @@ import json
 import logging
 from functools import lru_cache
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from llmpod.core.exceptions import LLMPodValidationError
+
+if TYPE_CHECKING:
+    from llmpod.apps.manager.deployment.engine.base import EngineAdapter
+    from llmpod.apps.manager.deployment.schemas import DeploymentConfig, InstanceSpec
 
 log = logging.getLogger("llmpod.apps.manager.deployment.image_catalog")
 
@@ -225,7 +229,9 @@ def _category_entries(engine: str | None, model_type: str | None, *, include_all
     """按引擎能力筛选候选。未指定类别时，管理列表展示全部，部署只选通用镜像。"""
     entries = [e for e in _load() if engine is None or e.engine == engine]
     if model_type is None:
-        return entries if include_all else [e for e in entries if e.categories is None]
+        if include_all:
+            return entries
+        return [e for e in entries if e.categories is None]
 
     # 延迟导入，避免引擎注册时循环导入镜像目录。未注册引擎沿用目录自身的限制。
     from llmpod.apps.manager.deployment.engine import get_adapter, registered_engines
@@ -429,6 +435,26 @@ def resolve_image_ref(
     if image_ref is None:
         raise LLMPodValidationError(f"推理引擎镜像暂无 {engine}/{arch} 支持性")
     return image_ref, entry
+
+
+def resolve_instance_image(
+    engine: str,
+    adapter: EngineAdapter,
+    config: DeploymentConfig,
+    inst: InstanceSpec | None,
+    *,
+    model_type: str | None,
+) -> tuple[str, ImageEntry | None]:
+    """拉取、启动和扩容按相同的目标硬件、模型类别和版本选择镜像。"""
+    return resolve_image_ref(
+        engine=engine,
+        arch=getattr(inst, "gpu_arch", None) or adapter.default_arch,
+        gpu_model=getattr(inst, "target_gpu_model", None),
+        driver_version=getattr(inst, "target_driver_version", None),
+        engine_version=config.image_tag,
+        explicit_image=config.image,
+        model_type=model_type,
+    )
 
 
 def explain_unresolved(

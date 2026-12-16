@@ -56,7 +56,7 @@ bootstrap_confirm_or_exit() {
     for line in "$@"; do echo "  $line"; done
     # 只屏蔽打开 tty 的报错，保留后续命令的 stderr。
     if [ -n "${LLMPOD_BOOTSTRAP_ASSUME_YES:-}" ] || ! { [ -t 1 ] && { exec 3<>/dev/tty; } 2>/dev/null; }; then
-        echo "  无法交互确认。修复后重试。"
+        echo "  跳过异常设备需要交互确认，请交互执行或排查设备后重试。"
         exit 1
     fi
     local ans
@@ -167,9 +167,9 @@ fi
 # NVIDIA_HW_PROBED 区分「探测过且没有」与「压根没探测」：lspci 缺失时不能断言无卡。
 NVIDIA_HW_PRESENT=0
 NVIDIA_HW_PROBED=0
-if command -v lspci &> /dev/null; then
+if command -v lspci &> /dev/null && pci_devices="$(lspci 2>/dev/null)" && [ -n "$pci_devices" ]; then
     NVIDIA_HW_PROBED=1
-    if lspci 2>/dev/null | grep -Eqi '(vga compatible controller|3d controller|display controller).*nvidia'; then
+    if grep -Eqi '(vga compatible controller|3d controller|display controller).*nvidia' <<< "$pci_devices"; then
         NVIDIA_HW_PRESENT=1
     fi
 fi
@@ -254,16 +254,17 @@ if command -v nvidia-smi &> /dev/null; then
         NVIDIA_DRIVER_OK=1
         echo "NVIDIA 驱动已就绪。"
     elif [ "$NVIDIA_HW_PROBED" = "1" ] && [ "$NVIDIA_HW_PRESENT" != "1" ]; then
-        # 探测过、确认没有 NVIDIA 显示设备：nvidia-smi 是残留（如磁盘从 GPU 机器搬来），
-        # 由用户确认是否按纯 CPU 继续，不静默降级。
-        bootstrap_confirm_or_exit \
-            "未检测到 NVIDIA 显示设备，但存在 nvidia-smi（驱动残留）。" \
-            "输入 y 按纯 CPU（无 GPU）继续安装。"
+        # 仅确认没有 NVIDIA 显示设备时，允许沿用无人值守安装显式指定的跳过选项。
+        if [ "${LLMPOD_SKIP_NVIDIA_DRIVER_INSTALL:-no}" != "yes" ]; then
+            bootstrap_confirm_or_exit \
+                "未检测到 NVIDIA 显示设备，但存在 nvidia-smi（驱动残留）。" \
+                "输入 y 忽略 NVIDIA 驱动残留继续安装。无人值守可设 LLMPOD_SKIP_NVIDIA_DRIVER_INSTALL=yes。"
+        fi
         GPU_SKIP_REASON="无 NVIDIA 显示设备，忽略驱动残留"
     else
         bootstrap_confirm_or_exit \
             "NVIDIA 驱动不可用（nvidia-smi -L 失败）。" \
-            "请检查驱动。"
+            "输入 y 将跳过 NVIDIA 设备继续安装，其他输入退出。"
         GPU_SKIP_REASON="NVIDIA 驱动不可用"
     fi
 elif [ "$NVIDIA_HW_PRESENT" = "1" ]; then
@@ -472,7 +473,7 @@ ASCEND_SKIP_REASON=""
 if command -v npu-smi &> /dev/null && ! ls /dev/davinci[0-9]* > /dev/null 2>&1; then
     bootstrap_confirm_or_exit \
         "找不到 Ascend 设备节点 /dev/davinci*。" \
-        "请检查驱动服务。"
+        "输入 y 将跳过 Ascend 设备继续安装，其他输入退出。"
     ASCEND_SKIP_REASON="Ascend 驱动未就绪"
 fi
 

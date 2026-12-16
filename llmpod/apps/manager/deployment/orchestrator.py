@@ -1481,15 +1481,8 @@ def build_run_spec(
     # 镜像 + params：config.image 覆盖 > catalog 命中(entry)；catalog 是唯一定义处，miss 即 raise（无默认兜底）
     from llmpod.apps.manager.deployment import image_catalog
 
-    image_ref, entry = image_catalog.resolve_image_ref(
-        engine=dep.engine,
-        arch=arch,
-        gpu_model=getattr(inst, "target_gpu_model", None),
-        driver_version=getattr(inst, "target_driver_version", None),
-        engine_version=config.image_tag,
-        explicit_image=config.image,
-        model_type=getattr(model, "model_type", None),
-    )
+    model_type = getattr(model, "model_type", None)
+    image_ref, entry = image_catalog.resolve_instance_image(dep.engine, adapter, config, inst, model_type=model_type)
     # engine_config 默认值兜底（hf_endpoint/nccl_ifname）在 adapter.build_env 内做（唯一定义处），
     # 此处只透传 config.engine_config 原始值；health_timeout_s 由 health_check 合成传入。
     device = adapter.build_device_config(inst, arch)
@@ -1502,7 +1495,6 @@ def build_run_spec(
     # 形态交给适配器定：镜像入口是 bootstrap 脚本的引擎（CANN 镜像 / MindIE）要保住
     # 入口，其余引擎按 argv 拆或整条交给 bash -c。
     engine_version = entry.engine_version if entry else None
-    model_type = getattr(model, "model_type", None)
     if config.command:
         rendered = render_command_template(config.command, inst, adapter)
         entrypoint, args = adapter.command_run_argv(

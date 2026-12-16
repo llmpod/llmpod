@@ -82,7 +82,7 @@ async def build_recommended_placement(db: AsyncSession, c: InspectState) -> None
         return
 
     # ---- 池准备：偏好 / 本地性 / 空闲池 / 逐份每卡需求 ----
-    rec_instances = adapter.expand_topology(topo)
+    rec_instances = adapter.expand_topology(topo, model_type=model.model_type)
     # 调度偏好与 create/扩容同源装配（同一入口 = 预检给出的调度结果就是 create 实际会调度到的位置）；
     # 卡现状上面已查过，传进来复用
     prefs = await deployment_service.placement_prefs(
@@ -225,7 +225,7 @@ def _build_cpu_placement(c: InspectState) -> None:
     else:
         try:
             validate_cpu_lane(c.topo)
-            instances = c.adapter.expand_topology(c.topo)
+            instances = c.adapter.expand_topology(c.topo, model_type=c.model.model_type)
         except LLMPodValidationError:
             instances = []
     picks = None

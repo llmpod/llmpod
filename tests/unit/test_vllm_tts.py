@@ -1,4 +1,4 @@
-"""vLLM 适配器的文生音（TTS）能力：与文生图共用 vLLM-Omni 独立镜像与 ``--omni`` 入口。
+"""vLLM-Omni 适配器的文生音（TTS）能力：与文生图共用 vLLM-Omni 独立镜像与 ``--omni`` 入口。
 
 TTS 不在 vLLM 主仓库，只在独立 vLLM-Omni（``vllm serve <model> --omni``）。
 本文件锁定：类别放行、操作声明、启动参数只注入 ``--omni``（模型专属的 deploy-config /
@@ -56,7 +56,7 @@ class TestCapabilities:
         assert a.task_for(ModelType.TTS) == "speech"
         assert a.category_for_task("speech") == ModelType.TTS
 
-    def test_tts_recommends_vllm(self):
+    def test_tts_recommends_vllm_omni(self):
         from llmpod.apps.manager.deployment.recommend import recommend_engine
 
         assert recommend_engine("tts") == "vllm-omni"

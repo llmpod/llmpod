@@ -1,13 +1,14 @@
-"""addnode 引导脚本的 NVIDIA 驱动检测分支：驱动残留应询问用户是否降级纯 CPU。
+"""addnode 引导脚本的 NVIDIA 驱动检测分支：驱动残留应询问用户是否忽略残留。
 
 场景来自线上：CPU 机器（无 NVIDIA 显示设备）残留了 GPU 机器搬来的 nvidia-smi。
 脚本原先把「nvidia-smi -L 失败」直接当命令缺失崩溃，修复后一律先经过确认口：
-残留场景提示「输入 y 按纯 CPU 继续」，用户确认才降级。本测试桩掉
+残留场景提示「输入 y 忽略 NVIDIA 驱动残留继续」，用户确认后才跳过 NVIDIA。本测试桩掉
 lspci/nvidia-smi，只截取检测片段执行，校验分支走向。
 """
 
 from __future__ import annotations
 
+import shlex
 import shutil
 import subprocess
 from pathlib import Path
@@ -33,7 +34,16 @@ def _detection_snippet() -> str:
     return hardware + "\n" + branch
 
 
-def _run(tmp_path: Path, *, lspci_present: bool, lspci_nvidia: bool, driver_ok: bool, confirm_answer: str = "y"):
+def _run(
+    tmp_path: Path,
+    *,
+    lspci_present: bool,
+    lspci_nvidia: bool,
+    driver_ok: bool,
+    confirm_answer: str = "y",
+    pci_exit: int = 0,
+    skip: bool = False,
+):
     """跑检测片段，返回 (completed, 确认口收到的参数行)。
 
     confirm_answer 模拟用户在确认口输入；y = 同意继续，其他 = 退出。
@@ -49,7 +59,7 @@ def _run(tmp_path: Path, *, lspci_present: bool, lspci_nvidia: bool, driver_ok: 
             if lspci_nvidia
             else "00:02.0 VGA compatible controller: Intel Corporation UHD Graphics"
         )
-        _stub(bin_dir / "lspci", f"echo '{vendor_line}'\n")
+        _stub(bin_dir / "lspci", f"echo '{vendor_line}'\nexit {pci_exit}\n")
         (bin_dir / "grep").symlink_to(shutil.which("grep"))
 
     _stub(bin_dir / "nvidia-smi", "exit " + ("0\n" if driver_ok else "1\n"))
@@ -80,18 +90,18 @@ def _run(tmp_path: Path, *, lspci_present: bool, lspci_nvidia: bool, driver_ok: 
         capture_output=True,
         text=True,
         cwd=tmp_path,
-        env={"PATH": path, "CALLS": str(calls)},
+        env={"PATH": path, "CALLS": str(calls), "LLMPOD_SKIP_NVIDIA_DRIVER_INSTALL": "yes" if skip else "no"},
     )
     return result, [line for line in calls.read_text().splitlines() if line]
 
 
-def test_leftover_driver_asks_before_degrading_to_cpu(tmp_path):
-    """探测过、没有 NVIDIA 显示设备 → 先询问，用户输入 y 才按纯 CPU 继续。"""
+def test_leftover_driver_asks_before_skipping_nvidia(tmp_path):
+    """探测过、没有 NVIDIA 显示设备 → 先询问，用户输入 y 才忽略 NVIDIA 驱动残留继续。"""
     result, confirms = _run(tmp_path, lspci_present=True, lspci_nvidia=False, driver_ok=False)
     assert result.returncode == 0, result.stderr
     assert len(confirms) == 1
     assert "未检测到 NVIDIA 显示设备" in confirms[0]
-    assert "按纯 CPU（无 GPU）继续安装" in confirms[0]
+    assert "忽略 NVIDIA 驱动残留继续安装" in confirms[0]
     assert "__REASON=无 NVIDIA 显示设备，忽略驱动残留" in result.stdout
     assert "__DRIVER_OK=0" in result.stdout
 
@@ -125,3 +135,35 @@ def test_healthy_driver_marks_ready(tmp_path):
     assert confirms == []
     assert "NVIDIA 驱动已就绪。" in result.stdout
     assert "__DRIVER_OK=1" in result.stdout
+
+
+def test_failed_pci_scan_cannot_confirm_residue(tmp_path):
+    result, confirms = _run(tmp_path, lspci_present=True, lspci_nvidia=False, driver_ok=False, pci_exit=1)
+    assert result.returncode == 0
+    assert "NVIDIA 驱动不可用" in confirms[0]
+    assert "驱动残留" not in confirms[0]
+
+
+def test_explicit_skip_ignores_confirmed_residue(tmp_path):
+    result, confirms = _run(tmp_path, lspci_present=True, lspci_nvidia=False, driver_ok=False, skip=True)
+    assert result.returncode == 0
+    assert confirms == []
+    assert "__REASON=无 NVIDIA 显示设备，忽略驱动残留" in result.stdout
+
+
+@pytest.mark.parametrize(("answer", "accepted"), [("y", True), ("", False), ("n", False)])
+def test_confirmation_requires_explicit_yes_on_terminal(tmp_path, answer, accepted):
+    source = TEMPLATE.read_text()
+    confirm = source[source.index("bootstrap_confirm_or_exit()") : source.index("detect_cpu_arch()")]
+    path = tmp_path / "confirm.sh"
+    path.write_text(f'{confirm}\nbootstrap_confirm_or_exit "设备不可用"\necho continued\n')
+    result = subprocess.run(
+        ["script", "-q", "-e", "-c", f"/bin/bash {shlex.quote(str(path))}", "/dev/null"],
+        input=answer + "\n",
+        env={"PATH": "/bin:/usr/bin"},
+        text=True,
+        capture_output=True,
+        timeout=5,
+    )
+    assert (result.returncode == 0) == accepted
+    assert ("continued" in result.stdout) == accepted

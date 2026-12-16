@@ -39,6 +39,7 @@ from llmpod.apps.manager.deployment.constants import (
     LogStatus,
     ReplicaStatus,
 )
+from llmpod.apps.manager.deployment import image_catalog
 from llmpod.apps.manager.deployment.engine import get_adapter
 from llmpod.apps.manager.deployment.orchestrator import (
     _build_topology_rows,
@@ -66,8 +67,6 @@ from llmpod.apps.manager.deployment.reconciler import (
     clear_pull_failure_history,
     ensure_pull_tasks,
     probe_pull_images,
-    resolve_image,
-    resolve_image_size_gb,
 )
 from llmpod.apps.manager.deployment.stop import StopService
 from llmpod.apps.manager.deployment.resource_ledger import ram_claims_by_node
@@ -240,7 +239,9 @@ async def preview_scale(db, deployment_id: str) -> dict:
     def _fits(copies: int) -> list | None:
         """总份数到 copies 是否可行（新增 copies-current 份 + 存量卡排重）；返回新份调度或 None。"""
         insts = expand_standard(
-            Topology(tp=topo.tp, pp=topo.pp, replicas=copies - current, nnodes=topo.nnodes), adapter=adapter
+            Topology(tp=topo.tp, pp=topo.pp, replicas=copies - current, nnodes=topo.nnodes),
+            adapter=adapter,
+            model_type=model.model_type,
         )
         insts.sort(key=lambda s: (s.replica_idx, s.node_rank))
         try:
@@ -535,7 +536,9 @@ async def _scale_up(deployment_id: str, target: int, trigger: str) -> None:
             log.info("scale %s: 份已全部展开（target=%d），直接进入容器阶段收尾", deployment_id[:8], target)
         else:
             insts = expand_standard(
-                Topology(tp=topo.tp, pp=topo.pp, replicas=len(missing_seqs), nnodes=topo.nnodes), adapter=adapter
+                Topology(tp=topo.tp, pp=topo.pp, replicas=len(missing_seqs), nnodes=topo.nnodes),
+                adapter=adapter,
+                model_type=model.model_type,
             )
             for inst in insts:
                 inst.instance_id = generate_uuid()
@@ -790,10 +793,11 @@ async def _drive_new_replicas(deployment_id: str, trigger: str) -> None:
                 continue
             inst = InstanceSpec.model_validate(r.spec or {})
             model_type = getattr(model, "model_type", None)
-            node_image[r.assigned_node] = resolve_image(dep.engine, adapter, config, inst, model_type=model_type)
-            node_image_size[r.assigned_node] = resolve_image_size_gb(
+            image, entry = image_catalog.resolve_instance_image(
                 dep.engine, adapter, config, inst, model_type=model_type
             )
+            node_image[r.assigned_node] = image
+            node_image_size[r.assigned_node] = entry.size_gb if entry and entry.image == image else None
         keys = [pull_resource_key(deployment_id, n, img) for n, img in node_image.items()]
         if keys:
             # 扩容入口清本部署镜像的拉取失败历史，重开满额预算——RUNNING 部署没有

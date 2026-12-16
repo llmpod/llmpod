@@ -153,7 +153,7 @@ JSON 使用 `application/json`，multipart 使用带 `boundary` 的 `multipart/f
 | `POST /endpoints/{endpoint_id}/delete` | 删除端点及其路由绑定 |
 | `POST /endpoints/test` | 传 `endpoint_id` 复用已存配置，或直接传 `protocol`、`api_base`、`served_model` 及可选 `api_key`。顶层 `operations` 可覆盖本次探测操作，取首项 |
 
-以下示例登记一个同时支持生成和编辑的外部模型。当前内置部署适配器尚未声明本期 5 个推理操作。
+以下示例登记一个同时支持生成和编辑的外部模型。内置部署支持图像生成、语音转写和语音合成。图像编辑取决于引擎和模型架构，音频翻译需使用支持该操作的外部端点。
 
 ```json
 {

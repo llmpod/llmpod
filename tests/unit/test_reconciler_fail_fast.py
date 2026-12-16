@@ -266,7 +266,7 @@ def _install_pull_step(
         status="PENDING",
         spec={"instance_id": "inst-1", "rank": 0, "node_rank": 0, "gpu_arch": "nvidia", "model_path": "/m"},
     )
-    cfg = reconciler.DeploymentConfig(image_tag="0.27.1")
+    cfg = reconciler.DeploymentConfig(image="img:1")
     ctx = _AddCtx()
     gotos: list[str] = []
     dispatched: list = []
@@ -307,7 +307,6 @@ def _install_pull_step(
 
     monkeypatch.setattr(reconciler, "get_db_context", lambda: ctx)
     monkeypatch.setattr(reconciler, "_load_context", _load)
-    monkeypatch.setattr(reconciler, "resolve_image", lambda *a, **k: "img:1")
     monkeypatch.setattr(reconciler, "_task_rows_by_keys", _task_rows)
     monkeypatch.setattr(reconciler, "_goto_phase", _goto)
     monkeypatch.setattr(reconciler.dispatch, "image_exists", _probe)

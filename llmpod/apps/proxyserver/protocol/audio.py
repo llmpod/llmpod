@@ -338,7 +338,10 @@ def has_local_audio_reference(payload: dict) -> bool:
 
     def local(value: Any) -> bool:
         items = value if isinstance(value, list) else [value]
-        return any(isinstance(item, str) and item.lstrip()[:5].lower() == "file:" for item in items)
+        for item in items:
+            if isinstance(item, str) and item.lstrip()[:5].lower() == "file:":
+                return True
+        return False
 
     if local(payload.get("ref_audio")) or local(payload.get("ref_audio_2")):
         return True

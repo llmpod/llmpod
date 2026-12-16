@@ -28,7 +28,7 @@ def _image_instance(tp: int = 1, port: int = 8000, model_path: str = "/models/qw
         port=port,
         model_path=model_path,
         served_model_name=served,
-        task="render",  # = VLLMAdapter.task_for("image")
+        task="render",  # = VLLMOmniAdapter.task_for("image")
     )
 
 

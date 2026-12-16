@@ -118,39 +118,8 @@ def resolve_image(
     无 inst（调用方无具体卡上下文）时按 ``adapter.default_arch`` 粗匹配。
     ``model_type`` 与 build_run_spec 同源传类别，两阶段镜像不漂移。
     """
-    image_ref, _ = image_catalog.resolve_image_ref(
-        engine=engine,
-        arch=(inst.gpu_arch or adapter.default_arch) if inst is not None else adapter.default_arch,
-        gpu_model=getattr(inst, "target_gpu_model", None) if inst is not None else None,
-        driver_version=getattr(inst, "target_driver_version", None) if inst is not None else None,
-        engine_version=config.image_tag,
-        explicit_image=config.image,
-        model_type=model_type,
-    )
+    image_ref, _ = image_catalog.resolve_instance_image(engine, adapter, config, inst, model_type=model_type)
     return image_ref
-
-
-def resolve_image_size_gb(
-    engine: str,
-    adapter,
-    config: DeploymentConfig,
-    inst: InstanceSpec | None = None,
-    *,
-    model_type: str | None = None,
-) -> float | None:
-    """catalog 条目标注的镜像体积（PULL 看门狗分桶用；未标注/显式覆盖返回 None）。"""
-    _, entry = image_catalog.resolve_image_ref(
-        engine=engine,
-        arch=(inst.gpu_arch or adapter.default_arch) if inst is not None else adapter.default_arch,
-        gpu_model=getattr(inst, "target_gpu_model", None) if inst is not None else None,
-        driver_version=getattr(inst, "target_driver_version", None) if inst is not None else None,
-        engine_version=config.image_tag,
-        explicit_image=config.image,
-        model_type=model_type,
-    )
-    if entry is None:
-        return None
-    return getattr(entry, "size_gb", None)
 
 
 # ---- 主入口 ----
@@ -309,7 +278,8 @@ async def clear_pull_failure_history(
     PENDING/RUNNING 在途行不动。逐行记 deploy_log 时间线（运维能区分重拉与首拉）。
     ``pull_keys`` 全部由 ``pull_resource_key`` 产出（单一键族），无需再按任务类型过滤。
     """
-    for t in (await db.execute(select(Task).where(Task.resource_key.in_(pull_keys)))).scalars():
+    history = await db.execute(select(Task).where(Task.resource_key.in_(pull_keys)))
+    for t in history.scalars():
         if t.status not in (TaskStatus.FAILED, TaskStatus.CANCELLED):
             continue
         await db.delete(t)
@@ -434,10 +404,11 @@ async def _step_pull_image(deployment_id: str) -> None:
         inst = InstanceSpec.model_validate(r.spec or {})
         model_type = getattr(model, "model_type", None)
         try:
-            node_image[r.assigned_node] = resolve_image(dep.engine, adapter, config, inst, model_type=model_type)
-            node_image_size[r.assigned_node] = resolve_image_size_gb(
+            image, entry = image_catalog.resolve_instance_image(
                 dep.engine, adapter, config, inst, model_type=model_type
             )
+            node_image[r.assigned_node] = image
+            node_image_size[r.assigned_node] = entry.size_gb if entry and entry.image == image else None
         except LLMPodValidationError:
             # catalog miss（driver/型号/版本不匹配）是永久错误，重试无意义：直接 fail，
             # 用 explain_unresolved 给可操作原因（真实镜像 + 驱动/版本要求，指导用户升驱动或换 tag）
