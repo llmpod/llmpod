@@ -19,6 +19,7 @@ import {
   apiKeyStatusMap,
   statusFilterOptions,
   formatDecimal,
+  calcBudgetProgress,
   formatDateTime,
   type ApiBaseUrlItem,
   type ApiKeyData,
@@ -274,14 +275,55 @@ export function useController() {
       {
         title: '预算',
         key: 'budget',
-        minWidth: 160,
-        render: (row) =>
-          h('div', { class: 'flex flex-col text-xs' }, [
-            h('span', null, `已消费 ${formatDecimal(row.budget_spent)}`),
-            row.budget_limit
-              ? h('span', { class: 'text-secondary' }, `上限 ${formatDecimal(row.budget_limit)}`)
-              : null,
-          ]),
+        minWidth: 180,
+        render: (row) => {
+          const spentText = formatDecimal(row.budget_spent)
+          const progress = calcBudgetProgress(row.budget_spent, row.budget_limit)
+          if (!progress) {
+            return h('div', { class: 'flex flex-col text-xs' }, [
+              h('span', { class: 'tabular-nums' }, `已消费 ${spentText}`),
+              row.budget_limit
+                ? h('span', { class: 'text-secondary tabular-nums' }, `上限 ${formatDecimal(row.budget_limit)}`)
+                : null,
+            ])
+          }
+          const limitText = formatDecimal(row.budget_limit)
+          return h(
+            'div',
+            {
+              class: 'flex w-full max-w-[16rem] flex-col gap-[.3rem] text-xs',
+              title: `剩余额度 ${progress.label}（已消费 ${spentText} / 上限 ${limitText}）`,
+            },
+            [
+              h('span', { class: 'tabular-nums' }, `已消费 ${spentText}`),
+              h('div', { class: 'flex items-center justify-between gap-[.6rem]' }, [
+                h('span', { class: 'text-secondary tabular-nums' }, `上限 ${limitText}`),
+                h(
+                  'span',
+                  { class: ['shrink-0 whitespace-nowrap tabular-nums font-medium', progress.textClass] },
+                  `剩余 ${progress.label}`,
+                ),
+              ]),
+              h(
+                'div',
+                {
+                  class: 'h-[.5rem] w-full overflow-hidden rounded-full bg-fill-4',
+                  role: 'progressbar',
+                  'aria-label': '预算剩余额度',
+                  'aria-valuemin': 0,
+                  'aria-valuemax': 100,
+                  'aria-valuenow': Math.round(progress.percent),
+                },
+                [
+                  h('div', {
+                    class: ['h-full rounded-full transition-[width] duration-300', progress.barClass],
+                    style: { width: `${progress.percent}%` },
+                  }),
+                ],
+              ),
+            ],
+          )
+        },
       },
       {
         title: '状态',

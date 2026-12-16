@@ -16,10 +16,16 @@ vi.mock('@/api/model', () => ({ listTenantModels: vi.fn() }))
 vi.mock('@/api/proxy-endpoint', () => ({ getProxyEndpoint: vi.fn() }))
 vi.mock('@/views/api-key/ApiKeyForm.vue', () => ({ default: {} }))
 vi.mock('@/views/api-key/ApiKeyPlaintextDialog.vue', () => ({ default: {} }))
+const useTableSpy = vi.fn()
+
 vi.mock('@repo/hooks', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@repo/hooks')>()
   return {
     ...actual,
+    useTable: ((...args: Parameters<typeof actual.useTable>) => {
+      useTableSpy(...args)
+      return actual.useTable(...args)
+    }) as typeof actual.useTable,
     useDialog: vi.fn(),
     useConfirm: vi.fn(),
     // useEntryAction 依赖路由注入,controller 测试统一 mock(其行为由 hooks 单测覆盖)
@@ -47,6 +53,7 @@ import {
   API_DOCS_URL,
   buildApiBaseUrls,
   formatDecimal,
+  calcBudgetProgress,
   hasAdvancedLimits,
   isoToLocalInput,
   localInputToIso,
@@ -232,6 +239,67 @@ describe('api-key useStore', () => {
     expect(formatDecimal('12.500000')).toBe('12.5')
     expect(formatDecimal('0.000000')).toBe('0')
     expect(formatDecimal('abc')).toBe('abc')
+  })
+
+  it('calcBudgetProgress: 无上限返回 null;有上限按剩余比例从 100% 递减并分阶段着色', () => {
+    expect(calcBudgetProgress('10', null)).toBeNull()
+    expect(calcBudgetProgress('10', '')).toBeNull()
+    expect(calcBudgetProgress('10', 'abc')).toBeNull()
+    expect(calcBudgetProgress('10', '-100')).toBeNull()
+
+    expect(calcBudgetProgress('0', '100')).toEqual({
+      percent: 100,
+      label: '100%',
+      stage: 'success',
+      barClass: 'bg-success',
+      textClass: 'text-success-text',
+    })
+    expect(calcBudgetProgress('12.500000', '100.000000')).toEqual({
+      percent: 87.5,
+      label: '88%',
+      stage: 'success',
+      barClass: 'bg-success',
+      textClass: 'text-success-text',
+    })
+    expect(calcBudgetProgress('50', '100')).toEqual({
+      percent: 50,
+      label: '50%',
+      stage: 'warning',
+      barClass: 'bg-warning',
+      textClass: 'text-warning-text',
+    })
+    expect(calcBudgetProgress('79', '100')).toMatchObject({
+      percent: 21,
+      label: '21%',
+      stage: 'warning',
+    })
+    expect(calcBudgetProgress('80', '100')).toEqual({
+      percent: 20,
+      label: '20%',
+      stage: 'error',
+      barClass: 'bg-error',
+      textClass: 'text-error-text',
+    })
+    expect(calcBudgetProgress('0.72', '0.9')).toMatchObject({
+      percent: 20,
+      label: '20%',
+      stage: 'error',
+    })
+    expect(calcBudgetProgress('99.5', '100')).toMatchObject({
+      percent: 0.5,
+      label: '<1%',
+      stage: 'error',
+    })
+    expect(calcBudgetProgress('120', '100')).toMatchObject({
+      percent: 0,
+      label: '0%',
+      stage: 'error',
+    })
+    expect(calcBudgetProgress('0', '0')).toMatchObject({
+      percent: 0,
+      label: '0%',
+      stage: 'error',
+    })
   })
 
   it('hasAdvancedLimits:高级限流字段任一有值才默认展开', () => {
@@ -450,6 +518,63 @@ describe('api-key useController', () => {
     controller.onBaseUrlPopoverShow(false)
     controller.onBaseUrlPopoverShow(true)
     expect(getProxyEndpoint).toHaveBeenCalledTimes(2)
+    wrapper.unmount()
+  })
+
+  it('预算列: 无上限不渲染进度条;有上限按剩余比例渲染不同阶段颜色的进度条', () => {
+    const { wrapper } = mountController()
+    expect(useTableSpy).toHaveBeenCalledTimes(1)
+    const tableOpts = useTableSpy.mock.calls[0][0] as {
+      columns: Array<Record<string, unknown>>
+    }
+    const budgetCol = tableOpts.columns.find((col) => col.key === 'budget') as unknown as {
+      render: (row: ApiKeyData) => ReturnType<typeof h>
+    }
+    expect(budgetCol).toBeTruthy()
+
+    const mountBudget = (row: ApiKeyData) => mount({ render: () => budgetCol.render(row) })
+
+    // 无上限: 不渲染进度条
+    const unlimited = mountBudget(makeKey({ budget_spent: '12.500000', budget_limit: null }))
+    expect(unlimited.text()).toContain('已消费 12.5')
+    expect(unlimited.find('[role="progressbar"]').exists()).toBe(false)
+    unlimited.unmount()
+
+    // 满额 100%: 绿色
+    const full = mountBudget(makeKey({ budget_spent: '0', budget_limit: '100' }))
+    const fullBar = full.get('[role="progressbar"]')
+    expect(fullBar.attributes('aria-valuenow')).toBe('100')
+    expect(fullBar.get('div').classes()).toContain('bg-success')
+    expect(fullBar.get('div').attributes('style')).toContain('width: 100%')
+    expect(full.text()).toContain('剩余 100%')
+    full.unmount()
+
+    // 中等 40%: 橙色
+    const medium = mountBudget(makeKey({ budget_spent: '60', budget_limit: '100' }))
+    const mediumBar = medium.get('[role="progressbar"]')
+    expect(mediumBar.attributes('aria-valuenow')).toBe('40')
+    expect(mediumBar.get('div').classes()).toContain('bg-warning')
+    expect(mediumBar.get('div').attributes('style')).toContain('width: 40%')
+    expect(medium.text()).toContain('剩余 40%')
+    medium.unmount()
+
+    // 紧张 10% 与耗尽 0%: 红色
+    const low = mountBudget(makeKey({ budget_spent: '90', budget_limit: '100' }))
+    const lowBar = low.get('[role="progressbar"]')
+    expect(lowBar.attributes('aria-valuenow')).toBe('10')
+    expect(lowBar.get('div').classes()).toContain('bg-error')
+    expect(lowBar.get('div').attributes('style')).toContain('width: 10%')
+    expect(low.text()).toContain('剩余 10%')
+    low.unmount()
+
+    const empty = mountBudget(makeKey({ budget_spent: '120', budget_limit: '100' }))
+    const emptyBar = empty.get('[role="progressbar"]')
+    expect(emptyBar.attributes('aria-valuenow')).toBe('0')
+    expect(emptyBar.get('div').classes()).toContain('bg-error')
+    expect(emptyBar.get('div').attributes('style')).toContain('width: 0%')
+    expect(empty.text()).toContain('剩余 0%')
+    empty.unmount()
+
     wrapper.unmount()
   })
 })

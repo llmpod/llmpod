@@ -53,6 +53,7 @@ import {
   API_DOCS_URL,
   buildApiBaseUrls,
   formatDecimal,
+  calcBudgetProgress,
   hasAdvancedLimits,
   localInputToIso,
   isoToLocalInput,
@@ -244,6 +245,83 @@ describe('api-key useStore', () => {
     expect(formatDecimal('0.000000')).toBe('0')
     expect(formatDecimal(null)).toBe('—')
     expect(formatDecimal('abc')).toBe('abc')
+  })
+
+  it('calcBudgetProgress: 无上限返回 null;有上限按剩余比例从 100% 递减并分阶段着色', () => {
+    // 无上限 / 非法上限 / 负上限 → 不展示进度条
+    expect(calcBudgetProgress('10', null)).toBeNull()
+    expect(calcBudgetProgress('10', '')).toBeNull()
+    expect(calcBudgetProgress('10', 'abc')).toBeNull()
+    expect(calcBudgetProgress('10', '-100')).toBeNull()
+
+    // 未消费默认 100%(绿色 success)
+    expect(calcBudgetProgress('0', '100')).toEqual({
+      percent: 100,
+      label: '100%',
+      stage: 'success',
+      barClass: 'bg-success',
+      textClass: 'text-success-text',
+    })
+    expect(calcBudgetProgress('0.000000', '100.000000')).toMatchObject({
+      percent: 100,
+      label: '100%',
+      stage: 'success',
+    })
+    expect(calcBudgetProgress('', '100')).toMatchObject({ percent: 100, stage: 'success' })
+
+    // 剩余 >50% → 绿色(success)
+    expect(calcBudgetProgress('12.30', '100.00')).toEqual({
+      percent: 87.7,
+      label: '88%',
+      stage: 'success',
+      barClass: 'bg-success',
+      textClass: 'text-success-text',
+    })
+    expect(calcBudgetProgress('49.99', '100')).toMatchObject({
+      percent: 50.01,
+      stage: 'success',
+    })
+
+    // 剩余 20%~50%(含 50%,不含 20%) → 橙色(warning)
+    expect(calcBudgetProgress('50', '100')).toEqual({
+      percent: 50,
+      label: '50%',
+      stage: 'warning',
+      barClass: 'bg-warning',
+      textClass: 'text-warning-text',
+    })
+    expect(calcBudgetProgress('79', '100')).toMatchObject({
+      percent: 21,
+      label: '21%',
+      stage: 'warning',
+      barClass: 'bg-warning',
+    })
+
+    // 剩余 ≤20% → 红色(error);含小数精确边界 0.72/0.9 = 20% 剩余
+    expect(calcBudgetProgress('80', '100')).toEqual({
+      percent: 20,
+      label: '20%',
+      stage: 'error',
+      barClass: 'bg-error',
+      textClass: 'text-error-text',
+    })
+    expect(calcBudgetProgress('0.72', '0.9')).toMatchObject({
+      percent: 20,
+      label: '20%',
+      stage: 'error',
+    })
+
+    // 剩余不足 1% 展示 <1%
+    expect(calcBudgetProgress('99.5', '100')).toMatchObject({
+      percent: 0.5,
+      label: '<1%',
+      stage: 'error',
+    })
+
+    // 用尽 / 超支 / 上限为 0 → clamp 到 0%(error)
+    expect(calcBudgetProgress('100', '100')).toMatchObject({ percent: 0, label: '0%', stage: 'error' })
+    expect(calcBudgetProgress('120', '100')).toMatchObject({ percent: 0, label: '0%', stage: 'error' })
+    expect(calcBudgetProgress('0', '0')).toMatchObject({ percent: 0, label: '0%', stage: 'error' })
   })
 
   it('hasAdvancedLimits: 高级限流字段任一有值才默认展开', () => {
@@ -452,6 +530,59 @@ describe('api-key useController', () => {
     controller.onBaseUrlPopoverShow(false)
     controller.onBaseUrlPopoverShow(true)
     expect(getProxyEndpoint).toHaveBeenCalledTimes(2)
+    wrapper.unmount()
+  })
+
+  it('预算列: 无上限不渲染进度条;有上限按剩余比例渲染不同阶段颜色的进度条', () => {
+    const { wrapper } = mountController()
+    const budgetCol = tableOptions().columns.find((col) => col.key === 'budget') as unknown as {
+      render: (row: ApiKeyData) => ReturnType<typeof h>
+    }
+    expect(budgetCol).toBeTruthy()
+
+    const mountBudget = (row: ApiKeyData) => mount({ render: () => budgetCol.render(row) })
+
+    // 无上限: 不渲染进度条
+    const unlimited = mountBudget(makeKey({ budget_spent: '12.30', budget_limit: null }))
+    expect(unlimited.text()).toContain('已消费 12.3')
+    expect(unlimited.find('[role="progressbar"]').exists()).toBe(false)
+    unlimited.unmount()
+
+    // 满额 100%: 绿色
+    const full = mountBudget(makeKey({ budget_spent: '0', budget_limit: '100' }))
+    const fullBar = full.get('[role="progressbar"]')
+    expect(fullBar.attributes('aria-valuenow')).toBe('100')
+    expect(fullBar.get('div').classes()).toContain('bg-success')
+    expect(fullBar.get('div').attributes('style')).toContain('width: 100%')
+    expect(full.text()).toContain('剩余 100%')
+    full.unmount()
+
+    // 中等 40%: 橙色
+    const medium = mountBudget(makeKey({ budget_spent: '60', budget_limit: '100' }))
+    const mediumBar = medium.get('[role="progressbar"]')
+    expect(mediumBar.attributes('aria-valuenow')).toBe('40')
+    expect(mediumBar.get('div').classes()).toContain('bg-warning')
+    expect(mediumBar.get('div').attributes('style')).toContain('width: 40%')
+    expect(medium.text()).toContain('剩余 40%')
+    medium.unmount()
+
+    // 紧张 10% 与耗尽 0%: 红色
+    const low = mountBudget(makeKey({ budget_spent: '90', budget_limit: '100' }))
+    const lowBar = low.get('[role="progressbar"]')
+    expect(lowBar.attributes('aria-valuenow')).toBe('10')
+    expect(lowBar.get('div').classes()).toContain('bg-error')
+    expect(lowBar.get('div').attributes('style')).toContain('width: 10%')
+    expect(low.text()).toContain('剩余 10%')
+    low.unmount()
+
+    const empty = mountBudget(makeKey({ budget_spent: '120', budget_limit: '100' }))
+    const emptyBar = empty.get('[role="progressbar"]')
+    expect(emptyBar.attributes('aria-valuenow')).toBe('0')
+    expect(emptyBar.get('div').classes()).toContain('bg-error')
+    expect(emptyBar.get('div').attributes('style')).toContain('width: 0%')
+    expect(empty.text()).toContain('剩余 0%')
+    empty.unmount()
+
     wrapper.unmount()
   })
 })

@@ -163,10 +163,14 @@ const {
 
 watch(activeCount, (count) => emit('running-change', count), { immediate: true })
 
-// ===== 五大语音子能力元数据 =====
+// ===== 语音子能力元数据 =====
+type AudioModelCategory = 'STT' | 'TTS'
+
 interface AudioSubModeMeta {
   value: PlaygroundAudioSubMode
   label: string
+  /** 底层模型类别标识(用于子页签内联微标与左栏「推理模型」联动展示)。 */
+  modelCategory: AudioModelCategory
   shortDesc: string
   emptyTitle: string
   noModelTitle: string
@@ -177,6 +181,7 @@ const SUB_MODE_LIST: AudioSubModeMeta[] = [
   {
     value: 'asr',
     label: '语音识别',
+    modelCategory: 'STT',
     shortDesc: '上传音频文件或麦克风录音，高精度转写文本与分段时间轴。',
     emptyTitle: '调试台已就绪，上传音频或录音开始识别',
     noModelTitle: '暂无已发布的语音识别 (STT) 模型',
@@ -185,6 +190,7 @@ const SUB_MODE_LIST: AudioSubModeMeta[] = [
   {
     value: 'tts',
     label: '语音合成',
+    modelCategory: 'TTS',
     shortDesc: '输入任意文本，支持内置与自定义音色、语速与风格指令控制。',
     emptyTitle: '调试台已就绪，输入文本即可合成试听',
     noModelTitle: '暂无已发布的语音合成 (TTS) 模型',
@@ -193,6 +199,7 @@ const SUB_MODE_LIST: AudioSubModeMeta[] = [
   {
     value: 'voice-design',
     label: '音色设计',
+    modelCategory: 'TTS',
     shortDesc: '用自然语言描述性别、年龄、音色质感与情绪，即时生成专属音色。',
     emptyTitle: '调试台已就绪，用文字描述理想声线',
     noModelTitle: '暂无已发布的音色设计 / TTS 模型',
@@ -201,6 +208,7 @@ const SUB_MODE_LIST: AudioSubModeMeta[] = [
   {
     value: 'voice-clone',
     label: '音色复刻',
+    modelCategory: 'TTS',
     shortDesc: '在左侧上传或录制 3~15 秒清晰人声样本，零样本复刻专属音色并对比试听。',
     emptyTitle: '调试台已就绪，在左侧提供参考人声开始复刻',
     noModelTitle: '暂无已发布的音色复刻 / TTS 模型',
@@ -675,7 +683,15 @@ defineExpose({ getCodeSnapshot })
       <div class="lm-playground__panel-body">
         <!-- 通用：当前子能力推理模型 -->
           <div class="lm-playground__field">
-            <span class="lm-playground__label lm-playground__label--required">推理模型</span>
+            <div class="lm-playground__label-row">
+              <span class="lm-playground__label lm-playground__label--required">推理模型</span>
+              <span
+                class="lm-audio-studio__model-badge"
+                :class="`lm-audio-studio__model-badge--${currentSubMeta.modelCategory.toLowerCase()}`"
+              >
+                {{ currentSubMeta.modelCategory }} 模型
+              </span>
+            </div>
             <LmSelect
               v-model:value="currentModel"
               :options="subModeModels"
@@ -1153,7 +1169,16 @@ defineExpose({ getCodeSnapshot })
             :data-submode="item.value"
             @click="selectSubMode(item.value, $event)"
           >
-            <span>{{ item.label }}</span>
+            <span class="lm-audio-studio__subtab-text">{{ item.label }}</span>
+            <span
+              class="lm-audio-studio__subtab-tag"
+              :class="[
+                `lm-audio-studio__subtab-tag--${item.modelCategory.toLowerCase()}`,
+                { 'lm-audio-studio__subtab-tag--active': subMode === item.value },
+              ]"
+            >
+              {{ item.modelCategory }}
+            </span>
             <i
               v-if="runningCountFor(item.value) > 0"
               class="lm-audio-studio__subtab-dot"
@@ -2467,6 +2492,28 @@ defineExpose({ getCodeSnapshot })
   border: 1px solid var(--c-line-strong);
   border-radius: 99rem;
 }
+.lm-audio-studio__model-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.1rem 0.6rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 1.1rem;
+  font-weight: 500;
+  line-height: 1.4;
+  white-space: nowrap;
+  border: 1px solid var(--c-line-strong);
+  border-radius: 0.4rem;
+}
+.lm-audio-studio__model-badge--stt {
+  color: var(--c-accent-teal);
+  background: var(--c-tag-teal);
+  border-color: color-mix(in srgb, var(--c-accent-teal) 32%, transparent);
+}
+.lm-audio-studio__model-badge--tts {
+  color: var(--c-primary-text);
+  background: var(--c-primary-tint);
+  border-color: var(--c-primary-edge);
+}
 .lm-audio-studio__voice-head-ops {
   display: inline-flex;
   align-items: center;
@@ -2710,7 +2757,7 @@ defineExpose({ getCodeSnapshot })
   display: flex;
   flex: 1;
   align-items: stretch;
-  gap: 1.8rem;
+  gap: 2rem;
   height: 100%;
   min-width: 0;
   overflow-x: auto;
@@ -2718,7 +2765,7 @@ defineExpose({ getCodeSnapshot })
 }
 @media (max-width: 1100px) {
   .lm-audio-studio__subtabs {
-    gap: 1.2rem;
+    gap: 1.4rem;
   }
 }
 .lm-audio-studio__subtabs::-webkit-scrollbar {
@@ -2744,6 +2791,9 @@ defineExpose({ getCodeSnapshot })
 .lm-audio-studio__subtab:hover:not(.lm-audio-studio__subtab--active) {
   color: var(--c-strong);
 }
+.lm-audio-studio__subtab:hover:not(.lm-audio-studio__subtab--active) .lm-audio-studio__subtab-tag {
+  color: var(--c-default);
+}
 .lm-audio-studio__subtab--active {
   font-weight: 600;
   color: var(--c-primary-text);
@@ -2756,6 +2806,33 @@ defineExpose({ getCodeSnapshot })
   background: rgb(var(--n-primary-color));
   border-radius: 99rem 99rem 0 0;
   content: "";
+}
+.lm-audio-studio__subtab-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.1rem 0.5rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 1.05rem;
+  font-weight: 500;
+  line-height: 1.35;
+  letter-spacing: 0.02em;
+  color: var(--c-secondary);
+  background: var(--c-fill-4);
+  border: 1px solid var(--c-line-strong);
+  border-radius: 0.4rem;
+  transition: color 0.16s ease, background-color 0.16s ease, border-color 0.16s ease;
+}
+.lm-audio-studio__subtab-tag--stt.lm-audio-studio__subtab-tag--active {
+  font-weight: 600;
+  color: var(--c-accent-teal);
+  background: var(--c-tag-teal);
+  border-color: color-mix(in srgb, var(--c-accent-teal) 32%, transparent);
+}
+.lm-audio-studio__subtab-tag--tts.lm-audio-studio__subtab-tag--active {
+  font-weight: 600;
+  color: var(--c-primary-text);
+  background: var(--c-primary-tint);
+  border-color: var(--c-primary-edge);
 }
 .lm-audio-studio__subtab-dot {
   width: 0.5rem;

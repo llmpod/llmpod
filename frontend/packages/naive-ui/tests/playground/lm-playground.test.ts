@@ -318,12 +318,18 @@ describe('LmPlayground 多模态工坊切换与路由自动定位', () => {
     expect(wrapper.find('.lm-image-studio__segment').exists()).toBe(true)
     expect(wrapper.text()).toContain('图生图 / 编辑')
 
-    // 语音调试页渲染四大子能力导航(已移除实时语音转录)
+    // 语音调试页渲染四大子能力导航与 STT/TTS 模型类别微标
     await wrapper.find('.n-tabs-tab[data-name="audio"]').trigger('click')
     await nextTick()
     expect(wrapper.find('.lm-audio-studio').exists()).toBe(true)
-    const subTabs = wrapper.findAll('.lm-audio-studio__subtab').map((el) => el.text().trim())
-    expect(subTabs).toEqual(['语音识别', '语音合成', '音色设计', '音色复刻'])
+    const subTabLabels = wrapper
+      .findAll('.lm-audio-studio__subtab-text')
+      .map((el) => el.text().trim())
+    expect(subTabLabels).toEqual(['语音识别', '语音合成', '音色设计', '音色复刻'])
+    const subTabTags = wrapper
+      .findAll('.lm-audio-studio__subtab-tag')
+      .map((el) => el.text().trim())
+    expect(subTabTags).toEqual(['STT', 'TTS', 'TTS', 'TTS'])
 
     // 切回对话保留原输入
     await wrapper.find('.n-tabs-tab[data-name="chat"]').trigger('click')
@@ -441,6 +447,43 @@ describe('LmPlayground 多模态工坊切换与路由自动定位', () => {
     await wrapper.find('.lm-audio-studio__subtab[data-submode="voice-clone"]').trigger('click')
     await nextTick()
     expect(wrapper.find('.lm-playground__panel .lm-audio-slot').exists()).toBe(true)
+
+    wrapper.unmount()
+  })
+
+  it('语音调试子页签内联展示 STT/TTS 微标并与左栏推理模型类别徽标联动', async () => {
+    const { wrapper } = mountPlayground({
+      models: [
+        { label: 'whisper-v3', value: 'whisper-v3', mode: 'audio', modelType: 'stt' },
+        { label: 'qwen3-tts', value: 'qwen3-tts', mode: 'audio', modelType: 'tts' },
+      ],
+      mode: 'audio',
+    })
+    await flushTicks()
+
+    const cases: Array<{ subMode: string; category: 'STT' | 'TTS'; mod: 'stt' | 'tts' }> = [
+      { subMode: 'asr', category: 'STT', mod: 'stt' },
+      { subMode: 'tts', category: 'TTS', mod: 'tts' },
+      { subMode: 'voice-design', category: 'TTS', mod: 'tts' },
+      { subMode: 'voice-clone', category: 'TTS', mod: 'tts' },
+    ]
+
+    for (const item of cases) {
+      await wrapper.find(`.lm-audio-studio__subtab[data-submode="${item.subMode}"]`).trigger('click')
+      await nextTick()
+
+      // 仅当前激活页签的微标带激活态，且归属类与文案准确
+      const activeTags = wrapper.findAll('.lm-audio-studio__subtab-tag--active')
+      expect(activeTags).toHaveLength(1)
+      expect(activeTags[0].text().trim()).toBe(item.category)
+      expect(activeTags[0].classes()).toContain(`lm-audio-studio__subtab-tag--${item.mod}`)
+
+      // 左侧「推理模型」行联动徽标同步更新
+      const modelBadge = wrapper.find('.lm-audio-studio__model-badge')
+      expect(modelBadge.exists()).toBe(true)
+      expect(modelBadge.text().trim()).toBe(`${item.category} 模型`)
+      expect(modelBadge.classes()).toContain(`lm-audio-studio__model-badge--${item.mod}`)
+    }
 
     wrapper.unmount()
   })

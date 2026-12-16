@@ -127,6 +127,95 @@ export function hasAdvancedLimits(
 /** Decimal 字符串去尾零展示("12.500000" → "12.5","0.0000005" → "0.0000005" 不进科学计数法) */
 export { formatDecimal } from '@repo/hooks'
 
+/** 预算剩余进度阶段：充足(success) / 偏低(warning) / 紧张或耗尽(error) */
+export type BudgetProgressStage = 'success' | 'warning' | 'error'
+
+/** 预算列进度条视图模型（由已消费与预算上限派生） */
+export interface BudgetProgress {
+  /** 剩余额度百分比（0~100，保留两位小数；未消费时为 100，越用越低） */
+  percent: number
+  /** 剩余百分比文案（如 "100%"、"88%"、"<1%"、"0%"） */
+  label: string
+  /** 剩余阶段：>50% 绿(success)，20%<p≤50% 橙(warning)，≤20% 红(error) */
+  stage: BudgetProgressStage
+  /** 进度条填充色 UnoCSS 类（已在 uno.config.ts safelist） */
+  barClass: 'bg-success' | 'bg-warning' | 'bg-error'
+  /** 百分比文字安全语义色 UnoCSS 类（已在 uno.config.ts safelist） */
+  textClass: 'text-success-text' | 'text-warning-text' | 'text-error-text'
+}
+
+const BUDGET_DECIMAL_RE = /^([+-]?)(\d*)(?:\.(\d+))?$/
+
+function parseBudgetDecimal(
+  value: string | null | undefined,
+): { negative: boolean; intPart: string; fracPart: string } | null {
+  if (!value) return null
+  const match = BUDGET_DECIMAL_RE.exec(value.trim())
+  if (!match || (!match[2] && !match[3])) return null
+  return {
+    negative: match[1] === '-',
+    intPart: match[2] || '0',
+    fracPart: match[3] ?? '',
+  }
+}
+
+const BUDGET_STAGE_CLASS: Record<
+  BudgetProgressStage,
+  Pick<BudgetProgress, 'barClass' | 'textClass'>
+> = {
+  success: { barClass: 'bg-success', textClass: 'text-success-text' },
+  warning: { barClass: 'bg-warning', textClass: 'text-warning-text' },
+  error: { barClass: 'bg-error', textClass: 'text-error-text' },
+}
+
+/**
+ * 计算预算剩余进度（BigInt 定点运算，避免浮点误差）：
+ * - budget_limit 为空/非法/负数 → 返回 null（无上限，不展示进度条）
+ * - budget_limit 为 0 → 剩余 0%（error）
+ * - 默认未消费时为 100%，随已消费递增而递减，下限 clamp 至 0%
+ * - 阶段配色：剩余 >50% 绿色，20%<剩余≤50% 橙色，剩余 ≤20% 红色
+ */
+export function calcBudgetProgress(
+  budgetSpent: string | null | undefined,
+  budgetLimit: string | null | undefined,
+): BudgetProgress | null {
+  const limitParts = parseBudgetDecimal(budgetLimit)
+  if (!limitParts || limitParts.negative) return null
+
+  const spentParts = parseBudgetDecimal(budgetSpent)
+  const scale = Math.max(limitParts.fracPart.length, spentParts?.fracPart.length ?? 0)
+  const limitUnits = BigInt(limitParts.intPart + limitParts.fracPart.padEnd(scale, '0'))
+  if (limitUnits === 0n) {
+    return { percent: 0, label: '0%', stage: 'error', ...BUDGET_STAGE_CLASS.error }
+  }
+
+  const spentUnits =
+    spentParts && !spentParts.negative
+      ? BigInt(spentParts.intPart + spentParts.fracPart.padEnd(scale, '0'))
+      : 0n
+  const remainingUnits = spentUnits >= limitUnits ? 0n : limitUnits - spentUnits
+
+  const basisPoints = (remainingUnits * 10000n + limitUnits / 2n) / limitUnits
+  const percent = Number(basisPoints) / 100
+
+  let label: string
+  if (remainingUnits === 0n) {
+    label = '0%'
+  } else if (remainingUnits * 100n < limitUnits) {
+    label = '<1%'
+  } else {
+    const rounded = Number((remainingUnits * 100n + limitUnits / 2n) / limitUnits)
+    label = `${rounded}%`
+  }
+
+  let stage: BudgetProgressStage
+  if (remainingUnits * 100n <= limitUnits * 20n) stage = 'error'
+  else if (remainingUnits * 100n <= limitUnits * 50n) stage = 'warning'
+  else stage = 'success'
+
+  return { percent, label, stage, ...BUDGET_STAGE_CLASS[stage] }
+}
+
 /** 本地时间字符串(yyyy-MM-ddTHH:mm:ss,表单值) → UTC ISO8601;null/空串/非法返回 null */
 export function localInputToIso(value: string | null): string | null {
   if (!value) return null
