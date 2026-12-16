@@ -64,7 +64,6 @@ from llmpod.config.operations import (
     ANTHROPIC_MESSAGES,
     IMAGE_OPERATIONS,
     OPENAI_AUDIO_SPEECH,
-    OPENAI_AUDIO_TRANSLATIONS,
     OPENAI_IMAGES_EDITS,
     TRANSCRIPTION_OPERATIONS,
 )
@@ -1455,7 +1454,8 @@ async def _forward_with_failover(
         # 仅调整本次转发，保留原始请求供日志和切换到其他上游时使用。
         payload = body
         if (
-            operation == OPENAI_AUDIO_TRANSLATIONS
+            operation in TRANSCRIPTION_OPERATIONS
+            and target.deployment_id
             and target.engine_type == "vllm"
             and ctx.tenant_id is None
             and ctx.key_name == PLATFORM_PROXY_KEY_NAME
@@ -1463,6 +1463,7 @@ async def _forward_with_failover(
             and body.get("response_format") == "verbose_json"
         ):
             payload = {**body, "response_format": "json"}
+            payload.pop("timestamp_granularities[]", None)
         try:
             result = await _forward_bounded(
                 adapter,

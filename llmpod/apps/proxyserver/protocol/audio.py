@@ -221,10 +221,11 @@ class TranscriptionsAdapter(ProtocolAdapter):
         dumped = resp.json()
         if not is_transcription_result(dumped):
             raise InvalidTranscriptionResponse("upstream transcription failed")
-        return ForwardResult(
-            body=rewrite_model_if_present(dumped, alias_name),
-            usage=_transcription_usage(dumped),
-        )
+        usage = _transcription_usage(dumped)
+        # 部分 vLLM 版本接受 text 却仍返回 JSON 信封。只对已校验的转写结果解包，保留用量。
+        if target.deployment_id and target.engine_type == "vllm" and body.get("response_format") == "text":
+            return ForwardResult(raw=lenient_utf8(dumped["text"]), raw_content_type="text/plain", usage=usage)
+        return ForwardResult(body=rewrite_model_if_present(dumped, alias_name), usage=usage)
 
     async def _stream_transcription(
         self,

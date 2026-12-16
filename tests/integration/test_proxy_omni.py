@@ -164,20 +164,23 @@ def _attach_logger(app, db, tmp_path):
     app.state.proxy.log_db = db
 
 
+@pytest.mark.parametrize("face", ["transcriptions", "translations"])
 @pytest.mark.parametrize(
-    ("face", "key_name", "engine", "stream", "expected_format"),
+    ("key_name", "engine", "local", "stream", "expected_format"),
     [
-        ("translations", "control-plane-proxy", "vllm", True, "json"),
-        ("translations", "control-plane-proxy", "vllm", False, "verbose_json"),
-        ("translations", "regular", "vllm", True, "verbose_json"),
-        ("translations", "control-plane-proxy", "external", True, "verbose_json"),
-        ("transcriptions", "control-plane-proxy", "vllm", True, "verbose_json"),
+        ("control-plane-proxy", "vllm", True, True, "json"),
+        ("control-plane-proxy", "vllm", True, False, "verbose_json"),
+        ("regular", "vllm", True, True, "verbose_json"),
+        ("control-plane-proxy", "sglang", True, True, "verbose_json"),
+        ("control-plane-proxy", "vllm", False, True, "verbose_json"),
     ],
 )
-async def test_debug_whisper_translation_format(monkeypatch, face, key_name, engine, stream, expected_format):
+async def test_debug_stt_stream_format(monkeypatch, face, key_name, engine, local, stream, expected_format):
     def handler(request):
         assert request.url.path == f"/v1/audio/{face}"
         assert f'name="response_format"\r\n\r\n{expected_format}\r\n'.encode() in request.content
+        assert b'name="prompt"\r\n\r\n1\r\n' in request.content
+        assert (b"timestamp_granularities[]" in request.content) == (expected_format == "verbose_json")
         if stream:
             return httpx.Response(
                 200,
@@ -189,11 +192,19 @@ async def test_debug_whisper_translation_format(monkeypatch, face, key_name, eng
     async for c, db, _, _ in _proxy_app_client([OPENAI_AUDIO_TRANSCRIPTIONS, OPENAI_AUDIO_TRANSLATIONS]):
         db.all(ApiKey)[0].name = key_name
         db.all(ModelEndpoint)[0].engine_type = engine
+        if not local:
+            db.all(ModelEndpoint)[0].deployment_id = None
         async with AsyncClient(transport=httpx.MockTransport(handler)) as upstream:
             monkeypatch.setattr(app_mod, "get_transcriptions_client", lambda *_: upstream)
             resp = await c.post(
                 f"/v1/audio/{face}",
-                data={"model": "m1", "stream": str(stream).lower(), "response_format": "verbose_json"},
+                data={
+                    "model": "m1",
+                    "stream": str(stream).lower(),
+                    "response_format": "verbose_json",
+                    "timestamp_granularities[]": "segment",
+                    "prompt": "1",
+                },
                 files={"file": ("clip.mp3", b"test", "audio/mpeg")},
                 headers=AUTH,
             )
@@ -217,6 +228,32 @@ async def billed_audio(tmp_path):
         app.state.proxy.billing = AsyncMock()
         app.state.proxy.billing.hold.return_value = held
         yield c, db, redis, app, held
+
+
+@pytest.mark.parametrize("face", ["transcriptions", "translations"])
+@pytest.mark.parametrize("local", [True, False])
+async def test_vllm_stt_text_keeps_usage(monkeypatch, billed_audio, face, local):
+    c, db, _, app, held = billed_audio
+    if not local:
+        db.all(ModelEndpoint)[0].deployment_id = None
+    result = {"text": "你好，世界", "usage": {"type": "duration", "seconds": 3}}
+    async with AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, json=result))) as upstream:
+        monkeypatch.setattr(app_mod, "get_transcriptions_client", lambda *_: upstream)
+        resp = await c.post(
+            f"/v1/audio/{face}",
+            data={"model": "m1", "response_format": "text"},
+            files={"file": ("clip.mp3", b"test", "audio/mpeg")},
+            headers=AUTH,
+        )
+    assert resp.status_code == 200
+    if local:
+        assert resp.headers["content-type"].startswith("text/plain")
+        assert resp.text == result["text"]
+    else:
+        assert resp.json() == result
+    await asyncio.gather(*app.state.proxy.log_tasks)
+    assert db.all(RequestLog)[0].stt_seconds == 3
+    assert held.settle.await_args.args[0] == Decimal("0.75")
 
 
 @pytest.mark.parametrize("face", ["transcriptions", "translations"])
