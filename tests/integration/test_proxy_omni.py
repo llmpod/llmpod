@@ -2345,6 +2345,7 @@ class TestImagesEditsJSON:
         import base64
 
         png_b64 = base64.b64encode(b"fake-png-bytes").decode()
+        mask_b64 = base64.b64encode(b"mask-only-bytes").decode()
         resp = await c.post(
             "/v1/images/edits",
             json={
@@ -2354,17 +2355,20 @@ class TestImagesEditsJSON:
                     {"image_url": f"data:image/png;base64,{png_b64}"},
                     f"data:image/jpeg;base64,{png_b64}",
                 ],
-                "mask": f"data:image/png;base64,{png_b64}",
+                "mask": f"data:image/png;base64,{mask_b64}",
                 "n": 2,
                 "size": "1024x768",
             },
             headers=AUTH,
         )
         assert resp.status_code == 200
-        # 物化出的上游表单：两张 image[] 文件件 + mask 文件件 + 标量字段降级
+        # 物化出的上游表单：两张 image[] 文件件 + mask 文件件（及 mask_image 别名）+ 标量字段降级
         body = captured["content"]
         assert body.count(b'name="image[]"') == 2
         assert b'name="mask"' in body
+        assert b'name="mask_image"' in body
+        assert body.count(b"mask-only-bytes") == 2
+        assert body.count(b'filename="mask.png"') == 2
         assert b"fake-png-bytes" in body
         assert b'name="prompt"' in body
         assert b'"a cat"' not in body  # 标量进表单不再是 JSON 串引号包裹
@@ -2374,6 +2378,9 @@ class TestImagesEditsJSON:
         assert len(rows) == 1
         assert rows[0].image_count == 1
         assert rows[0].cost == Decimal("0.1")
+        # 落账快照只记客户端原始入参，不写入转发侧追加的别名
+        raw_block = app.state.proxy.logger._store.get(rows[0].request_ref)
+        assert b"mask_image" not in raw_block
 
     async def test_unsupported_refs_rejected_400(self, edits_client):
         """HTTPS URL 与 file_id 引用不支持：400 中文说明（网关不代理外链、
@@ -2405,6 +2412,72 @@ class TestImagesEditsJSON:
         )
         assert resp.status_code == 400
         assert resp.json()["error"]["code"] == "missing_images"
+
+
+class TestImagesEditsMaskAlias:
+    """图片编辑遮罩字段兼容：保留 mask，并追加同内容 mask_image 文件件。"""
+
+    @pytest.fixture
+    async def edits_capture(self, monkeypatch):
+        async for c, db, _, app in _proxy_app_client([OPENAI_IMAGES_EDITS]):
+            db.all(Route)[0].image_tiers = [{"until_edge": 1024, "price": "0.1"}]
+            captured: dict = {}
+
+            def handler(request: httpx.Request) -> httpx.Response:
+                captured["content"] = request.content
+                return httpx.Response(200, json={"created": 1700000000, "data": [{"b64_json": _IMAGE_PNG}]})
+
+            fake_client = httpx.AsyncClient(transport=httpx.MockTransport(handler), timeout=10)
+            monkeypatch.setattr(app_mod, "get_images_client", lambda *a, **k: fake_client)
+            yield c, captured
+
+    async def test_multipart_mask_forwarded_as_mask_image_alias(self, edits_capture):
+        c, captured = edits_capture
+        mask = b"MASK-BYTE-MARKER-001"
+        resp = await c.post(
+            "/v1/images/edits",
+            data={"model": "m1", "prompt": "a cat"},
+            files={
+                "image": ("a.png", b"fake-png", "image/png"),
+                "mask": ("mask.webp", mask, "image/webp"),
+            },
+            headers=AUTH,
+        )
+        assert resp.status_code == 200
+        body = captured["content"]
+        assert body.count(b'name="mask"') == 1
+        assert body.count(b'name="mask_image"') == 1
+        assert body.count(mask) == 2
+        assert body.count(b'filename="mask.webp"') == 2
+        assert body.count(b"Content-Type: image/webp") == 2
+
+    async def test_existing_mask_image_not_duplicated(self, edits_capture):
+        c, captured = edits_capture
+        resp = await c.post(
+            "/v1/images/edits",
+            data={"model": "m1", "prompt": "a cat"},
+            files={
+                "image": ("a.png", b"fake-png", "image/png"),
+                "mask": ("mask.png", b"MASK", "image/png"),
+                "mask_image": ("mask.png", b"MASK", "image/png"),
+            },
+            headers=AUTH,
+        )
+        assert resp.status_code == 200
+        body = captured["content"]
+        assert body.count(b'name="mask"') == 1
+        assert body.count(b'name="mask_image"') == 1
+
+    async def test_no_mask_keeps_forwarded_form_unchanged(self, edits_capture):
+        c, captured = edits_capture
+        resp = await c.post(
+            "/v1/images/edits",
+            data={"model": "m1", "prompt": "a cat"},
+            files={"image": ("a.png", b"fake-png", "image/png")},
+            headers=AUTH,
+        )
+        assert resp.status_code == 200
+        assert b'name="mask_image"' not in captured["content"]
 
 
 class TestUnhandledFallback:

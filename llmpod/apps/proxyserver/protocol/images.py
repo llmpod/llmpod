@@ -11,6 +11,7 @@ import io
 import json
 import zipfile
 import zlib
+from dataclasses import replace
 from urllib.parse import urlsplit
 
 import httpx
@@ -196,6 +197,21 @@ class ImagesAdapter(ProtocolAdapter):
         body["model"] = target.served_model
         # vllm_xargs 是 vLLM 私有扩展口（调用方自定义模型 API），不透传
         body.pop("vllm_xargs", None)
+        # vLLM-Omni 编辑端点认 mask_image；保留官方 mask，追加同内容别名文件件
+        if (
+            self._form_face
+            and files
+            and "mask_image" not in body
+            and not any(f.field_name == "mask_image" for f in files)
+        ):
+            files = [
+                *files,
+                *(
+                    replace(f, field_name="mask_image", filename=f.filename or f.field_name)
+                    for f in files
+                    if f.field_name == "mask"
+                ),
+            ]
         if self._form_face or files:
             headers = bearer_auth_headers(target.api_key)
             request_args = multipart_args(body, files)
