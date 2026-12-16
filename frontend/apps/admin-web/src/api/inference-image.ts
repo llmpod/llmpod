@@ -70,6 +70,7 @@ export interface ImageEntryOut {
   driver: string | null
   /** 引擎版本(= 部署 image_tag 维度,版本下拉分组键) */
   engine_version: string | null
+  categories?: string[] | null
   /** 完整镜像 ref */
   image: string
   /** 是否 catalog 默认(无精确匹配时预选该版本) */
@@ -78,8 +79,10 @@ export interface ImageEntryOut {
   notes: string
 }
 
-/** 镜像目录查询条件(OAS 另有 engine_version/gpu_model/driver_version 维度,当前前端只用 engine/arch) */
+/** 镜像目录查询条件(OAS 另有 engine_version/gpu_model/driver_version 维度,向导用 engine/model_type) */
 export interface ListInferenceImagesParams {
+  model_type?: string
+  model_id?: number
   engine?: string
   arch?: string
 }

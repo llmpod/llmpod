@@ -283,34 +283,38 @@ watch(engineOptions, (options) => {
   }
 })
 
-// 生效引擎变化即拉镜像目录;默认选中 recommendation.image 所在版本,无精确匹配退到 catalog 默认版本
-watch(effectiveFormEngine, async (engine, prevEngine) => {
-  const model = params()
-  if (!engine) {
+const selectedModelType = computed(
+  () => store.modelOptions.value.find((item) => item.value === params().modelId)?.raw.model_type,
+)
+
+// 引擎或模型类别变化即拉镜像目录;默认选中 recommendation.image 所在版本,无精确匹配退到 catalog 默认版本
+watch(
+  [effectiveFormEngine, selectedModelType, () => params().modelId],
+  async ([engine, type, modelId], [prevEngine, , prevModelId], onCleanup) => {
+    const model = params()
+    const previousTag = engine === prevEngine && modelId === prevModelId ? model.imageTag : null
     model.imageTag = null
-    return
-  }
-  // 切换引擎时立即清掉旧引擎的镜像版本,避免目录加载中/替换瞬态残留旧版本或误带到下一步
-  if (engine !== prevEngine) {
-    model.imageTag = null
-  }
-  await store.loadImageVersions(engine)
-  // 竞态守卫:加载期间引擎又切换则丢弃本次默认回填(store 内请求序号已保证只认最后响应)
-  if (effectiveFormEngine.value !== engine) return
-  // 同引擎重复触发且手选版本仍在列表时保留(不覆盖用户手选)
-  if (
-    engine === prevEngine &&
-    imageVersionOptions.value.some((item) => item.value === model.imageTag)
-  ) {
-    return
-  }
-  const entries = store.imageEntries.value
-  const recommendedImage = store.inspect.value?.recommendation?.image
-  model.imageTag =
-    entries.find((entry) => entry.image === recommendedImage)?.engine_version ??
-    entries.find((entry) => entry.default)?.engine_version ??
-    null
-})
+    if (!engine || !modelId) return
+    let cancelled = false
+    onCleanup(() => { cancelled = true })
+    await store.loadImageVersions(engine, type, modelId)
+    if (cancelled || model.imageTag) return
+
+    // 模型详情可能晚于手选版本到达，过滤后仍合法的选择应当保留。
+    if (previousTag && imageVersionOptions.value.some((item) => item.value === previousTag)) {
+      model.imageTag = previousTag
+      return
+    }
+    const entries = store.imageEntries.value
+    const recommendation = store.inspect.value?.recommendation
+    // 后端明确留空表示需按落点选版本，不能用目录默认项再次锁定。
+    if (recommendation?.engine === engine && recommendation.image === '') return
+    model.imageTag =
+      entries.find((entry) => entry.image === recommendation?.image)?.engine_version ??
+      entries.find((entry) => entry.default)?.engine_version ??
+      null
+  },
+)
 
 defineExpose({
   /** 下一步门控:表单校验通过后写回向导 store(集群变化时 store 内清拓扑缓存与已选 GPU) */

@@ -616,3 +616,34 @@ describe('StepBasic 手动切换推理引擎', () => {
     wrapper.unmount()
   })
 })
+
+it('模型类别晚到时重新过滤目录并保留仍可用的手选版本', async () => {
+  store.form.modelId = 7
+  const wrapper = mount(StepBasic, { attachTo: document.body })
+  await vi.waitFor(() => expect(store.imageEntries.value.length).toBe(2))
+  await settle()
+  const select = wrapper.findAllComponents(NSelect)[2]
+  select.vm.$emit('update:value', '0.9.4')
+  await settle()
+  expect(select.props('value')).toBe('0.9.4')
+  store.modelOptions.value = [
+    { label: 'Qwen2.5-7B', value: 7, raw: { model_type: 'llm' } },
+  ] as typeof store.modelOptions.value
+  await vi.waitFor(() => expect(listInferenceImages).toHaveBeenCalledTimes(2))
+  await settle()
+  expect(select.props('value')).toBe('0.9.4')
+  expect(listInferenceImages).toHaveBeenNthCalledWith(1, { engine: 'vllm', model_id: 7 })
+  wrapper.unmount()
+})
+
+it('候选卡需要不同镜像时不锁定目录默认版本', async () => {
+  store.form.modelId = 7
+  const result = makeInspect()
+  result.recommendation.image = ''
+  vi.mocked(inspectDeployment).mockResolvedValue(result)
+  const wrapper = mount(StepBasic, { attachTo: document.body })
+  await vi.waitFor(() => expect(store.imageEntries.value.length).toBe(2))
+  await settle()
+  expect(wrapper.findAllComponents(NSelect)[2].props('value')).toBeNull()
+  wrapper.unmount()
+})

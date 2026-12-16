@@ -252,7 +252,7 @@ export interface ModelOption {
 }
 
 /** 无自回归 KV cache 的模型类别(embedding/rerank):KV 精度控件对这些类别无意义,不渲染 */
-const NO_KV_CACHE_TYPES = new Set(['embedding', 'rerank'])
+const NO_KV_CACHE_TYPES = new Set(['embedding', 'rerank', 'image'])
 
 const currentStep = ref(1)
 const form = reactive<WizardFormValues>({
@@ -325,8 +325,8 @@ let commandValidateSeq = 0
 /** 镜像目录(Step1 镜像版本下拉数据源;按引擎缓存) */
 const imageEntries = shallowRef<ImageEntryOut[]>([])
 const imageEntriesLoading = ref(false)
-/** imageEntries 对应的引擎(缓存键;空串表示未加载/加载失败,下次触发会重拉) */
-const imageEntriesEngine = ref('')
+/** imageEntries 对应的引擎及模型类别(缓存键;空串表示未加载/加载失败,下次触发会重拉) */
+const imageEntriesKey = ref('')
 /** 镜像版本请求序号:并发切换引擎只认最后一次响应 */
 let imageVersionSeq = 0
 
@@ -625,12 +625,17 @@ export function useWizardStore() {
     () => cpuNodeSelections.value[activeReplicaIndex.value] ?? null,
   )
 
-  /** 生效引擎的 KV cache 精度选项(后端 adapter 声明的支持矩阵;空表=无此能力,不渲染控件) */
-  const kvCacheOptions = computed(
-    () =>
-      engines.value.find((item) => item.engine === effectiveEngine.value)?.kv_cache_dtype_options ??
-      [],
-  )
+  /** 所选模型是否有自回归 KV cache(embedding/rerank/image 无,不渲染精度控件;与后端 ModelType.has_kv_cache 同口径) */
+  const hasKvCache = computed(() => {
+    const modelType = modelOptions.value.find((item) => item.value === form.modelId)?.raw.model_type
+    return !modelType || !NO_KV_CACHE_TYPES.has(modelType)
+  })
+
+  /** 无 KV 的模型切换时，旧引擎目录可能仍在请求中，禁止沿用旧档位。 */
+  const kvCacheOptions = computed(() => {
+    if (!hasKvCache.value) return []
+    return engines.value.find((item) => item.engine === effectiveEngine.value)?.kv_cache_dtype_options ?? []
+  })
 
   /** 当前选中的 KV 精度项(未选/引擎切换后失效 → null) */
   const kvCacheOption = computed(
@@ -647,12 +652,6 @@ export function useWizardStore() {
       value: option.value,
     })),
   )
-
-  /** 所选模型是否有自回归 KV cache(embedding/rerank 无,不渲染精度控件;与后端 ModelType.has_kv_cache 同口径) */
-  const hasKvCache = computed(() => {
-    const modelType = modelOptions.value.find((item) => item.value === form.modelId)?.raw.model_type
-    return !modelType || !NO_KV_CACHE_TYPES.has(modelType)
-  })
 
   /**
    * 镜像覆盖(spec.image):仅用户改动过才非空——预填只作展示,不改就继续走 catalog 的
@@ -804,25 +803,28 @@ export function useWizardStore() {
   }
 
   /**
-   * 拉取指定引擎的镜像目录(Step1 镜像版本下拉);同引擎已缓存则跳过。
+   * 拉取指定引擎的镜像目录(Step1 镜像版本下拉);同引擎及类别已缓存则跳过。
    * 失败清空并静默(HTTP 层已提示),缓存键置空使下次触发可重试。
    */
-  async function loadImageVersions(engine: string) {
-    if (imageEntriesEngine.value === engine) return
+  async function loadImageVersions(engine: string, modelType?: string, modelId?: number | null) {
+    const key = `${engine}:${modelType ?? modelId ?? ''}`
+    if (imageEntriesKey.value === key) return
     const seq = ++imageVersionSeq
     // 切换引擎时先清空旧目录缓存,避免加载期间下拉展示上一引擎版本或中途切回误命中旧缓存键
     imageEntries.value = []
-    imageEntriesEngine.value = ''
+    imageEntriesKey.value = ''
     imageEntriesLoading.value = true
     try {
-      const entries = await listInferenceImages({ engine })
+      const entries = await listInferenceImages(
+        !modelType && modelId ? { engine, model_id: modelId } : { engine, model_type: modelType },
+      )
       if (seq !== imageVersionSeq) return
       imageEntries.value = entries
-      imageEntriesEngine.value = engine
+      imageEntriesKey.value = key
     } catch {
       if (seq !== imageVersionSeq) return
       imageEntries.value = []
-      imageEntriesEngine.value = ''
+      imageEntriesKey.value = ''
     } finally {
       if (seq === imageVersionSeq) imageEntriesLoading.value = false
     }
@@ -971,7 +973,7 @@ export function useWizardStore() {
             : {}),
         // 已选镜像版本随预检传入,resolved.image 按该版本解析,与最终部署一致;
         // 用户填了完整镜像地址时以它为准(image 优先于 image_tag)
-        ...(form.imageTag ? { image_tag: form.imageTag } : {}),
+        ...(!imageOverride.value && form.imageTag ? { image_tag: form.imageTag } : {}),
         ...(imageOverride.value ? { image: imageOverride.value } : {}),
       })
       // 竞态守卫:请求期间又发起了新的预检(Step2 快速改副本数/上下文)则丢弃本次结果
@@ -1022,7 +1024,7 @@ export function useWizardStore() {
         ? { engine_params: { extra_args: [...kvCacheExtraArgs.value] } }
         : {}),
       // 镜像:用户填了完整地址则按它解析,否则按 catalog 版本解析
-      ...(form.imageTag ? { image_tag: form.imageTag } : {}),
+      ...(!imageOverride.value && form.imageTag ? { image_tag: form.imageTag } : {}),
       ...(imageOverride.value ? { image: imageOverride.value } : {}),
     }
   }
@@ -2002,7 +2004,9 @@ export function useWizardStore() {
     if (cpuMode.value && !cpuPinComplete.value) return
     // 命令模式下整条命令接管:extra_args 不再参与执行(后端会忽略,发了只会误导),
     // 逐行参数/显存占比/KV 精度都已在编辑期按 flag 名写进命令文本。
-    const command = editCommand.value.trim()
+    // 未编辑的预览命令由后端按真实实例生成，避免固化预检时的镜像和设备参数。
+    const edited = editCommand.value.trim()
+    const command = edited === platformCommand.value.trim() ? '' : edited
     const engineParams: EngineParams = {}
     if (!command) {
       // 回退平台自动生成:沿用差集口径——只回传**不在预检基线里**的行(基线含系统生成项,
@@ -2095,7 +2099,7 @@ export function useWizardStore() {
     })
     // 镜像目录缓存一并失效:catalog 跨次打开可能更新;引擎字典按模型缓存,复位后重拉
     imageEntries.value = []
-    imageEntriesEngine.value = ''
+    imageEntriesKey.value = ''
     engines.value = []
     enginesModelId.value = null
     topology.value = null

@@ -184,6 +184,15 @@ describe('loadImageVersions 镜像目录加载', () => {
     expect(listInferenceImages).toHaveBeenCalledTimes(1)
   })
 
+  it('相同引擎切换模型类别时重新请求适用的镜像版本', async () => {
+    vi.mocked(listInferenceImages).mockResolvedValue([])
+    await store.loadImageVersions('sglang', 'llm')
+    await store.loadImageVersions('sglang', 'image')
+    await store.loadImageVersions('sglang', 'image')
+    expect(listInferenceImages).toHaveBeenCalledTimes(2)
+    expect(listInferenceImages).toHaveBeenLastCalledWith({ engine: 'sglang', model_type: 'image' })
+  })
+
   it('并发切换引擎只认最后一次响应,慢的旧响应被丢弃', async () => {
     const slow = deferred<ImageEntryOut[]>()
     const fastEntries = [makeImageEntry({ engine: 'sglang', engine_version: '0.4' })]
@@ -1981,9 +1990,25 @@ describe('KV Cache 精度(选项由后端声明,选中档写 extra_args)', () =>
   ]
 
   function seedEngine() {
+    store.modelOptions.value = []
     store.engines.value = [makeEngine({ kv_cache_dtype_options: KV_OPTIONS })]
     store.form.engine = 'vllm'
   }
+
+  it('切换到生图后忽略旧引擎的 KV 选项和已选档位', async () => {
+    seedEngine()
+    store.form.modelId = 7
+    store.form.clusterId = 3
+    store.form.kvCacheDtype = 'fp8_e4m3'
+    store.modelOptions.value = [
+      { label: 'image', value: 7, raw: { model_type: 'image', format: 'safetensors' } },
+    ] as unknown as typeof store.modelOptions.value
+    expect(store.hasKvCache.value).toBe(false)
+    expect(store.kvCacheOptions.value).toEqual([])
+    vi.mocked(inspectDeployment).mockResolvedValue(makeInspect())
+    await store.loadInspect()
+    expect(vi.mocked(inspectDeployment).mock.calls[0][0].engine_params).toBeUndefined()
+  })
 
   it('档位进缓存键并随预检传 extra_args;同档命中缓存不重复请求', async () => {
     store.form.modelId = 7

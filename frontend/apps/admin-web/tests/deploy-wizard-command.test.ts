@@ -247,6 +247,17 @@ describe('命令校验', () => {
 })
 
 describe('提交 payload:命令模式 vs 平台自动生成', () => {
+  it('原样预填不固化命令,手改后整条提交', async () => {
+    await enterConfirmStep()
+    createDeploy.mockResolvedValue({ deployment_id: 'd1' })
+    await store.submitCreate()
+    expect(vi.mocked(createDeploy).mock.calls[0][0].spec?.command).toBeUndefined()
+    store.editCommand.value = PLATFORM_COMMAND + ' --enforce-eager'
+    store.markCommandDirty()
+    await store.submitCreate()
+    expect(vi.mocked(createDeploy).mock.calls[1][0].spec?.command).toBe(store.editCommand.value)
+  })
+
   it('命令非空时只发 spec.command,不发 extra_args;镜像 tag 仍可用于选镜像', async () => {
     seed()
     store.form.imageTag = '0.9.5'
@@ -301,6 +312,7 @@ describe('提交 payload:命令模式 vs 平台自动生成', () => {
 
   it('镜像地址随预检下发(image 优先),并进基础预检缓存键', async () => {
     seed()
+    store.form.imageTag = '0.9.5'
     store.form.image = 'xxx.io/xxa/vllm-ascend:0.313'
     vi.mocked(inspectDeployment).mockResolvedValue(resolvedWith())
     await store.runFinalInspect()
