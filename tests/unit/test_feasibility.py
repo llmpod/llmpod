@@ -135,10 +135,24 @@ class TestAssessEngines:
         assert e["vllm-omni"].supported is True
         assert e["sglang"].supported is True
 
+    def test_tts_reasons_explain_each_incompatibility(self):
+        e = {x.engine: x for x in assess_engine_support("tts", "safetensors")}
+        assert e["vllm-omni"].supported is True
+        assert e["vllm-omni"].reasons == []
+        for engine in ("vllm", "sglang", "mindie"):
+            assert e[engine].reasons == ["不支持语音合成（TTS）"]
+        assert e["llamacpp"].reasons == ["不支持语音合成（TTS）", "不支持 SafeTensors 格式，仅支持 GGUF"]
+
     def test_indeterminate_when_none(self):
         for x in assess_engine_support(None, None):
             assert x.supported is None
-            assert x.reasons
+            assert x.reasons == ["尚未确定模型类别和权重格式"]
+
+    def test_unknown_type_does_not_hide_incompatible_format(self):
+        e = {x.engine: x for x in assess_engine_support(None, "gguf")}
+        assert e["llamacpp"].reasons == ["尚未确定模型类别"]
+        assert e["vllm"].supported is False
+        assert e["vllm"].reasons == ["不支持 GGUF 格式，仅支持 SafeTensors"]
 
     def test_partial_indeterminate(self):
         """类别已知、格式未知：只支持该类别的引擎 indeterminate；未声明该类别的引擎直接 False。
@@ -150,6 +164,7 @@ class TestAssessEngines:
                 assert x.supported is False  # 媒体专用引擎不声明 llm
             else:
                 assert x.supported is None
+                assert x.reasons == ["尚未确定权重格式"]
 
 
 # ============ _deployable_clusters ============
@@ -198,6 +213,11 @@ class TestDeployableClusters:
 class TestSummarizeNoFitMessage:
     def _engines(self, supported_map: dict[str, bool | None]) -> list[EngineAssessment]:
         return [EngineAssessment(engine=k, supported=v, reasons=[]) for k, v in supported_map.items()]
+
+    def test_incomplete_metadata_is_not_reported_as_unsupported(self):
+        groups = _assess_groups([_g(1, "nvidia", 22.0, 0.0)], 3.0)
+        msg = _summarize(groups, assess_engine_support("tts", None), 3.0, [])
+        assert "模型信息不完整" in msg
 
     def test_no_fit_message_carries_total_cap(self):
         """全线放不下：文案带「需求 / 全部 GPU 合计上限 / 无法推荐」三要素。

@@ -89,9 +89,7 @@ async def list_inference_images(
     engine_version: str | None = Query(None, description="引擎版本（镜像 tag 维度）"),
     gpu_model: str | None = Query(None, description="目标 GPU 型号（fnmatch 过滤）"),
     driver_version: str | None = Query(None, description="目标驱动版本（区间匹配）"),
-    model_type: str | None = Query(
-        None, description="模型类别（llm/image/...）；给定则只返回该类别可用的镜像"
-    ),
+    model_type: str | None = Query(None, description="模型类别（llm/image/...）；给定则只返回该类别可用的镜像"),
     model_id: int | None = None,
     db: AsyncSession = Depends(get_db),
 ):
@@ -158,7 +156,7 @@ async def list_engines(
                     supports_model=None if verdict is None else verdict.supported,
                     # 原因直接取预检同源的判定结果，避免另写一套「哪一维不匹配」的解释逻辑
                     unsupported_reason=(
-                        ";".join(verdict.reasons) if verdict is not None and verdict.supported is False else None
+                        "。".join(verdict.reasons) if verdict is not None and verdict.supported is False else None
                     ),
                 )
             )

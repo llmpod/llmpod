@@ -254,6 +254,24 @@ def _assess_groups(resources: list[GPUResource], required_gb: float | None) -> l
     return groups
 
 
+_CATEGORY_LABELS: dict[str, str] = {
+    ModelType.LLM: "大语言模型（LLM）",
+    ModelType.MULTIMODAL: "多模态模型",
+    ModelType.EMBEDDING: "向量嵌入（Embedding）",
+    ModelType.RERANK: "重排序（Rerank）",
+    ModelType.IMAGE: "图像生成",
+    ModelType.STT: "语音识别（STT）",
+    ModelType.TTS: "语音合成（TTS）",
+}
+_FORMAT_LABELS = {
+    "safetensors": "SafeTensors",
+    "gguf": "GGUF",
+    "pytorch": "PyTorch",
+    "onnx": "ONNX",
+    "custom": "自定义",
+}
+
+
 def assess_engine_support(model_type: str | None, model_format: str | None) -> list[EngineAssessment]:
     """遍历注册引擎，判 model_type ∈ supported_categories 且 model_format ∈ supported_formats。
 
@@ -264,29 +282,24 @@ def assess_engine_support(model_type: str | None, model_format: str | None) -> l
         adapter = get_adapter(engine)
         reasons: list[str] = []
 
-        type_ok: bool | None
-        if model_type is None:
-            type_ok = None
-        elif model_type in adapter.supported_categories:
-            type_ok = True
-        else:
-            type_ok = False
-            reasons.append(f"类别 {model_type} 不在支持列表 {adapter.supported_categories}")
+        if model_type is not None and model_type not in adapter.supported_categories:
+            category = _CATEGORY_LABELS.get(model_type, f"模型类别「{model_type}」")
+            reasons.append(f"不支持{category}")
 
-        format_ok: bool | None
-        if model_format is None:
-            format_ok = None
-        elif model_format in adapter.supported_formats:
-            format_ok = True
-        else:
-            format_ok = False
-            reasons.append(f"格式 {model_format} 不在支持列表 {adapter.supported_formats}")
+        if model_format is not None and model_format not in adapter.supported_formats:
+            current = _FORMAT_LABELS.get(model_format, model_format)
+            allowed = "、".join(_FORMAT_LABELS.get(fmt, fmt) for fmt in adapter.supported_formats)
+            reasons.append(f"不支持 {current} 格式" + (f"，仅支持 {allowed}" if allowed else ""))
 
-        if type_ok is False or format_ok is False:
+        # 已知限制优先，另一项缺失时仍能明确判定为不支持。
+        if reasons:
             supported = False
-        elif type_ok is None or format_ok is None:
+        elif model_type is None or model_format is None:
             supported = None
-            reasons.insert(0, "type/格式 未定（非 HF 源或探测不全），无法判定")
+            missing = "和".join(
+                label for label, value in (("模型类别", model_type), ("权重格式", model_format)) if value is None
+            )
+            reasons.append(f"尚未确定{missing}")
         else:
             supported = True
 
@@ -363,7 +376,9 @@ def _summarize(
         return "模型权重大小未知，仅做引擎支持判定，显存匹配已跳过"
     supported_engines = [e.engine for e in engines if e.supported is True]
     if not supported_engines:
-        return f"无引擎支持该模型（type/format），显存匹配参考用；需 {required_gb} GB"
+        if any(e.supported is None for e in engines):
+            return f"模型信息不完整，暂时无法判断引擎兼容性，预计需显存 {required_gb} GB"
+        return f"没有引擎同时支持该模型的类别和权重格式，预计需显存 {required_gb} GB"
     if not deployable_clusters:
         can_fit_clusters = sorted({g.cluster_id for g in groups if g.can_fit})
         if can_fit_clusters:
@@ -493,14 +508,9 @@ def _summarize_offload(
     if not lanes:
         return f"无支持 CPU / 内存部署的引擎，无法判定逐层 offload 部署；需 {required_gb} GB"
     if not _cpu_deployable_engines(engines):
-        # supported=None（type/format 未定）≠ 不支持：引擎 reasons 会写「未定，无法判定」，
-        # 总结跟着说「均不支持」会把用户引向换模型，而真相是补齐 model_type 即可
-        if all(e.supported is None for e in lanes):
-            return (
-                f"支持 CPU / 内存部署的引擎尚未判定对该模型的支持（type/format 元数据不全），"
-                f"补齐后可判定；需 {required_gb} GB"
-            )
-        return f"支持 CPU / 内存部署的引擎均不支持该模型（type/format）；需 {required_gb} GB"
+        if any(e.supported is None for e in lanes):
+            return f"模型信息不完整，暂时无法判断 CPU 部署兼容性，预计需 {required_gb} GB"
+        return f"没有 CPU 部署引擎同时支持该模型的类别和权重格式，预计需 {required_gb} GB"
     fit = [n for n in offload_nodes if n.fit_offload]
     if fit:
         best = fit[0]

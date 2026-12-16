@@ -218,7 +218,7 @@ class TestCapabilityExposure:
         by_engine = {item.engine: item for item in payload["data"]}
         assert by_engine["vllm"].supports_model is True
         assert by_engine["llamacpp"].supports_model is False
-        assert "格式 safetensors" in (by_engine["llamacpp"].unsupported_reason or "")
+        assert by_engine["llamacpp"].unsupported_reason == "不支持 SafeTensors 格式，仅支持 GGUF"
 
         # 不传 model_id → 不判定（前端放宽，不误灰）
         payload = asyncio.run(list_engines(model_id=None, db=None))
