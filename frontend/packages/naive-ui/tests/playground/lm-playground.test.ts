@@ -4,6 +4,9 @@ import { mount } from '@vue/test-utils'
 import { describe, expect, it, vi } from 'vitest'
 import LmPlayground from '../../src/components/playground/LmPlayground.vue'
 import { resolvePlaygroundMode } from '../../src/components/playground/types'
+import type { PlaygroundCodeSnapshot } from '../../src/components/playground/types'
+import CodePreviewModal from '../../src/components/playground/shared/CodePreviewModal.vue'
+import { resolveCodeDrawerAutoWidth } from '../../src/components/playground/shared/code-drawer-width'
 import { mountWithProvider } from '../helpers/mount'
 
 /** 挂载完整 LmPlayground,返回 wrapper 与 sender spy。 */
@@ -938,5 +941,204 @@ describe('LmPlayground 多模态工坊切换与路由自动定位', () => {
     expect(clickSpy).toHaveBeenCalledTimes(1)
 
     wrapper.unmount()
+  })
+})
+
+describe('LmPlayground 请求代码抽屉桌面自适应宽度与拖拽', () => {
+  /** 长中文提示词:与真实图片 / TTS 代码片段同样会产生超宽单行,用于触发自适应扩宽。 */
+  const longPrompt = '请帮我分析一下这张图片中的全部细节，并给出专业摄影风格建议。'.repeat(3)
+
+  /** 可控 matchMedia 桩(与 useBreakpoint 的 MOBILE_QUERY 保持一致)。 */
+  function mockMatchMedia(matches: boolean) {
+    Object.defineProperty(window, 'matchMedia', {
+      configurable: true,
+      value: (query: string) => ({
+        matches: query === '(max-width: 767px)' && matches,
+        media: query,
+        onchange: null,
+        addEventListener: () => undefined,
+        removeEventListener: () => undefined,
+        addListener: () => undefined,
+        removeListener: () => undefined,
+        dispatchEvent: () => true,
+      }),
+    })
+  }
+
+  function setViewportWidth(width: number) {
+    Object.defineProperty(window, 'innerWidth', {
+      configurable: true,
+      writable: true,
+      value: width,
+    })
+  }
+
+  function restoreWindow(originalWidth: number, originalMatchMedia: typeof window.matchMedia) {
+    setViewportWidth(originalWidth)
+    Object.defineProperty(window, 'matchMedia', {
+      configurable: true,
+      value: originalMatchMedia,
+    })
+  }
+
+  /** 打开请求代码抽屉并等待传送至 body 的 drawer DOM 渲染完成。 */
+  async function openCodeDrawer(wrapper: ReturnType<typeof mount>, prompt: string) {
+    await composerTextarea(wrapper).setValue(prompt)
+    await flushTicks()
+    await wrapper.find('.lm-playground__code-btn').trigger('click')
+    await flushTicks()
+  }
+
+  function codeDrawerElement() {
+    return document.querySelector<HTMLElement>('.lm-code-drawer')
+  }
+
+  function codeDrawerWidthValue() {
+    const el = codeDrawerElement()
+    if (!el) return ''
+    return getComputedStyle(el).width || el.style.width
+  }
+
+  function codeDrawerWidthPx() {
+    return Number.parseFloat(codeDrawerWidthValue())
+  }
+
+  /** 从 LmPlayground 传入抽屉的 snapshot 中取出所有变体代码,用于独立复算期望宽度。 */
+  function snapshotCodeTexts(wrapper: ReturnType<typeof mount>) {
+    const snapshot = wrapper.findComponent(CodePreviewModal).props('snapshot') as PlaygroundCodeSnapshot
+    return snapshot.variants?.length ? snapshot.variants.map((item) => item.code) : [snapshot.code]
+  }
+
+  it('宽屏桌面(1920):长提示词自动扩宽并渲染拖拽手柄', async () => {
+    const originalWidth = window.innerWidth
+    const originalMatchMedia = window.matchMedia
+    try {
+      setViewportWidth(1920)
+      mockMatchMedia(false)
+      const { wrapper } = mountPlayground()
+      await openCodeDrawer(wrapper, longPrompt)
+
+      const expectedWidth = resolveCodeDrawerAutoWidth(snapshotCodeTexts(wrapper), 1920)
+      expect(expectedWidth).toBeGreaterThan(580)
+      expect(codeDrawerElement()).not.toBeNull()
+      expect(codeDrawerWidthPx()).toBe(expectedWidth)
+      expect(codeDrawerWidthPx()).toBeGreaterThan(580)
+      expect(document.querySelector('.n-drawer__resize-trigger')).not.toBeNull()
+
+      wrapper.unmount()
+    } finally {
+      restoreWindow(originalWidth, originalMatchMedia)
+    }
+  })
+
+  it('窗口 resize 到 1280:抽屉宽度随视口收窄并保留左侧参数面板', async () => {
+    const originalWidth = window.innerWidth
+    const originalMatchMedia = window.matchMedia
+    try {
+      setViewportWidth(1920)
+      mockMatchMedia(false)
+      const { wrapper } = mountPlayground()
+      await openCodeDrawer(wrapper, longPrompt)
+      expect(codeDrawerWidthPx()).toBeGreaterThan(740)
+
+      setViewportWidth(1280)
+      window.dispatchEvent(new Event('resize'))
+      await flushTicks()
+
+      const expectedWidth = resolveCodeDrawerAutoWidth(snapshotCodeTexts(wrapper), 1280)
+      expect(expectedWidth).toBe(740)
+      expect(codeDrawerWidthPx()).toBe(expectedWidth)
+      expect(codeDrawerWidthPx()).toBeLessThanOrEqual(740)
+
+      wrapper.unmount()
+    } finally {
+      restoreWindow(originalWidth, originalMatchMedia)
+    }
+  })
+
+  it('移动端:抽屉保持 94vw 且不渲染拖拽手柄', async () => {
+    const originalWidth = window.innerWidth
+    const originalMatchMedia = window.matchMedia
+    try {
+      setViewportWidth(390)
+      mockMatchMedia(true)
+      const { wrapper } = mountPlayground()
+      await openCodeDrawer(wrapper, longPrompt)
+
+      const el = codeDrawerElement()
+      expect(el).not.toBeNull()
+      // happy-dom 会把 vw 换算成 px,直接校验内联宽度保留 94vw
+      expect(el!.style.width).toBe('94vw')
+      expect(document.querySelector('.n-drawer__resize-trigger')).toBeNull()
+
+      wrapper.unmount()
+    } finally {
+      restoreWindow(originalWidth, originalMatchMedia)
+    }
+  })
+
+  it('代码块右上角悬浮复制按钮固定在滚动容器外,复制态与切页签重置正确', async () => {
+    const originalWidth = window.innerWidth
+    const originalMatchMedia = window.matchMedia
+    const originalClipboardDescriptor = Object.getOwnPropertyDescriptor(navigator, 'clipboard')
+    const writeText = vi.fn(async () => {})
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    })
+    let wrapper: ReturnType<typeof mount> | undefined
+    try {
+      setViewportWidth(1920)
+      mockMatchMedia(false)
+      const mounted = mountPlayground()
+      wrapper = mounted.wrapper
+      await openCodeDrawer(wrapper, longPrompt)
+
+      const viewer = document.querySelector<HTMLElement>('.lm-code-drawer__viewer')
+      const copyBtn = viewer?.querySelector<HTMLButtonElement>('.lm-code-drawer__copy-btn')
+      const scroll = viewer?.querySelector<HTMLElement>('.lm-code-drawer__scroll')
+      expect(viewer).not.toBeNull()
+      expect(copyBtn).not.toBeNull()
+      expect(scroll).not.toBeNull()
+      // 复制按钮与滚动容器同为 viewer 直接子元素,固定在滚动区之外不随代码滚动
+      expect(copyBtn!.parentElement).toBe(viewer)
+      expect(scroll!.parentElement).toBe(viewer)
+      expect(scroll!.querySelector('pre.lm-code-drawer__pre')).not.toBeNull()
+
+      // 初始态:未复制文案与 aria-label,无 copied 类
+      expect(copyBtn!.getAttribute('aria-label')).toBe('复制代码')
+      expect(copyBtn!.getAttribute('title')).toBe('复制代码')
+      expect(copyBtn!.textContent?.trim()).toBe('')
+      expect(copyBtn!.classList.contains('lm-code-drawer__copy-btn--copied')).toBe(false)
+
+      const variants = snapshotCodeTexts(wrapper)
+      copyBtn!.click()
+      await flushTicks()
+      expect(writeText).toHaveBeenCalledWith(variants[0])
+      expect(copyBtn!.classList.contains('lm-code-drawer__copy-btn--copied')).toBe(true)
+      expect(copyBtn!.getAttribute('title')).toBe('已复制')
+      expect(copyBtn!.getAttribute('aria-label')).toBe('已复制代码')
+      expect(copyBtn!.textContent?.trim()).toBe('')
+
+      // 切换代码变体页签后重置回未复制态
+      const tabs = Array.from(
+        document.querySelectorAll<HTMLElement>('.lm-code-drawer__tabs .n-tabs-tab'),
+      )
+      expect(tabs.length).toBeGreaterThan(1)
+      tabs[1].click()
+      await flushTicks()
+      expect(copyBtn!.classList.contains('lm-code-drawer__copy-btn--copied')).toBe(false)
+      expect(copyBtn!.getAttribute('title')).toBe('复制代码')
+      expect(copyBtn!.getAttribute('aria-label')).toBe('复制代码')
+      expect(copyBtn!.textContent?.trim()).toBe('')
+    } finally {
+      if (originalClipboardDescriptor) {
+        Object.defineProperty(navigator, 'clipboard', originalClipboardDescriptor)
+      } else {
+        delete (navigator as unknown as Record<string, unknown>).clipboard
+      }
+      wrapper?.unmount()
+      restoreWindow(originalWidth, originalMatchMedia)
+    }
   })
 })
