@@ -32,6 +32,7 @@ from __future__ import annotations
 import json
 import re
 import shlex
+from functools import cache
 from typing import Any, Callable
 
 from llmpod.apps.manager.deployment.engine.base import EngineAdapter
@@ -43,11 +44,7 @@ from llmpod.core.exceptions import LLMPodValidationError
 # 容器内路径/入口常量（MindIE Service 3.1.0 镜像实测：310P3 x86_64 / 驱动 25.2.3 / CANN 9.0.1）
 _DAEMON_PATH = "/usr/local/Ascend/mindie/latest/mindie-service/bin/mindieservice_daemon"
 _CONF_PATH = "/tmp/llmpod-mindie/config.json"
-# heredoc 定界符：生成脚本与识别指纹共用同一常量，避免改一处让检测静默失效
 _HEREDOC_TAG = "LLMPOD_CONF_EOF"
-# 引导脚本指纹：heredoc 标记 + 固定落盘路径。平台生成的命令必含二者，用户手写的
-# daemon 命令不会同时命中（真复制一整套模板等价于用平台模板，忽略它同样能跑）。
-_PLATFORM_SCRIPT_MARKERS = (f"<<'{_HEREDOC_TAG}'", _CONF_PATH)
 _SERVICE_HOME = "/usr/local/Ascend/mindie/latest/mindie-service"
 # best-effort source 清单：CANN toolkit + ascendnpu-ir + ATB + MindIE 各层 set_env.sh，
 # 镜像内路径差异由 `|| true` 吸收（缺哪层跳哪层）
@@ -57,7 +54,7 @@ _TOOLKIT_ENV = "source /usr/local/Ascend/ascend-toolkit/set_env.sh 2>/dev/null |
 _ASCENDNPU_IR_ENV = (
     "shopt -s nullglob; "
     "for f in /usr/local/Ascend/cann-*/share/info/ascendnpu-ir/bin/set_env.sh; do "
-    'source "$f"; break; done'
+    'source "$f" 2>/dev/null || true; break; done'
 )
 _MINDIE_ENV = "source /usr/local/Ascend/mindie/set_env.sh 2>/dev/null || true"
 # 镜像的 ATB 只装 cxx_abi_0（2.3.1）。不传 --cxx_abi 时 set_env.sh 沿用镜像自带的
@@ -318,18 +315,8 @@ class MindIEAdapter(EngineAdapter):
         return ["/bin/bash", "-c"]
 
     def is_platform_generated_command(self, command: str | None) -> bool:
-        """平台引导脚本指纹 → 认作自动生成模板（部署期忽略，按当前代码重新生成）。
-
-        config 模板随镜像版本变化（2.x ``truncation`` 为 bool、无 ``layerwiseDisaggregated*``），
-        固化在 spec 里的旧模板会让版本感知生成逻辑失效——2.3.1 吃 3.x 模板即起不来。
-
-        代价：用户在预填模板里**就地改一个值**但保留 heredoc 与落盘路径时，编辑会随
-        整条命令一起被丢弃（要自定义只能整条改写、不留平台指纹）。这是为了能无迁移
-        自愈存量 spec 的取舍；根治法（在 spec 里记命令来源）待版本矩阵扩张时再做。
-        """
-        if not command:
-            return False
-        return all(marker in command for marker in _PLATFORM_SCRIPT_MARKERS)
+        """只重新生成完整匹配的平台模板，保留所有用户编辑。"""
+        return bool(command and command.strip() in _platform_templates())
 
     # 用户 flag 靠引导脚本的 "$@" 透传给 daemon；命令模式整条命令替换掉脚本，flag 无处
     # 落地（拼在 exit 之后永远不执行），静默丢弃比拒绝更糟。
@@ -634,3 +621,20 @@ class MindIEAdapter(EngineAdapter):
             "served_model_name_json": _json_escape(inst.served_model_name or inst.model_path),
             "model_path_json": _json_escape(inst.model_path),
         }
+
+
+@cache
+def _platform_templates() -> frozenset[str]:
+    """占位符模板与实例无关。兼容旧版没有 ascendnpu-ir 初始化的 3.x 模板。"""
+    adapter = MindIEAdapter()
+    inst = InstanceSpec(model_path="<model>", gpu_arch="cann", port=adapter.default_port)
+    templates = set()
+    for version in ("3.1.0", "2.3.1"):
+        args = adapter.generate_start_args(inst, Topology(), {}, engine_version=version)
+        template = adapter.command_template(args, inst).strip()
+        templates.add(template)
+        # 兼容此前 source 失败时会直接退出的完整模板。
+        templates.add(template.replace('source "$f" 2>/dev/null || true', 'source "$f"'))
+        if version == "3.1.0":
+            templates.add(template.replace(_ASCENDNPU_IR_ENV + "\n", ""))
+    return frozenset(templates)

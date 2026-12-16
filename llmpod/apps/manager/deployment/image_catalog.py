@@ -405,6 +405,15 @@ def resolve_image_ref(
 
     目录候选受引擎能力和模型类别约束，显式指定的镜像仍优先。
     """
+    if explicit_image:
+        # 明确指定目录内镜像时，入口与参数必须来自该镜像，即使硬件默认值不同。
+        for item in _category_entries(engine, model_type):
+            if item.arch == arch and item.image == explicit_image:
+                return explicit_image, item
+        # 私有镜像可通过 image_tag 声明兼容版本，未指定时不借用默认镜像的参数。
+        if not engine_version:
+            return explicit_image, None
+
     entry = pick_entry(
         engine=engine,
         arch=arch,
@@ -413,6 +422,9 @@ def resolve_image_ref(
         engine_version=engine_version,
         model_type=model_type,
     )
+    if explicit_image and engine_version and entry is None:
+        # 私有构建允许声明兼容版本。目录无对应硬件时只使用版本，不套用其他变体的参数。
+        entry = ImageEntry(id="explicit", engine=engine, arch=arch, image=explicit_image, engine_version=engine_version)
     image_ref = explicit_image or (entry.image if entry else None)
     if image_ref is None:
         raise LLMPodValidationError(f"推理引擎镜像暂无 {engine}/{arch} 支持性")

@@ -894,7 +894,7 @@ class EngineAdapter(ABC):
                 ) from e
 
     def split_command(
-        self, tokens: list[str], arch: str, *, model_type: str | None = None
+        self, tokens: list[str], arch: str, *, engine_version: str | None = None, model_type: str | None = None
     ) -> tuple[list[str] | None, list[str]]:
         """把用户的完整命令拆成 ``(容器入口, 启动参数)``。
 
@@ -910,7 +910,7 @@ class EngineAdapter(ABC):
         starts_with_prefix = bool(prefix) and tokens[: len(prefix)] == prefix
         if not starts_with_prefix:
             return list(tokens), []
-        return self.entrypoint_at(None, model_type=model_type), list(tokens[len(prefix) :])
+        return self.entrypoint_at(engine_version, model_type=model_type), list(tokens[len(prefix) :])
 
     def command_run_argv(
         self,
@@ -928,7 +928,7 @@ class EngineAdapter(ABC):
         """
         if command_needs_shell(rendered):
             return ["/bin/bash", "-c", rendered], []
-        return self.split_command(command_argv(rendered), arch, model_type=model_type)
+        return self.split_command(command_argv(rendered), arch, engine_version=engine_version, model_type=model_type)
 
     def command_template(self, tokens: list[str], inst: InstanceSpec) -> str:
         """把按占位实例生成的 argv 反推成可编辑模板（实例相关值换成占位符）。

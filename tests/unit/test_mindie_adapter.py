@@ -326,10 +326,15 @@ class TestPlatformCommandDetection:
     def _entry(self):
         return image_catalog.ImageEntry(id="t", engine="mindie", arch="cann", image="x")
 
-    def test_generated_script_is_recognized(self, adapter):
+    def test_only_unmodified_placeholders_are_recognized(self, adapter):
         for version in ("3.1.0", "3.0.0", "2.3.1"):
             script = adapter.generate_start_args(self._inst(), Topology(tp=1), {}, engine_version=version)[0]
-            assert adapter.is_platform_generated_command(script) is True
+            template = adapter.command_template([script, "bash"], self._inst())
+            assert adapter.is_platform_generated_command(template)
+            assert not adapter.is_platform_generated_command(script)
+            assert not adapter.is_platform_generated_command(
+                template.replace('"maxBatchSize": 200', '"maxBatchSize": 16')
+            )
 
     def test_roundtripped_template_is_recognized(self, adapter):
         """前端回传的是模板（含占位符）而非渲染后的脚本，同样要认得。"""

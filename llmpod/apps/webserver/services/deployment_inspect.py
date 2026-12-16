@@ -1140,6 +1140,8 @@ def _dry_run_resolve(c: InspectState) -> None:
                 model_type=getattr(c.model, "model_type", None),
             )
         )
+    if request.image and request.image_tag and entry and entry.engine_version != request.image_tag:
+        c.warn(f"镜像地址对应版本为 {entry.engine_version}，将忽略指定的 image_tag={request.image_tag}")
     # 适配器在参数组装期也会给结构级硬拒（如 Ascend 不支持 pp>1）——转成 issue
     # 呈现，不让单个引擎规则把整个预检 422 掉（用户改完参数还得能继续预览）
     final_args: list = []

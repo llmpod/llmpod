@@ -534,12 +534,12 @@ class VLLMAdapter(VLLMBaseAdapter):
         return args
 
     def split_command(
-        self, tokens: list[str], arch: str, *, model_type: str | None = None
+        self, tokens: list[str], arch: str, *, engine_version: str | None = None, model_type: str | None = None
     ) -> tuple[list[str] | None, list[str]]:
         """cann 镜像入口是 bash-source 脚本，``vllm serve`` 须留在 args 里，不剥离前缀。"""
         if arch == "cann" and tokens[: len(self.command_prefix)] == self.command_prefix:
             return self.entrypoint, list(tokens)
-        return super().split_command(tokens, arch, model_type=model_type)
+        return super().split_command(tokens, arch, engine_version=engine_version, model_type=model_type)
 
     def command_run_argv(
         self,

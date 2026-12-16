@@ -1327,3 +1327,24 @@ class TestSglangListedVersions:
             for driver in ("580.173", "575.51"):
                 entry = image_catalog.pick_entry(engine="sglang", arch="nvidia", gpu_model=model, driver_version=driver)
                 assert entry is not None and entry.engine_version.startswith("0.4"), (model, driver)
+
+
+def test_sglang_pinned_0517_preserves_driver_variant():
+    for driver, suffix in [("575.65", "-cu129"), ("580.20", ""), ("595.84", "")]:
+        image = image_catalog.pick_image(
+            engine="sglang", arch="nvidia", engine_version="0.5.17", gpu_model="NVIDIA A100", driver_version=driver
+        )
+        assert image == "lmsysorg/sglang:v0.5.17" + suffix
+
+
+def test_custom_mirror_keeps_declared_version_without_matching_hardware():
+    ref, entry = image_catalog.resolve_image_ref(
+        engine="mindie",
+        arch="cann",
+        gpu_model="Ascend 910",
+        engine_version="2.3.1",
+        explicit_image="private.registry/mindie:custom",
+    )
+    assert ref == "private.registry/mindie:custom"
+    assert entry.engine_version == "2.3.1"
+    assert entry.params == {}

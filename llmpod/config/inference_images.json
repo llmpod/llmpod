@@ -1382,7 +1382,7 @@
       "gpu_model": [
         "*"
       ],
-      "driver": ">=575",
+      "driver": ">=575,<580",
       "engine_version": "0.5.17",
       "image": "lmsysorg/sglang:v0.5.17-cu129",
       "params": {

@@ -527,3 +527,22 @@ class TestResolvedCommandTemplate:
         d = (await _inspect(s, command="myvllm xxxx"))["data"]
         assert d["deployable"] is False
         assert any("{port}" in issue for issue in d["issues"])
+
+
+def _media_pool(model_type, *, driver="585.1", gpu_name="NVIDIA A100"):
+    model = Model(id=1, name="m", model_type=model_type, size_gb=1.0, format="safetensors")
+    gpus = [_gpu(i, f"g{i}", total=80) for i in range(1, 4)]
+    for gpu in gpus:
+        gpu.name = gpu_name
+        gpu.driver_version = driver
+    cluster = Cluster(id=1, name="c1", type="docker", status="active", spec={})
+    return _seed(model, cluster, _node("n1"), *gpus)
+
+
+async def test_known_image_wins_over_conflicting_tag_and_warns():
+    result = await _inspect(
+        _media_pool("image"), engine="sglang", image="lmsysorg/sglang:v0.5.19-cu129", image_tag="0.5.23"
+    )
+    data = result["data"]
+    assert data["resolved"]["image"] == "lmsysorg/sglang:v0.5.19-cu129"
+    assert any("0.5.19" in warn and "0.5.23" in warn for warn in data["warnings"])

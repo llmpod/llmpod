@@ -216,15 +216,29 @@ class TestPlatformGeneratedCommandIgnored:
 
     def _stale_3x_template(self) -> str:
         """上一轮平台为 3.x 生成的模板形态（旧代码产物，config 用 3.x 结构）。"""
-        return (
-            "set -e\n"
-            "mkdir -p /tmp/llmpod-mindie\n"
-            "cat > /tmp/llmpod-mindie/config.json <<'LLMPOD_CONF_EOF'\n"
-            '{"BackendConfig": {"ModelDeployConfig": {"truncation": 0}}}\n'
-            "LLMPOD_CONF_EOF\n"
-            "/usr/local/Ascend/mindie/latest/mindie-service/bin/mindieservice_daemon "
-            "--config-file /tmp/llmpod-mindie/config.json"
-        )
+        from llmpod.apps.manager.deployment.engine.mindie import _ASCENDNPU_IR_ENV
+        from llmpod.apps.manager.deployment.schemas import Topology
+
+        adapter = orch_mod.get_adapter("mindie")
+        inst = self._inst()
+        args = adapter.generate_start_args(inst, Topology(), {}, engine_version="3.1.0")
+        return adapter.command_template(args, inst).replace(_ASCENDNPU_IR_ENV + "\n", "")
+
+    def test_edited_mindie_template_is_preserved(self):
+        template = self._stale_3x_template().replace('"maxBatchSize": 200', '"maxBatchSize": 16')
+        dep = self._dep(template, image=None, image_tag="3.1.0")
+        spec = orch_mod.build_run_spec(dep, SimpleNamespace(), self._inst())
+        assert _conf_from_script(spec.args[0])["BackendConfig"]["ScheduleConfig"]["maxBatchSize"] == 16
+
+    def test_explicit_mindie_image_selects_its_own_config(self):
+        inst = self._inst()
+        inst.target_gpu_model = "Ascend 310P3"
+        inst.target_driver_version = "25.2.3"
+        dep = self._dep(None, image_tag=None)
+        spec = orch_mod.build_run_spec(dep, SimpleNamespace(), inst)
+        assert spec.entrypoint == ["/bin/bash", "-c"]
+        assert _conf_from_script(spec.args[0])["BackendConfig"]["ModelDeployConfig"]["truncation"] is False
+        assert "--cxx_abi=1" not in spec.args[0]
 
     def test_stale_platform_template_is_regenerated(self):
         """2.3.1：冻结的 3.x 模板被忽略 → 按当前代码生成 2.x 结构（truncation 为 bool）。"""
@@ -294,3 +308,13 @@ class TestModelVolumes:
         assert orch_mod.model_volumes(None, "/data/models/repo/mmproj-F16.gguf") == {
             "/data/models/repo": "/data/models/repo"
         }
+
+
+def test_custom_command_preserves_version_when_selecting_entrypoint():
+    class VersionedAdapter(_FakeAdapter):
+        def entrypoint_at(self, engine_version, *, model_type=None):
+            return ["serve-legacy"] if engine_version == "1.0" else ["serve-current"]
+
+    entrypoint, args = VersionedAdapter().command_run_argv("fake-serve --serve", "nvidia", engine_version="1.0")
+    assert entrypoint == ["serve-legacy"]
+    assert args == ["--serve"]
