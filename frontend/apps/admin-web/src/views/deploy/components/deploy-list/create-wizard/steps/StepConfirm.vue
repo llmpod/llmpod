@@ -163,8 +163,9 @@ async function onCommandBlur() {
 defineExpose({
   /** 确认部署:提交创建;成功后由向导控制器退出,失败停留本步可重试 */
   validate: async () => {
-    // 命令非空:提交前回传一次校验,缺 {port}/{headless} 等本地阻断项直接拦住(后端必 422)
-    if (editCommand.value.trim()) {
+    // 仅实际改动过启动命令(提交会携带 spec.command)时回传校验;未改走平台自动生成,省去多余预检
+    const edited = editCommand.value.trim()
+    if (edited && edited !== platformCommand.value.trim()) {
       const { blocking } = await store.validateCommand()
       if (blocking.length) {
         message.error(blocking[0], { closable: true })

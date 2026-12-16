@@ -397,11 +397,14 @@ function operateActions(): LmSelectAction<EndpointData>[] {
 }
 
 describe('endpoint useController', () => {
-  it('openCreate 经 useDialog 打开创建弹窗', () => {
+  it('openCreate 经 useDialog 打开创建弹窗(三列模型行使用宽弹窗)', () => {
     const { controller, wrapper } = mountController()
     controller.openCreate()
     expect(useDialog).toHaveBeenCalledTimes(1)
-    expect(vi.mocked(useDialog).mock.calls[0][0].title).toBe('接入端点')
+    expect(vi.mocked(useDialog).mock.calls[0][0]).toMatchObject({
+      title: '接入端点',
+      area: 62,
+    })
     wrapper.unmount()
   })
 
@@ -806,12 +809,34 @@ describe('EndpointModelRows', () => {
     wrapper.unmount()
   })
 
-  it('每行支持操作多选: 选择后回写 operations,清空移除键,选项按协议过滤', async () => {
+  it('每行支持操作多选: 下拉菜单放开同宽限制避免选项被截断,选择回写 operations,清空移除键,选项按协议过滤', async () => {
     const wrapper = mount(EndpointModelRows, {
       props: { value: [createModelItem('gpt-4o')], protocol: 'openai' },
     })
+    expect(wrapper.text()).toContain('模型 ID')
+    expect(wrapper.text()).toContain('显示名称')
+    expect(wrapper.text()).toContain('支持操作')
+
     const select = wrapper.findComponent({ name: 'Select' })
     expect(select.exists()).toBe(true)
+    // LmSelect 默认 consistentMenuWidth=false，保证带完整操作标识的下拉文案不被窄输入框截断
+    expect(select.props('consistentMenuWidth')).toBe(false)
+    expect(select.props('placement')).toBe('bottom-end')
+    const renderTag = select.props('renderTag') as (props: {
+      option: { label: string; value: string }
+      handleClose: () => void
+    }) => VNode
+    expect(typeof renderTag).toBe('function')
+    const tagVNode = renderTag({
+      option: { label: '对话补全 (openai.chat)', value: 'openai.chat' },
+      handleClose: vi.fn(),
+    })
+    expect((tagVNode.children as { default: () => string }).default()).toBe('对话补全')
+    const customTagVNode = renderTag({
+      option: { label: 'custom.op', value: 'custom.op' },
+      handleClose: vi.fn(),
+    })
+    expect((customTagVNode.children as { default: () => string }).default()).toBe('custom.op')
     const openaiOptions = select.props('options') as Array<{ value: string }>
     expect(openaiOptions.map((option) => option.value)).toContain('openai.images_generations')
     expect(openaiOptions.map((option) => option.value)).not.toContain('anthropic.messages')

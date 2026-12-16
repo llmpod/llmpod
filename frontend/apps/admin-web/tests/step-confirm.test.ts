@@ -18,6 +18,7 @@ vi.mock('@repo/hooks', async (importOriginal) => {
 })
 
 import { message } from '@repo/hooks'
+import { inspectDeployment } from '@/api/deployment'
 import { useStore as useDeployListStore } from '@/views/deploy/components/deploy-list/useStore'
 import type { ClusterTopology, TopologyGpu, TopologyNode } from '@/api/topology'
 import type { InspectDeploymentResult } from '@/api/deployment'
@@ -348,6 +349,21 @@ describe('StepConfirm 提交门控', () => {
       expect.anything(),
     )
     expect(store.commandIssues.value.length).toBeGreaterThan(0)
+    wrapper.unmount()
+  })
+
+  it('未编辑启动命令(与平台生成一致)直接提交:不发多余的命令预检请求', async () => {
+    createDeploy.mockResolvedValue({ deployment_id: 'd-1' })
+    const cmd = 'vllm serve --model {model_path} --port {port}'
+    store.platformCommand.value = cmd
+    store.editCommand.value = cmd
+    const wrapper = mount(StepConfirm, { attachTo: document.body })
+    await nextTick()
+
+    const validate = (wrapper.vm as unknown as { validate: () => Promise<boolean> }).validate
+    await expect(validate()).resolves.toBe(true)
+    expect(inspectDeployment).not.toHaveBeenCalled()
+    expect(createDeploy).toHaveBeenCalledTimes(1)
     wrapper.unmount()
   })
 })

@@ -166,7 +166,7 @@ function openEndpointCreate() {
   useDialog({
     title: '接入端点',
     component: EndpointForm,
-    area: 48,
+    area: 62,
     btn: { confirmText: '创建', cancelText: '取消' },
     dialogProps: { maskClosable: false },
   })

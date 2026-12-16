@@ -25,13 +25,13 @@ const formApi = useForm<WizardFormValues>({
     FormSelect('推理引擎', 'engine', engineOptions.value, {
       attrs: { clearable: false, loading: store.enginesLoading.value },
     }),
-    // 镜像版本:随生效引擎联动加载,留空由后端 catalog 按默认版本解析
+    // 镜像版本:随生效引擎与模型联动加载,留空由后端 catalog 按默认版本解析
     FormSelect('镜像版本', 'imageTag', imageVersionOptions.value, {
       attrs: {
         clearable: true,
         loading: store.imageEntriesLoading.value,
-        disabled: !effectiveFormEngine.value,
-        placeholder: effectiveFormEngine.value ? '留空按后端默认版本' : '请先选择模型与引擎',
+        disabled: !canSelectImageVersion.value,
+        placeholder: canSelectImageVersion.value ? '留空按后端默认版本' : '请先选择模型与引擎',
         // 一行一版本:版本号 + 架构标签 + 末尾「驱动要求」(悬浮看各架构驱动下限);下拉项与已选项共用同一渲染
         renderLabel: (option: SelectVersionOption) => renderVersionLabel(option),
       },
@@ -83,6 +83,9 @@ const engineOptions = computed<{ label: string; value: string; disabled?: boolea
 const effectiveFormEngine = computed(() =>
   params().engine !== 'auto' ? params().engine : store.inspect.value?.recommendation?.engine,
 )
+
+/** 模型与生效引擎同时就绪才允许选择镜像版本(避免未选模型时仅切引擎出现空下拉) */
+const canSelectImageVersion = computed(() => Boolean(effectiveFormEngine.value && params().modelId))
 
 /** 镜像版本下拉项:同名版本的多条 catalog 变体(按 arch/gpu_model/driver 区分)聚合后的一行 */
 const imageVersionOptions = computed(() => buildImageVersionOptions(store.imageEntries.value))
@@ -234,6 +237,10 @@ watch(
   { immediate: true },
 )
 
+/** 模型推荐请求是否在途:切模型期间暂缓拉目录与默认回填,避免读取上一模型的旧引擎/旧 recommendation */
+const inspectingRecommendation = ref(false)
+let inspectRunSeq = 0
+
 // 选定模型即请求推荐,按返回自动回填推理引擎/目标集群;失败静默(HTTP 层已提示),可手选。
 // 最大上下文已移至 Step2「选择算力」编辑:调整后走全量预检重估显存,推荐值由派生拓扑回退兜底。
 // immediate:挂载时已有模型(如 quick-setup/模型管理入口预填)且尚未推荐过才触发一次推荐;
@@ -241,27 +248,37 @@ watch(
 watch(
   () => params().modelId,
   async (modelId, prevModelId) => {
-    if (modelId === null) return
+    if (modelId === null) {
+      ++inspectRunSeq
+      inspectingRecommendation.value = false
+      return
+    }
     const isInitialMount = prevModelId === undefined
     if (isInitialMount && store.recommendedModelId.value === modelId) return
-    // 引擎字典按模型判定支持性(不支持的引擎置灰):模型变了必须重拉
-    store.loadEngines(modelId).catch(() => {})
-    const result = await store.inspectRecommendation(modelId)
-    // 竞态守卫:请求期间又切换了模型则丢弃本次回填
-    if (!result || params().modelId !== modelId) return
-    const model = params()
-    // 推荐集群须在 active 选项内才回填;首次挂载预填场景(如 quick-setup 已带入目标集群)不覆盖既有集群
-    if (
-      (!isInitialMount || model.clusterId === null) &&
-      result.recommended_cluster_id !== null &&
-      store.clusterOptions.value.some((item) => item.value === result.recommended_cluster_id)
-    ) {
-      model.clusterId = result.recommended_cluster_id
-    }
-    const engine = result.recommendation.engine
-    const option = engineOptions.value.find((item) => item.value === engine)
-    if ((!isInitialMount || model.engine === 'auto') && option && !option.disabled) {
-      model.engine = engine
+    const seq = ++inspectRunSeq
+    inspectingRecommendation.value = true
+    try {
+      // 引擎字典按模型判定支持性(不支持的引擎置灰):模型变了必须重拉
+      store.loadEngines(modelId).catch(() => {})
+      const result = await store.inspectRecommendation(modelId)
+      // 竞态守卫:请求期间又切换了模型则丢弃本次回填
+      if (!result || params().modelId !== modelId) return
+      const model = params()
+      // 推荐集群须在 active 选项内才回填;首次挂载预填场景(如 quick-setup 已带入目标集群)不覆盖既有集群
+      if (
+        (!isInitialMount || model.clusterId === null) &&
+        result.recommended_cluster_id !== null &&
+        store.clusterOptions.value.some((item) => item.value === result.recommended_cluster_id)
+      ) {
+        model.clusterId = result.recommended_cluster_id
+      }
+      const engine = result.recommendation.engine
+      const option = engineOptions.value.find((item) => item.value === engine)
+      if ((!isInitialMount || model.engine === 'auto') && option && !option.disabled) {
+        model.engine = engine
+      }
+    } finally {
+      if (seq === inspectRunSeq) inspectingRecommendation.value = false
     }
   },
   { immediate: true },
@@ -273,7 +290,10 @@ watch(engineOptions, (options) => {
   const model = params()
   const current = options.find((item) => item.value === model.engine)
   if (!current || current.disabled) model.engine = 'auto'
-  const recommended = store.inspect.value?.recommendation?.engine
+  const recommended =
+    store.recommendedModelId.value === model.modelId
+      ? store.inspect.value?.recommendation?.engine
+      : undefined
   if (
     model.engine === 'auto' &&
     recommended &&
@@ -289,12 +309,13 @@ const selectedModelType = computed(
 
 // 引擎或模型类别变化即拉镜像目录;默认选中 recommendation.image 所在版本,无精确匹配退到 catalog 默认版本
 watch(
-  [effectiveFormEngine, selectedModelType, () => params().modelId],
-  async ([engine, type, modelId], [prevEngine, , prevModelId], onCleanup) => {
+  [effectiveFormEngine, selectedModelType, () => params().modelId, inspectingRecommendation],
+  async ([engine, type, modelId, inspecting], [prevEngine, , prevModelId], onCleanup) => {
     const model = params()
     const previousTag = engine === prevEngine && modelId === prevModelId ? model.imageTag : null
     model.imageTag = null
-    if (!engine || !modelId) return
+    // 模型推荐在途时暂缓拉目录与默认选型:避免同引擎切模型读到旧 recommendation,或跨引擎切模型在旧引擎上白发一次请求
+    if (!engine || !modelId || inspecting) return
     let cancelled = false
     onCleanup(() => { cancelled = true })
     await store.loadImageVersions(engine, type, modelId)
@@ -306,7 +327,8 @@ watch(
       return
     }
     const entries = store.imageEntries.value
-    const recommendation = store.inspect.value?.recommendation
+    const recommendation =
+      store.recommendedModelId.value === modelId ? store.inspect.value?.recommendation : undefined
     // 后端明确留空表示需按落点选版本，不能用目录默认项再次锁定。
     if (recommendation?.engine === engine && recommendation.image === '') return
     model.imageTag =

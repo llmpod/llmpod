@@ -1,8 +1,12 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, h } from 'vue'
 import { AddOutline, TrashOutline } from '@vicons/ionicons5'
-import type { SelectOption } from 'naive-ui'
-import { getEndpointOperationOptions, type EndpointProtocol } from '@/api/endpoint'
+import { NTag, type SelectOption, type SelectRenderTag } from 'naive-ui'
+import {
+  ENDPOINT_OPERATION_LABELS,
+  getEndpointOperationOptions,
+  type EndpointProtocol,
+} from '@/api/endpoint'
 import { createModelItem, type EndpointModelItem } from './useStore'
 
 defineOptions({ name: 'EndpointModelRows' })
@@ -39,6 +43,27 @@ const hint = computed(() => (props.failed ? '未取到上游模型清单，直�
 
 /** 当前协议对应的标准支持操作选项 */
 const operationOptions = computed<SelectOption[]>(() => getEndpointOperationOptions(props.protocol))
+
+/**
+ * 选中标签用精简中文名（下拉菜单仍展示「中文 (operation)」完整文案），
+ * 避免仅选 1 项就因完整文案偏宽被 responsive 折成「+1」，并保持行高与输入框一致。
+ */
+const renderOperationTag: SelectRenderTag = ({ option, handleClose }) => {
+  const value = String(option.value ?? '')
+  const label = ENDPOINT_OPERATION_LABELS[value] ?? String(option.label ?? value)
+  return h(
+    NTag,
+    {
+      size: 'small',
+      closable: !option.disabled,
+      onClose: (event: MouseEvent) => {
+        event.stopPropagation()
+        handleClose()
+      },
+    },
+    { default: () => label },
+  )
+}
 
 /** 改单行字段：整数组替换上行，父级 setValues 才是唯一数据源 */
 function patch(index: number, key: keyof EndpointModelItem, value: string): void {
@@ -117,56 +142,79 @@ const emptyHint = computed(() => {
 
 <template>
   <div class="flex w-full flex-col gap-[.8rem]">
-    <div
-      v-for="(row, index) in value"
-      :key="index"
-      class="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(0,1fr)_auto] items-center gap-[.6rem]"
-    >
-      <n-auto-complete
-        class="w-full"
-        :value="row.served_model"
-        placeholder="模型 ID，如 gpt-4o"
-        :options="optionsFor(index, row.served_model)"
-        :loading="loading"
-        :get-show="alwaysShow"
-        :menu-props="menuProps"
-        show-empty
-        clearable
-        :input-props="fetchOnMousedown"
-        @focus="emit('fetch')"
-        @update:value="(value: string) => patch(index, 'served_model', value)"
+    <div class="flex flex-col gap-[.6rem]">
+      <div
+        class="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(0,1fr)_3.4rem] items-center gap-[.6rem] px-[.2rem] text-xs font-medium text-secondary"
       >
-        <template #empty>
-          <div class="px-[1rem] py-[1.2rem] text-center text-small text-tertiary">
-            {{ emptyHint }}
-          </div>
-        </template>
-      </n-auto-complete>
-      <n-input
-        class="w-full"
-        :value="row.name"
-        placeholder="显示名称，留空同模型 ID"
-        :maxlength="255"
-        @update:value="(value: string) => patch(index, 'name', value)"
-      />
-      <n-select
-        class="w-full"
-        size="small"
-        multiple
-        tag
-        filterable
-        clearable
-        :value="row.operations ?? []"
-        :options="operationOptions"
-        placeholder="支持操作（可选，留空自动）"
-        :max-tag-count="'responsive'"
-        @update:value="(value: string[]) => patchOperations(index, value)"
-      />
-      <n-button quaternary title="删除该模型" aria-label="删除该模型" @click="remove(index)">
-        <template #icon>
-          <n-icon><TrashOutline /></n-icon>
-        </template>
-      </n-button>
+        <span>模型 ID</span>
+        <span class="inline-flex items-center gap-[.4rem]">
+          <span>显示名称</span>
+          <span class="font-normal text-tertiary">选填</span>
+        </span>
+        <span class="inline-flex items-center gap-[.4rem]">
+          <span>支持操作</span>
+          <span class="font-normal text-tertiary">选填</span>
+        </span>
+        <span aria-hidden="true" />
+      </div>
+      <div
+        v-for="(row, index) in value"
+        :key="index"
+        class="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(0,1fr)_3.4rem] items-center gap-[.6rem]"
+      >
+        <n-auto-complete
+          class="w-full"
+          :value="row.served_model"
+          placeholder="如 gpt-4o"
+          :options="optionsFor(index, row.served_model)"
+          :loading="loading"
+          :get-show="alwaysShow"
+          :menu-props="menuProps"
+          show-empty
+          clearable
+          :input-props="fetchOnMousedown"
+          @focus="emit('fetch')"
+          @update:value="(value: string) => patch(index, 'served_model', value)"
+        >
+          <template #empty>
+            <div class="px-[1rem] py-[1.2rem] text-center text-small text-tertiary">
+              {{ emptyHint }}
+            </div>
+          </template>
+        </n-auto-complete>
+        <n-input
+          class="w-full"
+          :value="row.name"
+          placeholder="留空同模型 ID"
+          :maxlength="255"
+          @update:value="(value: string) => patch(index, 'name', value)"
+        />
+        <LmSelect
+          class="w-full"
+          multiple
+          tag
+          filterable
+          clearable
+          :value="row.operations ?? []"
+          :options="operationOptions"
+          :render-tag="renderOperationTag"
+          placeholder="留空自动"
+          placement="bottom-end"
+          :max-tag-count="'responsive'"
+          @update:value="(value: string[]) => patchOperations(index, value)"
+        />
+        <n-button
+          quaternary
+          class="justify-self-center"
+          title="删除该模型"
+          aria-label="删除该模型"
+          @click="remove(index)"
+        >
+          <template #icon>
+            <n-icon><TrashOutline /></n-icon>
+          </template>
+        </n-button>
+      </div>
     </div>
     <div class="flex flex-wrap items-center gap-[1rem]">
       <n-button size="small" dashed @click="add">

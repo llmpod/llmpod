@@ -647,3 +647,125 @@ it('候选卡需要不同镜像时不锁定目录默认版本', async () => {
   expect(wrapper.findAllComponents(NSelect)[2].props('value')).toBeNull()
   wrapper.unmount()
 })
+
+describe('StepBasic 切换模型异步竞态与未选模型边界', () => {
+  it('未选模型时手动切换推理引擎,镜像版本仍保持禁用且提示先选模型与引擎', async () => {
+    const wrapper = mount(StepBasic, { attachTo: document.body })
+    await settle()
+    const selects = wrapper.findAllComponents(NSelect)
+    selects[1].vm.$emit('update:value', 'vllm')
+    await settle()
+
+    expect(listInferenceImages).not.toHaveBeenCalled()
+    expect(selects[2].props('disabled')).toBe(true)
+    expect(selects[2].props('placeholder')).toBe('请先选择模型与引擎')
+    wrapper.unmount()
+  })
+
+  it('同引擎切换模型(留空推荐 → 具体推荐,目录命中缓存):等待新推荐到达并回填新版本', async () => {
+    store.modelOptions.value = [
+      { label: 'Model-A', value: 103, raw: { model_type: 'llm' } },
+      { label: 'Model-B', value: 101, raw: { model_type: 'llm' } },
+    ] as typeof store.modelOptions.value
+    let resolveModel101!: (result: InspectDeploymentResult) => void
+    vi.mocked(inspectDeployment).mockImplementation(({ model_id }) => {
+      if (model_id === 101) {
+        return new Promise<InspectDeploymentResult>((resolve) => {
+          resolveModel101 = resolve
+        })
+      }
+      const result = makeInspect()
+      result.recommendation.image = ''
+      return Promise.resolve(result)
+    })
+
+    store.form.modelId = 103
+    const wrapper = mount(StepBasic, { attachTo: document.body })
+    await vi.waitFor(() => expect(store.imageEntries.value.length).toBe(2))
+    await settle()
+    const selects = wrapper.findAllComponents(NSelect)
+    expect(selects[2].props('value')).toBeNull()
+
+    // 同引擎同类别切换模型:目录命中缓存且新推荐晚到,必须等 101 推荐返回后回填 0.9.5(不得读到 103 的旧空串)
+    selects[0].vm.$emit('update:value', 101)
+    await settle()
+    resolveModel101(makeInspect())
+    await vi.waitFor(() => expect(selects[2].props('value')).toBe('0.9.5'))
+    expect(listInferenceImages).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+  it('同引擎切换模型(具体推荐 → 延迟返回的留空推荐):不得提前锁定目录默认版本', async () => {
+    store.modelOptions.value = [
+      { label: 'Model-B', value: 101, raw: { model_type: 'llm' } },
+      { label: 'Model-A', value: 103, raw: { model_type: 'llm' } },
+    ] as typeof store.modelOptions.value
+    let resolveSlow!: (result: InspectDeploymentResult) => void
+    vi.mocked(inspectDeployment).mockImplementation(({ model_id }) => {
+      if (model_id === 103) {
+        return new Promise<InspectDeploymentResult>((resolve) => {
+          resolveSlow = resolve
+        })
+      }
+      return Promise.resolve(makeInspect())
+    })
+
+    store.form.modelId = 101
+    const wrapper = mount(StepBasic, { attachTo: document.body })
+    await vi.waitFor(() => expect(wrapper.findAllComponents(NSelect)[2].props('value')).toBe('0.9.5'))
+    await settle()
+
+    const selects = wrapper.findAllComponents(NSelect)
+    selects[0].vm.$emit('update:value', 103)
+    await settle()
+    // 新模型推荐尚未返回时应已清空旧版本,且不得提前套用目录默认项
+    expect(selects[2].props('value')).toBeNull()
+
+    const emptyRec = makeInspect()
+    emptyRec.recommendation.image = ''
+    resolveSlow(emptyRec)
+    await vi.waitFor(() => expect(store.recommendedModelId.value).toBe(103))
+    await settle()
+    expect(selects[2].props('value')).toBeNull()
+    wrapper.unmount()
+  })
+
+  it('跨引擎切换模型:等待新推荐确定引擎后再拉镜像目录,不在旧引擎上白发一次请求', async () => {
+    const engines = [
+      { engine: 'vllm', display_name: 'vLLM', deployable: true },
+      { engine: 'sglang', display_name: 'SGLang', deployable: true },
+    ] as unknown as typeof store.engines.value
+    store.engines.value = engines
+    store.modelOptions.value = [
+      { label: 'FLUX', value: 102, raw: { model_type: 'image' } },
+      { label: 'Qwen', value: 103, raw: { model_type: 'llm' } },
+    ] as typeof store.modelOptions.value
+    vi.mocked(listInferenceEngines).mockResolvedValue(engines)
+    vi.mocked(inspectDeployment).mockImplementation(async ({ model_id }) => {
+      const result = makeInspect()
+      result.recommendation.engine = model_id === 102 ? 'sglang' : 'vllm'
+      result.recommendation.image = model_id === 102 ? 'reg/sglang:0.5.0' : 'reg/vllm:0.9.5'
+      return result
+    })
+    vi.mocked(listInferenceImages).mockImplementation(async ({ engine }) =>
+      engine === 'sglang'
+        ? [makeImageEntry({ id: 'sg-1', engine: 'sglang', engine_version: '0.5.0', image: 'reg/sglang:0.5.0', default: true })]
+        : [makeImageEntry({ engine: 'vllm', engine_version: '0.9.5', image: 'reg/vllm:0.9.5', default: true })],
+    )
+
+    store.form.modelId = 102
+    const wrapper = mount(StepBasic, { attachTo: document.body })
+    await vi.waitFor(() => expect(wrapper.findAllComponents(NSelect)[2].props('value')).toBe('0.5.0'))
+    await settle()
+
+    vi.mocked(listInferenceImages).mockClear()
+    const selects = wrapper.findAllComponents(NSelect)
+    selects[0].vm.$emit('update:value', 103)
+    await vi.waitFor(() => expect(selects[2].props('value')).toBe('0.9.5'))
+    await settle()
+
+    expect(listInferenceImages).toHaveBeenCalledTimes(1)
+    expect(listInferenceImages).toHaveBeenCalledWith({ engine: 'vllm', model_type: 'llm' })
+    wrapper.unmount()
+  })
+})
