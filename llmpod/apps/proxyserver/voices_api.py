@@ -410,11 +410,7 @@ async def handle_voice_delete(runtime, request: Request, db, redis, platform_id:
         endpoint = await db.get(ModelEndpoint, row.endpoint_id)
         if endpoint is not None and endpoint.deployment_id != row.deployment_id:
             endpoint = None
-    if endpoint is None and row.deployment_id is not None:
-        by_dep = list(
-            (await db.execute(select(ModelEndpoint).where(ModelEndpoint.deployment_id == row.deployment_id))).scalars()
-        )
-        endpoint = by_dep[0] if by_dep else None
+    # 同部署的其他副本没有原音色，不能用它的 404 确认删除。
     if endpoint is None:
         return _voice_error(503, "original voice endpoint unavailable")
     url = normalize_api_base(endpoint.api_base).rstrip("/") + _VOICES_FACE_PATH + "/" + row.engine_name

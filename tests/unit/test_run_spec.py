@@ -310,6 +310,33 @@ class TestModelVolumes:
         }
 
 
+def test_omni_voice_volume_survives_restart_and_isolates_replicas():
+    from llmpod.apps.node.deployers.docker import DockerDeployer
+
+    dep = SimpleNamespace(deployment_id="dep-a", engine="vllm-omni", spec={})
+
+    def build(instance_id, model_type="tts"):
+        inst = InstanceSpec(
+            instance_id=instance_id,
+            assigned_node="node-a",
+            assigned_gpus=[0],
+            gpu_arch="nvidia",
+            model_path="/data/model",
+            task="speech" if model_type == "tts" else "render",
+        )
+        return orch_mod.build_run_spec(dep, SimpleNamespace(model_type=model_type), inst)
+
+    first = build("a")
+    assert first.volumes == build("a").volumes
+    dest = first.env["SPEAKER_SAMPLES_DIR"]
+    (name,) = [k for k, v in first.volumes.items() if v == dest]
+    assert not name.startswith("/")
+    assert DockerDeployer._build_volumes(first.volumes, None)[name] == {"bind": dest, "mode": "rw"}
+    assert name not in build("b").volumes
+    assert build("a", "image").volumes == {"/data/model": "/data/model"}
+    assert "SPEAKER_SAMPLES_DIR" not in build("a", "image").env
+
+
 def test_custom_command_preserves_version_when_selecting_entrypoint():
     class VersionedAdapter(_FakeAdapter):
         def entrypoint_at(self, engine_version, *, model_type=None):

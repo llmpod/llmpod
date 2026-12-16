@@ -1,6 +1,6 @@
 """TTS 音色归属层（数据面）：平台 id / 引擎唯一名 / 三级解析 / Key 隔离。
 
-omni 引擎的音色是部署内全局共享——同名覆盖（默认策略 overwrite）、谁能连
+omni 引擎的音色由注册端点保存——同名覆盖（默认策略 overwrite）、谁能连
 引擎谁就能用/删全部音色、跨部署不可见。本模块在网关侧建立归属隔离
 （归属维度 = API Key）：
 
@@ -76,10 +76,12 @@ class RegisteredVoice:
         return cls(row.api_key_id, row.engine_name, row.deployment_id, row.endpoint_id)
 
     def available_on(self, target: RouteTarget) -> bool:
-        if self.deployment_id is not None:
-            return target.deployment_id == self.deployment_id
-        # 外部端点没有部署 ID，不能把所有 NULL 视作同一个部署。
-        return self.endpoint_id is not None and target.endpoint_id == self.endpoint_id
+        # 同一部署的其他副本未必拥有样本，外部端点的 deployment_id 也可能同为 NULL。
+        return (
+            self.endpoint_id is not None
+            and target.endpoint_id == self.endpoint_id
+            and target.deployment_id == self.deployment_id
+        )
 
 
 # ── 进程内存缓存（读侧三级解析的数据源）──────────────────────────────────

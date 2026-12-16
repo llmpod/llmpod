@@ -117,7 +117,9 @@ JSON 使用 `application/json`，multipart 使用带 `boundary` 的 `multipart/f
 {"model":"tts-demo","name":"Demo","type":"prompt","prompt":"语速舒缓、音调低沉"}
 ```
 
-成功仅返回 `{"id":"voice_0123456789ab","name":"demo"}`。试听是独立的 [语音合成](#语音合成) 请求，使用同一 Key，将返回的 `id` 作为 `voice`。合成只会路由到注册所在的部署或外部端点，当前模型没有匹配端点时返回 503。
+成功仅返回 `{"id":"voice_0123456789ab","name":"demo"}`。试听是独立的 [语音合成](#语音合成) 请求，使用同一 Key，将返回的 `id` 作为 `voice`。合成、重试和删除仅发往原注册端点。没有匹配端点时返回 503，预置音色仍按发布策略分流。
+
+本地 vLLM-Omni 合成实例使用 Docker 命名卷 `llmpod-speakers-<部署ID>-<实例ID>` 保存注册音色。同节点同实例重建复用该卷，不跨节点复制。缩容或删除部署前请先删除相应音色。移除容器不会自动清理命名卷。
 
 ### 查询与删除
 

@@ -1,6 +1,6 @@
 """VoiceMapping ORM 模型（TTS 音色归属映射，数据面读写）。
 
-omni 引擎的音色是部署内全局共享（同名覆盖、跨部署不可见），归属隔离是网关
+omni 音色由注册端点的实例卷保存（同名覆盖、跨副本不可见），归属隔离是网关
 职责。本表承载平台侧归属：
 
 - 平台音色 id（``voice_`` 前缀 + 随机串，调用方可见、跨改名稳定引用）；
@@ -11,7 +11,7 @@ omni 引擎的音色是部署内全局共享（同名覆盖、跨部署不可见
 - 归属（api_key_id，逻辑外键；租户归属走 Key 的 tenant_id，本表不冗余存——
   网关侧所有查询都按 Key 过滤，审计行直接读请求上下文的租户）；
 - 注册时的部署绑定（deployment_id，逻辑外键）——音色物理存在引擎卷里，
-  注册到哪个部署就只能路由到哪个部署使用。
+  合成和删除都仅发往原注册端点。
 
 无物理 ForeignKey（全仓约定）；表由管理端 init_db.py 建，网关只读写。
 """
@@ -62,11 +62,11 @@ class VoiceMapping(Base, IntIdMixin, TimestampMixin):
         comment="注册路由到的部署（逻辑外键 → model_deployment.id；音色存在该部署引擎卷）",
     )
     # 注册实际落到的端点行（逻辑外键 → model_endpoint.id）：删除时按它解析转发
-    # 地址；端点已删则按 deployment_id 兜底找同部署端点
+    # 地址；端点已删时保留映射，避免在其他副本误删
     endpoint_id: Mapped[int | None] = mapped_column(
         Integer,
         nullable=True,
-        comment="注册落到的端点行（逻辑外键 → model_endpoint.id；删除转发按它解析，删了按部署兜底）",
+        comment="音色注册端点（逻辑外键 → model_endpoint.id），合成和删除仅转发至该端点",
     )
 
     __table_args__ = (

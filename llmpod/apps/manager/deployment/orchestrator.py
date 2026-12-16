@@ -1511,25 +1511,24 @@ def build_run_spec(
     else:
         entrypoint = adapter.entrypoint_at(engine_version, model_type=model_type)
         args = adapter.assemble_args(inst, config.topology, entry, config.engine_params)
+    env = adapter.assemble_env(
+        inst,
+        config.topology,
+        config.engine_config,
+        None if config.command else entry,
+        config.engine_params,
+        health_timeout_s=config.health_check.timeout_seconds,
+    )
+    volumes = model_volumes(inst.model_path, inst.mmproj_path) or {}
+    adapter.configure_storage(inst, dep.deployment_id, env, volumes)
     return DeploySpec(
         image=image_ref,
         name=deployment_container_name(dep.deployment_id, inst.instance_id),
         entrypoint=entrypoint,
         args=args,
-        env=adapter.assemble_env(
-            inst,
-            config.topology,
-            config.engine_config,
-            # 完整命令模式下镜像换成了用户自己的：catalog 条目的 env 是给 catalog 镜像配的，
-            # 不再保证适用；系统 env 与用户 env 照常生效
-            None if config.command else entry,
-            config.engine_params,
-            health_timeout_s=config.health_check.timeout_seconds,
-        ),
+        env=env,
         gpus=device.gpus,
-        # 模型路径必须挂进容器（host:container 同路径），否则 vLLM 把本地路径当 repo id 下载 → 崩；
-        # 单文件权重挂所在目录，配套件（mmproj/分片）随目录一起进容器
-        volumes=model_volumes(inst.model_path, inst.mmproj_path),
+        volumes=volumes or None,
         labels={
             LABEL_MANAGED: "true",
             LABEL_DEPLOYMENT_ID: dep.deployment_id,

@@ -101,6 +101,17 @@ class VLLMOmniAdapter(VLLMBaseAdapter):
             faces = [face for face in faces if face != OPENAI_IMAGES_EDITS]
         return faces
 
+    def configure_storage(
+        self, instance: InstanceSpec, deployment_id: str, env: dict[str, str], volumes: dict[str, str]
+    ) -> None:
+        if self.category_for_task(instance.task) != ModelType.TTS:
+            return
+        # 命名卷随实例重启复用。不同副本不共享音色，网关按原注册端点选路。
+        path = env.setdefault("SPEAKER_SAMPLES_DIR", "/var/lib/llmpod/speakers")
+        if not path.startswith("/") or path == "/" or path in volumes.values():
+            raise LLMPodValidationError("SPEAKER_SAMPLES_DIR 须为独立的容器内绝对目录")
+        volumes[f"llmpod-speakers-{deployment_id}-{instance.instance_id}"] = path
+
     def generate_start_args(
         self,
         instance: InstanceSpec,

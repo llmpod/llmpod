@@ -1350,13 +1350,13 @@ class TestVoices:
             await change()
         assert calls == [("POST", "engine.test"), ("DELETE", "engine.test")]
 
-    @pytest.mark.parametrize("action", ["missing", "wrong_deployment", "failed", "not_found", "pending", "invalid"])
+    @pytest.mark.parametrize("action", ["missing", "wrong_deployment", "missing_replica", "failed", "not_found", "pending", "invalid"])
     async def test_unconfirmed_voice_delete_keeps_mapping(self, client, monkeypatch, action):
         from llmpod.apps.proxyserver import voices_api
         from llmpod.models import AuditLog, VoiceMapping
 
         c, db, *_ = client
-        db.all(ModelEndpoint)[0].deployment_id = None
+        db.all(ModelEndpoint)[0].deployment_id = "dep-1" if action == "missing_replica" else None
         row = db.preload(
             VoiceMapping(
                 id=1,
@@ -1364,8 +1364,8 @@ class TestVoices:
                 display_name="demo",
                 engine_name="t0k1abcdef",
                 platform_id="voice_demo",
-                endpoint_id=99 if action == "missing" else 10,
-                deployment_id="dep-1" if action == "wrong_deployment" else None,
+                endpoint_id=99 if action in ("missing", "missing_replica") else 10,
+                deployment_id="dep-1" if action in ("wrong_deployment", "missing_replica") else None,
             )
         )
         calls = []
@@ -1383,7 +1383,7 @@ class TestVoices:
         async with AsyncClient(transport=httpx.MockTransport(handler)) as upstream:
             monkeypatch.setattr(voices_api, "get_shared_client", lambda: upstream)
             resp = await c.delete("/v1/audio/voices/voice_demo", headers=AUTH)
-        if action in ("missing", "wrong_deployment"):
+        if action in ("missing", "wrong_deployment", "missing_replica"):
             assert resp.status_code == 503 and not calls
         else:
             assert resp.status_code == 502 and calls == ["engine.test"]
@@ -1588,8 +1588,8 @@ class TestVoices:
         assert resp.json()["name"] == "xiaoming"
 
     @pytest.mark.parametrize("voice", ["xiaoming", "voice_aaa111"])
-    @pytest.mark.parametrize("deployment", ["dep-1", None])
-    async def test_voice_restricts_selection_and_retry(self, client, monkeypatch, voice, deployment):
+    @pytest.mark.parametrize("deployment, other", [("dep-1", "dep-2"), ("dep-1", "dep-1"), (None, None)])
+    async def test_voice_restricts_selection_and_retry(self, client, monkeypatch, voice, deployment, other):
         from llmpod.models import VoiceMapping
 
         c, db, *_ = client
@@ -1612,7 +1612,7 @@ class TestVoices:
         db.preload(
             ModelEndpoint(
                 id=11,
-                deployment_id="dep-2" if deployment else None,
+                deployment_id=other,
                 protocol="openai",
                 engine_type="external",
                 api_base="http://second.test",

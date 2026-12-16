@@ -856,6 +856,11 @@ class EngineAdapter(ABC):
         user_env = (engine_params or {}).get("env") or {}
         return {**image_env, **system_env, **user_env}
 
+    def configure_storage(
+        self, instance: InstanceSpec, deployment_id: str, env: dict[str, str], volumes: dict[str, str]
+    ) -> None:
+        """在已有的环境变量与模型挂载上补充引擎需要的持久卷。默认无需额外存储。"""
+
     # ---- 完整启动命令（DeploymentConfig.command）----
 
     def is_platform_generated_command(self, command: str | None) -> bool:
