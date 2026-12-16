@@ -580,11 +580,12 @@ class VLLMAdapter(VLLMBaseAdapter):
         pp = max(1, int(instance.pp))
         extra = list(engine_params.get("extra_args") or [])
         transcription = category == ModelType.STT
-        if tp > 1 or not (ascend or transcription):
+        if tp > 1 or not topology.is_homogeneous or not (ascend or transcription):
             args += ["--tensor-parallel-size", str(tp)]
         if transcription:
             self.validate_instance_parallel(instance, category, engine_version, label="vLLM 语音识别")
-            # Whisper 自行确定上下文上限，只需设备入口、监听参数和 TP。
+            # Whisper 自行确定上下文上限，显存预算跟随调度结果。
+            args += self._vram_percent_args(instance)
             return fill_absent_args(args, extra)
         if pp > 1:
             args += ["--pipeline-parallel-size", str(pp)]

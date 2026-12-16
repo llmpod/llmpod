@@ -303,7 +303,9 @@ async def create_deployment(
         from llmpod.apps.manager.deployment.assess import check_protected_overlap
 
         extra_args = (request.spec.engine_params or {}).get("extra_args")
-        overlap = check_protected_overlap(request.engine, extra_args)
+        overlap = check_protected_overlap(
+            request.engine, extra_args, model_type=model.model_type, architecture=model.architecture
+        )
         if overlap:
             log.warning("deployment model=%s extra_args 含系统必控 flag 将被忽略: %s", request.model_id, overlap)
 

@@ -112,3 +112,10 @@ def test_ascend_stt_keeps_bootstrap_command_without_chat_defaults():
     assert "--dtype" in args
     assert "--max-model-len" not in args and "--enable-prompt-tokens-details" not in args
     assert "--max-num-seqs" not in args
+
+
+def test_stt_uses_scheduled_vram_percent():
+    inst = _stt_instance()
+    inst.vram_percent = 0.8
+    args = get_adapter("vllm").assemble_args(inst, Topology(tp=1), None, {})
+    assert args[args.index("--gpu-memory-utilization") + 1] == "0.8"

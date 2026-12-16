@@ -209,7 +209,9 @@ def archs_with_image(
     return out
 
 
-def check_protected_overlap(engine: str, extra_args: list[str] | None) -> list[str]:
+def check_protected_overlap(
+    engine: str, extra_args: list[str] | None, *, model_type: str | None = None, architecture: str | None = None
+) -> list[str]:
     """返回 extra_args 中与引擎 protected_flags 重叠的 flag（供告警，不拒）。
 
     合并器会按 flag 名字维度静默跳过这些 flag（系统必控不被覆盖，``--flag=value``
@@ -219,7 +221,7 @@ def check_protected_overlap(engine: str, extra_args: list[str] | None) -> list[s
     if not extra_args:
         return []
     try:
-        protected = set(get_adapter(engine).protected_flags)
+        protected = set(get_adapter(engine).protected_flags_for(model_type, architecture))
     except Exception:
         return []
     if not protected:

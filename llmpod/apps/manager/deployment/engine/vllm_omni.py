@@ -49,6 +49,10 @@ class VLLMOmniAdapter(VLLMBaseAdapter):
     entrypoint = list(VLLMBaseAdapter.command_prefix)
     trust_remote_code_flag = "--trust-remote-code"
     memory_utilization_flag = "--gpu-memory-utilization"
+    memory_reservation_hint = (
+        "vLLM-Omni 的显存占比仅用于调度预留。请按模型阶段在 --deploy-config 或 "
+        "--stage-overrides 中配置显存预算，平台不会自动覆盖各阶段的配置。"
+    )
     protected_flags = [
         "--model",
         "--served-model-name",
@@ -129,7 +133,7 @@ class VLLMOmniAdapter(VLLMBaseAdapter):
             )
         self.validate_instance_parallel(instance, category, engine_version, label=f"vLLM-Omni {label}")
         args = self._serve_base_args(instance)
-        if instance.tp > 1:
+        if instance.tp > 1 or not topology.is_homogeneous:
             args += ["--tensor-parallel-size", str(instance.tp)]
         args.append("--omni")
         return fill_absent_args(args, list(engine_params.get("extra_args") or []))

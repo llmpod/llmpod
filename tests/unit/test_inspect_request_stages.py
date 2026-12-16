@@ -539,6 +539,41 @@ def _media_pool(model_type, *, driver="585.1", gpu_name="NVIDIA A100"):
     return _seed(model, cluster, _node("n1"), *gpus)
 
 
+@pytest.mark.parametrize(
+    "engine,category,flags",
+    [
+        ("sglang", "image", ["--num-gpus", "--tp-size"]),
+        ("sglang", "stt", ["--tp-size"]),
+        ("vllm", "stt", ["--tensor-parallel-size"]),
+        ("vllm-omni", "tts", ["--tensor-parallel-size"]),
+    ],
+)
+async def test_heterogeneous_template_keeps_tp_when_first_copy_uses_one_gpu(engine, category, flags):
+    topology = Topology(copies=[{"tp": 1}, {"tp": 2}])
+    result = await _inspect(_media_pool(category), engine=engine, topology=topology)
+    command = result["data"]["resolved"]["command"]
+    for flag in flags:
+        assert f"{flag} {{tp}}" in command
+
+
+@pytest.mark.parametrize("category", ["image", "tts"])
+async def test_omni_distinguishes_memory_reservation_from_per_stage_limits(category):
+    result = await _inspect(_media_pool(category, gpu_name="NVIDIA GB10"), engine="vllm-omni")
+    data = result["data"]
+    assert "--gpu-memory-utilization" not in data["resolved"]["command"]
+    assert any("--stage-overrides" in warning for warning in data["warnings"])
+
+
+async def test_sglang_image_options_exclude_llm_flags():
+    from llmpod.apps.webserver.routes.admin.inference_image import list_engines
+
+    db = _media_pool("image")
+    result = await list_engines(model_id=1, image_tag=None, db=db)
+    engine = next(item for item in result["data"] if item.engine == "sglang")
+    assert engine.kv_cache_dtype_options == []
+    assert engine.param_suggestions == []
+
+
 async def test_known_image_wins_over_conflicting_tag_and_warns():
     result = await _inspect(
         _media_pool("image"), engine="sglang", image="lmsysorg/sglang:v0.5.19-cu129", image_tag="0.5.23"

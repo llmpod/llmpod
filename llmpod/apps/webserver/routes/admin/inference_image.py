@@ -144,10 +144,10 @@ async def list_engines(
                     supported_parallel=a.supported_parallel_at(image_tag, model_type=model_type),
                     supports_multinode=a.supports_multinode_at(image_tag, model_type=model_type),
                     deployable=a.deployable,
-                    protected_flags=list(a.protected_flags),
+                    protected_flags=a.protected_flags_for(model_type, model.architecture if model else None),
                     memory_utilization_flag=a.memory_utilization_flag,
-                    param_suggestions=[p.model_dump() for p in a.param_suggestions],
-                    kv_cache_dtype_options=[o.model_dump() for o in a.kv_cache_dtype_options],
+                    param_suggestions=[p.model_dump() for p in a.param_suggestions_for(model_type)],
+                    kv_cache_dtype_options=[o.model_dump() for o in a.kv_cache_options_for(model_type)],
                     supports_model=None if verdict is None else verdict.supported,
                     # 原因直接取预检同源的判定结果，避免另写一套「哪一维不匹配」的解释逻辑
                     unsupported_reason=(

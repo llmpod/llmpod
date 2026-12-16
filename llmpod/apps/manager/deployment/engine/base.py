@@ -286,6 +286,7 @@ class EngineAdapter(ABC):
     default_gpu_memory_utilization: float = DEFAULT_GPU_MEMORY_UTILIZATION
     # 本引擎「显存占比」flag 名（用户熟悉的引擎参数，作为显存占比取值依据；空串=引擎无此 flag）
     memory_utilization_flag: str = ""
+    memory_reservation_hint: str = ""
     # 本引擎对外协议族（一族生成一个 ModelEndpoint 行；权威来源——多族支持改这里，
     # 不动 DB）。取值域恒 openai | anthropic（responses 是 openai 族的面，不是族，
     # 见 config.operations 词表）。anthropic 族仅 generate 类模型有效（引擎侧
@@ -820,6 +821,15 @@ class EngineAdapter(ABC):
         未知（None）按最新词表。
         """
 
+    def protected_flags_for(self, model_type: str | None, architecture: str | None = None) -> list[str]:
+        return self.protected_flags
+
+    def param_suggestions_for(self, model_type: str | None) -> list[ParamSuggestion]:
+        return self.param_suggestions
+
+    def kv_cache_options_for(self, model_type: str | None) -> list[KVCacheDtypeOption]:
+        return self.kv_cache_dtype_options if ModelType.has_kv_cache(model_type) else []
+
     def assemble_args(
         self,
         instance: InstanceSpec,
@@ -839,7 +849,8 @@ class EngineAdapter(ABC):
         system = self.generate_start_args(instance, topology, {}, engine_version=engine_version)
         image_args = (image_entry.params.get("args") if image_entry else []) or []
         user_args = list((engine_params or {}).get("extra_args") or [])
-        return merge_start_args(image_args, system, user_args, set(self.protected_flags))
+        protected = self.protected_flags_for(self.category_for_task(instance.task), instance.model_architecture)
+        return merge_start_args(image_args, system, user_args, set(protected))
 
     def assemble_env(
         self,

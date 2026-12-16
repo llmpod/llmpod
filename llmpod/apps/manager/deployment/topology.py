@@ -71,7 +71,7 @@ def _load_node_realtime() -> dict[str, SystemStatus]:
     return out
 
 
-def _engine_summary(engine: str) -> EngineSummary:
+def _engine_summary(engine: str, model_type: str | None = None, architecture: str | None = None) -> EngineSummary:
     """从 adapter registry 合成 EngineSummary。"""
     from llmpod.apps.manager.deployment import image_catalog
 
@@ -80,7 +80,7 @@ def _engine_summary(engine: str) -> EngineSummary:
         arch = adapter.default_arch
         # 纯类别条目引擎（如 vllm-omni）不带 model_type 解析会 miss，按声明类别兜底
         image = ""
-        for category in (None, *adapter.supported_categories):
+        for category in (model_type, *adapter.supported_categories):
             image = image_catalog.pick_image(engine=engine, arch=arch, model_type=category) or ""
             if image:
                 break
@@ -94,9 +94,9 @@ def _engine_summary(engine: str) -> EngineSummary:
             deployable=adapter.deployable,
             supported_parallel=list(adapter.supported_parallel),
             supports_multinode=adapter.supports_multinode,
-            protected_flags=list(adapter.protected_flags),
-            param_suggestions=[p.model_dump() for p in adapter.param_suggestions],
-            kv_cache_dtype_options=[o.model_dump() for o in adapter.kv_cache_dtype_options],
+            protected_flags=adapter.protected_flags_for(model_type, architecture),
+            param_suggestions=[p.model_dump() for p in adapter.param_suggestions_for(model_type)],
+            kv_cache_dtype_options=[o.model_dump() for o in adapter.kv_cache_options_for(model_type)],
         )
     except Exception:
         return EngineSummary(
@@ -339,7 +339,7 @@ async def build_preview_topology(
     ]
 
     # 合成 engine + model 条目
-    topo.engines = [_engine_summary(engine)]
+    topo.engines = [_engine_summary(engine, model.model_type, model.architecture)]
     topo.models = [
         ModelSummary(
             id=model.id,

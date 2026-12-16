@@ -211,11 +211,11 @@ class TestModelIdInjection:
     def test_adapter_value_wins_over_user_extra(self):
         """模型身份由元数据决定：架构命中时用户手填的 --model-id 被 base 优先语义丢弃。"""
         a = get_adapter("sglang")
-        args = a.generate_start_args(
+        args = a.assemble_args(
             _image_instance(model_architecture="QwenImage21Pipeline"),
             Topology(tp=1),
+            None,
             {"extra_args": ["--model-id", "user-guess"]},
-            engine_version=None,
         )
         i = args.index("--model-id")
         assert args[i + 1] == "qwen-image-2.1"
@@ -223,11 +223,11 @@ class TestModelIdInjection:
     def test_user_extra_survives_when_architecture_unknown(self):
         """架构未收录时用户手填的 --model-id 保留（这是退回自动探测之外的唯一退路）。"""
         a = get_adapter("sglang")
-        args = a.generate_start_args(
+        args = a.assemble_args(
             _image_instance(model_architecture=None),
             Topology(tp=1),
+            None,
             {"extra_args": ["--model-id", "user-guess"]},
-            engine_version=None,
         )
         i = args.index("--model-id")
         assert args[i + 1] == "user-guess"

@@ -1091,6 +1091,8 @@ def _dry_run_resolve(c: InspectState) -> None:
     multi_node = any(nnodes > 1 for nnodes in unit_nnodes)
 
     preview_target = _preview_util_target(c)
+    if adapter.memory_reservation_hint:
+        c.warn(adapter.memory_reservation_hint)
     # 层数回显：只在两端（0=纯 CPU / 999=全量上卡），与编排器取解同口径
     lane_fields: dict = {
         "offload_layers": 0 if c.cpu_only else resource.NGL_ALL,
@@ -1174,7 +1176,12 @@ def _dry_run_resolve(c: InspectState) -> None:
         else:
             prefix = command_prefix
         command_template = adapter.command_template(prefix + final_args, inst)
-        overlap = check_protected_overlap(c.engine, (request.engine_params or {}).get("extra_args"))
+        overlap = check_protected_overlap(
+            c.engine,
+            (request.engine_params or {}).get("extra_args"),
+            model_type=c.model.model_type,
+            architecture=c.model.architecture,
+        )
     # env 只回显用户自定义项，系统/镜像层注入不回显。前端把 resolved.env 整表预填进
     # 环境变量编辑器、create 时原样回传——回传即升为用户层，系统注入值（按调度到的节点
     # 定稿的 SOCKET_IFNAME、随健康检查联动的 VLLM_ENGINE_READY_TIMEOUT_S 等）会被

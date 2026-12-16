@@ -284,6 +284,15 @@ class SGLangAdapter(EngineAdapter):
     # 显存占比 flag：用户熟悉的首要依据（账本预留与注入均取它）
     memory_utilization_flag = "--mem-fraction-static"
 
+    def protected_flags_for(self, model_type: str | None, architecture: str | None = None) -> list[str]:
+        if model_type == ModelType.IMAGE and (architecture or "").casefold() in _IMAGE_MODEL_ID_BY_ARCHITECTURE:
+            return [*self.protected_flags, "--model-id"]
+        return self.protected_flags
+
+    def param_suggestions_for(self, model_type: str | None) -> list[ParamSuggestion]:
+        # launch_server 的参数不适用于 diffusion CLI。
+        return [] if model_type == ModelType.IMAGE else self.param_suggestions
+
     def entrypoint_at(self, engine_version: str | None, *, model_type: str | None = None) -> list[str] | None:
         return self.command_prefix_at(model_type)
 
@@ -387,11 +396,11 @@ class SGLangAdapter(EngineAdapter):
         ]
         extra = list(engine_params.get("extra_args") or [])
         if category == ModelType.IMAGE:
-            return fill_absent_args(args + self._image_args(instance), extra)
+            return fill_absent_args(args + self._image_args(instance, topology), extra)
 
         # 转写复用 LLM 服务入口、显存和监控参数，单卡时由引擎决定 TP。
         tp = max(1, int(instance.tp))
-        if tp > 1 or category != ModelType.STT:
+        if tp > 1 or not topology.is_homogeneous or category != ModelType.STT:
             args += ["--tp-size", str(tp)]
         pp = max(1, int(instance.pp))
         if pp > 1:
@@ -427,7 +436,7 @@ class SGLangAdapter(EngineAdapter):
             args.append("--enable-metrics")
         return fill_absent_args(args, extra)
 
-    def _image_args(self, instance: InstanceSpec) -> list[str]:
+    def _image_args(self, instance: InstanceSpec, topology: Topology) -> list[str]:
         """扩散模型使用独立的 CLI 选项，禁用本地图片落盘。"""
         args = ["--model-type", "diffusion", "--output-path", ""]
         # 架构命中才补 --model-id（理由见 _IMAGE_MODEL_ID_BY_ARCHITECTURE 旁注）；
@@ -436,7 +445,7 @@ class SGLangAdapter(EngineAdapter):
         if model_id:
             args += ["--model-id", model_id]
         tp = instance.tp
-        if tp > 1:
+        if tp > 1 or not topology.is_homogeneous:
             # diffusion server 的 ``num_gpus`` 与 ``tp_size`` 是两个独立字段，前者默认 1，
             # 且不会从设备数或 tp 反推；``_validate_parallelism`` 硬校验
             # ``num_gpus % (dp_size * tp_size * cfg_parallel_degree) == 0``，只发 --tp-size
