@@ -1050,16 +1050,29 @@ def _resolve_target_arch(c: InspectState) -> None:
         # 纯 CPU：无卡（arch 置 cpu，镜像按 cpu 变体解析，与编排器 _plan 同口径）
         c.arch = "cpu"
 
-    # 推荐层镜像按**实际解析出的架构**重取：build_recommendation 建基线时只有
-    # adapter.default_arch（nvidia），全 AMD / 全昇腾集群上给出的是该架构根本不存在的
-    # 版本——前端据此反查镜像版本会预设错，随后预检解析失败。只换 arch，不带
-    # image_tag / 卡型号 / 驱动：推荐层保持「不看用户输入」的口径，与 resolved 各司其职。
-    # 无命中时保留原值（如 SGLang 的 rocm 只匹配 MI 系列型号），不让推荐层成为新的阻断源。
-    recommended_image = image_catalog.pick_image(
-        engine=c.engine, arch=c.arch, model_type=getattr(c.model, "model_type", None)
-    )
-    if recommended_image:
-        c.recommendation.image = recommended_image
+    # 推荐不锁用户 tag。按候选硬件去重，避免大集群逐卡重复扫描目录。
+    targets = {
+        (gpu.name, gpu.driver_version)
+        for gpu in c.cluster_gpus
+        if gpu.arch == c.arch
+        and gpu.status == GpuStatus.ONLINE
+        and (not c.sel_uuids or gpu.uuid in c.sel_uuids)
+        and (c.node_scope is None or gpu.node_id in c.node_scope)
+    }
+    if len(targets) == 1:
+        c.target_gpu_model, c.target_driver = next(iter(targets))
+    images = set()
+    for name, driver in targets or {(None, None)}:
+        image = image_catalog.pick_image(
+            engine=c.engine, arch=c.arch, model_type=c.model.model_type, gpu_model=name, driver_version=driver
+        )
+        if image:
+            images.add(image)
+    if len(images) == 1:
+        c.recommendation.image = images.pop()
+    elif len(images) > 1:
+        # 不同卡需要不同版本，留空让调度后按各自硬件解析。
+        c.recommendation.image = ""
 
 
 def _preview_util_target(c: InspectState) -> str | None:

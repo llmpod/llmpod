@@ -1,6 +1,6 @@
 """推理镜像目录 + 推理引擎列举路由。
 
-catalog 数据在内存（``image_catalog``），零 DB；本端点按 engine/arch/engine_version/gpu_model/driver_version
+catalog 数据在内存（``image_catalog``）；本端点按 engine/arch/engine_version/gpu_model/driver_version
 过滤，返回可用镜像列表 + 额外参数（params）。供向导 Step1 选镜像 / Step3 显示推荐参数用。
 引擎列表端点遍历 adapter registry，返回各引擎能力（支持架构/格式/模型类别/是否可部署/推荐参数）；
 带 ``model_id`` 时额外按该模型判定支持性（与部署预检同源），供前端 Step1 把不支持的引擎置灰。
@@ -92,8 +92,15 @@ async def list_inference_images(
     model_type: str | None = Query(
         None, description="模型类别（llm/image/...）；给定则只返回该类别可用的镜像"
     ),
+    model_id: int | None = None,
+    db: AsyncSession = Depends(get_db),
 ):
-    """列出可用推理镜像 + 额外参数（catalog 内存，零 DB）。"""
+    """按类别列举镜像。向导预填时模型列表可能尚未加载，允许按模型 ID 查询类别。"""
+    if model_type is None and model_id is not None:
+        model = await db.get(Model, model_id)
+        if model is None:
+            return success([])
+        model_type = model.model_type
     entries = image_catalog.list_entries(
         engine=engine,
         arch=arch,

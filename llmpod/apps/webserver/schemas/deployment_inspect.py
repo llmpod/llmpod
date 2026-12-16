@@ -119,12 +119,12 @@ class ClusterGpuInfo(BaseModel):
 
 
 class Recommendation(BaseModel):
-    """推荐配置（adapter 默认值；唯一例外是 tp——用户未显式指定时按集群可选卡推导最小可行值）。"""
+    """按引擎和候选硬件推荐配置，未指定 tp 时按可选卡推导最小可行值。"""
 
     model_config = ConfigDict(extra="ignore")
 
     engine: str
-    image: str
+    image: str = Field(description="推荐镜像，候选硬件需要不同镜像时为空串，部署时按落点解析")
     topology: Topology
     vram_per_gpu_gb: float
     tp_feasible: bool = Field(

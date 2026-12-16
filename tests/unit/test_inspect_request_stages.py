@@ -564,14 +564,40 @@ async def test_omni_distinguishes_memory_reservation_from_per_stage_limits(categ
     assert any("--stage-overrides" in warning for warning in data["warnings"])
 
 
+async def test_image_recommendation_respects_driver_before_selecting_version():
+    result = await _inspect(_media_pool("image", driver="575.65"), engine="sglang", topology=None)
+    assert result["data"]["recommendation"]["image"] == "lmsysorg/sglang:v0.5.19-cu129"
+
+
 async def test_sglang_image_options_exclude_llm_flags():
-    from llmpod.apps.webserver.routes.admin.inference_image import list_engines
+    from llmpod.apps.webserver.routes.admin.inference_image import list_engines, list_inference_images
 
     db = _media_pool("image")
     result = await list_engines(model_id=1, image_tag=None, db=db)
     engine = next(item for item in result["data"] if item.engine == "sglang")
     assert engine.kv_cache_dtype_options == []
     assert engine.param_suggestions == []
+    entries = await list_inference_images(
+        engine="sglang",
+        arch=None,
+        engine_version=None,
+        gpu_model=None,
+        driver_version=None,
+        model_type=None,
+        model_id=1,
+        db=db,
+    )
+    assert {entry.engine_version for entry in entries["data"]} == {"0.5.19", "0.5.23"}
+
+
+async def test_mixed_driver_versions_leave_image_unpinned():
+    session = _media_pool("image", driver="575.65")
+    gpu = _gpu(4, "g4", node="n2", total=80)
+    gpu.name = "NVIDIA A100"
+    session.preload(_node("n2"))
+    session.preload(gpu)
+    result = await _inspect(session, engine="sglang", topology=None)
+    assert result["data"]["recommendation"]["image"] == ""
 
 
 async def test_known_image_wins_over_conflicting_tag_and_warns():

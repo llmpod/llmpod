@@ -888,6 +888,7 @@
       "driver": ">=580",
       "engine_version": "0.34.0",
       "image": "vllm/vllm-omni:v0.34.0",
+      "default": true,
       "categories": [
         "image",
         "tts"

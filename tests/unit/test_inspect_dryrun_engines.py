@@ -65,9 +65,10 @@ class TestEngineDryRunShapes:
     """各引擎 dry-run 的镜像 / 参数 / 环境变量形状（三层合并后的终态）。"""
 
     async def test_sglang_resolved_shape(self):
-        # 不选卡的通用 dry-run 无 GPU 型号/驱动上下文，catalog 按无上下文口径解析：
-        # 0.5.23 是不带必需声明且标为默认的那条（0.5.x 词表：auto parser 在册、有 metrics）。
-        s = _seed(_M, _node("n1"), _gpu(1, "g1"))
+        # 唯一型号已知时按实际硬件选镜像。A100 支持带 auto parser 的 0.5.x。
+        gpu = _gpu(1, "g1")
+        gpu.name = "NVIDIA A100"
+        s = _seed(_M, _node("n1"), gpu)
         result = await _inspect(s, engine="sglang")
         resolved = result["data"]["resolved"]
         assert result["data"]["deployable"] is True
@@ -95,6 +96,12 @@ class TestEngineDryRunShapes:
         ]
         assert resolved["env"] == {}  # 系统注入（HF_*）不回显，只透传用户自定义 env
         assert resolved["gpu_memory_utilization"] == 0.9  # sglang 的显存 flag 同口径回显
+
+    async def test_auto_preview_respects_turing_compatibility_image(self):
+        result = await _inspect(_seed(_M, _node("n1"), _gpu(1, "g1")), engine="sglang")
+        data = result["data"]
+        assert data["recommendation"]["image"] == data["resolved"]["image"] == "lmsysorg/sglang:v0.4.10-cu126"
+        assert "--tool-call-parser" not in data["resolved"]["args"]
 
     async def test_llamacpp_resolved_shape(self):
         """llamacpp：默认全量上卡（--n-gpu-layers 999）、端口 8080、alias 替代 served-name（驱动未知→cu130 default）。"""
