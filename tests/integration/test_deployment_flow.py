@@ -1731,6 +1731,27 @@ class TestReconcilerAdvance:
         assert by_protocol["openai"].operations == ["openai.chat", "openai.responses"]
         assert by_protocol["anthropic"].operations == ["anthropic.messages", "anthropic.count_tokens"]
 
+    @pytest.mark.parametrize("repo, translate", [("whisper-small", True), ("whisper-small.en", False)])
+    async def test_finalize_whisper_operations(self, deployed_stack, monkeypatch, repo, translate):
+        session, dep, _ = deployed_stack
+        model = await session.get(Model, dep.model_id)
+        model.model_type = "stt"
+        model.architecture = "WhisperForConditionalGeneration"
+        model.source_url = f"https://modelscope.cn/models/openai-mirror/{repo}"
+        dep.spec["image_tag"] = "0.34.0"
+        self._instance(session, dep, status="READY")
+        self._set_phase(session, dep, "FINALIZING")
+        _patch_dispatch(monkeypatch, [], [])
+
+        await advance_deployment(dep.deployment_id)
+
+        (endpoint,) = session._store[ModelEndpoint].values()
+        assert endpoint.path == "audio/transcriptions"
+        expected = ["openai.audio_transcriptions"]
+        if translate:
+            expected.append("openai.audio_translations")
+        assert endpoint.operations == expected
+
     async def test_finalize_idempotent_no_duplicate_endpoint(self, deployed_stack, monkeypatch):
         """FINALIZING 重入（崩溃恢复）不重复建 endpoint——协议集对齐，仍两行。"""
         session, dep, hub = deployed_stack

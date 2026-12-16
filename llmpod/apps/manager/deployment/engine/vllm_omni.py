@@ -92,6 +92,8 @@ class VLLMOmniAdapter(VLLMBaseAdapter):
         model_type: str,
         engine_version: str | None = None,
         architecture: str | None = None,
+        *,
+        model_ref: str | None = None,
     ) -> list[str]:
         """图像端点是否承诺编辑面，取决于 pipeline 是否具备图像条件输入。
 
@@ -100,7 +102,7 @@ class VLLMOmniAdapter(VLLMBaseAdapter):
         （diffusers ``_class_name``）区分：命中 TI2I 白名单才保留编辑面，架构未知同样
         按最保守的「仅生成」处理。
         """
-        faces = super().faces_for(family, model_type, engine_version, architecture)
+        faces = super().faces_for(family, model_type, engine_version, architecture, model_ref=model_ref)
         if model_type == ModelType.IMAGE and not (architecture and architecture.casefold() in cls._TI2I_ARCHITECTURES):
             faces = [face for face in faces if face != OPENAI_IMAGES_EDITS]
         return faces

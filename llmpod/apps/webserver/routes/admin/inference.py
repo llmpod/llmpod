@@ -16,6 +16,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.background import BackgroundTask
 
+from llmpod.config.constants import PLATFORM_PROXY_KEY_NAME
 from llmpod.config.settings import settings
 from llmpod.db import get_db
 from llmpod.permission.permissions import INFERENCE_DEBUG
@@ -25,9 +26,6 @@ from llmpod.services.api_key_service import ensure_active_platform_key
 log = logging.getLogger("llmpod.apps.webserver.admin.inference")
 
 router = APIRouter()
-
-# 平台转发 Key 的保留显示名：转发时按名点查，缺失自动创建、已禁用自动重新启用。
-_PLATFORM_PROXY_KEY_NAME = "control-plane-proxy"
 
 # 转发时丢弃的逐跳响应头（长度/连接由传输层负责，不能透传给客户端）
 _HOP_BY_HOP_HEADERS = frozenset(
@@ -60,7 +58,7 @@ async def forward_inference(
     db: AsyncSession = Depends(get_db),
 ):
     """透传 AI 调用到 proxyserver：注入平台 Key，字节级回传（含 SSE 流式）。"""
-    key = await ensure_active_platform_key(db, name=_PLATFORM_PROXY_KEY_NAME)
+    key = await ensure_active_platform_key(db, name=PLATFORM_PROXY_KEY_NAME)
     await db.commit()
     url = f"{_proxy_base()}/v1/{path}"
 

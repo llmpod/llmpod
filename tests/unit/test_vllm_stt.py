@@ -11,7 +11,7 @@ from llmpod.apps.manager.deployment.engine import get_adapter
 from llmpod.apps.manager.deployment.recommend import recommend_engine
 from llmpod.apps.manager.deployment.schemas import InstanceSpec, Topology
 from llmpod.config.enums import ModelType
-from llmpod.config.operations import OPENAI_AUDIO_TRANSCRIPTIONS
+from llmpod.config.operations import OPENAI_AUDIO_TRANSCRIPTIONS, OPENAI_AUDIO_TRANSLATIONS
 
 
 def _stt_instance(tp: int = 1, port: int = 8000, model_path: str = "/models/whisper", served: str = "whisper"):
@@ -44,9 +44,22 @@ class TestCapabilities:
         assert ModelType.STT in a.supported_categories
         a.validate_category(ModelType.STT)  # 不抛
 
-    def test_stt_operations_only_transcriptions(self):
+    def test_stt_translation_requires_whisper(self):
         a = get_adapter("vllm")
         assert a.faces_for("openai", ModelType.STT) == [OPENAI_AUDIO_TRANSCRIPTIONS]
+        assert a.faces_for("openai", ModelType.STT, "0.34.0", "Qwen3ASRForConditionalGeneration") == [
+            OPENAI_AUDIO_TRANSCRIPTIONS
+        ]
+
+    def test_whisper_translation_version_and_variants(self):
+        a = get_adapter("vllm")
+        arch = "WhisperForConditionalGeneration"
+        both = [OPENAI_AUDIO_TRANSCRIPTIONS, OPENAI_AUDIO_TRANSLATIONS]
+        assert a.faces_for("openai", "stt", "0.9.1", arch) == [OPENAI_AUDIO_TRANSCRIPTIONS]
+        assert a.faces_for("openai", "stt", "0.9.2", arch) == both
+        assert a.faces_for("openai", "stt", "0.34.0", arch, model_ref="openai/whisper-small") == both
+        for ref in ("openai/whisper-small.en", "whisper-large-v3-turbo", "distil-whisper/distil-large-v3"):
+            assert a.faces_for("openai", "stt", "0.34.0", arch, model_ref=ref) == [OPENAI_AUDIO_TRANSCRIPTIONS]
 
     def test_stt_task_vocabulary(self):
         a = get_adapter("vllm")

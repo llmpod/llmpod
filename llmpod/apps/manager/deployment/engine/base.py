@@ -323,6 +323,8 @@ class EngineAdapter(ABC):
         model_type: str,
         engine_version: str | None = None,
         architecture: str | None = None,
+        *,
+        model_ref: str | None = None,
     ) -> list[str]:
         """该族在模型类别与引擎版本下承接的面清单（端点行 operations 的权威来源）。
 
@@ -334,7 +336,7 @@ class EngineAdapter(ABC):
           低于地板不进清单，网关据此对老引擎早拒）。版本未知（None，部署未显式选
           image_tag）不猜测、保守放行，由上游 404 反馈（与镜像解析的保守姿态一致）。
         ``architecture`` 供按模型架构细分能力的引擎使用（如图生图是否可用取决于
-        pipeline 的任务类型），其余引擎忽略。
+        pipeline 的任务类型）。同架构不同权重的差异可用 model_ref（来源或模型名）区分。
         """
         from llmpod.apps.manager.deployment.image_catalog import version_key
 

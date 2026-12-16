@@ -308,6 +308,8 @@ class SGLangAdapter(EngineAdapter):
         model_type: str,
         engine_version: str | None = None,
         architecture: str | None = None,
+        *,
+        model_ref: str | None = None,
     ) -> list[str]:
         """图像端点声明的面，按**模型架构的真实任务类型**派生。
 
@@ -325,7 +327,7 @@ class SGLangAdapter(EngineAdapter):
         ``architecture`` 未知（历史数据/未探测）时按最保守的「仅生成」处理：新端点默认不
         承诺编辑能力，避免再次放行到必然 400 的路径。
         """
-        faces = super().faces_for(family, model_type, engine_version, architecture)
+        faces = super().faces_for(family, model_type, engine_version, architecture, model_ref=model_ref)
         if model_type == ModelType.IMAGE and not (architecture and _is_ti2i_architecture(architecture)):
             faces = [face for face in faces if face != OPENAI_IMAGES_EDITS]
         return faces

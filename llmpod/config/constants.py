@@ -197,3 +197,5 @@ MAX_PAGE_SIZE = 100
 # key = llmpod:apikey:{sha256}，value = Key 配置 JSON（只含哈希，不含明文）。
 # 失效协议：管理端在禁用/删除/变更写 PG 后只做 DEL 不写内容；TTL 300s 兜底。
 APIKEY_CACHE_PREFIX = "llmpod:apikey:"
+# 管理端在线调试专用的平台直发 Key。
+PLATFORM_PROXY_KEY_NAME = "control-plane-proxy"

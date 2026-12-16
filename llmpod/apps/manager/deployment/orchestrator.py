@@ -1348,9 +1348,12 @@ class DeploymentOrchestrator:
                     name=name,
                     # 承接面按族×类别×版本地板裁剪（responses 地板低即整个面不进清单，
                     # 网关对该面早拒）；operations 是运行时候选过滤判据，不再是词表直抄。
-                    # architecture 供文生图按 pipeline 任务类型细分是否支持编辑面。
                     operations=adapter.faces_for(
-                        protocol, model.model_type, config.image_tag, getattr(model, "architecture", None)
+                        protocol,
+                        model.model_type,
+                        config.image_tag,
+                        getattr(model, "architecture", None),
+                        model_ref=getattr(model, "source_url", None) or model.name,
                     ),
                     capabilities=list(adapter.supported_features),
                     health_status="healthy",

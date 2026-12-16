@@ -164,6 +164,44 @@ def _attach_logger(app, db, tmp_path):
     app.state.proxy.log_db = db
 
 
+@pytest.mark.parametrize(
+    ("face", "key_name", "engine", "stream", "expected_format"),
+    [
+        ("translations", "control-plane-proxy", "vllm", True, "json"),
+        ("translations", "control-plane-proxy", "vllm", False, "verbose_json"),
+        ("translations", "regular", "vllm", True, "verbose_json"),
+        ("translations", "control-plane-proxy", "external", True, "verbose_json"),
+        ("transcriptions", "control-plane-proxy", "vllm", True, "verbose_json"),
+    ],
+)
+async def test_debug_whisper_translation_format(monkeypatch, face, key_name, engine, stream, expected_format):
+    def handler(request):
+        assert request.url.path == f"/v1/audio/{face}"
+        assert f'name="response_format"\r\n\r\n{expected_format}\r\n'.encode() in request.content
+        if stream:
+            return httpx.Response(
+                200,
+                text='data: {"choices":[{"delta":{"content":"hello"}}]}\n\ndata: [DONE]\n\n',
+                headers={"content-type": "text/event-stream"},
+            )
+        return httpx.Response(200, json={"text": "hello", "duration": 1.2, "segments": []})
+
+    async for c, db, _, _ in _proxy_app_client([OPENAI_AUDIO_TRANSCRIPTIONS, OPENAI_AUDIO_TRANSLATIONS]):
+        db.all(ApiKey)[0].name = key_name
+        db.all(ModelEndpoint)[0].engine_type = engine
+        async with AsyncClient(transport=httpx.MockTransport(handler)) as upstream:
+            monkeypatch.setattr(app_mod, "get_transcriptions_client", lambda *_: upstream)
+            resp = await c.post(
+                f"/v1/audio/{face}",
+                data={"model": "m1", "stream": str(stream).lower(), "response_format": "verbose_json"},
+                files={"file": ("clip.mp3", b"test", "audio/mpeg")},
+                headers=AUTH,
+            )
+        assert resp.status_code == 200
+        assert "hello" in resp.text
+        assert ("[DONE]" in resp.text) == stream
+
+
 @pytest.fixture
 async def billed_audio(tmp_path):
     from unittest.mock import AsyncMock, Mock

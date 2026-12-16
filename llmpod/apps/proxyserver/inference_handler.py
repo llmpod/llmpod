@@ -58,11 +58,13 @@ from llmpod.apps.proxyserver.request_body import BodyTooLargeError, read_json_bo
 from llmpod.apps.proxyserver.request_logger import RequestLogRecord
 from llmpod.apps.proxyserver.routing import compute_boundary_hashes, route_reason
 from llmpod.apps.proxyserver.snapshot import MaintenanceState, RouteEntry, RouteTarget
+from llmpod.config.constants import PLATFORM_PROXY_KEY_NAME
 from llmpod.config.enums import AffinityFailoverPolicy
 from llmpod.config.operations import (
     ANTHROPIC_MESSAGES,
     IMAGE_OPERATIONS,
     OPENAI_AUDIO_SPEECH,
+    OPENAI_AUDIO_TRANSLATIONS,
     OPENAI_IMAGES_EDITS,
     TRANSCRIPTION_OPERATIONS,
 )
@@ -1449,13 +1451,25 @@ async def _forward_with_failover(
         reason = route_reason(retried=attempt > 0, via_affinity=selection.via_affinity)
         tried = tried | {target.endpoint_id}
         client = get_client(target.api_base, target.api_key)
+        # 在线调试可同时选择详细 JSON 和流式，vLLM 只允许整包返回详细分段。
+        # 仅调整本次转发，保留原始请求供日志和切换到其他上游时使用。
+        payload = body
+        if (
+            operation == OPENAI_AUDIO_TRANSLATIONS
+            and target.engine_type == "vllm"
+            and ctx.tenant_id is None
+            and ctx.key_name == PLATFORM_PROXY_KEY_NAME
+            and body.get("stream")
+            and body.get("response_format") == "verbose_json"
+        ):
+            payload = {**body, "response_format": "json"}
         try:
             result = await _forward_bounded(
                 adapter,
                 client,
                 target,
                 alias_name=entry.name,
-                payload=body,
+                payload=payload,
                 timeout=deadline,
                 passthrough_headers=passthrough_headers,
                 files=files,

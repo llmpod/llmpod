@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import re
 
 from llmpod.apps.manager.deployment.engine.base import (
     KVCacheDtypeOption,
@@ -25,6 +26,7 @@ from llmpod.config.operations import (
     OPENAI_RERANK,
     OPENAI_RESPONSES,
     OPENAI_AUDIO_TRANSCRIPTIONS,
+    OPENAI_AUDIO_TRANSLATIONS,
 )
 from llmpod.core.exceptions import LLMPodValidationError
 
@@ -62,6 +64,7 @@ class VLLMAdapter(VLLMBaseAdapter):
         OPENAI_EMBEDDINGS,
         OPENAI_RERANK,
         OPENAI_AUDIO_TRANSCRIPTIONS,
+        OPENAI_AUDIO_TRANSLATIONS,
     ]
     supported_parallel = ["tp", "pp"]  # ep 未测不声明；cann 的 pp 硬拒见 single_node_arch_labels
     supports_multinode = True  # nvidia 走 torch-elastic；cann 的多机硬拒见 single_node_arch_labels
@@ -310,8 +313,29 @@ class VLLMAdapter(VLLMBaseAdapter):
     # responses/api_router.py 且 0.15.1 起无条件挂载；0.23.0/0.26.0/0.27.1/0.30.0/0.34.0
     # 本地镜像工件复核，0.34.0 真机 E2E 全通）
     supported_protocols = ["openai", "anthropic"]
-    protocol_floors = {OPENAI_RESPONSES: "0.15.0"}
+    # vllm/entrypoints/openai/api_server.py 在 v0.9.1 无 /v1/audio/translations，
+    # v0.9.2 开始注册。v0.34.0 + Whisper Small 已验证整包和流式翻译。
+    protocol_floors = {OPENAI_RESPONSES: "0.15.0", OPENAI_AUDIO_TRANSLATIONS: "0.9.2"}
     default_protocol = "openai"
+
+    @classmethod
+    def faces_for(
+        cls,
+        family: str,
+        model_type: str,
+        engine_version: str | None = None,
+        architecture: str | None = None,
+        *,
+        model_ref: str | None = None,
+    ) -> list[str]:
+        faces = super().faces_for(family, model_type, engine_version, architecture, model_ref=model_ref)
+        if OPENAI_AUDIO_TRANSLATIONS in faces:
+            # 多语言 Whisper 才能译为英文。.en 和 turbo 共用同一架构但仅适合转写。
+            whisper = (architecture or "").casefold() in {"whisperforconditionalgeneration", "whisper"}
+            if not whisper or re.search(r"(?i)(?:\.en|turbo|distil-whisper)\b", model_ref or ""):
+                faces.remove(OPENAI_AUDIO_TRANSLATIONS)
+        return faces
+
     # tool calling 解析器兜底值：对多数 instruct 模型合适，也是未知家族的默认值。
     # --enable-auto-tool-choice 必须配 --tool-call-parser（vLLM 启动即强校验），故不能为 None。
     # hermes 自 0.7.x 起注册在册（各版本 registry 均有），是全版本安全的兜底。
