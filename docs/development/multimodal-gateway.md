@@ -102,6 +102,12 @@ JSON 使用 `application/json`，multipart 使用带 `boundary` 的 `multipart/f
 
 转写可配置追加 `transcript.text.*` 镜像事件，默认关闭。开启时同一段文字可能同时出现在两种事件中。翻译不追加镜像。
 
+表中列出网关支持的形态，实际能力取决于引擎版本和模型。以本地 vLLM 0.34.0 部署的 `whisper-small` 为例。
+
+- 在线调试同时选详细 JSON 和流式时，网关仅对本次转发使用 `json` 并移除 `timestamp_granularities[]`。返回文本增量，不含分段时间戳。直接使用普通 API Key 调用时请自行选择兼容的参数组合。
+- 非流式 `text` 若收到 vLLM 的 JSON 响应，网关提取 `text` 返回纯文本，保留计量信息。该版本的 Whisper 不提供 SRT、VTT 或说话人区分，传 `word` 也不保证返回逐词时间戳。
+- `prompt` 原样转发。对照测试时先不传，再传与音频相关的前文。若详细结果只含长录音的部分分段，可用普通 JSON 核对首尾内容。上游已记录[没有时间戳时丢失转写文本的问题](https://github.com/vllm-project/vllm/issues/59345)。
+
 ## 音色管理
 
 自定义音色按 **API Key** 隔离。注册、查询、删除不产生推理费用或推理日志，注册和删除成功会记录审计。音色管理复用合成端点，实际支持的注册方式由引擎决定。
@@ -153,7 +159,7 @@ JSON 使用 `application/json`，multipart 使用带 `boundary` 的 `multipart/f
 | `POST /endpoints/{endpoint_id}/delete` | 删除端点及其路由绑定 |
 | `POST /endpoints/test` | 传 `endpoint_id` 复用已存配置，或直接传 `protocol`、`api_base`、`served_model` 及可选 `api_key`。顶层 `operations` 可覆盖本次探测操作，取首项 |
 
-以下示例登记一个同时支持生成和编辑的外部模型。内置部署支持图像生成、语音转写和语音合成。图像编辑取决于引擎和模型架构，音频翻译需使用支持该操作的外部端点。
+以下示例登记一个同时支持生成和编辑的外部模型。内置部署支持图像生成、语音转写和语音合成。图像编辑取决于引擎和模型架构。音频翻译可使用支持该操作的外部端点，或本地 vLLM 0.9.2 及以上版本部署的多语言 Whisper。平台对 `.en`、`turbo`、`distil-whisper` 变体只开放转写。
 
 ```json
 {

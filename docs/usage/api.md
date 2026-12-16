@@ -94,6 +94,12 @@ curl --fail-with-body "$LLMPOD_BASE_URL/v1/audio/translations" \
   --form-string 'model=<stt-alias>' -F 'file=@sample.wav' -F 'response_format=text'
 ```
 
+### Whisper 转写与翻译
+
+先用 `response_format=json` 且不传 `prompt` 建立对照。Whisper 会把 `prompt` 当作前文，适合提供上一段录音的文字或相关专名。随意填写数字可能导致漏句。需要翻译为英文时，选择支持翻译的多语言模型。
+
+本地 vLLM 的流式调用建议用 `stream=true` 和 `response_format=json`。需要分段时间戳时关闭流式，选择 `verbose_json`。详细格式会改变 Whisper 的解码方式，文本可能与普通 JSON 有差异，长音频请核对首尾是否完整。
+
 ### 图片计费
 
 生成和编辑均按最长边匹配路由的 `image_tiers`。指定具体尺寸时按请求尺寸预扣和结算。使用 `size=auto`、省略尺寸或尺寸无法解析时，先按最高单价乘以请求张数 `n` 冻结额度，再按每张终图的尺寸结算，最多计 `n` 张。差额解冻。没有覆盖对应尺寸的价格档时，该图不计费。
