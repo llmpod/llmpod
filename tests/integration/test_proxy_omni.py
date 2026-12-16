@@ -230,6 +230,37 @@ async def billed_audio(tmp_path):
         yield c, db, redis, app, held
 
 
+@pytest.mark.parametrize("local", [True, False])
+async def test_stt_rounded_json_duration_keeps_original_usage(monkeypatch, billed_audio, local):
+    import io
+    import wave
+
+    c, db, _, app, held = billed_audio
+    if not local:
+        db.all(ModelEndpoint)[0].deployment_id = None
+    result = {"text": "hello", "usage": {"type": "duration", "seconds": 1}}
+    # WAV 实际只有半秒，vLLM 的普通 JSON 向上取整为 1 秒。
+    audio = io.BytesIO()
+    with wave.open(audio, "wb") as wav:
+        wav.setparams((1, 2, 16000, 0, "NONE", "NONE"))
+        wav.writeframes(bytes(16000))
+    async with AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, json=result))) as upstream:
+        monkeypatch.setattr(app_mod, "get_transcriptions_client", lambda *_: upstream)
+        resp = await c.post(
+            "/v1/audio/transcriptions",
+            data={"model": "m1"},
+            files={"file": ("a.wav", audio.getvalue(), "audio/wav")},
+            headers=AUTH,
+        )
+    assert resp.json() == result
+    await asyncio.gather(*app.state.proxy.log_tasks)
+    (row,) = db.all(RequestLog)
+    assert row.upstream_usage == result["usage"]
+    assert row.usage_source == ("media" if local else "upstream")
+    assert row.stt_seconds == (Decimal("0.5") if local else Decimal(1))
+    assert row.cost == held.settle.await_args.args[0] == row.stt_seconds * Decimal("0.25")
+
+
 @pytest.mark.parametrize("face", ["transcriptions", "translations"])
 @pytest.mark.parametrize("local", [True, False])
 async def test_vllm_stt_text_keeps_usage(monkeypatch, billed_audio, face, local):
@@ -773,13 +804,15 @@ class TestTranscriptions:
 
     @pytest.mark.parametrize("stream", [True, False])
     @pytest.mark.parametrize("known", [True, False])
-    async def test_token_usage_kept_when_seconds_absent(self, client, monkeypatch, tmp_path, stream, known):
+    @pytest.mark.parametrize("priced", [True, False])
+    async def test_token_usage_kept_when_seconds_absent(self, client, monkeypatch, tmp_path, stream, known, priced):
         import io
         import wave
 
         c, db, redis, app = client
         _attach_logger(app, db, tmp_path)
-        db.all(Route)[0].stt_price_per_second = Decimal("0.01")
+        if priced:
+            db.all(Route)[0].stt_price_per_second = Decimal("0.01")
         audio = io.BytesIO()
         with wave.open(audio, "wb") as wav:
             wav.setparams((1, 2, 16000, 0, "NONE", "NONE"))
@@ -811,7 +844,7 @@ class TestTranscriptions:
         assert row.upstream_usage == usage
         assert row.usage_source == ("media" if known else "missing")
         assert row.stt_seconds == (Decimal(1) if known else None)
-        assert row.cost == (Decimal("0.01") if known else None)
+        assert row.cost == (Decimal("0.01") if known and priced else None)
 
     async def test_stream_mirror_off_by_default(self, client, monkeypatch, tmp_path):
         """镜像默认关：客户端只见上游 chunk 事件，无 transcript.text.* 镜像。"""

@@ -312,40 +312,42 @@ class TestImageRequestCount:
 
 class TestSttSettleSeconds:
     def test_fallback_only_without_upstream_signal(self):
-        """上游信号优先（含 0 秒），无信号按文件解析时长结算。"""
-        entry = _entry(stt_price_per_second=Decimal("0.01"))
         payload = {"__files": [{"field": "file", "size": 128000, "seconds": 10.0}]}
-        assert stt_settle_seconds(OPENAI_AUDIO_TRANSCRIPTIONS, entry, None, payload) == 10.0
-        # 流内无 usage 的空 usage 同样回落
-        assert stt_settle_seconds(OPENAI_AUDIO_TRANSCRIPTIONS, entry, {}, payload) == 10.0
-        # 上游已报秒（0 秒也是真实信号）不回落
-        assert stt_settle_seconds(OPENAI_AUDIO_TRANSCRIPTIONS, entry, {"seconds": 5.0}, payload) is None
-        assert stt_settle_seconds(OPENAI_AUDIO_TRANSCRIPTIONS, entry, {"seconds": 0.0}, payload) is None
-        # 未配按秒价：回落秒数无处结算，保持 None（usage 不被塞估算值）
-        assert stt_settle_seconds(OPENAI_AUDIO_TRANSCRIPTIONS, _entry(), None, payload) is None
-        # 非转写操作不回落
-        assert stt_settle_seconds(OPENAI_CHAT, entry, None, payload) is None
+        for usage in (None, {}):
+            assert stt_settle_seconds(OPENAI_AUDIO_TRANSCRIPTIONS, usage, payload) == (10.0, "media")
+        for seconds in (0.0, 5.0):
+            usage = {"seconds": seconds}
+            assert stt_settle_seconds(OPENAI_AUDIO_TRANSCRIPTIONS, usage, payload) == (seconds, "upstream")
+        assert stt_settle_seconds(OPENAI_CHAT, None, payload) == (None, "missing")
+
+    def test_only_restore_local_vllm_rounded_duration(self):
+        payload = {"__files": [{"field": "file", "seconds": 18.97}]}
+        for seconds, expected in [(19, (18.97, "media")), (0, (0, "upstream")), (20, (20, "upstream"))]:
+            usage = {"seconds": seconds, "upstream_usage": {"type": "duration", "seconds": seconds}}
+            assert stt_settle_seconds(OPENAI_AUDIO_TRANSCRIPTIONS, usage, payload, local_vllm=True) == expected
+            assert stt_settle_seconds(OPENAI_AUDIO_TRANSCRIPTIONS, usage, payload) == (seconds, "upstream")
+        usage = {"seconds": 19, "upstream_usage": {"duration": 19}}
+        assert stt_settle_seconds(OPENAI_AUDIO_TRANSCRIPTIONS, usage, payload, local_vllm=True) == (19, "upstream")
 
     def test_unknown_duration_only_affects_reservation(self):
         entry = _entry(stt_price_per_second=Decimal("0.01"))
         payload = {"__files": [{"field": "file", "size": 160000}]}
         assert estimate_cost(entry, OPENAI_AUDIO_TRANSCRIPTIONS, payload) == Decimal("0.10")
-        assert stt_settle_seconds(OPENAI_AUDIO_TRANSCRIPTIONS, entry, None, payload) is None
-        assert stt_settle_seconds(OPENAI_AUDIO_TRANSCRIPTIONS, entry, {"total_tokens": 12}, payload) is None
+        assert stt_settle_seconds(OPENAI_AUDIO_TRANSCRIPTIONS, None, payload) == (None, "missing")
+        assert stt_settle_seconds(OPENAI_AUDIO_TRANSCRIPTIONS, {"total_tokens": 12}, payload) == (None, "missing")
 
     def test_invalid_seconds_do_not_override_file_or_enter_ledger(self):
         entry = _entry(stt_price_per_second=Decimal("0.01"))
         payload = {"__files": [{"field": "file", "size": 4096, "seconds": 1.5}]}
         for bad in (True, -1, "2.5", float("inf"), float("nan"), 10**1000):
             usage = {"seconds": bad}
-            assert stt_settle_seconds(OPENAI_AUDIO_TRANSCRIPTIONS, entry, usage, payload) == 1.5
+            assert stt_settle_seconds(OPENAI_AUDIO_TRANSCRIPTIONS, usage, payload) == (1.5, "media")
             assert compute_cost(entry, OPENAI_AUDIO_TRANSCRIPTIONS, usage) is None
             assert metering_columns(entry, usage)[0] is None
 
     def test_message_attachments_do_not_count_as_transcription_time(self):
-        entry = _entry(stt_price_per_second=Decimal("0.01"))
         payload = {"__files": [{"field": "file", "seconds": 1.5}, {"field": "reference", "seconds": 22}]}
-        assert stt_settle_seconds(OPENAI_AUDIO_TRANSCRIPTIONS, entry, None, payload) == 1.5
+        assert stt_settle_seconds(OPENAI_AUDIO_TRANSCRIPTIONS, None, payload) == (1.5, "media")
 
 
 class TestTypedInputsNoCrash:

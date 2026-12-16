@@ -44,7 +44,6 @@ from llmpod.apps.proxyserver.pricing import (
     metering_columns,
     parse_image_count,
     stt_settle_seconds,
-    stt_usage_seconds,
 )
 from llmpod.apps.proxyserver.protocol import (
     ADAPTERS,
@@ -1643,7 +1642,7 @@ async def respond(
         usage_estimated = True
         result.usage = usage
     if operation in TRANSCRIPTION_OPERATIONS:
-        usage, usage_estimated = _complete_transcription_usage(usage, body, operation, entry)
+        usage, usage_estimated = _complete_transcription_usage(usage, body, operation, target)
         result.usage = usage
     await asyncio.gather(
         settle_usage(redis, ctx, entry.name, usage, reserved),
@@ -1692,25 +1691,29 @@ def _response_log_payload(result) -> dict | None:
     return result.body
 
 
-def _complete_transcription_usage(usage: dict | None, body: dict, operation: str, entry) -> tuple[dict, bool]:
-    """流式和非流式同一口径。缺少时长时不将字节预估当成实际用量。"""
+def _complete_transcription_usage(
+    usage: dict | None, body: dict | None, operation: str, target: RouteTarget | None
+) -> tuple[dict, bool]:
+    """流式和非流式同一口径，原始上报留在 upstream_usage 供对账。"""
     result = dict(usage or {})
-    if stt_usage_seconds(result) is not None:
-        result["usage_source"] = "upstream"
-        return result, False
-    result.pop("seconds", None)
-    if entry is None or entry.stt_price_per_second is None:
-        return result, False
-    seconds = stt_settle_seconds(operation, entry, result, body)
+    seconds, source = stt_settle_seconds(
+        operation, usage, body, local_vllm=bool(target and target.deployment_id and target.engine_type == "vllm")
+    )
     if seconds is None:
-        result["usage_source"] = "missing"
-        return result, False
-    result.update(seconds=seconds, usage_source="media")
-    return result, True
+        result.pop("seconds", None)
+    else:
+        result["seconds"] = seconds
+    result["usage_source"] = source
+    return result, source == "media"
 
 
 def _complete_stream_usage(
-    usage: dict | None, billable_parts: list[str], body: dict, operation: str, status: str, entry=None
+    usage: dict | None,
+    billable_parts: list[str],
+    body: dict,
+    operation: str,
+    status: str,
+    target: RouteTarget | None = None,
 ) -> tuple[dict, bool]:
     """补全流式用量，返回 (usage, 是否使用估算)；中断时部分上报值仅是下界。
 
@@ -1721,8 +1724,8 @@ def _complete_stream_usage(
             # 断流或报错时，只有计量帧而无文本不结算。部分输出只认上游秒数。
             if not billable_parts:
                 return {"upstream_usage": (usage or {}).get("upstream_usage")}, False
-            return _complete_transcription_usage(usage, body, operation, entry=None)
-        return _complete_transcription_usage(usage, body, operation, entry)
+            return _complete_transcription_usage(usage, None, operation, target)
+        return _complete_transcription_usage(usage, body, operation, target)
     if operation in IMAGE_OPERATIONS:
         # 只有适配器确认交付的终图可以结算。预览后断流不得用预扣张数补齐。
         return dict(usage or {}), False
@@ -1865,7 +1868,7 @@ async def _stream_body(
             # 任何已交付内容）时保持 usage=None——没有可归属的生成用量。
             usage_estimated = False
             if status != "error" or usage is not None or billable_parts:
-                usage, usage_estimated = _complete_stream_usage(usage, billable_parts, body, operation, status, entry)
+                usage, usage_estimated = _complete_stream_usage(usage, billable_parts, body, operation, status, target)
             await asyncio.gather(
                 settle_usage(redis, ctx, entry.name, usage, reserved),
                 _settle_billing(held, entry, target, adapter, usage, operation, request_id),

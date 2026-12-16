@@ -113,18 +113,31 @@ def _seconds_cost(price: Decimal | None, usage: dict) -> Decimal | None:
     return Decimal(str(seconds)) * price
 
 
-def stt_settle_seconds(operation: str, entry: RouteEntry, usage: dict | None, payload: dict | None) -> float | None:
-    """上游未报秒数时，取 STT 主文件解析的时长。未知时不按字节估价结算。
+def stt_settle_seconds(
+    operation: str, usage: dict | None, payload: dict | None, *, local_vllm: bool = False
+) -> tuple[int | float | None, str]:
+    """计量不依赖定价。断流时调用方不提供文件，避免按完整音频补算。"""
+    if operation not in TRANSCRIPTION_OPERATIONS:
+        return None, "missing"
+    reported = stt_usage_seconds(usage)
+    files = [m for m in (payload or {}).get("__files") or [] if isinstance(m, dict) and m.get("field") == "file"]
+    media = stt_usage_seconds(files[0]) if len(files) == 1 else None
+    if reported is None:
+        return (media, "media") if media is not None else (None, "missing")
 
-    已报秒数（含 0）、未按秒定价或缺乏可靠文件时长时，均无需回填。
-    两个 STT 端点只接收一个 file，参考音频等附件不计入转写时长。
-    """
-    if operation not in TRANSCRIPTION_OPERATIONS or entry.stt_price_per_second is None:
-        return None
-    if stt_usage_seconds(usage) is not None or not payload:
-        return None
-    files = [m for m in payload.get("__files") or [] if isinstance(m, dict) and m.get("field") == "file"]
-    return stt_usage_seconds(files[0]) if len(files) == 1 else None
+    # 本地 vLLM 的普通 JSON 用 ceil(duration)，详细格式上报小数。仅在主文件时长
+    # 能核对该取整值时还原精度，保留显式零、不同口径和外部供应商的计量。
+    upstream = (usage or {}).get("upstream_usage") or {}
+    if (
+        local_vllm
+        and upstream.get("type") == "duration"
+        and upstream.get("seconds") == reported
+        and media is not None
+        and 0 < media < reported
+        and reported == math.ceil(media)
+    ):
+        return media, "media"
+    return reported, "upstream"
 
 
 # 请求和成品都没有可用尺寸时，沿用原有的 1024 档估算。

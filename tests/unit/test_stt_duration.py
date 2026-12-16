@@ -41,7 +41,7 @@ def test_gapless_mp3_rate_does_not_change_billed_duration(header, length):
     )
     payload = _audio(_mp3(header, length))
     assert estimate_cost(entry, OPENAI_AUDIO_TRANSLATIONS, payload) == Decimal("0.02976")
-    assert stt_settle_seconds(OPENAI_AUDIO_TRANSLATIONS, entry, None, payload) == 2.976
+    assert stt_settle_seconds(OPENAI_AUDIO_TRANSLATIONS, None, payload) == (2.976, "media")
 
 
 def test_non_stt_requests_and_secondary_parts_skip_audio_timing():
