@@ -25,7 +25,7 @@
 | 直连网关 | `GET /api/v1/proxy-endpoint` 返回 `data.base_url`，拼接上表路径，保留一个 `/v1`。网关鉴权为 `Authorization: Bearer <API Key>` | 直接返回上表结果。网关为这 8 个接口设置 `x-request-id` 响应头，默认 CORS 未向跨源脚本暴露此头 |
 | 管理端调试转发 | 登录令牌，需 `platform:inference_debug:exec`。以 `/api/v1/admin/inference/` 替换 `/v1/`，如 `POST /api/v1/admin/inference/audio/speech` | 通过控制面鉴权后透传网关状态码和响应体，支持 multipart 和流式响应。登录或权限错误仍为控制面格式 |
 
-**管理端转发只支持 GET、POST，当前不转发查询参数。**因此音色列表经此入口无法按 `model` 获取预置音色，删除仅可直连网关。转发使用共享平台 Key，音色归该 Key，调用不扣租户钱包余额。
+管理端转发支持 GET、POST 并保留查询参数。DELETE 仅开放给 `/audio/voices/{id}`。转发使用共享平台 Key，音色归该 Key，调用不扣租户钱包余额。
 
 上表中所有网关 POST 的 `model` 均为**已发布的模型别名**（路由 `name`）。以下接口的可见范围不同。
 
@@ -140,8 +140,9 @@ JSON 使用 `application/json`，multipart 使用带 `boundary` 的 `multipart/f
 }
 ```
 
-- `uploaded_voices` 始终列出当前 Key 的全部自定义音色，**不按模型过滤**。`created_at` 为 ISO 8601 字符串或 `null`。
-- `voices` 为上游预置名称数组。未传 `model`、没有可用合成端点或预置查询失败时为 `[]`。传入的模型仍须存在且已授权。
+- 不带 `model` 时，`uploaded_voices` 列出当前 Key 的全部注册记录，便于管理。`created_at` 为 ISO 8601 字符串或 `null`。
+- 带 `model` 时，仅列出当前 Key 在该模型可用合成端点上的自定义音色。如果上游提供上传清单，还会核对音色是否仍在注册端点上。
+- `voices` 是该模型各候选端点共同支持的预置音色。排除上传音色、内部名称、同名自定义音色遮蔽的预置名和本地 vLLM-Omni 的 `default` 占位符。未传 `model`、没有合成端点或部分端点查询失败时，预置音色为空。全部候选端点查询失败时返回 502（`voice_list_unavailable`）。
 - `DELETE /v1/audio/voices/{id}` 使用注册返回的 ID，无请求体。成功返回 `{"success":true}`。记录不存在或不属于当前 Key 均返回 404。
 - 找不到原端点时返回 503。外部端点返回 404 时，只有错误码为 `voice_not_found` 才视为已删除。删除失败或上游仍在处理时，网关会保留映射，方便重试。
 

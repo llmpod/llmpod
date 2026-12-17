@@ -1625,6 +1625,110 @@ class TestVoices:
         assert names == ["myvoice"]
         assert "engine_name" not in json.dumps(body)  # 引擎真名永不示出
 
+    @pytest.mark.parametrize("second_down", [True, False])
+    async def test_list_voices_for_model(self, client, monkeypatch, second_down):
+        from llmpod.apps.proxyserver import voices_api
+        from llmpod.models import VoiceMapping
+
+        c, db, *_ = client
+        db.all(ModelEndpoint)[0].engine_type = "vllm-omni"
+        db.preload(
+            ModelEndpoint(
+                id=11,
+                deployment_id="dep-1",
+                protocol="openai",
+                engine_type="vllm-omni",
+                api_base="http://second.test",
+                served_model="internal-m1",
+                name="other",
+                operations=[OPENAI_AUDIO_SPEECH],
+                enabled=True,
+                health_status="healthy",
+            )
+        )
+        db.preload(RouteBinding(id=2, route_id=1, endpoint_id=11, weight=1, priority=10, enabled=True))
+        for i, (key, deployment, endpoint, display) in enumerate(
+            [
+                (1, "dep-1", 10, "mine"),
+                (1, "dep-2", 10, "other-model"),
+                (1, "dep-1", 12, "other-replica"),
+                (1, "dep-1", 10, "lost"),
+                (2, "dep-1", 10, "other-key"),
+                (1, "dep-1", 11, "second"),
+            ],
+            start=1,
+        ):
+            db.preload(
+                VoiceMapping(
+                    id=i,
+                    platform_id=f"voice_{i}",
+                    display_name=display,
+                    api_key_id=key,
+                    engine_name=f"t0k{key}test{i}",
+                    deployment_id=deployment,
+                    endpoint_id=endpoint,
+                )
+            )
+
+        def handler(request):
+            if request.url.host == "second.test":
+                if second_down:
+                    return httpx.Response(503)
+                return httpx.Response(
+                    200,
+                    json={
+                        "voices": ["shared", "mine", "default", "only-second"],
+                        "uploaded_voices": [{"id": "t0k1test6"}],
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "voices": [
+                        "default",
+                        "  ",
+                        "shared",
+                        "only-first",
+                        "shared",
+                        "mine",
+                        "t0k1test1",
+                        "t0k2test5",
+                        "private",
+                        "t0k9unlisted",
+                    ],
+                    "uploaded_voices": [{"id": v} for v in ["t0k1test1", "t0k1test2", "t0k2test5", "private"]],
+                },
+            )
+
+        async with AsyncClient(transport=httpx.MockTransport(handler)) as upstream:
+            monkeypatch.setattr(voices_api, "get_shared_client", lambda: upstream)
+            resp = await c.get("/v1/audio/voices?model=m1", headers=AUTH)
+        assert resp.status_code == 200
+        assert resp.json()["voices"] == ([] if second_down else ["shared"])
+        assert {v["name"] for v in resp.json()["uploaded_voices"]} == ({"mine"} if second_down else {"mine", "second"})
+        assert "t0k" not in resp.text
+
+    @pytest.mark.parametrize("failed", [False, True])
+    async def test_list_omni_placeholder_or_failure(self, client, monkeypatch, failed):
+        from llmpod.apps.proxyserver import voices_api
+
+        c, db, *_ = client
+        db.all(ModelEndpoint)[0].engine_type = "vllm-omni"
+
+        def handler(request):
+            if failed:
+                return httpx.Response(500)
+            return httpx.Response(200, json={"voices": ["default"], "uploaded_voices": []})
+
+        async with AsyncClient(transport=httpx.MockTransport(handler)) as upstream:
+            monkeypatch.setattr(voices_api, "get_shared_client", lambda: upstream)
+            resp = await c.get("/v1/audio/voices?model=m1", headers=AUTH)
+        if failed:
+            assert resp.status_code == 502
+            assert resp.json()["error"]["code"] == "voice_list_unavailable"
+        else:
+            assert resp.json() == {"voices": [], "uploaded_voices": []}
+
     async def test_create_swaps_name_and_consent(self, client, monkeypatch):
         """注册：上游收到的 name 是网关生成的引擎名（不是调用方起的名）。"""
         c, db, redis, app = client

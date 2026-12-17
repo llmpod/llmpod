@@ -169,6 +169,24 @@ class TestForwardNonStream:
         assert captured["url"].endswith("/v1/models")
         assert captured["has_ct"] is False  # 空 body 不注入 Content-Type
 
+    async def test_voices_model_query_and_scoped_delete(self, client, session, monkeypatch):
+        requests = []
+
+        def handler(request):
+            requests.append(request)
+            return _upstream_response(json_body={"success": True})
+
+        _install_transport(monkeypatch, handler)
+        model = "中文/Voice + A&B"
+        assert (await client.get(f"{BASE}/audio/voices", params={"model": model})).status_code == 200
+        assert requests[0].url.params["model"] == model
+        assert (await client.delete(f"{BASE}/audio/voices/voice_aaa111")).status_code == 200
+        assert requests[1].method == "DELETE"
+        assert requests[1].url.path == "/v1/audio/voices/voice_aaa111"
+        assert requests[1].headers["authorization"] == f"Bearer {STUB_KEY.plaintext}"
+        assert (await client.delete(f"{BASE}/models/other")).status_code == 405
+        assert len(requests) == 2
+
     async def test_upstream_error_status_passthrough(self, client: AsyncClient, session, monkeypatch):
         def handler(_request: httpx.Request) -> httpx.Response:
             return _upstream_response(status=429, json_body={"error": {"message": "rate limited"}})

@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 
 import httpx
@@ -38,7 +39,9 @@ from llmpod.apps.proxyserver.protocol.base import (
     normalize_api_base,
 )
 from llmpod.apps.proxyserver.request_body import BodyTooLargeError, read_json_bounded
+from llmpod.apps.proxyserver.snapshot import RouteTarget
 from llmpod.apps.proxyserver.voice import (
+    RegisteredVoice,
     VOICE_NOT_FOUND_MESSAGE,
     consent_placeholder,
     generate_engine_name,
@@ -199,25 +202,49 @@ async def _voice_create_fields(request: Request) -> tuple[dict, list]:
 
 
 async def handle_voice_list(runtime, request: Request, db, redis):
-    """GET /v1/audio/voices：本 Key 的音色 +（带 model 时）引擎预置音色。
-
-    响应形状对齐 omni（``{"voices": [...], "uploaded_voices": [...]}``）；
-    uploaded_voices 恒来自映射表（只含本 Key 的），voices（预置）仅当带
-    ``model`` 查询参数时代理上游取得——预置音色是引擎侧事实，不猜不缓存。
-    """
+    """无 model 时管理本 Key 全部音色；指定 model 时仅提供该路由可用的合成选项。"""
     model = request.query_params.get("model")
     try:
         ctx, entry = await _admit(runtime, request, db, redis, model=model)
     except HandledError as e:
         return _voice_reject(e)
 
-    presets: list[str] = []
-    if entry is not None:
-        target = _speech_capable_target(entry)
-        if target is not None:
-            presets = await _fetch_preset_voices(target)
+    targets = _face_candidates(entry, OPENAI_AUDIO_SPEECH) if entry is not None else ()
+    if targets:
+        # 等待各副本响应期间不占用数据库连接。
+        await db.rollback()
+    catalogs = await asyncio.gather(*(_fetch_voices(target) for target in targets))
+    if targets and all(catalog is None for catalog in catalogs):
+        return error_response("openai", 502, "voice list unavailable", "api_error", "voice_list_unavailable")
 
     rows = list((await db.execute(select(VoiceMapping).where(VoiceMapping.api_key_id == ctx.key_id))).scalars())
+    presets: list[str] = []
+    if entry is not None:
+        # 预置名不绑定端点，合成时可能分流至任一候选；无法确认的预置名不展示。
+        # 本 Key 下同名的自定义音色在 resolve_voice 中优先于预置名。
+        shadowed = {row.display_name for row in rows}
+        if catalogs and all(catalog is not None for catalog in catalogs):
+            names = [catalog[0] for catalog in catalogs if catalog is not None]
+            common = set.intersection(*map(set, names))
+            presets = [name for name in dict.fromkeys(names[0]) if name in common and name.lower() not in shadowed]
+
+        # 每个注册音色只在自己的端点上合成，其他副本缺少该样本不影响可用性。
+        by_endpoint = {
+            target.endpoint_id: (target, catalog[1])
+            for target, catalog in zip(targets, catalogs, strict=True)
+            if catalog is not None
+        }
+        available = []
+        for row in rows:
+            if row.endpoint_id not in by_endpoint:
+                continue
+            target, uploaded_names = by_endpoint[row.endpoint_id]
+            if RegisteredVoice.from_row(row).available_on(target) and (
+                uploaded_names is None or row.engine_name in uploaded_names
+            ):
+                available.append(row)
+        rows = available
+
     uploaded = [
         {
             "id": row.platform_id,
@@ -229,19 +256,41 @@ async def handle_voice_list(runtime, request: Request, db, redis):
     return JSONResponse({"voices": presets, "uploaded_voices": uploaded})
 
 
-async def _fetch_preset_voices(target) -> list[str]:
-    """代理上游 GET /v1/audio/voices 取预置音色清单（失败回空清单，不阻断列举）。"""
+async def _fetch_voices(target: RouteTarget) -> tuple[list[str], set[str] | None] | None:
+    """区分上游未提供上传清单与明确返回空清单，永不直接公开上游上传记录。"""
     url = normalize_api_base(target.api_base).rstrip("/") + _VOICES_FACE_PATH
-    client = get_shared_client()
     try:
-        resp = await client.get(url, headers=bearer_auth_headers(target.api_key))
+        resp = await get_shared_client().get(url, headers=bearer_auth_headers(target.api_key), timeout=5.0)
         resp.raise_for_status()
-        dumped = resp.json()
-        voices = dumped.get("voices") if isinstance(dumped, dict) else None
-        return [v for v in voices if isinstance(v, str)] if isinstance(voices, list) else []
-    except Exception:
-        log.exception("preset voices fetch failed (endpoint=%s)", target.endpoint_id)
-        return []
+        data = resp.json()
+        if not isinstance(data, dict) or not isinstance(data.get("voices"), list):
+            raise ValueError("invalid voice list")
+        uploaded = data.get("uploaded_voices")
+        uploaded_names = None
+        if uploaded is not None:
+            if not isinstance(uploaded, list):
+                raise ValueError("invalid uploaded voice list")
+            uploaded_names = {
+                value.strip().lower()
+                for item in uploaded
+                for value in ((item.get("id"), item.get("name")) if isinstance(item, dict) else (item,))
+                if isinstance(value, str)
+            }
+        # Omni 将上传音色和占位符 default 也放入 voices，二者都不代表可选的预置音色。
+        presets = []
+        for value in data["voices"]:
+            if not isinstance(value, str) or not (name := value.strip()):
+                continue
+            key = name.lower()
+            if looks_like_engine_name(key) or key.startswith("voice_") or (uploaded_names and key in uploaded_names):
+                continue
+            if target.engine_type == "vllm-omni" and key == "default":
+                continue
+            presets.append(name)
+        return presets, uploaded_names
+    except (httpx.HTTPError, ValueError, RecursionError):
+        log.warning("音色列表查询失败 (endpoint=%s)", target.endpoint_id, exc_info=True)
+        return None
 
 
 async def handle_voice_create(runtime, request: Request, db, redis):

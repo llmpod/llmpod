@@ -11,7 +11,7 @@ from __future__ import annotations
 import logging
 
 import httpx
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Path, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.background import BackgroundTask
@@ -50,6 +50,17 @@ async def _close_client(client: httpx.AsyncClient, upstream: httpx.Response) -> 
     await client.aclose()
 
 
+@router.delete("/audio/voices/{voice_id}")
+async def delete_voice(
+    request: Request,
+    voice_id: str = Path(pattern=r"^voice_[a-zA-Z0-9_-]+$"),
+    _perm: None = Depends(require_permission(INFERENCE_DEBUG)),
+    db: AsyncSession = Depends(get_db),
+):
+    """仅允许删除在线调试平台 Key 下的音色。"""
+    return await _forward(request, f"audio/voices/{voice_id}", db)
+
+
 @router.api_route("/{path:path}", methods=["GET", "POST"])
 async def forward_inference(
     request: Request,
@@ -58,6 +69,10 @@ async def forward_inference(
     db: AsyncSession = Depends(get_db),
 ):
     """透传 AI 调用到 proxyserver：注入平台 Key，字节级回传（含 SSE 流式）。"""
+    return await _forward(request, path, db)
+
+
+async def _forward(request: Request, path: str, db: AsyncSession):
     key = await ensure_active_platform_key(db, name=PLATFORM_PROXY_KEY_NAME)
     await db.commit()
     url = f"{_proxy_base()}/v1/{path}"
@@ -72,7 +87,9 @@ async def forward_inference(
 
     client = httpx.AsyncClient(timeout=httpx.Timeout(connect=10.0, read=600.0, write=30.0, pool=10.0))
     try:
-        req = client.build_request(request.method, url, content=body, headers=headers)
+        req = client.build_request(
+            request.method, url, params=request.query_params.multi_items(), content=body, headers=headers
+        )
         upstream = await client.send(req, stream=True)
     except (httpx.HTTPError, httpx.InvalidURL) as e:
         # InvalidURL（配置的基址端口非法等）不是 HTTPError 子类，一并收进 502，

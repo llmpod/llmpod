@@ -136,7 +136,7 @@ curl --fail-with-body "$LLMPOD_BASE_URL/v1/audio/speech" \
   -o preview.wav
 ```
 
-`GET /v1/audio/voices` 在 `uploaded_voices` 中返回当前 Key 注册的全部音色。带上 `?model=<tts-alias>` 时，网关还会尝试从上游获取预置音色并放入 `voices`。
+`GET /v1/audio/voices` 在 `uploaded_voices` 中返回当前 Key 注册的全部音色。合成前请带上 `?model=<tts-alias>` 查询，此时 `uploaded_voices` 仅返回该模型可用的自定义音色，`voices` 返回候选端点共同支持的预置音色。使用自定义音色时传 `id`，使用预置音色时传音色名。
 
 ```bash
 curl --fail-with-body -G "$LLMPOD_BASE_URL/v1/audio/voices" \
