@@ -427,10 +427,12 @@ class SpeechAdapter(ProtocolAdapter):
         resp = await client.post(url, content=json_payload(body), headers=headers)
         resp.raise_for_status()
         validate_speech_response(resp.headers.get("content-type", ""), resp.content)
+        truncated = resp.headers.get("x-audio-truncated", "").strip().lower()
         # 二进制音频无 model 字段（体与头都没有）：原样透传
         return ForwardResult(
             raw=resp.content,
             raw_content_type=resp.headers.get("content-type", "application/octet-stream"),
+            raw_headers={"X-Audio-Truncated": truncated} if truncated in {"true", "false"} else None,
             usage=_speech_header_usage(resp.headers),
         )
 

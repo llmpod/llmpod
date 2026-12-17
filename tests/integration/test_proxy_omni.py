@@ -957,6 +957,7 @@ def _speech_upstream_binary():
                 "x-vllm-omni-input-tokens": "42",
                 "x-vllm-omni-output-tokens": "300",
                 "x-vllm-omni-total-tokens": "342",
+                "x-audio-truncated": "true",
             },
         )
 
@@ -983,6 +984,7 @@ class TestSpeech:
         assert resp.status_code == 200
         assert resp.headers["content-type"] == "audio/wav"
         assert resp.content == b"RIFF-fake-wav-bytes"  # 二进制原样
+        assert resp.headers["x-audio-truncated"] == "true"
 
         await asyncio.sleep(0.05)
         rows = db.all(RequestLog)

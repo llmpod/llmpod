@@ -310,6 +310,7 @@ def create_proxy_app(cfg: Settings | None = None) -> FastAPI:
         allow_credentials=cfg.cors_origins != ["*"],
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=["X-Audio-Truncated"],
     )
 
     return app
