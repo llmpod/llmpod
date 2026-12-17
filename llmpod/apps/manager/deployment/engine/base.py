@@ -568,6 +568,10 @@ class EngineAdapter(ABC):
         if instance.nnodes > 1 and not self.supports_multinode_at(engine_version, model_type=model_type):
             raise LLMPodValidationError(f"{label} 不支持平台的多机部署参数（nnodes={instance.nnodes}），请设 nnodes=1")
 
+    # 对模型级 pp 拒绝（非解码器类别）豁免的模型类别：媒体管线等非解码器引擎
+    # 自身已验证 pp 可用时声明，``validate_parallel`` 先问本声明再走类别拒绝。
+    pp_exempt_categories: frozenset[str] = frozenset()
+
     @classmethod
     def validate_parallel(
         cls, topology: "Topology", *, architecture: str | None = None, model_type: str | None = None
@@ -581,13 +585,19 @@ class EngineAdapter(ABC):
         ``architecture``/``model_type``：模型侧信息，用于 pp 的模型级门槛
         （``parallel.pp_reject_reason``，只做负向排除，判断不了就放行）。模型级原因先报——
         它更具体、且在引擎将来开放 pp 之后依然成立；引擎未声明只是「还没测」。
+        引擎可通过 ``pp_exempt_categories`` 豁免类别级拒绝（如 omni 的媒体管线）。
         """
         for seq, u in enumerate(topology.per_copy_units()):
             pp = max(1, int(u.pp or 1))
             if pp <= 1:
                 continue
             tag = f"（第 {seq + 1} 份）" if not topology.is_homogeneous else ""
-            reason = parallel.pp_reject_reason(pp, architecture=architecture, model_type=model_type)
+            reason = parallel.pp_reject_reason(
+                pp,
+                architecture=architecture,
+                model_type=model_type,
+                exempt_categories=cls.pp_exempt_categories,
+            )
             if reason:
                 raise LLMPodValidationError(f"{tag}{reason}；确要尝试请 force=true（由引擎裁决）")
             modes = cls.supported_parallel_for(model_type)
@@ -968,7 +978,13 @@ class EngineAdapter(ABC):
             for index, token in enumerate(out):
                 if token == model_path:
                     out[index] = "{model_path}"
-        return join_command(out)
+        template = join_command(out)
+        if inst.nnodes > 1:
+            for name in self.multinode_command_placeholders:
+                placeholder = "{" + name + "}"
+                if placeholder not in template:
+                    template = f"{template} {placeholder}"
+        return template
 
 
 # ---- 启动参数三层覆盖（image < system < user）：解析成结构 → 字典合并 → 一次性渲染 ----

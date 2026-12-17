@@ -61,13 +61,14 @@ class TestCapabilities:
 
         assert recommend_engine("tts") == "vllm-omni"
 
-    def test_tts_tp_only_no_pp(self):
+    def test_tts_parallel_vocabulary_tp_pp(self):
         a = get_adapter("vllm-omni")
-        assert a.supported_parallel_at("0.34.0", model_type=ModelType.TTS) == ["tp"]
+        assert a.supported_parallel_at("0.34.0", model_type=ModelType.TTS) == ["tp", "pp"]
 
-    def test_tts_no_multinode(self):
+    def test_tts_multinode_supported(self):
         a = get_adapter("vllm-omni")
-        assert a.supports_multinode_for(ModelType.TTS) is False
+        assert a.supports_multinode_for(ModelType.TTS) is True
+        assert a.supports_multinode_at("0.34.0", model_type=ModelType.TTS) is True
 
     def test_tts_entrypoint_is_vllm_serve(self):
         """omni 镜像无默认 ENTRYPOINT，须显式 vllm serve。"""
@@ -131,17 +132,57 @@ class TestOmniGate:
         args = _tts_args(engine_version="0.30.0")
         assert "--omni" in args
 
-    def test_rejects_pp(self):
+    def test_tts_pp_injects_pipeline_parallel_size(self):
         inst = _tts_instance()
         inst.pp = 2
-        with pytest.raises(LLMPodValidationError, match="流水线并行"):
-            get_adapter("vllm-omni").generate_start_args(inst, Topology(tp=1), {}, engine_version="0.34.0")
+        args = get_adapter("vllm-omni").generate_start_args(inst, Topology(tp=1, pp=2), {}, engine_version="0.34.0")
+        assert "--pipeline-parallel-size" in args and "2" in args
+        assert "--omni" in args
 
-    def test_rejects_multinode(self):
+    def test_tts_pp_validated(self):
+        get_adapter("vllm-omni").validate_parallel(Topology(tp=1, pp=2), model_type=ModelType.TTS)
+
+    def test_tts_multinode_args(self):
+        """文生音多机：head 无 --headless，worker 带 --headless，保留 --omni。"""
+        a = get_adapter("vllm-omni")
+        head = _tts_instance()
+        head.nnodes = 2
+        head.master_addr = "10.0.0.1"
+        head.master_port = 29501
+        head_args = a.generate_start_args(head, Topology(tp=2, nnodes=2), {}, engine_version="0.34.0")
+        assert "--nnodes" in head_args and "2" in head_args
+        assert "--node-rank" in head_args and "0" in head_args
+        assert "--master-addr" in head_args and "10.0.0.1" in head_args
+        assert "--headless" not in head_args
+        assert "--omni" in head_args
+
+        worker = _tts_instance()
+        worker.nnodes = 2
+        worker.node_rank = 1
+        worker.master_addr = "10.0.0.1"
+        worker.master_port = 29501
+        worker_args = a.generate_start_args(worker, Topology(tp=2, nnodes=2), {}, engine_version="0.34.0")
+        assert "--node-rank" in worker_args and "1" in worker_args
+        assert "--headless" in worker_args
+        assert "--omni" in worker_args
+
+    def test_tts_multinode_structure_expand_accepts(self):
+        insts = get_adapter("vllm-omni").expand_topology(Topology(tp=2, nnodes=2), model_type=ModelType.TTS)
+        assert len(insts) == 2
+
+    def test_tts_multinode_command_template_has_headless(self):
+        from llmpod.apps.manager.deployment.command import render_command_template
+
+        a = get_adapter("vllm-omni")
         inst = _tts_instance()
         inst.nnodes = 2
-        with pytest.raises(LLMPodValidationError, match="多机"):
-            get_adapter("vllm-omni").generate_start_args(inst, Topology(tp=1), {}, engine_version="0.34.0")
+        inst.master_addr = "10.0.0.1"
+        inst.master_port = 29501
+        args = a.generate_start_args(inst, Topology(tp=2, nnodes=2), {}, engine_version="0.34.0")
+        template = a.command_template(args, inst)
+        assert "{headless}" in template
+        inst.node_rank = 1
+        assert "--headless" in render_command_template(template, inst, a)
 
     def test_unknown_version_not_gated(self):
         """版本未知不门控（缺数据不卡，与既有姿态一致）。"""

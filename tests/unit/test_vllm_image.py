@@ -75,13 +75,14 @@ class TestCapabilities:
         a = get_adapter("vllm-omni")
         assert a.protocols_for(ModelType.IMAGE) == ["openai"]
 
-    def test_image_tp_only_no_pp(self):
+    def test_image_parallel_vocabulary_tp_pp(self):
         a = get_adapter("vllm-omni")
-        assert a.supported_parallel_at("0.34.0", model_type=ModelType.IMAGE) == ["tp"]
+        assert a.supported_parallel_at("0.34.0", model_type=ModelType.IMAGE) == ["tp", "pp"]
 
-    def test_image_no_multinode(self):
+    def test_image_multinode_supported(self):
         a = get_adapter("vllm-omni")
-        assert a.supports_multinode_for(ModelType.IMAGE) is False
+        assert a.supports_multinode_for(ModelType.IMAGE) is True
+        assert a.supports_multinode_at("0.34.0", model_type=ModelType.IMAGE) is True
 
     def test_cpu_offload_suggestion_is_image_only(self):
         from llmpod.apps.manager.deployment.topology import _engine_summary
@@ -154,17 +155,97 @@ class TestImageStartArgs:
 
 
 class TestImageRejections:
-    def test_pp_gt1_rejected(self):
+    def test_pp_injects_pipeline_parallel_size(self):
         inst = _image_instance()
         inst.pp = 2
-        with pytest.raises(LLMPodValidationError):
-            get_adapter("vllm-omni").generate_start_args(inst, Topology(tp=1, pp=2), {}, engine_version="0.34.0")
+        args = get_adapter("vllm-omni").generate_start_args(inst, Topology(tp=1, pp=2), {}, engine_version="0.34.0")
+        assert "--pipeline-parallel-size" in args and "2" in args
+        assert "--omni" in args
 
-    def test_multinode_rejected(self):
+    def test_pp_validated_for_image(self):
+        """图像 pp>1 通过并行校验（引擎级豁免非解码器类别拒绝）。"""
+        get_adapter("vllm-omni").validate_parallel(Topology(tp=1, pp=2), model_type=ModelType.IMAGE)
+
+    def test_multinode_head_and_worker(self):
+        """nnodes>1：head(rank0) 无 --headless，worker(rank>0) 带 --headless，保留 --omni。"""
+        a = get_adapter("vllm-omni")
+        head = _image_instance()
+        head.nnodes = 2
+        head.master_addr = "10.0.0.1"
+        head.master_port = 29501
+        head_args = a.generate_start_args(head, Topology(tp=2, nnodes=2), {}, engine_version="0.34.0")
+        assert "--nnodes" in head_args and "2" in head_args
+        assert "--node-rank" in head_args and "0" in head_args
+        assert "--master-addr" in head_args and "10.0.0.1" in head_args
+        assert "--master-port" in head_args and "29501" in head_args
+        assert "--headless" not in head_args
+        assert "--omni" in head_args
+
+        worker = _image_instance()
+        worker.nnodes = 2
+        worker.node_rank = 1
+        worker.master_addr = "10.0.0.1"
+        worker.master_port = 29501
+        worker_args = a.generate_start_args(worker, Topology(tp=2, nnodes=2), {}, engine_version="0.34.0")
+        assert "--node-rank" in worker_args and "1" in worker_args
+        assert "--headless" in worker_args
+        assert "--omni" in worker_args
+
+    def test_multinode_structure_expand_accepts(self):
+        """拓扑展开（编排路径）带 model_type 接受图像多机。"""
+        insts = get_adapter("vllm-omni").expand_topology(Topology(tp=2, nnodes=2), model_type=ModelType.IMAGE)
+        assert len(insts) == 2
+
+    def test_multinode_division_rule(self):
+        """pp 参与跨机分摊：tp×pp 整除 nnodes（tp=1,pp=2,nnodes=2 合法；tp×pp 分不开即拒）。"""
+        a = get_adapter("vllm-omni")
+        assert len(a.expand_topology(Topology(tp=1, pp=2, nnodes=2), model_type=ModelType.IMAGE)) == 2
+        for topology in (Topology(tp=2, nnodes=3), Topology(tp=2, pp=2, nnodes=3)):
+            with pytest.raises(LLMPodValidationError):
+                a.expand_topology(topology, model_type=ModelType.IMAGE)
+
+    def test_multinode_all_catalog_versions(self):
+        """catalog 收录的 vllm-omni 版本一视同仁允许多机（版本词表缺省放行）。"""
+        from llmpod.apps.manager.deployment import image_catalog
+
+        a = get_adapter("vllm-omni")
+        versions = [
+            e.engine_version
+            for e in image_catalog.list_entries(
+                engine="vllm-omni",
+                arch="nvidia",
+                gpu_model="NVIDIA H100-SXM-80GB",
+                driver_version="595.84",
+                model_type=ModelType.IMAGE,
+            )
+        ]
+        assert versions
+        for version in versions:
+            assert a.supports_multinode_at(version, model_type=ModelType.IMAGE) is True, version
+
+    def test_pp_architecture_rejection_not_exempted(self):
+        """类别豁免只跳过类别级拒绝：架构级拒绝（无跨层通道的架构）仍然生效。"""
+        with pytest.raises(LLMPodValidationError, match="架构"):
+            get_adapter("vllm-omni").validate_parallel(
+                Topology(tp=1, pp=2),
+                architecture="Qwen2ForSequenceClassification",
+                model_type=ModelType.IMAGE,
+            )
+
+    def test_multinode_command_template_has_headless(self):
+        """多机完整命令模板带 {headless} 占位（worker 渲染为 --headless）。"""
+        from llmpod.apps.manager.deployment.command import render_command_template
+
+        a = get_adapter("vllm-omni")
         inst = _image_instance()
         inst.nnodes = 2
-        with pytest.raises(LLMPodValidationError):
-            get_adapter("vllm-omni").generate_start_args(inst, Topology(tp=1, nnodes=2), {}, engine_version="0.34.0")
+        inst.master_addr = "10.0.0.1"
+        inst.master_port = 29501
+        args = a.generate_start_args(inst, Topology(tp=2, nnodes=2), {}, engine_version="0.34.0")
+        template = a.command_template(args, inst)
+        assert "{headless}" in template
+        inst.node_rank = 1
+        assert "--headless" in render_command_template(template, inst, a)
 
     def test_cann_rejected(self):
         inst = _image_instance()

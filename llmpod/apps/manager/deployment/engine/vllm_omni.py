@@ -1,8 +1,8 @@
 """vLLM-Omni 引擎适配器（文生图 / 文生音）。
 
 与 ``vllm`` 适配器独立注册：镜像不同（``vllm/vllm-omni``）、入口相同但必须显式给
-``vllm serve --omni``、启动参数不注入任何 chat 侧 flag，且首期仅支持单机 nvidia 的
-tp 并行。能力声明按类别由本适配器承载，``vllm`` 不再声明这些类别。
+``vllm serve --omni``、启动参数不注入任何 chat 侧 flag，支持单机/多机 nvidia 的
+tp / pp 并行。能力声明按类别由本适配器承载，``vllm`` 不再声明这些类别。
 """
 
 from __future__ import annotations
@@ -37,8 +37,8 @@ class VLLMOmniAdapter(VLLMBaseAdapter):
         OPENAI_IMAGES_EDITS,  # 图生图；按 pipeline 架构收窄，见 faces_for
         OPENAI_AUDIO_SPEECH,
     ]
-    supported_parallel = ["tp"]
-    supports_multinode = False
+    supported_parallel = ["tp", "pp"]
+    supports_multinode = True
 
     type_to_task = {
         ModelType.IMAGE: "render",
@@ -95,6 +95,9 @@ class VLLMOmniAdapter(VLLMBaseAdapter):
         }
     )
 
+    # 媒体管线非解码器，但 omni 已声明 pp：对图像/语音豁免模型级类别拒绝
+    pp_exempt_categories = frozenset(supported_categories)
+
     @classmethod
     def faces_for(
         cls,
@@ -136,7 +139,7 @@ class VLLMOmniAdapter(VLLMBaseAdapter):
         *,
         engine_version: str | None = None,
     ) -> list[str]:
-        """单机 NVIDIA 部署。模型专属的多阶段参数由用户和镜像提供。"""
+        """NVIDIA 单机/多机部署。模型专属的多阶段参数由用户和镜像提供。"""
         category = self.category_for_task(instance.task)
         label = _CATEGORY_LABELS.get(category, "媒体推理")
         if (instance.gpu_arch or "nvidia") not in self.supported_gpu_archs:
@@ -148,4 +151,6 @@ class VLLMOmniAdapter(VLLMBaseAdapter):
         if instance.tp > 1 or not topology.is_homogeneous:
             args += ["--tensor-parallel-size", str(instance.tp)]
         args.append("--omni")
+        args += self._pp_args(instance)
+        args += self._multinode_args(instance, engine_version, model_type=category)
         return fill_absent_args(args, list(engine_params.get("extra_args") or []))

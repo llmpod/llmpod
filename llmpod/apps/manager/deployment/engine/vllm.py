@@ -111,16 +111,6 @@ class VLLMAdapter(VLLMBaseAdapter):
     # chip 只保证「能拼出 flag」——实际可用性由镜像 tag 的引擎版本决定（如 KV 卸载两件套需
     # vLLM ≥0.11，旧镜像要走 LMCache 连接器路线）；Ascend(cann) 路径对 fp8 类特性支持有限。
 
-    # 完整启动命令回显时换成占位符的参数（部署期逐实例回填）
-    command_placeholder_flags = {
-        **VLLMBaseAdapter.command_placeholder_flags,
-        "--pipeline-parallel-size": "{pp}",
-        "--nnodes": "{nnodes}",
-        "--node-rank": "{node_rank}",
-        "--master-addr": "{master_addr}",
-        "--master-port": "{master_port}",
-    }
-    multinode_command_placeholders = ["headless"]
     # 吃 JSON 值的引擎 flag：完整命令模式下值丢了引号会在引擎启动期崩，预检期先拦
     # （--compilation-config 的短写 -O 允许纯数字档位，由用户自行保证）
     command_json_value_flags = {
@@ -307,7 +297,6 @@ class VLLMAdapter(VLLMBaseAdapter):
 
     entrypoint = None  # nvidia 镜像自带 ["vllm","serve"]；cann 镜像自带 bash-source 入口（exec "$@"）
 
-    default_master_port = 29501  # rendezvous（非 29500）
     # vLLM serve 自带 anthropic 兼容层（/v1/messages 与 openai 面同进程同端口，无需启动 flag）；
     # /v1/responses 同理。responses 地板 0.15.0（0.14.2 无——GitHub tag 逐版核验
     # responses/api_router.py 且 0.15.1 起无条件挂载；0.23.0/0.26.0/0.27.1/0.30.0/0.34.0
@@ -383,15 +372,6 @@ class VLLMAdapter(VLLMBaseAdapter):
 
     # 显存占比 flag：用户熟悉的首要依据（账本预留与注入均取它）
     memory_utilization_flag = "--gpu-memory-utilization"
-
-    @classmethod
-    def validate_cross_node(cls, tp: int, pp: int, nnodes: int) -> None:
-        """vLLM torch-elastic：pp 参与跨机分摊——总并行度 tp×pp 整除 nnodes 即可
-        （tp=1/pp=2/nnodes=2 每节点 1 卡合法）。"""
-        if (tp * pp) % nnodes != 0:
-            raise LLMPodValidationError(
-                f"topology.tp×pp({tp}×{pp}) 必须能被 nnodes({nnodes}) 整除（每节点 tp×pp/nnodes 卡）"
-            )
 
     @classmethod
     def build_device_config(cls, instance: InstanceSpec, gpu_arch: str) -> DeviceConfig:
@@ -578,16 +558,6 @@ class VLLMAdapter(VLLMBaseAdapter):
             return None, ["bash", "-c", rendered]
         return super().command_run_argv(rendered, arch, engine_version=engine_version, model_type=model_type)
 
-    def command_placeholder_values(self, inst: InstanceSpec) -> dict[str, str]:
-        return {"headless": "--headless" if inst.node_rank > 0 else ""}
-
-    def command_template(self, tokens: list[str], inst: InstanceSpec) -> str:
-        """多机模板补 ``{headless}``：head 渲染为空，worker 渲染成 ``--headless``。"""
-        template = super().command_template(tokens, inst)
-        if inst.nnodes > 1 and "{headless}" not in template:
-            template = f"{template} {{headless}}"
-        return template
-
     def generate_start_args(
         self,
         instance: InstanceSpec,
@@ -601,7 +571,6 @@ class VLLMAdapter(VLLMBaseAdapter):
         ascend = instance.gpu_arch == "cann"
         args = self._ascend_args(instance) if ascend else self._serve_base_args(instance)
         tp = max(1, int(instance.tp))
-        pp = max(1, int(instance.pp))
         extra = list(engine_params.get("extra_args") or [])
         transcription = category == ModelType.STT
         if tp > 1 or not topology.is_homogeneous or not (ascend or transcription):
@@ -611,8 +580,7 @@ class VLLMAdapter(VLLMBaseAdapter):
             # Whisper 自行确定上下文上限，显存预算跟随调度结果。
             args += self._vram_percent_args(instance)
             return fill_absent_args(args, extra)
-        if pp > 1:
-            args += ["--pipeline-parallel-size", str(pp)]
+        args += self._pp_args(instance)
 
         if category in (ModelType.EMBEDDING, ModelType.RERANK):
             args += self._pooling_args(instance.task, engine_version)
@@ -624,28 +592,7 @@ class VLLMAdapter(VLLMBaseAdapter):
                     args += ["--max-model-len", str(topology.max_model_len)]
                 args += self._chat_args(instance, extra, engine_version)
 
-        # elastic 由 rank 0 提供 API，其他节点只启动 worker。
-        nnodes = instance.nnodes
-        if nnodes > 1:
-            if not self.supports_multinode_at(engine_version, model_type=category):
-                raise LLMPodValidationError(
-                    f"vLLM {engine_version} 不支持平台的多机部署（elastic 参数 0.12 起可用；旧版多机仅 Ray 路径，未实现）"
-                )
-            node_rank = instance.node_rank
-            master_addr = instance.master_addr
-            master_port = int(instance.master_port or self.default_master_port)
-            args += [
-                "--nnodes",
-                str(nnodes),
-                "--node-rank",
-                str(node_rank),
-                "--master-addr",
-                str(master_addr),
-                "--master-port",
-                str(master_port),
-            ]
-            if node_rank != 0:
-                args.append("--headless")  # worker 不起 API server
+        args += self._multinode_args(instance, engine_version, model_type=category)
 
         args += self._vram_percent_args(instance)
 

@@ -184,15 +184,22 @@ _PP_UNSUPPORTED_CATEGORIES: frozenset[str] = frozenset(
 )
 
 
-def pp_reject_reason(pp: int, *, architecture: str | None, model_type: str | None) -> str | None:
+def pp_reject_reason(
+    pp: int,
+    *,
+    architecture: str | None,
+    model_type: str | None,
+    exempt_categories: frozenset[str] = frozenset(),
+) -> str | None:
     """pp>1 与模型不匹配时返回原因，否则 None（架构未知/无法判断 → None）。
 
     覆盖不了所有情况：真正权威的判据在引擎内部（见文件末尾说明），这里只是把管理端**能确证**
-    的那部分提前拦下来，剩下交给引擎裁决。
+    的那部分提前拦下来，剩下交给引擎裁决。``exempt_categories``：引擎声明豁免的类别，
+    只跳过类别分支（架构级拒绝仍然生效）。
     """
     if pp <= 1:
         return None
-    if model_type and model_type in _PP_UNSUPPORTED_CATEGORIES:
+    if model_type and model_type in _PP_UNSUPPORTED_CATEGORIES and model_type not in exempt_categories:
         return f"模型类别「{model_type}」不是解码器，引擎不支持流水线并行（pp={pp}）"
     if architecture and architecture.endswith(_PP_UNSUPPORTED_ARCH_SUFFIXES):
         return f"架构 {architecture} 不支持流水线并行（pp={pp}）；该架构无跨层中间张量通道"
