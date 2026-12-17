@@ -80,22 +80,8 @@ withDefaults(defineProps<Props>(), {
               />
             </template>
 
-            <!-- 3. 音色设计：三路音色均衡推子 + 定制星辉 -->
-            <template v-else-if="subMode === 'voice-design'">
-              <rect x="41" y="31" width="3" height="24" rx="1.5" class="lm-hero-svg__shape-soft" />
-              <circle cx="42.5" cy="39" r="3.6" class="lm-hero-svg__accent" />
-              <rect x="54.5" y="31" width="3" height="24" rx="1.5" class="lm-hero-svg__shape-soft" />
-              <circle cx="56" cy="48" r="3.6" class="lm-hero-svg__shape-mid" />
-              <rect x="68" y="31" width="3" height="24" rx="1.5" class="lm-hero-svg__shape-soft" />
-              <circle cx="69.5" cy="36" r="3.6" class="lm-hero-svg__accent" />
-              <path
-                d="M79 44 C79.5 46.5 80.5 47.5 83 48 C80.5 48.5 79.5 49.5 79 52 C78.5 49.5 77.5 48.5 75 48 C77.5 47.5 78.5 46.5 79 44 Z"
-                class="lm-hero-svg__shape-mid"
-              />
-            </template>
-
-            <!-- 4. 音色复刻：双声纹对称映射 -->
-            <template v-else>
+            <!-- 3. 音色上传：双声纹对称映射 -->
+            <template v-else-if="subMode === 'voice-clone'">
               <circle cx="48" cy="43" r="11" class="lm-hero-svg__ring-mid" />
               <circle cx="48" cy="43" r="6" class="lm-hero-svg__shape-soft" />
               <circle cx="48" cy="43" r="2.6" class="lm-hero-svg__accent" />

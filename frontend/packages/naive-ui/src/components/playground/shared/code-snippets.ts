@@ -2,9 +2,14 @@ import {
   PLAYGROUND_IMAGE_PRESETS,
   PLAYGROUND_TTS_PRESETS,
   PLAYGROUND_VIDEO_PRESETS,
-  PLAYGROUND_VOICE_CLONE_PRESETS,
   PLAYGROUND_VOICE_DESIGN_PRESETS,
 } from '../presets'
+import {
+  buildTtsRequestPayload,
+  inferAudioMimeFromName,
+  normalizeVoiceUploadName,
+  resolveEffectiveTtsFormat,
+} from './tts-payload'
 import type {
   PlaygroundAudioCodeContext,
   PlaygroundCodeSnapshot,
@@ -598,7 +603,30 @@ export function buildVideoCodeSnapshot(
 }
 
 
-/** 生成语音调试工坊的多语言调用代码(覆盖语音识别 / 语音合成 / 音色设计 / 音色复刻)。 */
+function toPythonLiteral(value: unknown, level = 0): string {
+  const pad = '  '.repeat(level)
+  const childPad = '  '.repeat(level + 1)
+  if (value === null || value === undefined) return 'None'
+  if (typeof value === 'string') return JSON.stringify(value)
+  if (typeof value === 'number') return Number.isFinite(value) ? String(value) : '0'
+  if (typeof value === 'boolean') return value ? 'True' : 'False'
+  if (Array.isArray(value)) {
+    if (value.length === 0) return '[]'
+    return `[\n${value
+      .map((item) => `${childPad}${toPythonLiteral(item, level + 1)},`)
+      .join('\n')}\n${pad}]`
+  }
+  if (typeof value === 'object') {
+    const entries = Object.entries(value as Record<string, unknown>)
+    if (entries.length === 0) return '{}'
+    return `{\n${entries
+      .map(([key, item]) => `${childPad}${JSON.stringify(key)}: ${toPythonLiteral(item, level + 1)},`)
+      .join('\n')}\n${pad}}`
+  }
+  return 'None'
+}
+
+/** 生成语音调试工坊的多语言调用代码(覆盖语音识别 / 语音合成 / 音色上传)。 */
 export function buildAudioCodeSnapshot(
   ctx: PlaygroundAudioCodeContext,
   baseUrl?: string,
@@ -735,57 +763,167 @@ export function buildAudioCodeSnapshot(
     return { mode: 'audio', endpoint, code: variants[0].code, variants }
   }
 
-  // 2. 语音合成 (TTS)
+  // 2. 语音合成 (TTS):请求体由 buildTtsRequestPayload 统一生成,与实际发送 100% 同源
   if (ctx.subMode === 'tts') {
     const p = ctx.tts
-    const modelName = p.model || 'your-tts-model'
-    const voice = typeof p.voice === 'string' ? p.voice.trim() : ''
     const inputText = ctx.ttsInput.trim() || PLAYGROUND_TTS_PRESETS[0].input
-    const instructions = p.instructions.trim()
-    const streamFormat = p.streamFormat && p.streamFormat !== 'none' ? p.streamFormat : undefined
+    const streamFormat = p.streamFormat ?? 'none'
+    const effectiveFormat = resolveEffectiveTtsFormat(p.responseFormat, streamFormat)
+    const outputExt = streamFormat === 'sse' ? 'sse' : effectiveFormat
     const endpoint = 'POST /v1/audio/speech'
+    // 空值时使用稳定占位符生成可运行示例;用户真实输入保持 100% 原样
+    const effectiveParams = {
+      ...p,
+      model: p.model.trim() || 'your-tts-model',
+    }
+    if (effectiveParams.synthesisMode === 'voice-design') {
+      if (!effectiveParams.voiceDesignInstructions.trim()) {
+        effectiveParams.voiceDesignInstructions =
+          PLAYGROUND_VOICE_DESIGN_PRESETS[0].voiceDescription
+      }
+    } else if (effectiveParams.synthesisMode === 'base') {
+      if (effectiveParams.refAudioSource === 'url' && !effectiveParams.refAudioUrl.trim()) {
+        effectiveParams.refAudioUrl = 'https://example.com/reference.wav'
+      }
+    } else if (!effectiveParams.voice.trim()) {
+      effectiveParams.voice = '<VOICE_ID>'
+    }
+    const isLocalRef =
+      effectiveParams.synthesisMode === 'base' && effectiveParams.refAudioSource === 'local'
+    const localRefFileName = effectiveParams.refAudioLocalName.trim() || 'reference.wav'
+    const localRefMime = inferAudioMimeFromName(localRefFileName)
+    const localPlaceholder = `data:${localRefMime};base64,<BASE64_AUDIO>`
+    const payload = buildTtsRequestPayload(effectiveParams, inputText, {
+      ...(isLocalRef ? { refAudioValue: localPlaceholder } : {}),
+    })
+    const jsDataExpr = '`' + `data:${localRefMime};base64,` + '${audioB64}`'
+    const pythonDataExpr = 'f"data:' + localRefMime + ';base64,{audio_b64}"'
 
-    const payload: Record<string, unknown> = {
-      model: modelName,
-      input: inputText,
-      ...(voice ? { voice } : {}),
-      response_format: p.responseFormat,
-      speed: p.speed,
-      ...(instructions ? { instructions } : {}),
-      ...(streamFormat ? { stream_format: streamFormat } : {}),
+    const prettyJsPayload = (): string => {
+      const json = prettyJson(payload)
+      if (!isLocalRef) return json
+      return json.replace(JSON.stringify(localPlaceholder), jsDataExpr)
     }
 
-    const curlCode = [
-      `curl ${streamFormat === 'sse' ? '-N ' : ''}-X POST "${base}/audio/speech" \\`,
-      `  -H "Content-Type: application/json" \\`,
-      `  -H "Authorization: Bearer $LLMPOD_API_KEY" \\`,
-      `  -d '${escapeBashSingleQuote(prettyJson(payload))}' \\`,
-      `  --output speech.${p.responseFormat}`,
-    ].join('\n')
+    const curlCode = isLocalRef
+      ? [
+          `# 读取本地参考音频并 Base64 编码为 Data URI`,
+          `AUDIO_B64=$(base64 -w 0 ${JSON.stringify(localRefFileName)})`,
+          `PAYLOAD=$(cat <<'JSON'`,
+          prettyJson({
+            ...payload,
+            ref_audio: `data:${localRefMime};base64,__AUDIO_B64__`,
+          }),
+          `JSON`,
+          `)`,
+          'PAYLOAD=${PAYLOAD/__AUDIO_B64__/$AUDIO_B64}',
+          ``,
+          `curl ${streamFormat === 'sse' ? '-N ' : ''}-X POST "${base}/audio/speech" \\`,
+          `  -H "Content-Type: application/json" \\`,
+          `  -H "Authorization: Bearer $LLMPOD_API_KEY" \\`,
+          `  -d "$PAYLOAD" \\`,
+          `  --output speech.${outputExt}`,
+        ].join('\n')
+      : [
+          `curl ${streamFormat === 'sse' ? '-N ' : ''}-X POST "${base}/audio/speech" \\`,
+          `  -H "Content-Type: application/json" \\`,
+          `  -H "Authorization: Bearer $LLMPOD_API_KEY" \\`,
+          `  -d '${escapeBashSingleQuote(prettyJson(payload))}' \\`,
+          `  --output speech.${outputExt}`,
+        ].join('\n')
 
-    const pythonCode = [
-      `import os`,
-      `from openai import OpenAI`,
-      ``,
-      `client = OpenAI(`,
-      `    base_url="${base}",`,
-      `    api_key=os.environ["LLMPOD_API_KEY"],`,
-      `)`,
-      ``,
-      `with client.audio.speech.with_streaming_response.create(`,
-      `    model=${JSON.stringify(modelName)},`,
-      ...(voice ? [`    voice=${JSON.stringify(voice)},`] : []),
-      `    input=${JSON.stringify(inputText)},`,
-      `    response_format=${JSON.stringify(p.responseFormat)},`,
-      `    speed=${p.speed},`,
-      ...(instructions ? [`    instructions=${JSON.stringify(instructions)},`] : []),
-      ...(streamFormat
-        ? [`    extra_body={"stream_format": ${JSON.stringify(streamFormat)}},`]
-        : []),
-      `) as response:`,
-      `    response.stream_to_file("speech.${p.responseFormat}")`,
-    ].join('\n')
+    const useRequestsPython = !('voice' in payload)
+    let pythonCode: string
+    if (useRequestsPython) {
+      // VoiceDesign / Base 请求体不含必填 voice,使用 requests 直发 JSON,避免 OpenAI SDK 校验报 TypeError
+      const pythonPayloadObject: Record<string, unknown> = { ...payload }
+      if (isLocalRef) pythonPayloadObject.ref_audio = '__AUDIO_DATA_URI__'
+      let pythonPayloadLiteral = toPythonLiteral(pythonPayloadObject)
+      if (isLocalRef) {
+        pythonPayloadLiteral = pythonPayloadLiteral.replace(
+          JSON.stringify('__AUDIO_DATA_URI__'),
+          pythonDataExpr,
+        )
+      }
+      pythonCode = [
+        ...(isLocalRef ? [`import base64`] : []),
+        `import os`,
+        `from pathlib import Path`,
+        `import requests`,
+        ``,
+        ...(isLocalRef
+          ? [
+              `with open(${JSON.stringify(localRefFileName)}, "rb") as audio_file:`,
+              `    audio_b64 = base64.b64encode(audio_file.read()).decode("utf-8")`,
+              ``,
+            ]
+          : []),
+        `payload = ${pythonPayloadLiteral}`,
+        ``,
+        `headers = {`,
+        `    "Content-Type": "application/json",`,
+        `    "Authorization": f"Bearer {os.environ['LLMPOD_API_KEY']}",`,
+        `}`,
+        `res = requests.post(`,
+        `    "${base}/audio/speech",`,
+        `    headers=headers,`,
+        `    json=payload,`,
+        `    timeout=60,`,
+        `)`,
+        `res.raise_for_status()`,
+        `Path(${JSON.stringify(`speech.${outputExt}`)}).write_bytes(res.content)`,
+      ].join('\n')
+    } else {
+      const pythonCoreKeys = ['model', 'input', 'voice', 'response_format', 'speed', 'instructions']
+      const pythonExtraEntries = Object.entries(payload).filter(
+        ([key]) => !pythonCoreKeys.includes(key),
+      )
+      const pythonExtraObject: Record<string, unknown> = Object.fromEntries(
+        pythonExtraEntries.map(([key, value]) => [
+          key,
+          isLocalRef && key === 'ref_audio' ? '__AUDIO_DATA_URI__' : value,
+        ]),
+      )
+      let pythonExtraLiteral =
+        pythonExtraEntries.length > 0 ? toPythonLiteral(pythonExtraObject, 1) : ''
+      if (isLocalRef) {
+        pythonExtraLiteral = pythonExtraLiteral.replace(
+          JSON.stringify('__AUDIO_DATA_URI__'),
+          pythonDataExpr,
+        )
+      }
+      const pythonLines = [
+        ...(isLocalRef ? [`import base64`] : []),
+        `import os`,
+        `from openai import OpenAI`,
+        ``,
+        `client = OpenAI(`,
+        `    base_url="${base}",`,
+        `    api_key=os.environ["LLMPOD_API_KEY"],`,
+        `)`,
+        ``,
+        ...(isLocalRef
+          ? [
+              `with open(${JSON.stringify(localRefFileName)}, "rb") as audio_file:`,
+              `    audio_b64 = base64.b64encode(audio_file.read()).decode("utf-8")`,
+              ``,
+            ]
+          : []),
+        `with client.audio.speech.with_streaming_response.create(`,
+        ...pythonCoreKeys
+          .filter((key) => key in payload)
+          .map((key) => `    ${key}=${toPythonLiteral(payload[key])},`),
+        ...(pythonExtraEntries.length > 0 ? [`    extra_body=${pythonExtraLiteral},`] : []),
+        `) as response:`,
+        `    response.stream_to_file(${JSON.stringify(`speech.${outputExt}`)})`,
+      ]
+      pythonCode = pythonLines.join('\n')
+    }
 
+    const nodeEntryLines = Object.entries(payload).map(([key, value]) => {
+      if (isLocalRef && key === 'ref_audio') return `  ref_audio: ${jsDataExpr},`
+      return `  ${key}: ${JSON.stringify(value)},`
+    })
     const nodeCode = [
       `import fs from 'node:fs'`,
       `import OpenAI from 'openai'`,
@@ -795,33 +933,25 @@ export function buildAudioCodeSnapshot(
       `  apiKey: process.env.LLMPOD_API_KEY,`,
       `})`,
       ``,
+      ...(isLocalRef
+        ? [
+            `const audioB64 = fs.readFileSync(${JSON.stringify(localRefFileName)}).toString('base64')`,
+            ``,
+          ]
+        : []),
       `const audio = await client.audio.speech.create({`,
-      `  model: ${JSON.stringify(modelName)},`,
-      ...(voice ? [`  voice: ${JSON.stringify(voice)},`] : []),
-      `  input: ${JSON.stringify(inputText)},`,
-      `  response_format: ${JSON.stringify(p.responseFormat)},`,
-      `  speed: ${p.speed},`,
-      ...(instructions ? [`  instructions: ${JSON.stringify(instructions)},`] : []),
-      ...(streamFormat ? [`  stream_format: ${JSON.stringify(streamFormat)},`] : []),
+      ...nodeEntryLines,
       `})`,
       ``,
       `const buffer = Buffer.from(await audio.arrayBuffer())`,
-      `await fs.promises.writeFile('speech.${p.responseFormat}', buffer)`,
+      `await fs.promises.writeFile(${JSON.stringify(`speech.${outputExt}`)}, buffer)`,
     ].join('\n')
 
-    const fetchCode = [
-      `const res = await fetch('${base}/audio/speech', {`,
-      `  method: 'POST',`,
-      `  headers: {`,
-      `    'Content-Type': 'application/json',`,
-      `    Authorization: \`Bearer \${process.env.LLMPOD_API_KEY}\`,`,
-      `  },`,
-      `  body: JSON.stringify(${prettyJson(payload).replace(/\n/g, '\n  ')}),`,
-      `})`,
-      ``,
-      ...(streamFormat === 'sse'
+    const fetchStreamLines =
+      streamFormat === 'sse'
         ? [
-            `// SSE 响应:逐帧读取 res.body,解析 speech.audio.delta(audio 字段为 base64 音频块)`,
+            `// SSE 事件流响应:逐帧读取 res.body,解析 speech.audio.delta(audio 字段为 base64 音频块)`,
+            `// 也可将事件流保存为 speech.sse`,
             `const reader = res.body?.getReader()`,
             `const decoder = new TextDecoder()`,
             `while (reader) {`,
@@ -830,10 +960,40 @@ export function buildAudioCodeSnapshot(
             `  console.log(decoder.decode(value, { stream: true }))`,
             `}`,
           ]
-        : [
-            `const blob = await res.blob()`,
-            `const audioUrl = URL.createObjectURL(blob)`,
-          ]),
+        : streamFormat === 'audio'
+          ? [
+              `// 音频流响应:逐块读取 res.body 并拼接保存为 speech.${outputExt}`,
+              `const reader = res.body?.getReader()`,
+              `const chunks = []`,
+              `while (reader) {`,
+              `  const { done, value } = await reader.read()`,
+              `  if (done) break`,
+              `  if (value) chunks.push(value)`,
+              `}`,
+            ]
+          : [
+              `const blob = await res.blob()`,
+              `// 保存为 speech.${outputExt}`,
+              `const audioUrl = URL.createObjectURL(blob)`,
+            ]
+    const fetchCode = [
+      ...(isLocalRef
+        ? [
+            `import fs from 'node:fs'`,
+            `const audioB64 = fs.readFileSync(${JSON.stringify(localRefFileName)}).toString('base64')`,
+            ``,
+          ]
+        : []),
+      `const res = await fetch('${base}/audio/speech', {`,
+      `  method: 'POST',`,
+      `  headers: {`,
+      `    'Content-Type': 'application/json',`,
+      `    Authorization: \`Bearer \${process.env.LLMPOD_API_KEY}\`,`,
+      `  },`,
+      `  body: JSON.stringify(${prettyJsPayload().replace(/\n/g, '\n  ')}),`,
+      `})`,
+      ``,
+      ...fetchStreamLines,
     ].join('\n')
 
     const variants: PlaygroundCodeVariant[] = [
@@ -846,155 +1006,31 @@ export function buildAudioCodeSnapshot(
     return { mode: 'audio', endpoint, code: variants[0].code, variants }
   }
 
-  // 3. 音色设计 (Voice Design):第一步 POST /v1/audio/voices 文字注册,第二步 POST /v1/audio/speech 试听
-  if (ctx.subMode === 'voice-design') {
-    const p = ctx.voiceDesign
-    const modelName = p.model || 'your-voice-design-model'
-    const fallbackPreset = PLAYGROUND_VOICE_DESIGN_PRESETS[0]
-    const voiceDescription = p.voiceDescription.trim() || fallbackPreset.voiceDescription
-    const previewText = p.previewText.trim() || fallbackPreset.previewText
-    const voiceName = p.voiceName.trim().toLowerCase() || 'design-voice'
-    const endpoint = 'POST /v1/audio/voices'
-
-    const payload: Record<string, unknown> = {
-      model: modelName,
-      name: voiceName,
-      type: 'prompt',
-      prompt: voiceDescription,
-    }
-    const speechPayload: Record<string, unknown> = {
-      model: modelName,
-      input: previewText,
-      voice: '<VOICE_ID>',
-      response_format: p.responseFormat,
-      speed: p.speed,
-    }
-
-    const curlCode = [
-      `# 1. 通过文字描述注册音色`,
-      `curl -X POST "${base}/audio/voices" \\`,
-      `  -H "Content-Type: application/json" \\`,
-      `  -H "Authorization: Bearer $LLMPOD_API_KEY" \\`,
-      `  -d '${escapeBashSingleQuote(prettyJson(payload))}'`,
-      ``,
-      `# 2. 使用返回的 id 合成试听语音(将 <VOICE_ID> 替换为上一步返回的 id)`,
-      `curl -X POST "${base}/audio/speech" \\`,
-      `  -H "Content-Type: application/json" \\`,
-      `  -H "Authorization: Bearer $LLMPOD_API_KEY" \\`,
-      `  -d '${escapeBashSingleQuote(prettyJson(speechPayload))}' \\`,
-      `  --output preview.${p.responseFormat}`,
-    ].join('\n')
-
-    const pythonCode = [
-      `import os`,
-      `import requests`,
-      ``,
-      `headers = {"Authorization": f"Bearer {os.environ['LLMPOD_API_KEY']}"}`,
-      `res = requests.post(`,
-      `    "${base}/audio/voices",`,
-      `    headers=headers,`,
-      `    json=${prettyJson(payload).replace(/\n/g, '\n    ')},`,
-      `    timeout=60,`,
-      `)`,
-      `res.raise_for_status()`,
-      `voice = res.json()  # {"id": "voice_...", "name": "..."}`,
-      ``,
-      `preview = requests.post(`,
-      `    "${base}/audio/speech",`,
-      `    headers=headers,`,
-      `    json={`,
-      `        "model": ${JSON.stringify(modelName)},`,
-      `        "input": ${JSON.stringify(previewText)},`,
-      `        "voice": voice["id"],`,
-      `        "response_format": ${JSON.stringify(p.responseFormat)},`,
-      `        "speed": ${p.speed},`,
-      `    },`,
-      `    timeout=60,`,
-      `)`,
-      `preview.raise_for_status()`,
-      `open("preview.${p.responseFormat}", "wb").write(preview.content)`,
-    ].join('\n')
-
-    const fetchCode = [
-      `const res = await fetch('${base}/audio/voices', {`,
-      `  method: 'POST',`,
-      `  headers: {`,
-      `    'Content-Type': 'application/json',`,
-      `    Authorization: \`Bearer \${process.env.LLMPOD_API_KEY}\`,`,
-      `  },`,
-      `  body: JSON.stringify(${prettyJson(payload).replace(/\n/g, '\n  ')}),`,
-      `})`,
-      ``,
-      `const voice = await res.json() // {"id": "voice_...", "name": "..."}`,
-      ``,
-      `const preview = await fetch('${base}/audio/speech', {`,
-      `  method: 'POST',`,
-      `  headers: {`,
-      `    'Content-Type': 'application/json',`,
-      `    Authorization: \`Bearer \${process.env.LLMPOD_API_KEY}\`,`,
-      `  },`,
-      `  body: JSON.stringify({`,
-      `    model: ${JSON.stringify(modelName)},`,
-      `    input: ${JSON.stringify(previewText)},`,
-      `    voice: voice.id,`,
-      `    response_format: ${JSON.stringify(p.responseFormat)},`,
-      `    speed: ${p.speed},`,
-      `  }),`,
-      `})`,
-      `const blob = await preview.blob()`,
-      `const audioUrl = URL.createObjectURL(blob)`,
-    ].join('\n')
-
-    const variants: PlaygroundCodeVariant[] = [
-      { key: 'curl', label: 'cURL', lang: 'bash', endpoint, code: curlCode },
-      { key: 'python', label: 'Python Requests', lang: 'python', endpoint, code: pythonCode },
-      { key: 'json', label: 'JSON Payload', lang: 'json', endpoint, code: prettyJson(payload) },
-      { key: 'fetch', label: 'Fetch HTTP', lang: 'js', endpoint, code: fetchCode },
-    ]
-    return { mode: 'audio', endpoint, code: variants[0].code, variants }
-  }
-
-  // 4. 音色复刻 (Voice Clone):第一步 POST /v1/audio/voices multipart audio_sample,第二步 POST /v1/audio/speech 试听
+  // 3. 音色上传 (voice-clone):单步 POST /v1/audio/voices multipart,不自动调用 /audio/speech
   {
     const p = ctx.voiceClone
-    const modelName = p.model || 'your-voice-clone-model'
+    const modelName = p.model || 'your-tts-model'
     const refFile = p.referenceAudioName.trim() || 'reference.wav'
-    const voiceName = p.voiceName.trim().toLowerCase() || 'clone-voice'
-    const previewText = p.previewText.trim() || PLAYGROUND_VOICE_CLONE_PRESETS[0].previewText
+    const voiceName = p.voiceName.trim() ? normalizeVoiceUploadName(p.voiceName) : 'clone-voice'
     const refText = p.referenceText.trim()
     const endpoint = 'POST /v1/audio/voices'
-
     const payload: Record<string, unknown> = {
       model: modelName,
       name: voiceName,
       audio_sample: `<binary: ${refFile}>`,
-      ...(refText ? { reference_text: refText } : {}),
-    }
-    const speechPayload: Record<string, unknown> = {
-      model: modelName,
-      input: previewText,
-      voice: '<VOICE_ID>',
-      response_format: p.responseFormat,
+      ...(refText ? { ref_text: refText } : {}),
     }
 
     const curlParts = [
       `  -F "model=${modelName}"`,
       `  -F "name=${voiceName}"`,
       `  -F "audio_sample=@${refFile}"`,
-      ...(refText ? [`  -F 'reference_text=${escapeBashSingleQuote(refText)}'`] : []),
+      ...(refText ? [`  -F 'ref_text=${escapeBashSingleQuote(refText)}'`] : []),
     ]
     const curlCode = [
-      `# 1. 上传参考人声样本注册音色(文件字段名必须为 audio_sample)`,
       `curl -X POST "${base}/audio/voices" \\`,
       `  -H "Authorization: Bearer $LLMPOD_API_KEY" \\`,
       ...curlParts.map((line, idx) => (idx < curlParts.length - 1 ? `${line} \\` : line)),
-      ``,
-      `# 2. 使用返回的 id 合成对比试听语音(将 <VOICE_ID> 替换为上一步返回的 id)`,
-      `curl -X POST "${base}/audio/speech" \\`,
-      `  -H "Content-Type: application/json" \\`,
-      `  -H "Authorization: Bearer $LLMPOD_API_KEY" \\`,
-      `  -d '${escapeBashSingleQuote(prettyJson(speechPayload))}' \\`,
-      `  --output preview.${p.responseFormat}`,
     ].join('\n')
 
     const pythonCode = [
@@ -1010,26 +1046,12 @@ export function buildAudioCodeSnapshot(
       `        data={`,
       `            "model": ${JSON.stringify(modelName)},`,
       `            "name": ${JSON.stringify(voiceName)},`,
-      ...(refText ? [`            "reference_text": ${JSON.stringify(refText)},`] : []),
+      ...(refText ? [`            "ref_text": ${JSON.stringify(refText)},`] : []),
       `        },`,
       `        timeout=60,`,
       `    )`,
       `res.raise_for_status()`,
       `voice = res.json()  # {"id": "voice_...", "name": "..."}`,
-      ``,
-      `preview = requests.post(`,
-      `    "${base}/audio/speech",`,
-      `    headers=headers,`,
-      `    json={`,
-      `        "model": ${JSON.stringify(modelName)},`,
-      `        "input": ${JSON.stringify(previewText)},`,
-      `        "voice": voice["id"],`,
-      `        "response_format": ${JSON.stringify(p.responseFormat)},`,
-      `    },`,
-      `    timeout=60,`,
-      `)`,
-      `preview.raise_for_status()`,
-      `open("preview.${p.responseFormat}", "wb").write(preview.content)`,
     ].join('\n')
 
     const fetchCode = [
@@ -1037,7 +1059,7 @@ export function buildAudioCodeSnapshot(
       `form.append('model', ${JSON.stringify(modelName)})`,
       `form.append('name', ${JSON.stringify(voiceName)})`,
       `form.append('audio_sample', referenceAudioFile) // 3~15 秒清晰人声样本`,
-      ...(refText ? [`form.append('reference_text', ${JSON.stringify(refText)})`] : []),
+      ...(refText ? [`form.append('ref_text', ${JSON.stringify(refText)})`] : []),
       ``,
       `const res = await fetch('${base}/audio/voices', {`,
       `  method: 'POST',`,
@@ -1045,22 +1067,6 @@ export function buildAudioCodeSnapshot(
       `  body: form,`,
       `})`,
       `const voice = await res.json() // {"id": "voice_...", "name": "..."}`,
-      ``,
-      `const preview = await fetch('${base}/audio/speech', {`,
-      `  method: 'POST',`,
-      `  headers: {`,
-      `    'Content-Type': 'application/json',`,
-      `    Authorization: \`Bearer \${process.env.LLMPOD_API_KEY}\`,`,
-      `  },`,
-      `  body: JSON.stringify({`,
-      `    model: ${JSON.stringify(modelName)},`,
-      `    input: ${JSON.stringify(previewText)},`,
-      `    voice: voice.id,`,
-      `    response_format: ${JSON.stringify(p.responseFormat)},`,
-      `  }),`,
-      `})`,
-      `const blob = await preview.blob()`,
-      `const audioUrl = URL.createObjectURL(blob)`,
     ].join('\n')
 
     const variants: PlaygroundCodeVariant[] = [

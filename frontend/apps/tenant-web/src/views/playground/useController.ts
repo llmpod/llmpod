@@ -58,8 +58,8 @@ export function useController() {
   // 直连数据面:文本对话 / 图像生成 / 语音调试共享同一动态端点与 API Key 解析器
   const sender = createChatSender(clientOptions)
   const imageSender = createImageSender(clientOptions)
-  // 租户端直连数据面网关(支持按模型查预置音色与删除自定义音色)
-  const audioSender = createAudioSender({ ...clientOptions, forwardedProxy: false })
+  // 租户端直连数据面网关(默认 sharedPlatformKey: false)
+  const audioSender = createAudioSender(clientOptions)
   const videoSender = createVideoSender(clientOptions)
 
   const codeBaseUrl = computed(() => proxyBaseURL.value || 'https://your-gateway/v1')

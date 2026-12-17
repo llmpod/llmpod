@@ -1,3 +1,17 @@
+import type {
+  PlaygroundAudioOutputFormat,
+  PlaygroundTtsRefAudioSource,
+  PlaygroundTtsSampleRate,
+  PlaygroundTtsSynthesisMode,
+} from './shared/tts-payload'
+
+export type {
+  PlaygroundAudioOutputFormat,
+  PlaygroundTtsRefAudioSource,
+  PlaygroundTtsSampleRate,
+  PlaygroundTtsSynthesisMode,
+} from './shared/tts-payload'
+
 /** OpenAI 兼容多模态文本片段。 */
 export interface ChatCompletionContentPartText {
   type: 'text'
@@ -483,32 +497,26 @@ export type PlaygroundVideoSender = (
 // ============================================================
 
 /** 语音调试子能力标识。 */
-export type PlaygroundAudioSubMode =
-  | 'asr'
-  | 'tts'
-  | 'voice-design'
-  | 'voice-clone'
+export type PlaygroundAudioSubMode = 'asr' | 'tts' | 'voice-clone'
 
 /** 语音调试全部子能力(按页面导航顺序)。 */
 export const PLAYGROUND_AUDIO_SUB_MODES: readonly PlaygroundAudioSubMode[] = [
   'asr',
   'tts',
-  'voice-design',
   'voice-clone',
 ]
 
 export type PlaygroundAsrResponseFormat = 'verbose_json' | 'json' | 'text' | 'srt' | 'vtt'
 /** 语音识别任务类型:转写 / 翻译为英文。 */
 export type PlaygroundAsrTask = 'transcribe' | 'translate'
-export type PlaygroundAudioOutputFormat = 'mp3' | 'wav' | 'opus' | 'aac' | 'flac'
 /** 语音合成传输方式:none 整包 / audio 音频流 / sse 事件流。 */
 export type PlaygroundTtsStreamFormat = 'none' | 'audio' | 'sse'
 
-/** 语音音色选项(含内置预设与当前会话中设计/复刻的自定义音色)。 */
+/** 语音音色选项(远端预置音色与已上传自定义音色)。 */
 export interface PlaygroundAudioVoiceOption {
   label: string
   value: string
-  source: 'preset' | 'designed' | 'cloned' | 'uploaded'
+  source: 'preset' | 'uploaded'
   description?: string
   previewUrl?: string
   model?: string
@@ -604,13 +612,33 @@ export interface PlaygroundAsrResult {
 /** 语音合成参数。 */
 export interface PlaygroundTtsParams {
   model: string
+  /** 合成方式:文字描述 / 参考音频 / 音色 ID。 */
+  synthesisMode: PlaygroundTtsSynthesisMode
   voice: string
-  responseFormat: PlaygroundAudioOutputFormat
-  speed: number
-  /** 情感、语气或停顿风格指令(可选)。 */
+  /** 情感、语气或停顿风格指令(音色 ID 模式可选)。 */
   instructions: string
+  /** 文字描述模式下的音色描述。 */
+  voiceDesignInstructions: string
+  /** 参考音频模式来源:本地文件 / 音频直链。 */
+  refAudioSource: PlaygroundTtsRefAudioSource
+  /** 参考音频直链。 */
+  refAudioUrl: string
+  /** 本地参考音频预览 URL(托管 objectURL)。 */
+  refAudioLocalUrl: string | null
+  /** 本地参考音频文件名。 */
+  refAudioLocalName: string
+  /** 参考音频样本原文(可选)。 */
+  refText: string
   /** 传输方式:整包 / 音频流 / SSE。 */
   streamFormat: PlaygroundTtsStreamFormat
+  responseFormat: PlaygroundAudioOutputFormat
+  speed: number
+  /** 可选采样率(8000 / 24000)。 */
+  sampleRate: PlaygroundTtsSampleRate | null
+  /** 随机种子(字符串;空串表示不传)。 */
+  seed: string
+  /** 最大生成长度(字符串;正整数)。 */
+  maxNewTokens: string
 }
 
 /** 语音合成记录卡片。 */
@@ -618,22 +646,43 @@ export interface PlaygroundTtsRecord {
   id: number
   model: string
   input: string
+  synthesisMode: PlaygroundTtsSynthesisMode
   voice: string
+  instructions: string
+  voiceDesignInstructions: string
+  refAudioSource: PlaygroundTtsRefAudioSource
+  refAudioUrl: string
+  refAudioLocalUrl?: string
+  refAudioLocalName: string
+  refText: string
   responseFormat: PlaygroundAudioOutputFormat
   speed: number
-  instructions: string
   streamFormat: PlaygroundTtsStreamFormat
+  sampleRate: PlaygroundTtsSampleRate | null
+  seed: string
+  maxNewTokens: string
   status: 'running' | 'done' | 'error'
   elapsedSeconds: number
   audioUrl: string
+  downloadUrl?: string
+  downloadMime?: string
   audioSizeBytes?: number
-  /** SSE 流式已接收块数。 */
+  /** 流式已接收块数。 */
   streamChunks?: number
-  /** SSE 流式已接收字节数。 */
+  /** 流式已接收字节数。 */
   streamBytes?: number
   isManagedBlobUrl?: boolean
+  isManagedDownloadUrl?: boolean
+  /** 音频因达到生成长度上限而截断。 */
+  truncated?: boolean
   requestId?: string
   rawResponse?: Record<string, unknown> | null
+  /** Web Audio 流式试听状态(流式接收中/完成后继续播放)。 */
+  liveActive?: boolean
+  livePlaying?: boolean
+  liveMuted?: boolean
+  liveCurrentTime?: number
+  liveTotalDuration?: number | null
   error: string
   errorDetail?: PlaygroundErrorDetail | null
 }
@@ -642,88 +691,40 @@ export interface PlaygroundTtsRecord {
 export interface PlaygroundTtsRequest {
   params: PlaygroundTtsParams
   input: string
+  /** 参考音频本地模式下的原始音频 Blob(由发送器编码为 Data URI)。 */
+  refAudioBlob?: Blob | null
   signal: AbortSignal
-  /** SSE 流式音频块进度回调。 */
+  /** 流式音频块累计进度回调。 */
   onChunkProgress?: (info: { chunks: number; bytes: number }) => void
+  /** 流式音频块实时回调(原始字节与可选采样率/声道元信息)。 */
+  onAudioChunk?: (
+    info: { bytes: Uint8Array; sampleRate?: number; channels?: number },
+  ) => void
 }
 
 /** 语音合成响应结果。 */
 export interface PlaygroundTtsResult {
   audioUrl: string
+  downloadUrl?: string
+  downloadMime?: string
   audioSizeBytes?: number
   isManagedBlobUrl?: boolean
+  isManagedDownloadUrl?: boolean
+  truncated?: boolean
   requestId?: string
   rawResponse?: Record<string, unknown>
 }
 
-/** 音色设计参数。 */
-export interface PlaygroundVoiceDesignParams {
-  model: string
-  voiceName: string
-  voiceDescription: string
-  previewText: string
-  language: string
-  responseFormat: PlaygroundAudioOutputFormat
-  speed: number
-}
-
-/** 音色设计记录卡片。 */
-export interface PlaygroundVoiceDesignRecord {
-  id: number
-  model: string
-  voiceName: string
-  voiceId?: string
-  voiceDescription: string
-  previewText: string
-  language: string
-  responseFormat: PlaygroundAudioOutputFormat
-  speed: number
-  status: 'running' | 'done' | 'error'
-  elapsedSeconds: number
-  audioUrl: string
-  audioSizeBytes?: number
-  isManagedBlobUrl?: boolean
-  requestId?: string
-  rawResponse?: Record<string, unknown> | null
-  /** 音色注册成功但试听合成失败时的错误信息。 */
-  previewError?: string
-  error: string
-  errorDetail?: PlaygroundErrorDetail | null
-}
-
-/** 音色设计请求载荷。 */
-export interface PlaygroundVoiceDesignRequest {
-  params: PlaygroundVoiceDesignParams
-  signal: AbortSignal
-}
-
-/** 音色设计响应结果。 */
-export interface PlaygroundVoiceDesignResult {
-  voiceId?: string
-  voiceName?: string
-  audioUrl: string
-  audioSizeBytes?: number
-  isManagedBlobUrl?: boolean
-  requestId?: string
-  rawResponse?: Record<string, unknown>
-  /** 音色注册成功但试听合成失败时的错误信息。 */
-  previewError?: string
-}
-
-/** 音色复刻参数。 */
+/** 音色上传参数。 */
 export interface PlaygroundVoiceCloneParams {
   model: string
   voiceName: string
   referenceAudioUrl: string | null
   referenceAudioName: string
   referenceText: string
-  previewText: string
-  language: string
-  responseFormat: PlaygroundAudioOutputFormat
-  removeNoise: boolean
 }
 
-/** 音色复刻记录卡片。 */
+/** 音色上传记录卡片。 */
 export interface PlaygroundVoiceCloneRecord {
   id: number
   model: string
@@ -732,24 +733,15 @@ export interface PlaygroundVoiceCloneRecord {
   referenceAudioName: string
   referenceAudioUrl: string
   referenceText: string
-  previewText: string
-  language: string
-  responseFormat: PlaygroundAudioOutputFormat
-  removeNoise: boolean
   status: 'running' | 'done' | 'error'
   elapsedSeconds: number
-  audioUrl: string
-  audioSizeBytes?: number
-  isManagedBlobUrl?: boolean
   requestId?: string
   rawResponse?: Record<string, unknown> | null
-  /** 音色注册成功但试听合成失败时的错误信息。 */
-  previewError?: string
   error: string
   errorDetail?: PlaygroundErrorDetail | null
 }
 
-/** 音色复刻请求载荷。 */
+/** 音色上传请求载荷。 */
 export interface PlaygroundVoiceCloneRequest {
   params: PlaygroundVoiceCloneParams
   referenceAudioBlob: Blob
@@ -757,29 +749,24 @@ export interface PlaygroundVoiceCloneRequest {
   signal: AbortSignal
 }
 
-/** 音色复刻响应结果。 */
+/** 音色上传响应结果。 */
 export interface PlaygroundVoiceCloneResult {
   voiceId?: string
   voiceName?: string
-  audioUrl: string
-  audioSizeBytes?: number
-  isManagedBlobUrl?: boolean
   requestId?: string
   rawResponse?: Record<string, unknown>
-  /** 音色注册成功但试听合成失败时的错误信息。 */
-  previewError?: string
 }
 
-/** 语音调试综合发送器契约(覆盖 4 大语音能力 + 音色管理)。 */
+/** 语音调试综合发送器契约(覆盖语音识别 / 语音合成 / 音色上传 + 音色管理)。 */
 export interface PlaygroundAudioSender {
   transcribe: (request: PlaygroundAsrRequest) => Promise<PlaygroundAsrResult>
   synthesize: (request: PlaygroundTtsRequest) => Promise<PlaygroundTtsResult>
-  designVoice: (request: PlaygroundVoiceDesignRequest) => Promise<PlaygroundVoiceDesignResult>
   cloneVoice: (request: PlaygroundVoiceCloneRequest) => Promise<PlaygroundVoiceCloneResult>
   /** 音色管理能力声明(向后兼容旧 mock,缺省按方法是否存在推断)。 */
   voiceCapabilities?: {
     canQueryPresets: boolean
     canDelete: boolean
+    sharedPlatformKey?: boolean
   }
   /** 查询音色列表(预置 voices + 当前 Key 已注册自定义音色)。 */
   listVoices?: (params: { model?: string; signal?: AbortSignal }) => Promise<PlaygroundAudioVoicesResult>
@@ -794,7 +781,6 @@ export interface PlaygroundAudioCodeContext {
   asrFileName?: string
   tts: PlaygroundTtsParams
   ttsInput: string
-  voiceDesign: PlaygroundVoiceDesignParams
   voiceClone: PlaygroundVoiceCloneParams
 }
 

@@ -9,24 +9,32 @@ import {
   type OpenAIGatewayErrorBody,
   type PlaygroundClientOptions,
 } from './shared/media-utils'
+import {
+  buildTtsRequestPayload,
+  inferAudioMimeFromName,
+  normalizeVoiceUploadName,
+  resolveEffectiveTtsFormat,
+  resolveEffectiveTtsSpeed,
+  type PlaygroundAudioOutputFormat,
+} from './shared/tts-payload'
+import { fixWavHeaderSizes, wrapPcmAsWav } from './audio/tts-stream'
 import type {
   PlaygroundAsrResult,
   PlaygroundAsrSegment,
-  PlaygroundAudioOutputFormat,
   PlaygroundAudioSender,
   PlaygroundAudioVoicesResult,
   PlaygroundTtsResult,
+  PlaygroundTtsStreamFormat,
   PlaygroundUploadedVoice,
   PlaygroundVoiceCloneResult,
-  PlaygroundVoiceDesignResult,
 } from './types'
 
 export interface CreateAudioSenderOptions extends PlaygroundClientOptions {
-  /** 管理端经 BFF 转发:仅支持 GET/POST、不转发查询参数且不支持删除音色。 */
-  forwardedProxy?: boolean
+  /** 管理端经 BFF 转发使用共享平台 Key(支持 ?model= 查询与 DELETE 删除音色)。 */
+  sharedPlatformKey?: boolean
 }
 
-class AudioGatewayError extends Error {
+export class AudioGatewayError extends Error {
   readonly error: OpenAIGatewayErrorBody
   readonly requestID?: string
 
@@ -70,6 +78,7 @@ interface RawAudioMediaJsonResponse {
     url?: string
     audio_url?: string
     b64_json?: string
+    b64_audio?: string
     audio?: string
     voice_id?: string
     [key: string]: unknown
@@ -83,12 +92,14 @@ interface RawVoiceRegisterResponse {
   voice_id?: string
   name?: string
   error?: OpenAIGatewayErrorBody
+  data?: RawVoiceRegisterResponse | Record<string, unknown>
   [key: string]: unknown
 }
 
 const AUDIO_MIME_BY_FORMAT: Record<PlaygroundAudioOutputFormat, string> = {
   mp3: 'audio/mpeg',
   wav: 'audio/wav',
+  pcm: 'audio/pcm',
   opus: 'audio/opus',
   aac: 'audio/aac',
   flac: 'audio/flac',
@@ -113,7 +124,11 @@ function sanitizeAudioJsonPayload(
   requestId?: string,
 ): Record<string, unknown> {
   const sanitizeValue = (value: unknown): unknown => {
-    if (typeof value === 'string' && value.length > 160 && /^[A-Za-z0-9+/=_-]+$/.test(value.slice(0, 80))) {
+    if (
+      typeof value === 'string' &&
+      value.length > 160 &&
+      /^[A-Za-z0-9+/=_-]+$/.test(value.slice(0, 80))
+    ) {
       const kb = Math.max(1, Math.round((value.length * 3) / 4 / 1024))
       return `<base64 audio omitted: ~${kb} KB>`
     }
@@ -131,111 +146,6 @@ function sanitizeAudioJsonPayload(
   return {
     ...(requestId && !cleaned.request_id ? { request_id: requestId } : {}),
     ...cleaned,
-  }
-}
-
-/** 规范化音色名称:去除首尾空白并转小写;为空时按前缀自动生成唯一合法名称。 */
-function normalizeVoiceName(raw: string | undefined, prefix: 'design' | 'clone'): string {
-  const normalized = (raw ?? '').trim().toLowerCase()
-  if (normalized) return normalized.slice(0, 255)
-  return `${prefix}-${Date.now()}`.slice(0, 255)
-}
-
-/** 规范化二进制音频或 JSON 媒体响应(兼容标准 OpenAI binary stream 与网关 JSON 包装)。 */
-async function parseAudioMediaResponse(
-  response: Response,
-  format: PlaygroundAudioOutputFormat,
-  fallbackError: string,
-): Promise<{
-  audioUrl: string
-  audioSizeBytes?: number
-  isManagedBlobUrl: boolean
-  voiceId?: string
-  voiceName?: string
-  requestId?: string
-  rawResponse: Record<string, unknown>
-}> {
-  const headerRequestId = readResponseRequestId(response)
-  const headerVoiceId =
-    response.headers?.get('x-voice-id') ?? response.headers?.get('voice-id') ?? undefined
-  const contentType = (response.headers?.get('content-type') ?? '').toLowerCase()
-
-  if (contentType.includes('application/json')) {
-    const parsed = (await response.json()) as RawAudioMediaJsonResponse
-    if (parsed.error) {
-      throw new AudioGatewayError(parsed.error, fallbackError, headerRequestId)
-    }
-    const requestId =
-      headerRequestId ||
-      (typeof parsed.request_id === 'string' && parsed.request_id ? parsed.request_id : undefined)
-    const firstData = Array.isArray(parsed.data) ? parsed.data[0] : undefined
-    const voiceId =
-      parsed.voice_id ||
-      parsed.id ||
-      parsed.voice ||
-      firstData?.voice_id ||
-      headerVoiceId ||
-      undefined
-    const voiceName = typeof parsed.name === 'string' && parsed.name ? parsed.name : undefined
-
-    const directUrl =
-      parsed.preview_audio_url ||
-      parsed.audio_url ||
-      parsed.url ||
-      firstData?.audio_url ||
-      firstData?.url
-    const base64Audio = parsed.b64_audio || parsed.b64_json || parsed.audio || firstData?.b64_json || firstData?.audio
-
-    let audioUrl = ''
-    let audioSizeBytes: number | undefined
-    if (typeof directUrl === 'string' && directUrl.trim() !== '') {
-      audioUrl = directUrl.trim()
-    } else if (typeof base64Audio === 'string' && base64Audio.trim() !== '') {
-      const mime = AUDIO_MIME_BY_FORMAT[format] ?? 'audio/mpeg'
-      audioUrl = base64Audio.startsWith('data:')
-        ? base64Audio
-        : `data:${mime};base64,${base64Audio}`
-      audioSizeBytes = Math.round((base64Audio.length * 3) / 4)
-    }
-
-    return {
-      audioUrl,
-      audioSizeBytes,
-      isManagedBlobUrl: false,
-      voiceId,
-      voiceName,
-      requestId,
-      rawResponse: sanitizeAudioJsonPayload(parsed, requestId),
-    }
-  }
-
-  const blob = await response.blob()
-  if (blob.size === 0) {
-    throw new Error('服务端返回空音频数据')
-  }
-  const mime = blob.type || AUDIO_MIME_BY_FORMAT[format] || 'audio/mpeg'
-  const typedBlob = blob.type ? blob : new Blob([blob], { type: mime })
-  const audioUrl =
-    typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function'
-      ? URL.createObjectURL(typedBlob)
-      : ''
-  if (!audioUrl) {
-    throw new Error('当前环境不支持创建音频播放地址')
-  }
-
-  return {
-    audioUrl,
-    audioSizeBytes: typedBlob.size,
-    isManagedBlobUrl: true,
-    voiceId: headerVoiceId || undefined,
-    requestId: headerRequestId,
-    rawResponse: {
-      ...(headerRequestId ? { request_id: headerRequestId } : {}),
-      ...(headerVoiceId ? { voice_id: headerVoiceId } : {}),
-      content_type: mime,
-      format,
-      size_bytes: typedBlob.size,
-    },
   }
 }
 
@@ -400,124 +310,142 @@ async function parseAsrSseResponse(
   }
 }
 
-/** 解析 SSE 流式语音合成响应(speech.audio.delta / speech.audio.done)。 */
-async function parseTtsSseResponse(
-  response: Response,
-  format: PlaygroundAudioOutputFormat,
-  requestId: string | undefined,
-  onChunkProgress?: (info: { chunks: number; bytes: number }) => void,
-): Promise<PlaygroundTtsResult> {
-  const chunks: Uint8Array[] = []
-  let totalBytes = 0
-  let chunkCount = 0
-  let usage: Record<string, unknown> | undefined
+/** 构造带正确扩展名和 MIME 类型的音频 File 对象(便于后端按文件名识别编码格式)。 */
+function toAudioUploadFile(blob: Blob, fileName: string): File {
+  const fallbackName = blob instanceof File && blob.name ? blob.name : ''
+  const safeName = fileName.trim() || fallbackName || 'reference.wav'
+  const mime = inferAudioMimeFromName(safeName, blob.type)
+  if (blob instanceof File && blob.name === safeName && blob.type === mime) return blob
+  return new File([blob], safeName, { type: mime })
+}
 
-  const appendBase64 = (base64: string) => {
-    if (!base64) return
-    const bytes = base64ToBytes(base64)
-    if (bytes.length === 0) return
-    chunks.push(bytes)
-    totalBytes += bytes.length
-    chunkCount += 1
-    onChunkProgress?.({ chunks: chunkCount, bytes: totalBytes })
+/** 读取 Blob 为 Base64(优先 FileReader;无 FileReader 环境回退 arrayBuffer)。 */
+function readBlobAsBase64(blob: Blob): Promise<string> {
+  if (typeof FileReader !== 'undefined') {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader()
+      reader.onload = () => {
+        if (typeof reader.result === 'string') {
+          const comma = reader.result.indexOf(',')
+          resolve(comma >= 0 ? reader.result.slice(comma + 1) : reader.result)
+        } else {
+          reject(new Error('读取音频数据失败'))
+        }
+      }
+      reader.onerror = () => reject(reader.error ?? new Error('读取音频数据失败'))
+      reader.readAsDataURL(blob)
+    })
   }
-
-  await consumeSseResponse(response, (frame) => {
-    const rawData = frame.data.trim()
-    if (!rawData) return
-    if (rawData === '[DONE]') return false
-
-    let payload: Record<string, unknown>
-    try {
-      payload = JSON.parse(rawData) as Record<string, unknown>
-    } catch {
-      if (frame.event === 'error') {
-        throw new AudioGatewayError({ message: rawData }, '语音合成失败', requestId)
-      }
-      return
+  return blob.arrayBuffer().then((buffer) => {
+    const bytes = new Uint8Array(buffer)
+    let binary = ''
+    const step = 0x8000
+    for (let i = 0; i < bytes.length; i += step) {
+      binary += String.fromCharCode(...bytes.subarray(i, i + step))
     }
-
-    if (frame.event === 'error') {
-      throw new AudioGatewayError(
-        toGatewayErrorBody(payload.error ?? payload, '语音合成失败'),
-        '语音合成失败',
-        requestId,
-      )
-    }
-    if (payload.error) {
-      throw new AudioGatewayError(
-        toGatewayErrorBody(payload.error, '语音合成失败'),
-        '语音合成失败',
-        requestId,
-      )
-    }
-
-    const type = typeof payload.type === 'string' ? payload.type : ''
-    if (type === 'speech.audio.delta') {
-      const audio = typeof payload.audio === 'string' ? payload.audio : ''
-      const delta = typeof payload.delta === 'string' ? payload.delta : ''
-      appendBase64(audio || delta)
-    } else if (type === 'speech.audio.done') {
-      if (payload.usage && typeof payload.usage === 'object') {
-        usage = payload.usage as Record<string, unknown>
-      }
-      const audio = typeof payload.audio === 'string' ? payload.audio : ''
-      if (audio) appendBase64(audio)
-    } else if (typeof payload.audio === 'string' && payload.audio) {
-      appendBase64(payload.audio)
-    }
-    return
+    return btoa(binary)
   })
+}
 
-  if (chunkCount === 0 || totalBytes === 0) {
-    throw new Error('模型未返回有效音频数据')
-  }
-  const merged = concatByteChunks(chunks)
-  const mime = AUDIO_MIME_BY_FORMAT[format] ?? 'audio/mpeg'
-  const blob = new Blob([merged as unknown as BlobPart], { type: mime })
-  const audioUrl =
+/** 将本地参考音频 Blob 编码为完整 data:<mime>;base64,<content>。 */
+async function blobToAudioDataUri(blob: Blob, fileName: string): Promise<string> {
+  const mime = inferAudioMimeFromName(
+    fileName || (blob instanceof File ? blob.name : ''),
+    blob.type,
+  )
+  const base64 = await readBlobAsBase64(blob)
+  return `data:${mime};base64,${base64}`
+}
+
+function createBlobObjectUrl(bytes: Uint8Array, mime: string): string {
+  const blob = new Blob([bytes as unknown as BlobPart], { type: mime })
+  const url =
     typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function'
       ? URL.createObjectURL(blob)
       : ''
-  if (!audioUrl) {
-    throw new Error('当前环境不支持创建音频播放地址')
+  if (!url) throw new Error('当前环境不支持创建音频播放地址')
+  return url
+}
+
+interface FinalizeAudioBinaryOptions {
+  format: PlaygroundAudioOutputFormat
+  streamFormat: PlaygroundTtsStreamFormat
+  speed: number
+  sampleRate: number
+  channels: number
+  mimeHint?: string
+  chunks?: number
+  truncated?: boolean
+  usage?: Record<string, unknown>
+  requestId?: string
+}
+
+/** 统一落盘二进制音频并生成试听/下载对象 URL 与元数据 rawResponse。 */
+function finalizeAudioBinary(
+  rawBytes: Uint8Array,
+  options: FinalizeAudioBinaryOptions,
+): PlaygroundTtsResult {
+  const { format, streamFormat, speed, sampleRate, channels, truncated } = options
+  let audioUrl = ''
+  let downloadUrl: string | undefined
+  let downloadMime: string | undefined
+  let isManagedDownloadUrl = false
+  let audioSizeBytes = rawBytes.length
+
+  if (format === 'wav') {
+    const fixed = fixWavHeaderSizes(rawBytes)
+    audioUrl = createBlobObjectUrl(fixed, 'audio/wav')
+    audioSizeBytes = fixed.length
+  } else if (format === 'pcm') {
+    const playWav = wrapPcmAsWav(rawBytes, sampleRate, channels)
+    audioUrl = createBlobObjectUrl(playWav, 'audio/wav')
+    downloadUrl = createBlobObjectUrl(rawBytes, 'audio/pcm')
+    downloadMime = 'audio/pcm'
+    isManagedDownloadUrl = true
+    audioSizeBytes = rawBytes.length
+  } else {
+    const mime =
+      options.mimeHint && options.mimeHint.startsWith('audio/')
+        ? options.mimeHint
+        : AUDIO_MIME_BY_FORMAT[format] ?? 'audio/mpeg'
+    audioUrl = createBlobObjectUrl(rawBytes, mime)
+    audioSizeBytes = rawBytes.length
+  }
+
+  const contentType = AUDIO_MIME_BY_FORMAT[format] ?? 'audio/mpeg'
+  const rawResponse: Record<string, unknown> = {
+    ...(options.requestId ? { request_id: options.requestId } : {}),
+    ...(streamFormat !== 'none' ? { stream_format: streamFormat } : {}),
+    content_type: contentType,
+    format,
+    speed,
+    size_bytes: rawBytes.length,
+    ...(options.chunks !== undefined ? { chunks: options.chunks } : {}),
+    ...(truncated ? { truncated: true } : {}),
+    ...(options.usage ? { usage: options.usage } : {}),
   }
 
   return {
     audioUrl,
-    audioSizeBytes: blob.size,
+    ...(downloadUrl ? { downloadUrl, downloadMime } : {}),
+    audioSizeBytes,
     isManagedBlobUrl: true,
-    ...(requestId ? { requestId } : {}),
-    rawResponse: {
-      ...(requestId ? { request_id: requestId } : {}),
-      stream_format: 'sse',
-      content_type: mime,
-      format,
-      chunks: chunkCount,
-      size_bytes: blob.size,
-      ...(usage ? { usage } : {}),
-    },
+    ...(isManagedDownloadUrl ? { isManagedDownloadUrl: true } : {}),
+    ...(truncated ? { truncated: true } : {}),
+    ...(options.requestId ? { requestId: options.requestId } : {}),
+    rawResponse,
   }
-}
-
-/** 构造带正确扩展名和 MIME 类型的音频 File 对象(便于后端按文件名识别编码格式)。 */
-function toAudioUploadFile(blob: Blob, fileName: string): File {
-  if (blob instanceof File && blob.name === fileName) return blob
-  const safeName = fileName.trim() || 'recording.webm'
-  const mime = blob.type || 'audio/webm'
-  return new File([blob], safeName, { type: mime })
 }
 
 /**
  * 创建语音调试发送器(原生 fetch,零额外 SDK 依赖):
- * - 语音转写/翻译:POST /v1/audio/transcriptions 或 /v1/audio/translations (multipart/form-data + SSE)
- * - 语音合成:POST /v1/audio/speech (JSON -> binary audio / JSON / SSE)
- * - 音色注册:POST /v1/audio/voices (文字设计 JSON type=prompt / 样本复刻 multipart audio_sample)
- * - 音色管理:GET /v1/audio/voices (可选 model 查询预置音色)、DELETE /v1/audio/voices/{id}
+ * - 语音转写/翻译:POST /audio/transcriptions 或 /audio/translations (multipart/form-data + SSE)
+ * - 语音合成:POST /audio/speech (JSON -> binary audio / JSON / SSE)
+ * - 音色上传:POST /audio/voices multipart audio_sample(单步,不自动试听)
+ * - 音色管理:GET /audio/voices?model=、DELETE /audio/voices/{id}
  */
 export function createAudioSender(options: CreateAudioSenderOptions): PlaygroundAudioSender {
   const resolveEndpoint = createPlaygroundEndpointResolver(options)
-  const forwardedProxy = options.forwardedProxy === true
 
   async function postRaw(
     path: string,
@@ -551,28 +479,11 @@ export function createAudioSender(options: CreateAudioSenderOptions): Playground
     return response
   }
 
-  async function requestPreviewSpeech(
-    body: Record<string, unknown>,
-    responseFormat: PlaygroundAudioOutputFormat,
-    signal: AbortSignal,
-  ): Promise<{
-    audioUrl: string
-    audioSizeBytes?: number
-    isManagedBlobUrl: boolean
-    requestId?: string
-    rawResponse: Record<string, unknown>
-  }> {
-    const previewResponse = await postRaw('/audio/speech', body, signal)
-    const media = await parseAudioMediaResponse(previewResponse, responseFormat, '试听合成失败')
-    if (!media.audioUrl) {
-      throw new Error('模型未返回有效音频数据')
-    }
-    return media
+  const voiceCapabilities = {
+    canQueryPresets: true,
+    canDelete: true,
+    sharedPlatformKey: options.sharedPlatformKey === true,
   }
-
-  const voiceCapabilities = forwardedProxy
-    ? { canQueryPresets: false, canDelete: false }
-    : { canQueryPresets: true, canDelete: true }
 
   return {
     voiceCapabilities,
@@ -659,112 +570,299 @@ export function createAudioSender(options: CreateAudioSenderOptions): Playground
       }
     },
 
-    async synthesize({ params, input, signal, onChunkProgress }): Promise<PlaygroundTtsResult> {
-      const voice = typeof params.voice === 'string' ? params.voice.trim() : ''
+    async synthesize({
+      params,
+      input,
+      refAudioBlob,
+      signal,
+      onChunkProgress,
+      onAudioChunk,
+    }): Promise<PlaygroundTtsResult> {
       const streamFormat = params.streamFormat ?? 'none'
-      const body: Record<string, unknown> = {
-        model: params.model,
-        input,
-        response_format: params.responseFormat,
-        speed: params.speed,
-        ...(voice ? { voice } : {}),
-        ...(params.instructions.trim() ? { instructions: params.instructions.trim() } : {}),
-        ...(streamFormat === 'audio' || streamFormat === 'sse' ? { stream_format: streamFormat } : {}),
+      const effectiveStreamFormat = streamFormat === 'none' ? 'none' : streamFormat
+      const effectiveFormat = resolveEffectiveTtsFormat(
+        params.responseFormat,
+        effectiveStreamFormat,
+      )
+      const effectiveSpeed = resolveEffectiveTtsSpeed(params.speed, effectiveStreamFormat)
+
+      let refAudioValue: string | undefined
+      if (params.synthesisMode === 'base' && params.refAudioSource === 'local') {
+        if (!refAudioBlob) throw new Error('请先上传参考音频文件')
+        const fileName =
+          params.refAudioLocalName.trim() ||
+          (refAudioBlob instanceof File ? refAudioBlob.name : '') ||
+          'reference.wav'
+        refAudioValue = await blobToAudioDataUri(refAudioBlob, fileName)
       }
+
+      const body = buildTtsRequestPayload(params, input, {
+        ...(refAudioValue !== undefined ? { refAudioValue } : {}),
+      })
       const response = await postRaw('/audio/speech', body, signal)
       const contentType = (response.headers?.get('content-type') ?? '').toLowerCase()
+      const headerRequestId = readResponseRequestId(response)
+      const headerTruncated =
+        (response.headers?.get('x-audio-truncated') ?? '').trim().toLowerCase() === 'true'
+
+      // 1. SSE 事件流
       if (contentType.includes('text/event-stream')) {
-        return await parseTtsSseResponse(
-          response,
+        const chunks: Uint8Array[] = []
+        let totalBytes = 0
+        let chunkCount = 0
+        let usage: Record<string, unknown> | undefined
+        let truncated = headerTruncated
+        let latestSampleRate: number | undefined
+        let latestChannels: number | undefined
+
+        const appendAudioBytes = (
+          bytes: Uint8Array,
+          meta?: { sampleRate?: number; channels?: number },
+        ) => {
+          if (bytes.length === 0) return
+          chunks.push(bytes)
+          totalBytes += bytes.length
+          chunkCount += 1
+          onAudioChunk?.({
+            bytes,
+            ...(meta?.sampleRate !== undefined ? { sampleRate: meta.sampleRate } : {}),
+            ...(meta?.channels !== undefined ? { channels: meta.channels } : {}),
+          })
+          onChunkProgress?.({ chunks: chunkCount, bytes: totalBytes })
+        }
+
+        const readFrameMeta = (payload: Record<string, unknown>) => {
+          const rawSampleRate =
+            typeof payload.sample_rate === 'number'
+              ? payload.sample_rate
+              : typeof payload.sampleRate === 'number'
+                ? payload.sampleRate
+                : undefined
+          const rawChannels =
+            typeof payload.channels === 'number' ? payload.channels : undefined
+          const sampleRate =
+            rawSampleRate !== undefined && Number.isFinite(rawSampleRate) && rawSampleRate > 0
+              ? rawSampleRate
+              : undefined
+          const channels =
+            rawChannels !== undefined && Number.isFinite(rawChannels) && rawChannels >= 1
+              ? Math.trunc(rawChannels)
+              : undefined
+          if (sampleRate !== undefined) latestSampleRate = sampleRate
+          if (channels !== undefined) latestChannels = channels
+          if (sampleRate === undefined && channels === undefined) return undefined
+          return {
+            ...(sampleRate !== undefined ? { sampleRate } : {}),
+            ...(channels !== undefined ? { channels } : {}),
+          }
+        }
+
+        await consumeSseResponse(response, (frame) => {
+          const rawData = frame.data.trim()
+          if (!rawData) return
+          if (rawData === '[DONE]') return false
+
+          let payload: Record<string, unknown>
+          try {
+            payload = JSON.parse(rawData) as Record<string, unknown>
+          } catch {
+            if (frame.event === 'error') {
+              throw new AudioGatewayError({ message: rawData }, '语音合成失败', headerRequestId)
+            }
+            return
+          }
+
+          if (frame.event === 'error') {
+            throw new AudioGatewayError(
+              toGatewayErrorBody(payload.error ?? payload, '语音合成失败'),
+              '语音合成失败',
+              headerRequestId,
+            )
+          }
+          if (payload.error) {
+            throw new AudioGatewayError(
+              toGatewayErrorBody(payload.error, '语音合成失败'),
+              '语音合成失败',
+              headerRequestId,
+            )
+          }
+
+          const type = typeof payload.type === 'string' ? payload.type : ''
+          if (type === 'speech.audio.delta') {
+            const meta = readFrameMeta(payload)
+            const audio = typeof payload.audio === 'string' ? payload.audio : ''
+            const delta = typeof payload.delta === 'string' ? payload.delta : ''
+            const encoded = audio || delta
+            if (encoded) appendAudioBytes(base64ToBytes(encoded), meta)
+          } else if (type === 'speech.audio.done') {
+            const meta = readFrameMeta(payload)
+            if (payload.usage && typeof payload.usage === 'object') {
+              usage = payload.usage as Record<string, unknown>
+            }
+            if (payload.truncated === true) truncated = true
+            const audio = typeof payload.audio === 'string' ? payload.audio : ''
+            const delta = typeof payload.delta === 'string' ? payload.delta : ''
+            const encoded = audio || delta
+            if (encoded) appendAudioBytes(base64ToBytes(encoded), meta)
+          } else if (typeof payload.audio === 'string' && payload.audio) {
+            appendAudioBytes(base64ToBytes(payload.audio), readFrameMeta(payload))
+          }
+          return
+        })
+
+        if (chunkCount === 0 || totalBytes === 0) {
+          throw new Error('模型未返回有效音频数据')
+        }
+        const merged = concatByteChunks(chunks)
+        const sseFormat = resolveEffectiveTtsFormat(
           params.responseFormat,
-          readResponseRequestId(response),
-          onChunkProgress,
+          streamFormat === 'none' ? 'sse' : streamFormat,
         )
+        return finalizeAudioBinary(merged, {
+          format: sseFormat,
+          streamFormat: 'sse',
+          speed: resolveEffectiveTtsSpeed(params.speed, streamFormat === 'none' ? 'sse' : streamFormat),
+          sampleRate: latestSampleRate ?? params.sampleRate ?? 24000,
+          channels: latestChannels ?? 1,
+          chunks: chunkCount,
+          truncated,
+          usage,
+          requestId: headerRequestId,
+        })
       }
-      const media = await parseAudioMediaResponse(response, params.responseFormat, '语音合成失败')
-      if (!media.audioUrl) {
+
+      // 2. 音频二进制流(audio 流式且非 JSON)
+      if (effectiveStreamFormat === 'audio' && !contentType.includes('application/json')) {
+        const chunks: Uint8Array[] = []
+        let totalBytes = 0
+        let chunkCount = 0
+        const appendStreamChunk = (bytes: Uint8Array) => {
+          if (bytes.length === 0) return
+          chunks.push(bytes)
+          totalBytes += bytes.length
+          chunkCount += 1
+          onAudioChunk?.({ bytes })
+          onChunkProgress?.({ chunks: chunkCount, bytes: totalBytes })
+        }
+        const reader = response.body?.getReader()
+        if (reader) {
+          try {
+            while (true) {
+              const { done, value } = await reader.read()
+              if (done) break
+              if (value && value.length > 0) {
+                appendStreamChunk(
+                  value instanceof Uint8Array ? value : new Uint8Array(value as ArrayBuffer),
+                )
+              }
+            }
+          } finally {
+            try {
+              reader.releaseLock()
+            } catch {
+              // 释放读取锁失败可忽略
+            }
+          }
+        } else {
+          const buffer = await response.arrayBuffer()
+          if (buffer.byteLength > 0) appendStreamChunk(new Uint8Array(buffer))
+        }
+        if (chunkCount === 0 || totalBytes === 0) {
+          throw new Error('模型未返回有效音频数据')
+        }
+        return finalizeAudioBinary(concatByteChunks(chunks), {
+          format: effectiveFormat,
+          streamFormat: 'audio',
+          speed: effectiveSpeed,
+          sampleRate: params.sampleRate ?? 24000,
+          channels: 1,
+          mimeHint: contentType,
+          chunks: chunkCount,
+          truncated: headerTruncated,
+          requestId: headerRequestId,
+        })
+      }
+
+      // 3. 整包响应(JSON 包装或二进制音频)
+      if (contentType.includes('application/json')) {
+        const parsed = (await response.json()) as RawAudioMediaJsonResponse
+        if (parsed.error) {
+          throw new AudioGatewayError(parsed.error, '语音合成失败', headerRequestId)
+        }
+        const requestId =
+          headerRequestId ||
+          (typeof parsed.request_id === 'string' && parsed.request_id
+            ? parsed.request_id
+            : undefined)
+        const firstData = Array.isArray(parsed.data) ? parsed.data[0] : undefined
+        const directUrl =
+          parsed.audio_url ||
+          parsed.url ||
+          parsed.preview_audio_url ||
+          firstData?.audio_url ||
+          firstData?.url
+        const base64Audio =
+          parsed.b64_audio ||
+          parsed.b64_json ||
+          parsed.audio ||
+          firstData?.b64_audio ||
+          firstData?.b64_json ||
+          firstData?.audio
+
+        if (typeof directUrl === 'string' && directUrl.trim() !== '') {
+          return {
+            audioUrl: directUrl.trim(),
+            isManagedBlobUrl: false,
+            ...(headerTruncated ? { truncated: true } : {}),
+            ...(requestId ? { requestId } : {}),
+            rawResponse: {
+              ...sanitizeAudioJsonPayload(parsed, requestId),
+              content_type: AUDIO_MIME_BY_FORMAT[effectiveFormat] ?? 'audio/mpeg',
+              format: effectiveFormat,
+              speed: effectiveSpeed,
+              ...(headerTruncated ? { truncated: true } : {}),
+            },
+          }
+        }
+        if (typeof base64Audio === 'string' && base64Audio.trim() !== '') {
+          const encoded = base64Audio.trim()
+          const base64Part = encoded.startsWith('data:')
+            ? encoded.slice(encoded.indexOf(',') + 1)
+            : encoded
+          const bytes = base64ToBytes(base64Part)
+          if (bytes.length === 0) throw new Error('服务端返回空音频数据')
+          const result = finalizeAudioBinary(bytes, {
+            format: effectiveFormat,
+            streamFormat: effectiveStreamFormat,
+            speed: effectiveSpeed,
+            sampleRate: params.sampleRate ?? 24000,
+            channels: 1,
+            truncated: headerTruncated,
+            requestId,
+          })
+          const sanitized = sanitizeAudioJsonPayload(parsed, requestId)
+          result.rawResponse = {
+            ...sanitized,
+            ...(result.rawResponse ?? {}),
+          }
+          return result
+        }
         throw new Error('模型未返回有效音频数据')
       }
-      return {
-        audioUrl: media.audioUrl,
-        audioSizeBytes: media.audioSizeBytes,
-        isManagedBlobUrl: media.isManagedBlobUrl,
-        ...(media.requestId ? { requestId: media.requestId } : {}),
-        rawResponse: media.rawResponse,
-      }
-    },
 
-    async designVoice({ params, signal }): Promise<PlaygroundVoiceDesignResult> {
-      const previewText = params.previewText.trim()
-      const name = normalizeVoiceName(params.voiceName, 'design')
-      const body: Record<string, unknown> = {
-        model: params.model,
-        name,
-        type: 'prompt',
-        prompt: params.voiceDescription.trim(),
-      }
-      const response = await postRaw('/audio/voices', body, signal)
-      const registerRequestId = readResponseRequestId(response)
-      const registerData = (await response.json()) as RawVoiceRegisterResponse
-      if (registerData.error) {
-        throw new AudioGatewayError(registerData.error, '音色设计失败', registerRequestId)
-      }
-      const voiceId =
-        typeof registerData.id === 'string' && registerData.id
-          ? registerData.id
-          : typeof registerData.voice_id === 'string' && registerData.voice_id
-            ? registerData.voice_id
-            : ''
-      if (!voiceId) {
-        throw new Error('服务端未返回音色标识')
-      }
-      const voiceName =
-        typeof registerData.name === 'string' && registerData.name ? registerData.name : name
-      const rawResponse: Record<string, unknown> = {
-        register: sanitizeAudioJsonPayload(registerData as Record<string, unknown>, registerRequestId),
-      }
-
-      let audioUrl = ''
-      let audioSizeBytes: number | undefined
-      let isManagedBlobUrl = false
-      let requestId: string | undefined = registerRequestId
-      let previewError: string | undefined
-
-      if (previewText) {
-        try {
-          const media = await requestPreviewSpeech(
-            {
-              model: params.model,
-              input: previewText,
-              voice: voiceId,
-              response_format: params.responseFormat,
-              speed: params.speed,
-            },
-            params.responseFormat,
-            signal,
-          )
-          audioUrl = media.audioUrl
-          audioSizeBytes = media.audioSizeBytes
-          isManagedBlobUrl = media.isManagedBlobUrl
-          requestId = media.requestId ?? registerRequestId
-          rawResponse.preview = media.rawResponse
-        } catch (error) {
-          if (signal.aborted) throw error
-          previewError = error instanceof Error && error.message ? error.message : '试听合成失败'
-          rawResponse.preview_error = previewError
-        }
-      }
-
-      return {
-        voiceId,
-        voiceName,
-        audioUrl,
-        audioSizeBytes,
-        isManagedBlobUrl,
-        ...(requestId ? { requestId } : {}),
-        rawResponse,
-        ...(previewError ? { previewError } : {}),
-      }
+      const arrayBuffer = await response.arrayBuffer()
+      const bytes = new Uint8Array(arrayBuffer)
+      if (bytes.length === 0) throw new Error('服务端返回空音频数据')
+      return finalizeAudioBinary(bytes, {
+        format: resolveEffectiveTtsFormat(params.responseFormat, streamFormat),
+        streamFormat: streamFormat === 'none' ? 'none' : streamFormat,
+        speed: resolveEffectiveTtsSpeed(params.speed, streamFormat),
+        sampleRate: params.sampleRate ?? 24000,
+        channels: 1,
+        mimeHint: contentType,
+        truncated: headerTruncated,
+        requestId: headerRequestId,
+      })
     },
 
     async cloneVoice({
@@ -774,84 +872,54 @@ export function createAudioSender(options: CreateAudioSenderOptions): Playground
       signal,
     }): Promise<PlaygroundVoiceCloneResult> {
       const uploadFile = toAudioUploadFile(referenceAudioBlob, referenceFileName)
-      const previewText = params.previewText.trim()
-      const name = normalizeVoiceName(params.voiceName, 'clone')
+      const normalizedName = normalizeVoiceUploadName(params.voiceName)
       const form = toMultipartFormData({
         model: params.model,
-        name,
+        name: normalizedName,
         audio_sample: uploadFile,
-        ...(params.referenceText.trim() ? { reference_text: params.referenceText.trim() } : {}),
+        ...(params.referenceText.trim() ? { ref_text: params.referenceText.trim() } : {}),
       })
       const response = await postRaw('/audio/voices', form, signal)
       const registerRequestId = readResponseRequestId(response)
-      const registerData = (await response.json()) as RawVoiceRegisterResponse
-      if (registerData.error) {
-        throw new AudioGatewayError(registerData.error, '音色复刻失败', registerRequestId)
+      const parsed = (await response.json()) as RawVoiceRegisterResponse
+      if (parsed.error) {
+        throw new AudioGatewayError(parsed.error, '音色上传失败', registerRequestId)
+      }
+      const inner =
+        parsed.data && typeof parsed.data === 'object' && !Array.isArray(parsed.data)
+          ? (parsed.data as RawVoiceRegisterResponse)
+          : parsed
+      if (inner.error) {
+        throw new AudioGatewayError(inner.error, '音色上传失败', registerRequestId)
       }
       const voiceId =
-        typeof registerData.id === 'string' && registerData.id
-          ? registerData.id
-          : typeof registerData.voice_id === 'string' && registerData.voice_id
-            ? registerData.voice_id
-            : ''
+        (typeof inner.id === 'string' && inner.id) ||
+        (typeof inner.voice_id === 'string' && inner.voice_id) ||
+        (typeof parsed.id === 'string' && parsed.id) ||
+        (typeof parsed.voice_id === 'string' && parsed.voice_id) ||
+        ''
       if (!voiceId) {
         throw new Error('服务端未返回音色标识')
       }
       const voiceName =
-        typeof registerData.name === 'string' && registerData.name ? registerData.name : name
-      const rawResponse: Record<string, unknown> = {
-        register: sanitizeAudioJsonPayload(registerData as Record<string, unknown>, registerRequestId),
-      }
-
-      let audioUrl = ''
-      let audioSizeBytes: number | undefined
-      let isManagedBlobUrl = false
-      let requestId: string | undefined = registerRequestId
-      let previewError: string | undefined
-
-      if (previewText) {
-        try {
-          const media = await requestPreviewSpeech(
-            {
-              model: params.model,
-              input: previewText,
-              voice: voiceId,
-              response_format: params.responseFormat,
-            },
-            params.responseFormat,
-            signal,
-          )
-          audioUrl = media.audioUrl
-          audioSizeBytes = media.audioSizeBytes
-          isManagedBlobUrl = media.isManagedBlobUrl
-          requestId = media.requestId ?? registerRequestId
-          rawResponse.preview = media.rawResponse
-        } catch (error) {
-          if (signal.aborted) throw error
-          previewError = error instanceof Error && error.message ? error.message : '试听合成失败'
-          rawResponse.preview_error = previewError
-        }
-      }
-
+        (typeof inner.name === 'string' && inner.name) ||
+        (typeof parsed.name === 'string' && parsed.name) ||
+        normalizedName
       return {
         voiceId,
         voiceName,
-        audioUrl,
-        audioSizeBytes,
-        isManagedBlobUrl,
-        ...(requestId ? { requestId } : {}),
-        rawResponse,
-        ...(previewError ? { previewError } : {}),
+        ...(registerRequestId ? { requestId: registerRequestId } : {}),
+        rawResponse: sanitizeAudioJsonPayload(parsed as Record<string, unknown>, registerRequestId),
       }
     },
 
     async listVoices({ model, signal } = {}): Promise<PlaygroundAudioVoicesResult> {
-      const { baseURL, authorization } = resolveEndpoint()
       const trimmedModel = typeof model === 'string' ? model.trim() : ''
-      const useModelQuery = !forwardedProxy && trimmedModel !== ''
-      const url = useModelQuery
-        ? `${baseURL}/audio/voices?model=${encodeURIComponent(trimmedModel)}`
-        : `${baseURL}/audio/voices`
+      if (!trimmedModel) {
+        throw new Error('请先选择模型后再加载音色列表')
+      }
+      const { baseURL, authorization } = resolveEndpoint()
+      const url = `${baseURL}/audio/voices?model=${encodeURIComponent(trimmedModel)}`
 
       let response: Response
       try {
@@ -899,9 +967,6 @@ export function createAudioSender(options: CreateAudioSenderOptions): Playground
     },
 
     async deleteVoice(voiceId: string, signal?: AbortSignal): Promise<{ success: boolean }> {
-      if (forwardedProxy) {
-        throw new Error('管理端转发不支持删除音色，请使用 API Key 直连网关')
-      }
       const { baseURL, authorization } = resolveEndpoint()
       const id = voiceId.trim()
       if (!id) throw new Error('请提供要删除的音色 ID')

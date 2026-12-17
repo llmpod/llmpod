@@ -1,5 +1,5 @@
 export { default as LmPlayground } from './LmPlayground.vue'
-export { createAudioSender } from './audio-sender'
+export { AudioGatewayError, createAudioSender } from './audio-sender'
 export { createChatSender, toOpenAIBaseURL } from './chat-sender'
 export { createImageSender } from './image-sender'
 export { createVideoSender } from './video-sender'
@@ -24,15 +24,43 @@ export type {
 export { splitReasoning } from './parse-reasoning'
 export {
   PLAYGROUND_AUDIO_LANGUAGES,
-  PLAYGROUND_AUDIO_VOICES,
   PLAYGROUND_IMAGE_PRESETS,
   PLAYGROUND_PRESETS,
   PLAYGROUND_TTS_PRESETS,
   PLAYGROUND_VIDEO_PRESETS,
-  PLAYGROUND_VOICE_CLONE_PRESETS,
   PLAYGROUND_VOICE_DESIGN_PRESETS,
   PLAYGROUND_VOICE_DESIGN_TRAITS,
 } from './presets'
+export {
+  AUDIO_TRUNCATED_WARNING,
+  buildTtsRequestPayload,
+  inferAudioMimeFromName,
+  normalizeVoiceUploadName,
+  parseOptionalMaxNewTokens,
+  parseOptionalSeed,
+  resolveEffectiveTtsFormat,
+  resolveEffectiveTtsSpeed,
+  TTS_ALL_FORMATS,
+  TTS_SAMPLE_RATE_OPTIONS,
+  TTS_STREAM_FORMATS,
+  validateRefAudioUrl,
+} from './shared/tts-payload'
+export {
+  createTtsStreamPlayer,
+  createWavHeader,
+  fixWavHeaderSizes,
+  StreamingAudioChunkParser,
+  wrapPcmAsWav,
+} from './audio/tts-stream'
+export type {
+  StreamingAudioChunkFormat,
+  StreamingAudioChunkMeta,
+  StreamingAudioDecodedChunk,
+  StreamingAudioFinalizeResult,
+  StreamingAudioChunkParserOptions,
+  TtsStreamPlayer,
+  TtsStreamPlayState,
+} from './audio/tts-stream'
 export { applyModelDefaults, PLAYGROUND_DEFAULT_SAMPLING, usePlayground } from './usePlayground'
 export {
   PLAYGROUND_DEFAULT_IMAGE_PARAMS,
@@ -53,7 +81,6 @@ export {
   PLAYGROUND_DEFAULT_ASR_PARAMS,
   PLAYGROUND_DEFAULT_TTS_PARAMS,
   PLAYGROUND_DEFAULT_VOICE_CLONE_PARAMS,
-  PLAYGROUND_DEFAULT_VOICE_DESIGN_PARAMS,
   resolveInitialAudioSubMode,
   useAudioPlayground,
 } from './useAudioPlayground'
@@ -67,7 +94,6 @@ export type {
   PlaygroundPreset,
   PlaygroundTtsPreset,
   PlaygroundVideoPreset,
-  PlaygroundVoiceClonePreset,
   PlaygroundVoiceDesignPreset,
 } from './presets'
 export type {
@@ -129,10 +155,9 @@ export type {
   PlaygroundVoiceCloneRecord,
   PlaygroundVoiceCloneRequest,
   PlaygroundVoiceCloneResult,
-  PlaygroundVoiceDesignParams,
-  PlaygroundVoiceDesignRecord,
-  PlaygroundVoiceDesignRequest,
-  PlaygroundVoiceDesignResult,
+  PlaygroundTtsRefAudioSource,
+  PlaygroundTtsSampleRate,
+  PlaygroundTtsSynthesisMode,
 } from './types'
 export {
   PLAYGROUND_AUDIO_MODEL_TYPES,

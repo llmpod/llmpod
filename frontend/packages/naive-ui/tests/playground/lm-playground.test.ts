@@ -318,18 +318,18 @@ describe('LmPlayground 多模态工坊切换与路由自动定位', () => {
     expect(wrapper.find('.lm-image-studio__segment').exists()).toBe(true)
     expect(wrapper.text()).toContain('图生图 / 编辑')
 
-    // 语音调试页渲染四大子能力导航与 STT/TTS 模型类别微标
+    // 语音调试页渲染三大子能力导航(语音识别 / 语音合成 / 音色上传)与 STT/TTS 模型类别微标
     await wrapper.find('.n-tabs-tab[data-name="audio"]').trigger('click')
     await nextTick()
     expect(wrapper.find('.lm-audio-studio').exists()).toBe(true)
     const subTabLabels = wrapper
       .findAll('.lm-audio-studio__subtab-text')
       .map((el) => el.text().trim())
-    expect(subTabLabels).toEqual(['语音识别', '语音合成', '音色设计', '音色复刻'])
+    expect(subTabLabels).toEqual(['语音识别', '语音合成', '音色上传'])
     const subTabTags = wrapper
       .findAll('.lm-audio-studio__subtab-tag')
       .map((el) => el.text().trim())
-    expect(subTabTags).toEqual(['STT', 'TTS', 'TTS', 'TTS'])
+    expect(subTabTags).toEqual(['STT', 'TTS', 'TTS'])
 
     // 切回对话保留原输入
     await wrapper.find('.n-tabs-tab[data-name="chat"]').trigger('click')
@@ -352,7 +352,7 @@ describe('LmPlayground 多模态工坊切换与路由自动定位', () => {
     wrapper.unmount()
   })
 
-  it('语音调试查看请求代码抽屉随子能力实时同步(统一 /audio/voices 注册入口与独立试听)', async () => {
+  it('语音调试查看请求代码抽屉随子能力与合成方式实时同步(音色上传为单步 multipart)', async () => {
     const { wrapper } = mountPlayground({
       models: [
         { label: 'gpt-4o-transcribe', value: 'gpt-4o-transcribe', mode: 'audio', modelType: 'stt' },
@@ -371,22 +371,22 @@ describe('LmPlayground 多模态工坊切换与路由自动定位', () => {
     await flushTicks()
     expect(drawerText()).toContain('/audio/speech')
 
-    await wrapper.find('.lm-audio-studio__subtab[data-submode="voice-design"]').trigger('click')
+    await wrapper.find('.lm-audio-studio__mini-btn[data-synthesis-mode="voice-design"]').trigger('click')
     await flushTicks()
-    expect(drawerText()).toContain('/audio/voices')
-    expect(drawerText()).toContain('"type": "prompt"')
-    expect(drawerText()).not.toContain('/audio/voices/design')
+    expect(drawerText()).toContain('/audio/speech')
+    expect(drawerText()).toContain('VoiceDesign')
 
     await wrapper.find('.lm-audio-studio__subtab[data-submode="voice-clone"]').trigger('click')
     await flushTicks()
     expect(drawerText()).toContain('/audio/voices')
     expect(drawerText()).toContain('audio_sample')
+    expect(drawerText()).not.toContain('/audio/speech')
     expect(drawerText()).not.toContain('/audio/voices/clone')
 
     wrapper.unmount()
   })
 
-  it('语音调试能力切签融合进右栏顶栏且无模型时仍可切换,音色复刻参考槽在左栏,TTS 渲染自研音频条', async () => {
+  it('语音调试能力切签融合进右栏顶栏且无模型时仍可切换,音色上传参考槽在左栏,TTS 渲染自研音频条', async () => {
     const audioSender = {
       transcribe: vi.fn(),
       synthesize: vi.fn(async () => ({
@@ -396,20 +396,22 @@ describe('LmPlayground 多模态工坊切换与路由自动定位', () => {
         requestId: 'req-tts-1',
         rawResponse: { ok: true },
       })),
-      designVoice: vi.fn(),
       cloneVoice: vi.fn(),
+      listVoices: vi.fn(async () => ({ voices: ['alloy'], uploadedVoices: [] })),
+      voiceCapabilities: { canQueryPresets: true, canDelete: true },
     }
 
     const { wrapper } = mountPlayground({
       models: [{ label: 'qwen3-tts', value: 'qwen3-tts', mode: 'audio', modelType: 'tts' }],
       mode: 'audio',
       audioSender,
+      codeBaseUrl: 'http://192.0.2.10:3000/v1',
     })
     await flushTicks()
 
-    // 无独立二级导航条，4 项极简切签原位融合在右侧 4rem 顶栏中，左栏首行直接是纯参数
+    // 无独立二级导航条，3 项极简切签原位融合在右侧 4rem 顶栏中，左栏首行直接是纯参数
     expect(wrapper.find('.lm-audio-studio__subbar').exists()).toBe(false)
-    expect(wrapper.findAll('.lm-audio-studio__header .lm-audio-studio__subtab')).toHaveLength(4)
+    expect(wrapper.findAll('.lm-audio-studio__header .lm-audio-studio__subtab')).toHaveLength(3)
     expect(wrapper.findAll('.lm-playground__panel .lm-audio-studio__subtab')).toHaveLength(0)
 
     // 切到无模型的语音识别子能力，能力选择器按钮仍保持可点击切换
@@ -425,9 +427,10 @@ describe('LmPlayground 多模态工坊切换与路由自动定位', () => {
 
     // 切回语音合成并执行一次合成：渲染自研主题联动 AudioPlayerBar，不再裸用原生 controls
     await ttsTab.trigger('click')
-    await nextTick()
+    await flushTicks()
     expect(wrapper.find('.lm-playground__panel').text()).toContain('传输方式')
     expect(wrapper.find('.lm-audio-studio__voice-head-ops').exists()).toBe(true)
+    expect(wrapper.find('.lm-playground__panel').text()).toContain('合成方式')
     await wrapper.find('.lm-audio-studio__input textarea').setValue('测试自研播放器')
     await wrapper.find('.lm-audio-studio__action-btn').trigger('click')
     await flushTicks()
@@ -435,15 +438,15 @@ describe('LmPlayground 多模态工坊切换与路由自动定位', () => {
     expect(wrapper.find('.lm-audio-player').exists()).toBe(true)
     expect(wrapper.find('audio[controls]').exists()).toBe(false)
 
-    // 切到音色设计：快捷声线标签默认折叠，点击展开后可追加特征
-    await wrapper.find('.lm-audio-studio__subtab[data-submode="voice-design"]').trigger('click')
+    // 切到文字描述合成方式：快捷声线标签默认折叠，点击展开后可追加特征
+    await wrapper.find('.lm-audio-studio__mini-btn[data-synthesis-mode="voice-design"]').trigger('click')
     await nextTick()
     expect(wrapper.find('.lm-audio-studio__collapse-body').exists()).toBe(false)
     await wrapper.find('.lm-audio-studio__collapse-trigger').trigger('click')
     await nextTick()
     expect(wrapper.find('.lm-audio-studio__collapse-body').exists()).toBe(true)
 
-    // 切到音色复刻：参考人声上传槽位于左侧参数面板内
+    // 切到音色上传：参考人声上传槽位于左侧参数面板内
     await wrapper.find('.lm-audio-studio__subtab[data-submode="voice-clone"]').trigger('click')
     await nextTick()
     expect(wrapper.find('.lm-playground__panel .lm-audio-slot').exists()).toBe(true)
@@ -464,7 +467,6 @@ describe('LmPlayground 多模态工坊切换与路由自动定位', () => {
     const cases: Array<{ subMode: string; category: 'STT' | 'TTS'; mod: 'stt' | 'tts' }> = [
       { subMode: 'asr', category: 'STT', mod: 'stt' },
       { subMode: 'tts', category: 'TTS', mod: 'tts' },
-      { subMode: 'voice-design', category: 'TTS', mod: 'tts' },
       { subMode: 'voice-clone', category: 'TTS', mod: 'tts' },
     ]
 
@@ -539,6 +541,28 @@ describe('LmPlayground 多模态工坊切换与路由自动定位', () => {
       deepLink.wrapper.find('.lm-audio-studio__subtab[data-submode="asr"]').classes(),
     ).toContain('lm-audio-studio__subtab--active')
     deepLink.wrapper.unmount()
+
+    // 旧值 voice-design 映射到 tts,且延迟到达的 STT 模型不能抢回页签
+    localStorage.setItem(storageKey, 'voice-design')
+    const legacyModels = ref<Array<{ label: string; value: string; mode: 'audio'; modelType: string }>>([])
+    const legacy = mountWithProvider(() =>
+      h(LmPlayground, {
+        mode: 'audio',
+        audioSubModeKey: storageKey,
+        models: legacyModels.value,
+        sender: vi.fn(async () => {}),
+      }),
+    )
+    await flushTicks()
+    expect(
+      legacy.find('.lm-audio-studio__subtab[data-submode="tts"]').classes(),
+    ).toContain('lm-audio-studio__subtab--active')
+    legacyModels.value = [{ label: 'whisper-v3', value: 'whisper-v3', mode: 'audio', modelType: 'stt' }]
+    await flushTicks()
+    expect(
+      legacy.find('.lm-audio-studio__subtab[data-submode="tts"]').classes(),
+    ).toContain('lm-audio-studio__subtab--active')
+    legacy.unmount()
 
     localStorage.removeItem(storageKey)
   })
@@ -713,8 +737,8 @@ describe('LmPlayground 多模态工坊切换与路由自动定位', () => {
     await speedChip!.trigger('click')
     expect(speedChip!.classes()).toContain('lm-audio-studio__chip-btn--active')
 
-    // 音色设计：展开快捷声线标签后特征芯片可点击
-    await wrapper.find('.lm-audio-studio__subtab[data-submode="voice-design"]').trigger('click')
+    // 语音合成文字描述方式：展开快捷声线标签后特征芯片可点击
+    await wrapper.find('.lm-audio-studio__mini-btn[data-synthesis-mode="voice-design"]').trigger('click')
     await nextTick()
     expect(wrapper.find('.lm-playground__panel--disabled').exists()).toBe(false)
     await wrapper.find('.lm-audio-studio__collapse-trigger').trigger('click')
@@ -725,7 +749,7 @@ describe('LmPlayground 多模态工坊切换与路由自动定位', () => {
     await traitChip.trigger('click')
     expect(traitChip.classes()).toContain('lm-audio-studio__chip-btn--active')
 
-    // 音色复刻：参考音频上传槽不处于禁用态
+    // 音色上传：参考音频上传槽不处于禁用态
     await wrapper.find('.lm-audio-studio__subtab[data-submode="voice-clone"]').trigger('click')
     await nextTick()
     expect(wrapper.find('.lm-playground__panel--disabled').exists()).toBe(false)

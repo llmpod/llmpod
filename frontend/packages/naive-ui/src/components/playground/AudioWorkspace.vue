@@ -28,9 +28,17 @@ import AudioEmptyHero from './audio/AudioEmptyHero.vue'
 import AudioPlayerBar from './audio/AudioPlayerBar.vue'
 import AudioUploadSlot from './audio/AudioUploadSlot.vue'
 import {
+  AUDIO_TRUNCATED_WARNING,
+  parseOptionalMaxNewTokens,
+  parseOptionalSeed,
+  TTS_ALL_FORMATS,
+  TTS_SAMPLE_RATE_OPTIONS,
+  TTS_STREAM_FORMATS,
+  validateRefAudioUrl,
+} from './shared/tts-payload'
+import {
   PLAYGROUND_AUDIO_LANGUAGES,
   PLAYGROUND_TTS_PRESETS,
-  PLAYGROUND_VOICE_CLONE_PRESETS,
   PLAYGROUND_VOICE_DESIGN_PRESETS,
   PLAYGROUND_VOICE_DESIGN_TRAITS,
 } from './presets'
@@ -49,10 +57,11 @@ import {
   type PlaygroundCodeSnapshot,
   type PlaygroundErrorDetail,
   type PlaygroundModelOption,
+  type PlaygroundTtsRefAudioSource,
   type PlaygroundTtsStreamFormat,
+  type PlaygroundTtsSynthesisMode,
   type PlaygroundTtsRecord,
   type PlaygroundVoiceCloneRecord,
-  type PlaygroundVoiceDesignRecord,
 } from './types'
 import {
   filterAudioModelsBySubMode,
@@ -96,12 +105,15 @@ const {
   hasRestoredSubMode,
   setSubMode,
   activeCount,
-  allCustomVoices,
+  playbackStopSeq,
+  uploadedVoices,
   voicesLoading,
+  voicesLoaded,
   voicesError,
   voiceCapabilities,
   canRefreshVoices,
   voiceOptions,
+  pendingVoiceId,
   resetVoices,
   loadVoices,
   deleteVoice,
@@ -127,20 +139,20 @@ const {
   ttsParams,
   ttsInput,
   ttsRecords,
+  setTtsRefAudioSource,
+  setTtsRefAudioFile,
+  clearTtsRefAudioFile,
+  setTtsStreamFormat,
+  setTtsResponseFormat,
+  appendVoiceDesignTrait,
   runTts,
   cancelTts,
   removeTtsRecord,
   rerunTtsRecord,
   clearTtsRecords,
-
-  voiceDesignParams,
-  voiceDesignRecords,
-  appendDesignTrait,
-  runVoiceDesign,
-  cancelVoiceDesign,
-  removeVoiceDesignRecord,
-  rerunVoiceDesignRecord,
-  clearVoiceDesignRecords,
+  toggleTtsLivePlay,
+  toggleTtsLiveMute,
+  handoffTtsLiveToFile,
 
   voiceCloneParams,
   voiceCloneRecords,
@@ -191,28 +203,19 @@ const SUB_MODE_LIST: AudioSubModeMeta[] = [
     value: 'tts',
     label: '语音合成',
     modelCategory: 'TTS',
-    shortDesc: '输入任意文本，支持内置与自定义音色、语速与风格指令控制。',
+    shortDesc: '输入任意文本，支持音色 ID、参考音频与文字描述三种方式合成并流式试听。',
     emptyTitle: '调试台已就绪，输入文本即可合成试听',
     noModelTitle: '暂无已发布的语音合成 (TTS) 模型',
     noModelPlaceholder: '暂无可用语音合成模型',
   },
   {
-    value: 'voice-design',
-    label: '音色设计',
-    modelCategory: 'TTS',
-    shortDesc: '用自然语言描述性别、年龄、音色质感与情绪，即时生成专属音色。',
-    emptyTitle: '调试台已就绪，用文字描述理想声线',
-    noModelTitle: '暂无已发布的音色设计 / TTS 模型',
-    noModelPlaceholder: '暂无可用音色设计模型',
-  },
-  {
     value: 'voice-clone',
-    label: '音色复刻',
+    label: '音色上传',
     modelCategory: 'TTS',
-    shortDesc: '在左侧上传或录制 3~15 秒清晰人声样本，零样本复刻专属音色并对比试听。',
-    emptyTitle: '调试台已就绪，在左侧提供参考人声开始复刻',
-    noModelTitle: '暂无已发布的音色复刻 / TTS 模型',
-    noModelPlaceholder: '暂无可用音色复刻模型',
+    shortDesc: '上传或录制 3~15 秒清晰人声样本，注册可复用的自定义音色 ID。',
+    emptyTitle: '调试台已就绪，在左侧提供参考人声即可上传音色',
+    noModelTitle: '暂无已发布的音色上传 / TTS 模型',
+    noModelPlaceholder: '暂无可用音色上传模型',
   },
 ]
 
@@ -247,7 +250,6 @@ function syncModelForSubMode(targetSubMode: PlaygroundAudioSubMode, allModels: P
   }
   if (targetSubMode === 'asr') asrParams.model = pick(asrParams.model)
   else if (targetSubMode === 'tts') ttsParams.model = pick(ttsParams.model)
-  else if (targetSubMode === 'voice-design') voiceDesignParams.model = pick(voiceDesignParams.model)
   else if (targetSubMode === 'voice-clone') voiceCloneParams.model = pick(voiceCloneParams.model)
 }
 
@@ -273,13 +275,11 @@ const currentModel = computed<string>({
   get: () => {
     if (subMode.value === 'asr') return asrParams.model
     if (subMode.value === 'tts') return ttsParams.model
-    if (subMode.value === 'voice-design') return voiceDesignParams.model
     return voiceCloneParams.model
   },
   set: (value) => {
     if (subMode.value === 'asr') asrParams.model = value
     else if (subMode.value === 'tts') ttsParams.model = value
-    else if (subMode.value === 'voice-design') voiceDesignParams.model = value
     else voiceCloneParams.model = value
   },
 })
@@ -308,31 +308,87 @@ const ASR_FORMAT_OPTIONS: { label: string; value: PlaygroundAsrResponseFormat }[
   { label: 'WebVTT 字幕', value: 'vtt' },
 ]
 
-const TTS_FORMAT_OPTIONS: PlaygroundAudioOutputFormat[] = ['mp3', 'wav', 'opus', 'flac', 'aac']
-const VOICE_FORMAT_OPTIONS: PlaygroundAudioOutputFormat[] = ['wav', 'mp3', 'flac']
 const SPEED_PRESETS = [0.75, 1, 1.25, 1.5] as const
 const ASR_TASK_OPTIONS: { label: string; value: PlaygroundAsrTask }[] = [
   { label: '转写', value: 'transcribe' },
   { label: '翻译为英文', value: 'translate' },
 ]
+const TTS_SYNTHESIS_MODE_OPTIONS: {
+  label: string
+  value: PlaygroundTtsSynthesisMode
+}[] = [
+  { label: '文字描述', value: 'voice-design' },
+  { label: '参考音频', value: 'base' },
+  { label: '音色 ID', value: 'custom-voice' },
+]
+const TTS_REF_AUDIO_SOURCE_OPTIONS: {
+  label: string
+  value: PlaygroundTtsRefAudioSource
+}[] = [
+  { label: '本地文件', value: 'local' },
+  { label: '音频链接', value: 'url' },
+]
 const TTS_STREAM_FORMAT_OPTIONS: { label: string; value: PlaygroundTtsStreamFormat }[] = [
   { label: '整包', value: 'none' },
-  { label: '音频流 (audio)', value: 'audio' },
-  { label: 'SSE (sse)', value: 'sse' },
+  { label: '音频流', value: 'audio' },
+  { label: 'SSE', value: 'sse' },
 ]
+const TTS_SAMPLE_RATE_SELECT_OPTIONS = TTS_SAMPLE_RATE_OPTIONS.map((value) => ({
+  label: `${value} Hz`,
+  value,
+}))
+const ttsFormatOptions = computed<readonly PlaygroundAudioOutputFormat[]>(() =>
+  ttsParams.streamFormat === 'none' ? TTS_ALL_FORMATS : TTS_STREAM_FORMATS,
+)
 
-/** 音色设计快捷声线标签默认折叠，保持左侧参数栏简洁有序。 */
+const refAudioUrlIssue = computed<string>(() => {
+  if (ttsParams.refAudioSource !== 'url') return ''
+  const raw = ttsParams.refAudioUrl.trim()
+  if (!raw) return ''
+  const result = validateRefAudioUrl(raw)
+  return result.ok ? '' : result.reason
+})
+
+/** 文字描述快捷声线标签默认折叠，保持左侧参数栏简洁有序。 */
 const traitsExpanded = ref(false)
 const totalTraitCount = PLAYGROUND_VOICE_DESIGN_TRAITS.reduce(
   (sum, group) => sum + group.items.length,
   0,
 )
+const advancedExpanded = ref(false)
+
+interface TtsPresetDisplay {
+  title: string
+  input: string
+  instructions?: string
+  description?: string
+}
+
+const activeTtsPresets = computed<TtsPresetDisplay[]>(() => {
+  if (ttsParams.synthesisMode === 'voice-design') {
+    return PLAYGROUND_VOICE_DESIGN_PRESETS.map((preset) => ({
+      title: preset.title,
+      input: preset.input,
+      description: preset.voiceDescription,
+    }))
+  }
+  return PLAYGROUND_TTS_PRESETS.map((preset) => ({
+    title: preset.title,
+    input: preset.input,
+    ...(preset.instructions ? { instructions: preset.instructions } : {}),
+  }))
+})
+
+function ttsSynthesisModeLabel(mode: PlaygroundTtsSynthesisMode): string {
+  if (mode === 'voice-design') return '文字描述'
+  if (mode === 'base') return '参考音频'
+  return '音色 ID'
+}
 
 /** 当前子能力记录条数与状态文案(供右侧统一 Header 复用)。 */
 const currentRecordCount = computed(() => {
   if (subMode.value === 'asr') return asrRecords.value.length
   if (subMode.value === 'tts') return ttsRecords.value.length
-  if (subMode.value === 'voice-design') return voiceDesignRecords.value.length
   return voiceCloneRecords.value.length
 })
 
@@ -341,8 +397,7 @@ const currentRunningLabel = computed(() => {
   if (count <= 0) return ''
   if (subMode.value === 'asr') return `${count} 项识别中`
   if (subMode.value === 'tts') return `${count} 项合成中`
-  if (subMode.value === 'voice-design') return `${count} 项设计中`
-  if (subMode.value === 'voice-clone') return `${count} 项复刻中`
+  if (subMode.value === 'voice-clone') return `${count} 项上传中`
   return ''
 })
 
@@ -353,7 +408,6 @@ const hasHeaderActions = computed(() => {
 function clearCurrentRecords() {
   if (subMode.value === 'asr') clearAsrRecords()
   else if (subMode.value === 'tts') clearTtsRecords()
-  else if (subMode.value === 'voice-design') clearVoiceDesignRecords()
   else clearVoiceCloneRecords()
 }
 
@@ -361,9 +415,6 @@ function clearCurrentRecords() {
 function runningCountFor(mode: PlaygroundAudioSubMode): number {
   if (mode === 'asr') return asrRecords.value.filter((r) => r.status === 'running').length
   if (mode === 'tts') return ttsRecords.value.filter((r) => r.status === 'running').length
-  if (mode === 'voice-design') {
-    return voiceDesignRecords.value.filter((r) => r.status === 'running').length
-  }
   if (mode === 'voice-clone') {
     return voiceCloneRecords.value.filter((r) => r.status === 'running').length
   }
@@ -378,9 +429,22 @@ const actionDisabledReason = computed<string | null>(() => {
     if (asrRecording.value) return '请先停止当前录音'
     if (!asrAudioUrl.value) return '请先上传音频文件或录制一段语音'
   } else if (subMode.value === 'tts') {
+    if (ttsParams.synthesisMode === 'custom-voice') {
+      if (voicesLoading.value) return '音色列表加载中，请稍候'
+      if (!ttsParams.voice.trim()) return '请选择或输入发音音色'
+    } else if (ttsParams.synthesisMode === 'voice-design') {
+      if (!ttsParams.voiceDesignInstructions.trim()) return '请输入音色描述'
+    } else if (ttsParams.synthesisMode === 'base') {
+      if (ttsParams.refAudioSource === 'local') {
+        if (!ttsParams.refAudioLocalUrl) return '请先上传参考音频文件'
+      } else {
+        const raw = ttsParams.refAudioUrl.trim()
+        if (!raw) return '请输入参考音频链接'
+        const result = validateRefAudioUrl(raw)
+        if (!result.ok) return `参考音频链接无效：${result.reason}`
+      }
+    }
     if (!ttsInput.value.trim()) return '请输入需要合成的文本内容'
-  } else if (subMode.value === 'voice-design') {
-    if (!voiceDesignParams.voiceDescription.trim()) return '请输入音色特征描述'
   } else if (subMode.value === 'voice-clone') {
     if (cloneRecording.value) return '请先停止当前录音'
     if (!voiceCloneParams.referenceAudioUrl) return '请先在左侧上传或录制参考人声样本'
@@ -421,7 +485,6 @@ function handlePrimaryAction() {
   }
   if (subMode.value === 'asr') void runAsr()
   else if (subMode.value === 'tts') void runTts()
-  else if (subMode.value === 'voice-design') void runVoiceDesign()
   else void runVoiceClone()
 }
 
@@ -440,6 +503,12 @@ function handleReset() {
 
 // ===== TTS 音色列表管理 =====
 const showCustomVoices = ref(false)
+const VOICE_LIST_PLACEHOLDER_BASE_URL = 'https://your-gateway/v1'
+
+function hasValidVoiceListBaseUrl(): boolean {
+  const base = (props.codeBaseUrl ?? '').trim()
+  return Boolean(base) && base !== VOICE_LIST_PLACEHOLDER_BASE_URL
+}
 
 async function handleRefreshVoices() {
   if (!canRefreshVoices.value) return
@@ -448,17 +517,31 @@ async function handleRefreshVoices() {
     message.warning(props.apiKeyMissingReason)
     return
   }
-  const ok = await loadVoices(ttsParams.model || undefined)
+  if (!hasValidVoiceListBaseUrl()) {
+    message.warning('数据面接入地址未加载，请稍后重试')
+    return
+  }
+  const model = ttsParams.model.trim()
+  if (!model) {
+    message.warning('请先选择推理模型')
+    return
+  }
+  const ok = await loadVoices(model)
   if (!ok) {
-    message.error(voicesError.value ? `音色列表加载失败：${voicesError.value}` : '音色列表加载失败，请稍后重试')
+    message.error(
+      voicesError.value ? `音色列表加载失败：${voicesError.value}` : '音色列表加载失败，请稍后重试',
+    )
   }
 }
 
-async function handleDeleteVoice(voice: PlaygroundAudioVoiceOption) {
+async function handleDeleteVoice(voice: { label: string; value: string }) {
+  const sharedHint = voiceCapabilities.value.sharedPlatformKey
+    ? '该音色由管理端共享，删除后其他管理员也将无法使用。'
+    : ''
   try {
     await useConfirm({
       title: '删除音色',
-      content: `确定删除自定义音色「${voice.label}」（${voice.value}）吗？删除后不可恢复。`,
+      content: `确定删除自定义音色「${voice.label}」（${voice.value}）吗？删除后不可恢复。${sharedHint}`,
       confirmText: '删除',
       cancelText: '取消',
     })
@@ -469,30 +552,45 @@ async function handleDeleteVoice(voice: PlaygroundAudioVoiceOption) {
   if (ok) message.success(`已删除音色 ${voice.value}`)
 }
 
-watch(
-  () => props.apiKey,
-  () => {
-    resetVoices()
-  },
-)
+let previousVoiceContext = {
+  model: ttsParams.model,
+  apiKey: props.apiKey ?? null,
+  codeBaseUrl: props.codeBaseUrl ?? '',
+}
 
 watch(
   () =>
     [
       subMode.value,
+      ttsParams.synthesisMode,
       ttsParams.model,
       props.apiKey,
-      props.apiKeyMissingReason,
       props.codeBaseUrl,
+      props.apiKeyMissingReason,
     ] as const,
-  ([mode, model]) => {
+  ([mode, synthesisMode, model, apiKey, codeBaseUrl, apiKeyMissingReason]) => {
+    const contextChanged =
+      model !== previousVoiceContext.model ||
+      (apiKey ?? null) !== previousVoiceContext.apiKey ||
+      (codeBaseUrl ?? '') !== previousVoiceContext.codeBaseUrl
+    previousVoiceContext = {
+      model,
+      apiKey: apiKey ?? null,
+      codeBaseUrl: codeBaseUrl ?? '',
+    }
+    if (contextChanged && !pendingVoiceId.value) {
+      resetVoices()
+    }
     if (mode !== 'tts') return
+    if (synthesisMode !== 'custom-voice') return
     if (!canRefreshVoices.value) return
-    if (props.apiKeyMissingReason) return
-    const baseUrl = (props.codeBaseUrl ?? '').trim()
-    if (!baseUrl || baseUrl === 'https://your-gateway/v1') return
-    if (voiceCapabilities.value.canQueryPresets && !model) return
-    void loadVoices(model || undefined)
+    if (apiKeyMissingReason) return
+    if (pendingVoiceId.value) return
+    const trimmed = typeof model === 'string' ? model.trim() : ''
+    if (!trimmed) return
+    const baseUrl = (codeBaseUrl ?? '').trim()
+    if (!baseUrl || baseUrl === VOICE_LIST_PLACEHOLDER_BASE_URL) return
+    void loadVoices(trimmed)
   },
   { immediate: true },
 )
@@ -520,55 +618,27 @@ function handleAsrDrop(event: DragEvent) {
   if (file) setAsrAudioFile(file)
 }
 
-// ===== 冒烟测试用例填入 =====
+// ===== 冒烟测试用例填入(只填文本与适用的描述/风格,绝不覆盖音色) =====
 let ttsPresetCursor = 0
-let designPresetCursor = 0
-let clonePresetCursor = 0
 
-function applyTtsPreset(preset: (typeof PLAYGROUND_TTS_PRESETS)[number]) {
+function applyTtsPreset(preset: TtsPresetDisplay) {
   if (!hasSubModeModels.value) return
   ttsInput.value = preset.input
-  if (preset.voice) ttsParams.voice = preset.voice
-  if (preset.instructions) ttsParams.instructions = preset.instructions
+  if (ttsParams.synthesisMode === 'voice-design') {
+    if (preset.description) ttsParams.voiceDesignInstructions = preset.description
+  } else if (ttsParams.synthesisMode === 'custom-voice') {
+    if (preset.instructions) ttsParams.instructions = preset.instructions
+  }
   message.success(`已填入「${preset.title}」测试用例`)
 }
 
 function fillNextTtsPreset() {
   if (!hasSubModeModels.value) return
-  const preset = PLAYGROUND_TTS_PRESETS[ttsPresetCursor % PLAYGROUND_TTS_PRESETS.length]
+  const list = activeTtsPresets.value
+  if (list.length === 0) return
+  const preset = list[ttsPresetCursor % list.length]
   ttsPresetCursor += 1
   applyTtsPreset(preset)
-}
-
-function applyDesignPreset(preset: (typeof PLAYGROUND_VOICE_DESIGN_PRESETS)[number]) {
-  if (!hasSubModeModels.value) return
-  voiceDesignParams.voiceName = preset.voiceName
-  voiceDesignParams.language = preset.language
-  voiceDesignParams.voiceDescription = preset.voiceDescription
-  voiceDesignParams.previewText = preset.previewText
-  message.success(`已填入「${preset.title}」音色方案`)
-}
-
-function fillNextDesignPreset() {
-  if (!hasSubModeModels.value) return
-  const preset =
-    PLAYGROUND_VOICE_DESIGN_PRESETS[designPresetCursor % PLAYGROUND_VOICE_DESIGN_PRESETS.length]
-  designPresetCursor += 1
-  applyDesignPreset(preset)
-}
-
-function applyClonePreset(preset: (typeof PLAYGROUND_VOICE_CLONE_PRESETS)[number]) {
-  if (!hasSubModeModels.value) return
-  voiceCloneParams.previewText = preset.previewText
-  message.success(`已填入「${preset.title}」试听文本`)
-}
-
-function fillNextClonePreset() {
-  if (!hasSubModeModels.value) return
-  const preset =
-    PLAYGROUND_VOICE_CLONE_PRESETS[clonePresetCursor % PLAYGROUND_VOICE_CLONE_PRESETS.length]
-  clonePresetCursor += 1
-  applyClonePreset(preset)
 }
 
 // ===== 通用复制 / 导出 / 下载 / JSON 检视 =====
@@ -583,20 +653,29 @@ async function handleCopyText(value: string, label: string) {
 
 function handleExportAsrText(record: PlaygroundAsrRecord) {
   if (!record.text) return
-  const ext = record.responseFormat === 'srt' ? 'srt' : record.responseFormat === 'vtt' ? 'vtt' : 'txt'
+  const ext =
+    record.responseFormat === 'srt' ? 'srt' : record.responseFormat === 'vtt' ? 'vtt' : 'txt'
   const blob = new Blob([record.text], { type: 'text/plain;charset=utf-8' })
   const url = URL.createObjectURL(blob)
   triggerMediaDownload(url, `llmpod-asr-${record.id}.${ext}`)
   setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
-function handleDownloadAudio(url: string, name: string, format: PlaygroundAudioOutputFormat) {
+function handleDownloadAudio(url: string, name: string, ext: string) {
   if (!url) return
-  triggerMediaDownload(url, `llmpod-${name}.${format}`)
+  triggerMediaDownload(url, `llmpod-${name}.${ext}`)
 }
 
-function handleUseVoiceInTts(voiceId: string) {
-  useVoiceInTts(voiceId)
+function handleDownloadTts(record: PlaygroundTtsRecord) {
+  const url = record.downloadUrl || record.audioUrl
+  if (!url) return
+  const ext = record.downloadMime === 'audio/pcm' ? 'pcm' : record.responseFormat
+  handleDownloadAudio(url, `tts-${record.id}`, ext)
+}
+
+function handleUseVoiceInTts(voiceId: string, model?: string) {
+  manualSubModeSwitched.value = true
+  useVoiceInTts(voiceId, model)
   message.success(`已将音色 ${voiceId} 填入语音合成`)
 }
 
@@ -606,20 +685,29 @@ function handleReuseAsr(record: PlaygroundAsrRecord) {
 }
 
 function handleRerunTts(record: PlaygroundTtsRecord) {
+  if (props.apiKeyMissingReason) {
+    emit('api-key-invalid')
+    message.warning(props.apiKeyMissingReason)
+    return
+  }
   if (!hasSubModeModels.value) return
   void rerunTtsRecord(record)
   message.success('已复用参数并重新发起语音合成')
 }
 
-function handleRerunDesign(record: PlaygroundVoiceDesignRecord) {
-  if (!hasSubModeModels.value) return
-  void rerunVoiceDesignRecord(record)
-  message.success('已复用参数并重新设计音色')
-}
-
 function handleReuseClone(record: PlaygroundVoiceCloneRecord) {
   reuseVoiceCloneRecord(record)
-  message.success('已回填音色复刻参数')
+  message.success('已回填音色上传参数')
+}
+
+function handleTtsSeekLive(record: PlaygroundTtsRecord, time: number) {
+  handoffTtsLiveToFile(record.id)
+  record.liveCurrentTime = time
+}
+
+function isPayloadTooLarge(record: PlaygroundTtsRecord): boolean {
+  if (record.errorDetail?.status === 413) return true
+  return (record.error || '').includes('413')
 }
 
 function errorTagsOf(detail: PlaygroundErrorDetail | null | undefined): string[] {
@@ -656,7 +744,6 @@ function getCodeSnapshot(): PlaygroundCodeSnapshot {
       asrFileName: asrFileName.value,
       tts: { ...ttsParams },
       ttsInput: ttsInput.value,
-      voiceDesign: { ...voiceDesignParams },
       voiceClone: { ...voiceCloneParams },
     },
     props.codeBaseUrl,
@@ -695,6 +782,7 @@ defineExpose({ getCodeSnapshot })
             <LmSelect
               v-model:value="currentModel"
               :options="subModeModels"
+              class="lm-audio-studio__model-select"
               :render-label="renderModelOptionLabel"
               :status="modelInvalid ? 'error' : undefined"
               :placeholder="
@@ -808,117 +896,261 @@ defineExpose({ getCodeSnapshot })
           <!-- 2. 语音合成参数 -->
           <template v-else-if="subMode === 'tts'">
             <div class="lm-playground__field">
-              <div class="lm-playground__label-row">
-                <span class="lm-playground__label">发音音色</span>
-                <div class="lm-audio-studio__voice-head-ops">
-                  <span v-if="allCustomVoices.length > 0" class="lm-audio-studio__voice-count">
-                    含 {{ allCustomVoices.length }} 个自定义
-                  </span>
-                  <n-button
-                    quaternary
-                    size="tiny"
-                    title="刷新音色列表"
-                    :loading="voicesLoading"
-                    :disabled="!canRefreshVoices"
-                    @click="handleRefreshVoices"
-                  >
-                    <template #icon>
-                      <n-icon :component="RefreshOutline" />
-                    </template>
-                  </n-button>
-                  <n-button
-                    quaternary
-                    size="tiny"
-                    @click="showCustomVoices = !showCustomVoices"
-                  >
-                    <template #icon>
-                      <n-icon :component="showCustomVoices ? ChevronUpOutline : ChevronDownOutline" />
-                    </template>
-                    自定义音色（{{ allCustomVoices.length }}）
-                  </n-button>
-                </div>
-              </div>
-              <LmSelect
-                :value="ttsParams.voice || null"
-                :options="voiceSelectOptions"
-                filterable
-                tag
-                clearable
-                placeholder="选择模型预置音色，或留空由上游决定默认音色"
-                @update:value="(value: string | null) => (ttsParams.voice = value ?? '')"
-              />
-              <div v-if="voicesError" class="lm-audio-studio__inline-note">
-                音色列表加载失败，已回落内置预设音色
-              </div>
-              <div
-                v-if="canRefreshVoices && !voiceCapabilities.canDelete && !voiceCapabilities.canQueryPresets"
-                class="lm-audio-studio__inline-note"
-              >
-                管理端转发入口使用共享平台 Key，不支持按模型拉取预置音色或删除音色。
-              </div>
-              <div v-if="showCustomVoices" class="lm-audio-studio__voice-panel">
-                <div v-if="allCustomVoices.length === 0" class="lm-audio-studio__voice-empty">
-                  当前 Key 暂无已注册的自定义音色
-                </div>
-                <div
-                  v-for="voice in allCustomVoices"
-                  :key="voice.value"
-                  class="lm-audio-studio__voice-row"
-                  :class="{ 'lm-audio-studio__voice-row--active': ttsParams.voice === voice.value }"
-                >
-                  <button
-                    type="button"
-                    class="lm-audio-studio__voice-pick"
-                    @click="ttsParams.voice = voice.value"
-                  >
-                    <span class="lm-audio-studio__voice-name">{{ voice.label }}</span>
-                    <code class="lm-audio-studio__voice-id">{{ voice.value }}</code>
-                  </button>
-                  <div class="lm-audio-studio__voice-ops">
-                    <n-button
-                      quaternary
-                      size="tiny"
-                      title="复制音色 ID"
-                      @click="handleCopyText(voice.value, 'Voice ID')"
-                    >
-                      <template #icon>
-                        <n-icon :component="CopyOutline" />
-                      </template>
-                    </n-button>
-                    <n-button
-                      v-if="voiceCapabilities.canDelete"
-                      quaternary
-                      size="tiny"
-                      type="error"
-                      title="删除音色"
-                      @click="handleDeleteVoice(voice)"
-                    >
-                      <template #icon>
-                        <n-icon :component="TrashOutline" />
-                      </template>
-                    </n-button>
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            <div class="lm-playground__field">
-              <span class="lm-playground__label">输出格式</span>
+              <span class="lm-playground__label">合成方式</span>
               <div class="lm-audio-studio__mini-seg">
                 <button
-                  v-for="fmt in TTS_FORMAT_OPTIONS"
-                  :key="fmt"
+                  v-for="opt in TTS_SYNTHESIS_MODE_OPTIONS"
+                  :key="opt.value"
                   type="button"
                   class="lm-audio-studio__mini-btn"
+                  :data-synthesis-mode="opt.value"
                   :class="{
-                    'lm-audio-studio__mini-btn--active': ttsParams.responseFormat === fmt,
+                    'lm-audio-studio__mini-btn--active':
+                      ttsParams.synthesisMode === opt.value,
                   }"
-                  @click="ttsParams.responseFormat = fmt"
+                  @click="ttsParams.synthesisMode = opt.value"
                 >
-                  {{ fmt.toUpperCase() }}
+                  {{ opt.label }}
                 </button>
               </div>
             </div>
+
+            <!-- 文字描述 -->
+            <template v-if="ttsParams.synthesisMode === 'voice-design'">
+              <div class="lm-playground__field">
+                <span class="lm-playground__label lm-playground__label--required">音色描述</span>
+                <n-input
+                  v-model:value="ttsParams.voiceDesignInstructions"
+                  type="textarea"
+                  class="lm-audio-studio__voice-design-input"
+                  :autosize="{ minRows: 2, maxRows: 5 }"
+                  placeholder="描述性别、年龄、音质与情绪，如「30岁知性女声，温暖通透」..."
+                />
+              </div>
+
+              <div class="lm-audio-studio__collapse-block">
+                <button
+                  type="button"
+                  class="lm-audio-studio__collapse-trigger"
+                  :aria-expanded="traitsExpanded"
+                  @click="traitsExpanded = !traitsExpanded"
+                >
+                  <span>快捷声线标签（{{ totalTraitCount }}）</span>
+                  <n-icon :component="traitsExpanded ? ChevronUpOutline : ChevronDownOutline" />
+                </button>
+
+                <div v-if="traitsExpanded" class="lm-audio-studio__collapse-body">
+                  <div
+                    v-for="group in PLAYGROUND_VOICE_DESIGN_TRAITS"
+                    :key="group.group"
+                    class="lm-playground__field"
+                  >
+                    <span class="lm-audio-studio__trait-group">{{ group.group }}</span>
+                    <div class="lm-audio-studio__trait-chips">
+                      <button
+                        v-for="trait in group.items"
+                        :key="trait"
+                        type="button"
+                        class="lm-audio-studio__chip-btn"
+                        :class="{
+                          'lm-audio-studio__chip-btn--active':
+                            ttsParams.voiceDesignInstructions.includes(trait),
+                        }"
+                        @click="appendVoiceDesignTrait(trait)"
+                      >
+                        + {{ trait }}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </template>
+
+            <!-- 参考音频 -->
+            <template v-else-if="ttsParams.synthesisMode === 'base'">
+              <div class="lm-playground__field">
+                <span class="lm-playground__label lm-playground__label--required">参考音频</span>
+                <div class="lm-audio-studio__mini-seg">
+                  <button
+                    v-for="opt in TTS_REF_AUDIO_SOURCE_OPTIONS"
+                    :key="opt.value"
+                    type="button"
+                    class="lm-audio-studio__mini-btn"
+                    :data-ref-source="opt.value"
+                    :class="{
+                      'lm-audio-studio__mini-btn--active':
+                        ttsParams.refAudioSource === opt.value,
+                    }"
+                    @click="setTtsRefAudioSource(opt.value)"
+                  >
+                    {{ opt.label }}
+                  </button>
+                </div>
+                <AudioUploadSlot
+                  v-if="ttsParams.refAudioSource === 'local'"
+                  :audio-url="ttsParams.refAudioLocalUrl"
+                  :file-name="ttsParams.refAudioLocalName"
+                  title="上传参考音频"
+                  subtitle="点击或拖拽音频文件（≤ 32MB）"
+                  :allow-record="false"
+                  @select="setTtsRefAudioFile"
+                  @clear="clearTtsRefAudioFile"
+                />
+                <template v-else>
+                  <n-input
+                    v-model:value="ttsParams.refAudioUrl"
+                    class="lm-audio-studio__url-input"
+                    :status="refAudioUrlIssue ? 'error' : undefined"
+                    placeholder="https://example.com/reference.wav"
+                    clearable
+                  />
+                  <span class="lm-audio-studio__inline-note">
+                    链接须能从推理节点访问，避免包含凭据
+                  </span>
+                  <span v-if="refAudioUrlIssue" class="lm-audio-studio__field-error">
+                    {{ refAudioUrlIssue }}
+                  </span>
+                </template>
+              </div>
+
+              <div class="lm-playground__field">
+                <span class="lm-playground__label">样本原文（可选）</span>
+                <n-input
+                  v-model:value="ttsParams.refText"
+                  type="textarea"
+                  class="lm-audio-studio__ref-text"
+                  :autosize="{ minRows: 2, maxRows: 4 }"
+                  placeholder="可选：填写参考音频实际朗读的原文；留空时启用 x_vector_only_mode"
+                />
+              </div>
+            </template>
+
+            <!-- 音色 ID -->
+            <template v-else>
+              <div class="lm-playground__field">
+                <div class="lm-playground__label-row">
+                  <span class="lm-playground__label lm-playground__label--required lm-audio-studio__voice-label">
+                    发音音色
+                  </span>
+                  <div class="lm-audio-studio__voice-head-ops">
+                    <n-button
+                      quaternary
+                      size="tiny"
+                      title="刷新音色列表"
+                      :loading="voicesLoading"
+                      :disabled="!canRefreshVoices || voicesLoading"
+                      @click="handleRefreshVoices"
+                    >
+                      <template #icon>
+                        <n-icon :component="RefreshOutline" />
+                      </template>
+                    </n-button>
+                    <n-button
+                      quaternary
+                      size="tiny"
+                      class="lm-audio-studio__voice-panel-toggle"
+                      @click="showCustomVoices = !showCustomVoices"
+                    >
+                      <template #icon>
+                        <n-icon
+                          :component="showCustomVoices ? ChevronUpOutline : ChevronDownOutline"
+                        />
+                      </template>
+                      自定义音色（{{ uploadedVoices.length }}）
+                    </n-button>
+                  </div>
+                </div>
+                <LmSelect
+                  :value="ttsParams.voice || null"
+                  :options="voiceSelectOptions"
+                  class="lm-audio-studio__voice-select"
+                  filterable
+                  tag
+                  clearable
+                  :disabled="voicesLoading"
+                  placeholder="选择模型音色，或直接输入音色名称/ID"
+                  @update:value="(value: string | null) => (ttsParams.voice = value ?? '')"
+                />
+                <div v-if="voicesError" class="lm-audio-studio__voice-fail-state">
+                  <n-icon :component="AlertCircleOutline" />
+                  <span>
+                    音色列表加载失败：{{ voicesError }}。请点击刷新重试，或直接手动输入音色名称/ID。
+                  </span>
+                </div>
+                <div
+                  v-else-if="voicesLoaded && !voicesLoading && voiceOptions.length === 0"
+                  class="lm-audio-studio__voice-empty-state"
+                >
+                  <span>当前模型暂无可用音色，可在上方手动输入音色名称/ID。</span>
+                  <div class="lm-audio-studio__voice-empty-actions">
+                    <n-button size="tiny" quaternary @click="ttsParams.synthesisMode = 'base'">
+                      改用参考音频
+                    </n-button>
+                    <n-button size="tiny" quaternary @click="selectSubMode('voice-clone')">
+                      前往音色上传
+                    </n-button>
+                  </div>
+                </div>
+                <div v-if="showCustomVoices" class="lm-audio-studio__voice-panel">
+                  <div v-if="uploadedVoices.length === 0" class="lm-audio-studio__voice-empty">
+                    当前模型暂无已上传的自定义音色
+                  </div>
+                  <div
+                    v-for="voice in uploadedVoices"
+                    :key="voice.id"
+                    class="lm-audio-studio__voice-row"
+                    :class="{ 'lm-audio-studio__voice-row--active': ttsParams.voice === voice.id }"
+                  >
+                    <button
+                      type="button"
+                      class="lm-audio-studio__voice-pick"
+                      @click="ttsParams.voice = voice.id"
+                    >
+                      <span class="lm-audio-studio__voice-name">{{ voice.name }}</span>
+                      <code class="lm-audio-studio__voice-id">{{ voice.id }}</code>
+                    </button>
+                    <div class="lm-audio-studio__voice-ops">
+                      <n-button
+                        quaternary
+                        size="tiny"
+                        title="复制音色 ID"
+                        @click="handleCopyText(voice.id, 'Voice ID')"
+                      >
+                        <template #icon>
+                          <n-icon :component="CopyOutline" />
+                        </template>
+                      </n-button>
+                      <n-button
+                        v-if="voiceCapabilities.canDelete"
+                        quaternary
+                        size="tiny"
+                        type="error"
+                        title="删除音色"
+                        @click="handleDeleteVoice({ label: voice.name, value: voice.id })"
+                      >
+                        <template #icon>
+                          <n-icon :component="TrashOutline" />
+                        </template>
+                      </n-button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="lm-playground__field">
+                <span class="lm-playground__label">情感 / 风格指令</span>
+                <n-input
+                  v-model:value="ttsParams.instructions"
+                  type="textarea"
+                  class="lm-audio-studio__instructions-input"
+                  :autosize="{ minRows: 2, maxRows: 4 }"
+                  placeholder="可选：描述语气、情绪或停顿节奏，如「温柔缓慢，带一点笑意」"
+                />
+              </div>
+            </template>
+
+            <!-- 输出与高级设置(三种合成方式共用) -->
+            <div class="lm-playground__group-title">输出与高级设置</div>
 
             <div class="lm-playground__field">
               <span class="lm-playground__label">传输方式</span>
@@ -928,11 +1160,12 @@ defineExpose({ getCodeSnapshot })
                   :key="opt.value"
                   type="button"
                   class="lm-audio-studio__mini-btn"
+                  :data-stream-format="opt.value"
                   :class="{
                     'lm-audio-studio__mini-btn--active':
                       ttsParams.streamFormat === opt.value,
                   }"
-                  @click="ttsParams.streamFormat = opt.value"
+                  @click="setTtsStreamFormat(opt.value)"
                 >
                   {{ opt.label }}
                 </button>
@@ -940,6 +1173,29 @@ defineExpose({ getCodeSnapshot })
             </div>
 
             <div class="lm-playground__field">
+              <span class="lm-playground__label">输出格式</span>
+              <div class="lm-audio-studio__format-grid">
+                <button
+                  v-for="fmt in ttsFormatOptions"
+                  :key="fmt"
+                  type="button"
+                  class="lm-audio-studio__mini-btn lm-audio-studio__format-btn"
+                  :data-format="fmt"
+                  :class="{
+                    'lm-audio-studio__mini-btn--active':
+                      ttsParams.responseFormat === fmt,
+                  }"
+                  @click="setTtsResponseFormat(fmt)"
+                >
+                  {{ fmt.toUpperCase() }}
+                </button>
+              </div>
+            </div>
+
+            <div
+              v-if="ttsParams.streamFormat === 'none'"
+              class="lm-playground__field lm-audio-studio__speed-field"
+            >
               <div class="lm-playground__label-row">
                 <span class="lm-playground__label">语速 Speed</span>
                 <span class="lm-playground__value">{{ ttsParams.speed.toFixed(2) }}x</span>
@@ -965,116 +1221,55 @@ defineExpose({ getCodeSnapshot })
               </div>
             </div>
 
-            <div class="lm-playground__group-title">风格控制</div>
-
             <div class="lm-playground__field">
-              <span class="lm-playground__label">情感 / 风格指令</span>
-              <n-input
-                v-model:value="ttsParams.instructions"
-                type="textarea"
-                :autosize="{ minRows: 2, maxRows: 4 }"
-                placeholder="可选：描述语气、情绪或停顿节奏，如「温柔缓慢，带一点笑意」"
-              />
-            </div>
-          </template>
-
-          <!-- 3. 音色设计参数 -->
-          <template v-else-if="subMode === 'voice-design'">
-            <div class="lm-playground__field">
-              <span class="lm-playground__label">音色名称</span>
-              <n-input
-                v-model:value="voiceDesignParams.voiceName"
-                placeholder="可选，留空自动生成 design-xxx"
-                clearable
-              />
-              <span class="lm-audio-studio__inline-note">
-                音色名称同一 Key 下唯一，自动转小写
-              </span>
-            </div>
-
-            <div class="lm-playground__field">
-              <span class="lm-playground__label">目标语种</span>
+              <span class="lm-playground__label">采样率</span>
               <LmSelect
-                v-model:value="voiceDesignParams.language"
-                :options="PLAYGROUND_AUDIO_LANGUAGES"
+                :value="ttsParams.sampleRate"
+                :options="TTS_SAMPLE_RATE_SELECT_OPTIONS"
+                clearable
+                placeholder="默认（不传）"
+                class="lm-audio-studio__sample-rate-select"
+                @update:value="
+                  (value: number | null) =>
+                    (ttsParams.sampleRate = value === 8000 || value === 24000 ? value : null)
+                "
               />
             </div>
 
-            <div class="lm-playground__field">
-              <span class="lm-playground__label">输出格式</span>
-              <div class="lm-audio-studio__mini-seg">
-                <button
-                  v-for="fmt in VOICE_FORMAT_OPTIONS"
-                  :key="fmt"
-                  type="button"
-                  class="lm-audio-studio__mini-btn"
-                  :class="{
-                    'lm-audio-studio__mini-btn--active':
-                      voiceDesignParams.responseFormat === fmt,
-                  }"
-                  @click="voiceDesignParams.responseFormat = fmt"
-                >
-                  {{ fmt.toUpperCase() }}
-                </button>
-              </div>
-            </div>
-
-            <div class="lm-playground__field">
-              <div class="lm-playground__label-row">
-                <span class="lm-playground__label">试听语速</span>
-                <span class="lm-playground__value">
-                  {{ voiceDesignParams.speed.toFixed(2) }}x
-                </span>
-              </div>
-              <n-slider
-                v-model:value="voiceDesignParams.speed"
-                class="lm-playground__slider"
-                :min="0.5"
-                :max="2"
-                :step="0.05"
-              />
-            </div>
-
-            <!-- 折叠式快捷声线标签，避免 16 个芯片撑爆左侧面板 -->
             <div class="lm-audio-studio__collapse-block">
               <button
                 type="button"
-                class="lm-audio-studio__collapse-trigger"
-                :aria-expanded="traitsExpanded"
-                @click="traitsExpanded = !traitsExpanded"
+                class="lm-audio-studio__collapse-trigger lm-audio-studio__advanced-trigger"
+                :aria-expanded="advancedExpanded"
+                @click="advancedExpanded = !advancedExpanded"
               >
-                <span>快捷声线标签（{{ totalTraitCount }}）</span>
-                <n-icon :component="traitsExpanded ? ChevronUpOutline : ChevronDownOutline" />
+                <span>高级设置</span>
+                <n-icon :component="advancedExpanded ? ChevronUpOutline : ChevronDownOutline" />
               </button>
-
-              <div v-if="traitsExpanded" class="lm-audio-studio__collapse-body">
-                <div
-                  v-for="group in PLAYGROUND_VOICE_DESIGN_TRAITS"
-                  :key="group.group"
-                  class="lm-playground__field"
-                >
-                  <span class="lm-audio-studio__trait-group">{{ group.group }}</span>
-                  <div class="lm-audio-studio__trait-chips">
-                    <button
-                      v-for="trait in group.items"
-                      :key="trait"
-                      type="button"
-                      class="lm-audio-studio__chip-btn"
-                      :class="{
-                        'lm-audio-studio__chip-btn--active':
-                          voiceDesignParams.voiceDescription.includes(trait),
-                      }"
-                      @click="appendDesignTrait(trait)"
-                    >
-                      + {{ trait }}
-                    </button>
-                  </div>
+              <div v-if="advancedExpanded" class="lm-audio-studio__collapse-body">
+                <div class="lm-playground__field">
+                  <span class="lm-playground__label">随机种子 seed</span>
+                  <n-input
+                    v-model:value="ttsParams.seed"
+                    class="lm-audio-studio__seed-input"
+                    placeholder="整数，支持 0；留空不传"
+                    clearable
+                  />
+                </div>
+                <div class="lm-playground__field">
+                  <span class="lm-playground__label">最大生成长度 max_new_tokens</span>
+                  <n-input
+                    v-model:value="ttsParams.maxNewTokens"
+                    class="lm-audio-studio__max-new-tokens-input"
+                    placeholder="正整数，留空不传"
+                    clearable
+                  />
                 </div>
               </div>
             </div>
           </template>
 
-          <!-- 4. 音色复刻参数(参考样本槽收进左栏，对齐图像工坊参考底图范式) -->
+          <!-- 3. 音色上传参数 -->
           <template v-else-if="subMode === 'voice-clone'">
             <div class="lm-playground__field">
               <span class="lm-playground__label lm-playground__label--required">
@@ -1085,6 +1280,8 @@ defineExpose({ getCodeSnapshot })
                 :file-name="voiceCloneParams.referenceAudioName"
                 :recording="cloneRecording"
                 :recording-duration-text="formatCallDuration(cloneRecordingSeconds)"
+                title="上传或录制参考人声样本"
+                subtitle="3~15 秒清晰无背景音人声，支持现场录制"
                 @select="setCloneReferenceFile"
                 @clear="clearCloneReference"
                 @toggle-record="toggleCloneRecording"
@@ -1102,59 +1299,12 @@ defineExpose({ getCodeSnapshot })
                 音色名称同一 Key 下唯一，自动转小写
               </span>
             </div>
-
-            <div class="lm-playground__field">
-              <span class="lm-playground__label">目标语种</span>
-              <LmSelect
-                v-model:value="voiceCloneParams.language"
-                :options="PLAYGROUND_AUDIO_LANGUAGES"
-              />
-            </div>
-
-            <div class="lm-playground__field">
-              <span class="lm-playground__label">试听格式</span>
-              <div class="lm-audio-studio__mini-seg">
-                <button
-                  v-for="fmt in VOICE_FORMAT_OPTIONS"
-                  :key="fmt"
-                  type="button"
-                  class="lm-audio-studio__mini-btn"
-                  :class="{
-                    'lm-audio-studio__mini-btn--active':
-                      voiceCloneParams.responseFormat === fmt,
-                  }"
-                  @click="voiceCloneParams.responseFormat = fmt"
-                >
-                  {{ fmt.toUpperCase() }}
-                </button>
-              </div>
-            </div>
-
-            <div class="lm-playground__field lm-audio-studio__switch-row">
-              <span class="lm-playground__label">参考音频降噪预处理</span>
-              <n-switch
-                v-model:value="voiceCloneParams.removeNoise"
-                size="small"
-              />
-            </div>
-
-            <div class="lm-playground__group-title">零样本对齐文本</div>
-
-            <div class="lm-playground__field">
-              <span class="lm-playground__label">参考音频原文（推荐）</span>
-              <n-input
-                v-model:value="voiceCloneParams.referenceText"
-                type="textarea"
-                :autosize="{ minRows: 2, maxRows: 4 }"
-                placeholder="输入参考音频中实际朗读的文字，可显著提升还原度..."
-              />
-            </div>
           </template>
 
       </div>
     </aside>
 
-    <!-- 右侧：统一纯白主调试画布区(4rem 顶栏原位融合 5 项极简纯文字切签) -->
+    <!-- 右侧：统一纯白主调试画布区(4rem 顶栏原位融合 3 项极简纯文字切签) -->
     <section class="lm-audio-studio__stage">
       <header class="lm-audio-studio__header">
         <nav class="lm-audio-studio__subtabs" role="tablist" aria-label="语音调试能力切换">
@@ -1293,7 +1443,11 @@ defineExpose({ getCodeSnapshot })
                 </div>
               </div>
 
-              <AudioPlayerBar v-if="record.audioUrl" :src="record.audioUrl" />
+              <AudioPlayerBar
+                v-if="record.audioUrl"
+                :src="record.audioUrl"
+                :stop-token="playbackStopSeq"
+              />
 
               <div v-if="record.status === 'running'" class="lm-audio-card__loading">
                 <span class="lm-audio-card__spinner" />
@@ -1450,7 +1604,11 @@ defineExpose({ getCodeSnapshot })
                         移除
                       </n-button>
                     </div>
-                    <AudioPlayerBar :src="asrAudioUrl" compact />
+                    <AudioPlayerBar
+                      :src="asrAudioUrl"
+                      compact
+                      :stop-token="playbackStopSeq"
+                    />
                   </div>
 
                   <div
@@ -1560,7 +1718,21 @@ defineExpose({ getCodeSnapshot })
                   <div class="lm-audio-card__tags">
                     <span class="lm-neutral-tag">{{ record.model }}</span>
                     <span class="lm-neutral-tag">
+                      {{ ttsSynthesisModeLabel(record.synthesisMode) }}
+                    </span>
+                    <span
+                      v-if="record.synthesisMode === 'custom-voice'"
+                      class="lm-neutral-tag"
+                    >
                       音色: {{ record.voice || '上游默认' }}
+                    </span>
+                    <span v-if="record.synthesisMode === 'base'" class="lm-neutral-tag">
+                      参考音频:
+                      {{
+                        record.refAudioSource === 'local'
+                          ? record.refAudioLocalName || '本地文件'
+                          : '音频链接'
+                      }}
                     </span>
                     <span class="lm-neutral-tag">
                       {{ record.responseFormat.toUpperCase() }} · {{ record.speed.toFixed(2) }}x
@@ -1568,7 +1740,44 @@ defineExpose({ getCodeSnapshot })
                     <span v-if="record.streamFormat !== 'none'" class="lm-neutral-tag">
                       {{ record.streamFormat === 'sse' ? 'SSE 流式' : '音频流' }}
                     </span>
+                    <span v-if="record.sampleRate" class="lm-neutral-tag">
+                      采样率 {{ record.sampleRate }}Hz
+                    </span>
+                    <span
+                      v-if="parseOptionalSeed(record.seed) !== undefined"
+                      class="lm-neutral-tag"
+                    >
+                      seed: {{ parseOptionalSeed(record.seed) }}
+                    </span>
+                    <span
+                      v-if="parseOptionalMaxNewTokens(record.maxNewTokens) !== undefined"
+                      class="lm-neutral-tag"
+                    >
+                      max_new_tokens: {{ parseOptionalMaxNewTokens(record.maxNewTokens) }}
+                    </span>
                   </div>
+                  <p
+                    v-if="record.synthesisMode === 'voice-design'"
+                    class="lm-audio-card__subdesc"
+                  >
+                    音色描述：{{ record.voiceDesignInstructions }}
+                  </p>
+                  <p
+                    v-else-if="
+                      record.synthesisMode === 'base' &&
+                      record.refAudioSource === 'url' &&
+                      record.refAudioUrl
+                    "
+                    class="lm-audio-card__subdesc"
+                  >
+                    参考链接：{{ record.refAudioUrl }}
+                  </p>
+                  <p
+                    v-if="record.synthesisMode === 'base' && record.refText"
+                    class="lm-audio-card__subdesc"
+                  >
+                    样本原文：{{ record.refText }}
+                  </p>
                 </div>
                 <div class="lm-audio-card__ops">
                   <n-button
@@ -1582,17 +1791,11 @@ defineExpose({ getCodeSnapshot })
                   </n-button>
                   <template v-else>
                     <n-button
-                      v-if="record.audioUrl"
+                      v-if="record.downloadUrl || record.audioUrl"
                       size="tiny"
                       quaternary
                       title="下载音频"
-                      @click="
-                        handleDownloadAudio(
-                          record.audioUrl,
-                          `tts-${record.id}`,
-                          record.responseFormat,
-                        )
-                      "
+                      @click="handleDownloadTts(record)"
                     >
                       <template #icon>
                         <n-icon :component="DownloadOutline" />
@@ -1617,8 +1820,11 @@ defineExpose({ getCodeSnapshot })
                 <span class="lm-audio-card__spinner" />
                 <span>
                   正在合成语音波形 · {{ record.elapsedSeconds.toFixed(1) }}s
-                  <template v-if="record.streamFormat === 'sse' && (record.streamChunks ?? 0) > 0">
-                    · 已接收 {{ record.streamChunks }} 块 / {{ formatByteSize(record.streamBytes) }}
+                  <template
+                    v-if="record.streamFormat !== 'none' && (record.streamChunks ?? 0) > 0"
+                  >
+                    · 已接收 {{ record.streamChunks ?? 0 }} 块 /
+                    {{ formatByteSize(record.streamBytes) }}
                   </template>
                 </span>
               </div>
@@ -1627,6 +1833,9 @@ defineExpose({ getCodeSnapshot })
                 <n-icon :component="CloseCircleOutline" class="lm-audio-card__error-icon" />
                 <div class="lm-audio-card__error-body">
                   <div class="lm-audio-card__error-msg">{{ record.error || '语音合成失败' }}</div>
+                  <div v-if="isPayloadTooLarge(record)" class="lm-audio-card__error-hint">
+                    请求体过大（HTTP 413）：请压缩或裁剪参考音频/文本，或改用可访问的音频直链后重试。
+                  </div>
                   <div v-if="errorTagsOf(record.errorDetail).length" class="lm-audio-card__error-tags">
                     <span
                       v-for="tag in errorTagsOf(record.errorDetail)"
@@ -1639,7 +1848,29 @@ defineExpose({ getCodeSnapshot })
                 </div>
               </div>
 
-              <AudioPlayerBar v-else-if="record.audioUrl" :src="record.audioUrl" />
+              <AudioPlayerBar
+                v-if="
+                  (record.status === 'running' &&
+                    (record.streamChunks ?? 0) > 0 &&
+                    record.liveActive) ||
+                  (record.status === 'done' && (record.audioUrl || record.liveActive))
+                "
+                :src="record.audioUrl || ''"
+                :live-active="Boolean(record.liveActive)"
+                :live-playing="Boolean(record.livePlaying)"
+                :live-muted="Boolean(record.liveMuted)"
+                :live-current-time="record.liveCurrentTime ?? 0"
+                :live-total-duration="record.liveTotalDuration ?? null"
+                :stop-token="playbackStopSeq"
+                @toggle-live-play="toggleTtsLivePlay(record.id)"
+                @toggle-live-mute="toggleTtsLiveMute(record.id)"
+                @seek-live="handleTtsSeekLive(record, $event)"
+              />
+
+              <div v-if="record.truncated" class="lm-audio-card__truncated-warning" role="alert">
+                <n-icon :component="AlertCircleOutline" />
+                <span>{{ AUDIO_TRUNCATED_WARNING }}</span>
+              </div>
 
               <footer class="lm-audio-card__telemetry">
                 <div class="lm-audio-card__metrics">
@@ -1708,7 +1939,7 @@ defineExpose({ getCodeSnapshot })
               <span class="lm-audio-studio__smoke-label">冒烟测试用例</span>
               <div class="lm-audio-studio__smoke-chips">
                 <n-tooltip
-                  v-for="preset in PLAYGROUND_TTS_PRESETS"
+                  v-for="preset in activeTtsPresets"
                   :key="preset.title"
                   placement="top"
                   :style="{ maxWidth: '34rem' }"
@@ -1718,14 +1949,15 @@ defineExpose({ getCodeSnapshot })
                       type="button"
                       class="lm-audio-studio__smoke-chip"
                       :class="{
-                        'lm-audio-studio__smoke-chip--active': ttsInput.trim() === preset.input,
+                        'lm-audio-studio__smoke-chip--active':
+                          ttsInput.trim() === preset.input,
                       }"
                       @click="applyTtsPreset(preset)"
                     >
                       {{ preset.title }}
                     </button>
                   </template>
-                  {{ preset.input }}
+                  {{ preset.description || preset.instructions || preset.input }}
                 </n-tooltip>
               </div>
             </div>
@@ -1736,6 +1968,11 @@ defineExpose({ getCodeSnapshot })
                   class="lm-audio-studio__composer-box"
                   :class="{ 'lm-audio-studio__composer-box--disabled': !hasSubModeModels }"
                 >
+                  <div class="lm-audio-studio__composer-label">
+                    <span class="lm-playground__label lm-playground__label--required">
+                      朗读文本
+                    </span>
+                  </div>
                   <n-input
                     v-model:value="ttsInput"
                     type="textarea"
@@ -1808,305 +2045,7 @@ defineExpose({ getCodeSnapshot })
         </footer>
       </template>
 
-      <!-- ==================== 3. 音色设计 (Voice Design) ==================== -->
-      <template v-else-if="subMode === 'voice-design'">
-        <AudioEmptyHero
-          v-if="voiceDesignRecords.length === 0"
-          sub-mode="voice-design"
-          :title="hasSubModeModels ? currentSubMeta.emptyTitle : currentSubMeta.noModelTitle"
-          :description="currentSubMeta.shortDesc"
-          :show-description="hasSubModeModels"
-        >
-          <template v-if="!hasSubModeModels && $slots['mode-empty']" #cta>
-            <slot name="mode-empty" />
-          </template>
-        </AudioEmptyHero>
-
-        <n-scrollbar v-else class="lm-audio-studio__scroll">
-          <div class="lm-audio-studio__stream">
-            <article v-for="record in voiceDesignRecords" :key="record.id" class="lm-audio-card">
-              <div class="lm-audio-card__head">
-                <div class="lm-audio-card__meta-wrap">
-                  <div class="lm-audio-card__title-row">
-                    <span class="lm-audio-card__title">{{ record.voiceName }}</span>
-                    <button
-                      v-if="record.voiceId"
-                      type="button"
-                      class="lm-metric__copy"
-                      title="复制音色 ID"
-                      @click="handleCopyText(record.voiceId, 'Voice ID')"
-                    >
-                      <code>{{ record.voiceId }}</code>
-                      <n-icon :component="CopyOutline" />
-                    </button>
-                  </div>
-                  <p class="lm-audio-card__subdesc">{{ record.voiceDescription }}</p>
-                  <div class="lm-audio-card__tags">
-                    <span class="lm-neutral-tag">{{ record.model }}</span>
-                    <span class="lm-neutral-tag">{{ record.responseFormat.toUpperCase() }}</span>
-                    <span class="lm-neutral-tag">{{ record.speed.toFixed(2) }}x</span>
-                  </div>
-                </div>
-                <div class="lm-audio-card__ops">
-                  <n-button
-                    v-if="record.status === 'running'"
-                    size="tiny"
-                    quaternary
-                    type="error"
-                    @click="cancelVoiceDesign(record.id)"
-                  >
-                    取消
-                  </n-button>
-                  <template v-else>
-                    <n-button
-                      v-if="record.voiceId"
-                      size="tiny"
-                      type="primary"
-                      secondary
-                      @click="handleUseVoiceInTts(record.voiceId)"
-                    >
-                      用于语音合成
-                    </n-button>
-                    <n-button
-                      v-if="record.audioUrl"
-                      size="tiny"
-                      quaternary
-                      title="下载试听音频"
-                      @click="
-                        handleDownloadAudio(
-                          record.audioUrl,
-                          `voice-design-${record.id}`,
-                          record.responseFormat,
-                        )
-                      "
-                    >
-                      <template #icon>
-                        <n-icon :component="DownloadOutline" />
-                      </template>
-                    </n-button>
-                    <n-button
-                      size="tiny"
-                      quaternary
-                      title="删除记录"
-                      @click="removeVoiceDesignRecord(record.id)"
-                    >
-                      <template #icon>
-                        <n-icon :component="TrashOutline" />
-                      </template>
-                    </n-button>
-                  </template>
-                </div>
-              </div>
-
-              <div v-if="record.status === 'running'" class="lm-audio-card__loading">
-                <span class="lm-audio-card__spinner" />
-                <span>正在根据描述设计音色并生成试听样本 · {{ record.elapsedSeconds.toFixed(1) }}s</span>
-              </div>
-
-              <div v-else-if="record.status === 'error'" class="lm-audio-card__error">
-                <n-icon :component="CloseCircleOutline" class="lm-audio-card__error-icon" />
-                <div class="lm-audio-card__error-body">
-                  <div class="lm-audio-card__error-msg">{{ record.error || '音色设计失败' }}</div>
-                  <div v-if="errorTagsOf(record.errorDetail).length" class="lm-audio-card__error-tags">
-                    <span
-                      v-for="tag in errorTagsOf(record.errorDetail)"
-                      :key="tag"
-                      class="lm-audio-card__error-tag"
-                    >
-                      {{ tag }}
-                    </span>
-                  </div>
-                </div>
-              </div>
-
-              <template v-else>
-                <div v-if="record.previewText" class="lm-audio-card__preview-quote">
-                  试听文本：{{ record.previewText }}
-                </div>
-                <div v-if="record.previewError" class="lm-audio-card__preview-error">
-                  <n-icon :component="AlertCircleOutline" />
-                  <span>音色已注册，但试听合成失败：{{ record.previewError }}</span>
-                </div>
-                <AudioPlayerBar v-if="record.audioUrl" :src="record.audioUrl" />
-              </template>
-
-              <footer class="lm-audio-card__telemetry">
-                <div class="lm-audio-card__metrics">
-                  <span class="lm-metric">
-                    <span class="lm-metric__key">耗时</span>
-                    <code class="lm-metric__val">{{ record.elapsedSeconds.toFixed(1) }}s</code>
-                  </span>
-                  <span class="lm-metric">
-                    <span class="lm-metric__key">Request ID</span>
-                    <button
-                      v-if="record.requestId"
-                      type="button"
-                      class="lm-metric__copy"
-                      @click="handleCopyText(record.requestId, 'Request ID')"
-                    >
-                      <code>{{ record.requestId }}</code>
-                      <n-icon :component="CopyOutline" />
-                    </button>
-                    <code v-else class="lm-metric__val">—</code>
-                  </span>
-                </div>
-                <div v-if="record.status !== 'running'" class="lm-audio-card__tele-ops">
-                  <n-button
-                    size="tiny"
-                    quaternary
-                    :disabled="!hasSubModeModels"
-                    @click="handleRerunDesign(record)"
-                  >
-                    <template #icon>
-                      <n-icon :component="RefreshOutline" />
-                    </template>
-                    复用参数重跑
-                  </n-button>
-                  <n-button
-                    size="tiny"
-                    quaternary
-                    @click="
-                      openJsonInspector(
-                        record.status === 'error' ? '失败错误 JSON 详情' : '音色设计完整 JSON 响应',
-                        record.requestId || `Design #${record.id}`,
-                        record.rawResponse,
-                      )
-                    "
-                  >
-                    <template #icon>
-                      <n-icon :component="CodeSlashOutline" />
-                    </template>
-                    查看完整 JSON 响应
-                  </n-button>
-                </div>
-              </footer>
-            </article>
-          </div>
-        </n-scrollbar>
-
-        <!-- 音色设计底部：桌面双栏并排（音色描述 | 试听文本），保持与其他子能力同高 -->
-        <footer
-          class="lm-audio-studio__composer"
-          :class="{ 'lm-audio-studio__composer--has-models': hasSubModeModels }"
-        >
-          <div class="lm-audio-studio__composer-inner">
-            <div v-if="hasSubModeModels" class="lm-audio-studio__smoke-bar">
-              <span class="lm-audio-studio__smoke-label">推荐音色配方</span>
-              <div class="lm-audio-studio__smoke-chips">
-                <n-tooltip
-                  v-for="preset in PLAYGROUND_VOICE_DESIGN_PRESETS"
-                  :key="preset.title"
-                  placement="top"
-                  :style="{ maxWidth: '34rem' }"
-                >
-                  <template #trigger>
-                    <button
-                      type="button"
-                      class="lm-audio-studio__smoke-chip"
-                      :class="{
-                        'lm-audio-studio__smoke-chip--active':
-                          voiceDesignParams.voiceDescription.trim() === preset.voiceDescription,
-                      }"
-                      @click="applyDesignPreset(preset)"
-                    >
-                      {{ preset.title }}
-                    </button>
-                  </template>
-                  {{ preset.voiceDescription }}
-                </n-tooltip>
-              </div>
-            </div>
-
-            <n-tooltip :disabled="hasSubModeModels" placement="top">
-              <template #trigger>
-                <div
-                  class="lm-audio-studio__composer-box"
-                  :class="{ 'lm-audio-studio__composer-box--disabled': !hasSubModeModels }"
-                >
-                  <div class="lm-audio-studio__dual-inputs">
-                    <div class="lm-audio-studio__dual-field">
-                      <span class="lm-audio-studio__inline-label lm-playground__label--required">
-                        音色描述
-                      </span>
-                      <n-input
-                        v-model:value="voiceDesignParams.voiceDescription"
-                        type="textarea"
-                        :disabled="!hasSubModeModels"
-                        class="lm-audio-studio__input"
-                        :autosize="{ minRows: 2, maxRows: 4 }"
-                        :placeholder="
-                          hasSubModeModels
-                            ? '描述性别、年龄、音质与情绪，如「30岁知性女声，温暖通透」...'
-                            : NO_MODEL_TIP
-                        "
-                        @keydown="handleCtrlEnter"
-                      />
-                    </div>
-                    <div class="lm-audio-studio__dual-field lm-audio-studio__dual-field--split">
-                      <span class="lm-audio-studio__inline-label">试听文本（可选）</span>
-                      <n-input
-                        v-model:value="voiceDesignParams.previewText"
-                        type="textarea"
-                        :disabled="!hasSubModeModels"
-                        class="lm-audio-studio__input"
-                        :autosize="{ minRows: 2, maxRows: 4 }"
-                        :placeholder="
-                          hasSubModeModels
-                            ? '可选：输入让该定制音色朗读的试听台词，注册后将自动合成试听...'
-                            : NO_MODEL_TIP
-                        "
-                        @keydown="handleCtrlEnter"
-                      />
-                    </div>
-                  </div>
-                  <div class="lm-audio-studio__composer-bar">
-                    <div class="lm-audio-studio__composer-left">
-                      <n-button
-                        quaternary
-                        size="small"
-                        :disabled="!hasSubModeModels"
-                        @click="fillNextDesignPreset"
-                      >
-                        <template #icon>
-                          <n-icon :component="FlaskOutline" />
-                        </template>
-                        填入推荐配方
-                      </n-button>
-                    </div>
-                    <div class="lm-audio-studio__composer-actions">
-                      <span class="lm-audio-studio__shortcut">Ctrl + Enter</span>
-                      <n-tooltip :show="tipShow" placement="top">
-                        <template #trigger>
-                          <span
-                            class="lm-audio-studio__action-wrap"
-                            @mouseenter="hoveringBtn = !canTriggerAction"
-                            @mouseleave="hoveringBtn = false"
-                          >
-                            <n-button
-                              :type="hasSubModeModels ? 'primary' : 'default'"
-                              :secondary="!hasSubModeModels"
-                              size="small"
-                              class="lm-audio-studio__action-btn"
-                              :class="{ 'lm-audio-studio__action-btn--disabled': !canTriggerAction }"
-                              @click="handlePrimaryAction"
-                            >
-                              设计并试听音色
-                            </n-button>
-                          </span>
-                        </template>
-                        {{ actionDisabledReason }}
-                      </n-tooltip>
-                    </div>
-                  </div>
-                </div>
-              </template>
-              {{ NO_MODEL_TIP }}
-            </n-tooltip>
-          </div>
-        </footer>
-      </template>
-
-      <!-- ==================== 4. 音色复刻 (Voice Clone) ==================== -->
+      <!-- ==================== 3. 音色上传 (Voice Clone / Upload) ==================== -->
       <template v-else-if="subMode === 'voice-clone'">
         <AudioEmptyHero
           v-if="voiceCloneRecords.length === 0"
@@ -2141,7 +2080,6 @@ defineExpose({ getCodeSnapshot })
                   <div class="lm-audio-card__tags">
                     <span class="lm-neutral-tag">{{ record.model }}</span>
                     <span class="lm-neutral-tag">样本: {{ record.referenceAudioName }}</span>
-                    <span v-if="record.removeNoise" class="lm-neutral-tag">降噪开启</span>
                   </div>
                 </div>
                 <div class="lm-audio-card__ops">
@@ -2160,36 +2098,20 @@ defineExpose({ getCodeSnapshot })
                       size="tiny"
                       type="primary"
                       secondary
-                      @click="handleUseVoiceInTts(record.voiceId)"
+                      @click="handleUseVoiceInTts(record.voiceId, record.model)"
                     >
                       用于语音合成
                     </n-button>
                     <n-button
-                      v-if="record.audioUrl"
                       size="tiny"
                       quaternary
-                      title="下载复刻音频"
-                      @click="
-                        handleDownloadAudio(
-                          record.audioUrl,
-                          `voice-clone-${record.id}`,
-                          record.responseFormat,
-                        )
-                      "
-                    >
-                      <template #icon>
-                        <n-icon :component="DownloadOutline" />
-                      </template>
-                    </n-button>
-                    <n-button
-                      size="tiny"
-                      quaternary
-                      title="删除记录"
+                      title="仅删除本地记录"
                       @click="removeVoiceCloneRecord(record.id)"
                     >
                       <template #icon>
                         <n-icon :component="TrashOutline" />
                       </template>
+                      仅删本地记录
                     </n-button>
                   </template>
                 </div>
@@ -2197,13 +2119,15 @@ defineExpose({ getCodeSnapshot })
 
               <div v-if="record.status === 'running'" class="lm-audio-card__loading">
                 <span class="lm-audio-card__spinner" />
-                <span>正在提取参考声纹并复刻音色 · {{ record.elapsedSeconds.toFixed(1) }}s</span>
+                <span>
+                  正在上传参考样本并注册音色 · {{ record.elapsedSeconds.toFixed(1) }}s
+                </span>
               </div>
 
               <div v-else-if="record.status === 'error'" class="lm-audio-card__error">
                 <n-icon :component="CloseCircleOutline" class="lm-audio-card__error-icon" />
                 <div class="lm-audio-card__error-body">
-                  <div class="lm-audio-card__error-msg">{{ record.error || '音色复刻失败' }}</div>
+                  <div class="lm-audio-card__error-msg">{{ record.error || '音色上传失败' }}</div>
                   <div v-if="errorTagsOf(record.errorDetail).length" class="lm-audio-card__error-tags">
                     <span
                       v-for="tag in errorTagsOf(record.errorDetail)"
@@ -2216,23 +2140,20 @@ defineExpose({ getCodeSnapshot })
                 </div>
               </div>
 
-              <div v-else class="lm-audio-card__compare">
-                <div class="lm-audio-card__compare-col">
-                  <span class="lm-audio-card__compare-label">原始参考样本</span>
-                  <AudioPlayerBar v-if="record.referenceAudioUrl" :src="record.referenceAudioUrl" />
+              <template v-else>
+                <div v-if="record.referenceAudioUrl" class="lm-audio-card__compare">
+                  <div class="lm-audio-card__compare-col">
+                    <span class="lm-audio-card__compare-label">原始参考样本</span>
+                    <AudioPlayerBar
+                      :src="record.referenceAudioUrl"
+                      :stop-token="playbackStopSeq"
+                    />
+                  </div>
                 </div>
-                <div v-if="record.audioUrl" class="lm-audio-card__compare-col">
-                  <span class="lm-audio-card__compare-label">复刻音色试听</span>
-                  <AudioPlayerBar :src="record.audioUrl" />
+                <div v-if="record.referenceText" class="lm-audio-card__preview-quote">
+                  样本原文：{{ record.referenceText }}
                 </div>
-              </div>
-              <div
-                v-if="record.status !== 'running' && record.status !== 'error' && record.previewError"
-                class="lm-audio-card__preview-error"
-              >
-                <n-icon :component="AlertCircleOutline" />
-                <span>音色已注册，但试听合成失败：{{ record.previewError }}</span>
-              </div>
+              </template>
 
               <footer class="lm-audio-card__telemetry">
                 <div class="lm-audio-card__metrics">
@@ -2266,7 +2187,7 @@ defineExpose({ getCodeSnapshot })
                     quaternary
                     @click="
                       openJsonInspector(
-                        record.status === 'error' ? '失败错误 JSON 详情' : '音色复刻完整 JSON 响应',
+                        record.status === 'error' ? '失败错误 JSON 详情' : '音色上传完整 JSON 响应',
                         record.requestId || `Clone #${record.id}`,
                         record.rawResponse,
                       )
@@ -2283,80 +2204,50 @@ defineExpose({ getCodeSnapshot })
           </div>
         </n-scrollbar>
 
-        <!-- 音色复刻底部瘦身成与图像/语音合成完全一致的轻量单提示词框 -->
         <footer
           class="lm-audio-studio__composer"
           :class="{ 'lm-audio-studio__composer--has-models': hasSubModeModels }"
         >
           <div class="lm-audio-studio__composer-inner">
-            <div v-if="hasSubModeModels" class="lm-audio-studio__smoke-bar">
-              <span class="lm-audio-studio__smoke-label">试听验证文本</span>
-              <div class="lm-audio-studio__smoke-chips">
-                <n-tooltip
-                  v-for="preset in PLAYGROUND_VOICE_CLONE_PRESETS"
-                  :key="preset.title"
-                  placement="top"
-                  :style="{ maxWidth: '34rem' }"
-                >
-                  <template #trigger>
-                    <button
-                      type="button"
-                      class="lm-audio-studio__smoke-chip"
-                      :class="{
-                        'lm-audio-studio__smoke-chip--active':
-                          voiceCloneParams.previewText.trim() === preset.previewText,
-                      }"
-                      @click="applyClonePreset(preset)"
-                    >
-                      {{ preset.title }}
-                    </button>
-                  </template>
-                  {{ preset.previewText }}
-                </n-tooltip>
-              </div>
-            </div>
-
             <n-tooltip :disabled="hasSubModeModels" placement="top">
               <template #trigger>
                 <div
                   class="lm-audio-studio__composer-box"
-                  :class="{ 'lm-audio-studio__composer-box--disabled': !hasSubModeModels }"
+                  :class="{
+                    'lm-audio-studio__composer-box--disabled':
+                      !hasSubModeModels || cloneRecording,
+                  }"
                 >
+                  <div class="lm-audio-studio__composer-label">
+                    <span class="lm-playground__label">样本原文（可选）</span>
+                  </div>
                   <n-input
-                    v-model:value="voiceCloneParams.previewText"
+                    v-model:value="voiceCloneParams.referenceText"
                     type="textarea"
                     :disabled="!hasSubModeModels"
                     class="lm-audio-studio__input"
                     :autosize="{ minRows: 2, maxRows: 4 }"
                     :placeholder="
                       hasSubModeModels
-                        ? '可选：输入复刻完成后立即验证试听的合成文本...'
+                        ? '可选：填写参考样本中实际朗读的原文，可显著提升还原度...'
                         : NO_MODEL_TIP
                     "
                     @keydown="handleCtrlEnter"
                   />
                   <div class="lm-audio-studio__composer-bar">
                     <div class="lm-audio-studio__composer-left">
-                      <n-button
-                        quaternary
-                        size="small"
-                        :disabled="!hasSubModeModels"
-                        @click="fillNextClonePreset"
+                      <span
+                        v-if="cloneRecording"
+                        class="lm-audio-studio__shortcut"
                       >
-                        <template #icon>
-                          <n-icon :component="FlaskOutline" />
-                        </template>
-                        填入试听文本
-                      </n-button>
-                      <n-button
-                        v-if="voiceCloneParams.previewText.trim()"
-                        quaternary
-                        size="small"
-                        :disabled="!hasSubModeModels"
-                        @click="voiceCloneParams.previewText = ''"
+                        录音中 ({{ formatCallDuration(cloneRecordingSeconds) }})
+                      </span>
+                      <span
+                        v-else-if="hasSubModeModels && !voiceCloneParams.referenceAudioUrl"
+                        class="lm-audio-studio__shortcut"
                       >
-                        清空
-                      </n-button>
+                        请先在左侧上传或录制参考人声样本
+                      </span>
                     </div>
                     <div class="lm-audio-studio__composer-actions">
                       <span class="lm-audio-studio__shortcut">Ctrl + Enter</span>
@@ -2375,7 +2266,7 @@ defineExpose({ getCodeSnapshot })
                               :class="{ 'lm-audio-studio__action-btn--disabled': !canTriggerAction }"
                               @click="handlePrimaryAction"
                             >
-                              开始复刻
+                              上传音色
                             </n-button>
                           </span>
                         </template>
@@ -2483,15 +2374,6 @@ defineExpose({ getCodeSnapshot })
   color: var(--c-secondary);
 }
 
-.lm-audio-studio__voice-count {
-  padding: 0.1rem 0.6rem;
-  font-size: 1.1rem;
-  color: var(--c-secondary);
-  white-space: nowrap;
-  background: var(--c-fill-4);
-  border: 1px solid var(--c-line-strong);
-  border-radius: 99rem;
-}
 .lm-audio-studio__model-badge {
   display: inline-flex;
   align-items: center;
@@ -3071,23 +2953,6 @@ defineExpose({ getCodeSnapshot })
   border-left: 0.3rem solid var(--c-primary-edge);
   border-radius: 0.5rem;
 }
-.lm-audio-card__preview-error {
-  display: flex;
-  align-items: flex-start;
-  gap: 0.6rem;
-  padding: 0.8rem 1.1rem;
-  font-size: 1.25rem;
-  line-height: 1.5;
-  color: var(--c-warning-text);
-  background: rgba(var(--n-warning-color), 0.08);
-  border: 0.1rem solid rgba(var(--n-warning-color), 0.24);
-  border-radius: 0.5rem;
-  word-break: break-word;
-}
-.lm-audio-card__preview-error .n-icon {
-  flex-shrink: 0;
-  margin-top: 0.15rem;
-}
 .lm-audio-card__transcript--streaming {
   border-style: dashed;
   border-color: var(--c-primary-edge);
@@ -3329,32 +3194,6 @@ defineExpose({ getCodeSnapshot })
   color: var(--c-secondary);
 }
 
-/* 音色设计：桌面左右双栏并排，窄屏自动纵向折叠 */
-.lm-audio-studio__dual-inputs {
-  display: grid;
-  grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
-  gap: 1.2rem;
-}
-.lm-audio-studio__dual-field {
-  display: flex;
-  flex-direction: column;
-  gap: 0.15rem;
-  min-width: 0;
-}
-.lm-audio-studio__dual-field--split {
-  padding-left: 1.2rem;
-  border-left: 1px solid var(--c-line);
-}
-.lm-audio-studio__inline-label {
-  font-size: 1.15rem;
-  font-weight: 500;
-  line-height: 1.3;
-  color: var(--c-secondary);
-}
-.lm-audio-studio__dual-inputs .lm-audio-studio__input {
-  --n-line-height-textarea: 1.45;
-}
-
 /* 内嵌 n-input 完整透明覆写(与 ImageWorkspace / VideoWorkspace 100% 一致) */
 .lm-audio-studio__input {
   --n-color: transparent;
@@ -3398,6 +3237,8 @@ defineExpose({ getCodeSnapshot })
 }
 .lm-audio-studio__char-count,
 .lm-audio-studio__shortcut {
+  flex-shrink: 0;
+  white-space: nowrap;
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 1.15rem;
   color: var(--c-tertiary);
@@ -3429,16 +3270,6 @@ defineExpose({ getCodeSnapshot })
   .lm-playground__panel--open {
     transform: translateX(0);
   }
-  .lm-audio-studio__dual-inputs {
-    grid-template-columns: 1fr;
-    gap: 0.8rem;
-  }
-  .lm-audio-studio__dual-field--split {
-    padding-top: 0.8rem;
-    padding-left: 0;
-    border-top: 1px solid var(--c-line);
-    border-left: none;
-  }
 }
 
 @keyframes lm-audio-spin {
@@ -3456,4 +3287,98 @@ defineExpose({ getCodeSnapshot })
     transform: scale(1.3);
   }
 }
+
+/* ===== 新语音合成/音色上传界面补充样式 ===== */
+.lm-audio-studio__voice-label {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.lm-audio-studio__voice-head-ops {
+  flex-shrink: 0;
+  min-width: 0;
+}
+.lm-audio-studio__voice-head-ops :deep(.n-button__content) {
+  white-space: nowrap;
+}
+.lm-audio-studio__format-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.4rem;
+  padding: 0.3rem;
+  background: var(--c-fill-4);
+  border-radius: 0.6rem;
+}
+.lm-audio-studio__format-btn {
+  flex: initial;
+  width: 100%;
+  padding: 0.45rem 0.2rem;
+}
+.lm-audio-studio__field-error {
+  font-size: 1.15rem;
+  line-height: 1.45;
+  color: var(--c-error-text);
+  word-break: break-word;
+}
+.lm-audio-studio__voice-fail-state,
+.lm-audio-studio__voice-empty-state {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding: 0.7rem 0.8rem;
+  font-size: 1.15rem;
+  line-height: 1.5;
+  border: 1px solid var(--c-line-strong);
+  border-radius: 0.5rem;
+  word-break: break-word;
+}
+.lm-audio-studio__voice-fail-state {
+  flex-direction: row;
+  align-items: flex-start;
+  gap: 0.5rem;
+  color: var(--c-error-text);
+  background: rgba(var(--n-error-color), 0.06);
+  border-color: rgba(var(--n-error-color), 0.2);
+}
+.lm-audio-studio__voice-fail-state .n-icon {
+  flex-shrink: 0;
+  margin-top: 0.15rem;
+}
+.lm-audio-studio__voice-empty-state {
+  color: var(--c-secondary);
+  background: var(--c-fill-2);
+}
+.lm-audio-studio__voice-empty-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+.lm-audio-studio__composer-label {
+  display: flex;
+  align-items: center;
+  min-height: 1.6rem;
+}
+.lm-audio-card__truncated-warning {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.6rem;
+  padding: 0.8rem 1.1rem;
+  font-size: 1.25rem;
+  line-height: 1.5;
+  color: var(--c-warning-text);
+  background: rgba(var(--n-warning-color), 0.08);
+  border: 0.1rem solid rgba(var(--n-warning-color), 0.24);
+  border-radius: 0.5rem;
+  word-break: break-word;
+}
+.lm-audio-card__truncated-warning .n-icon {
+  flex-shrink: 0;
+  margin-top: 0.15rem;
+}
+.lm-audio-card__error-hint {
+  font-size: 1.2rem;
+  line-height: 1.5;
+  color: var(--c-default);
+  word-break: break-word;
+}
+
 </style>

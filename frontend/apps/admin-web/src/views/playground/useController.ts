@@ -101,8 +101,8 @@ export function useController() {
 
   const sender = createChatSender(clientOptions)
   const imageSender = createImageSender(clientOptions)
-  // 管理端经 BFF 转发:仅支持 GET/POST、不转发查询参数且不支持删除音色
-  const audioSender = createAudioSender({ ...clientOptions, forwardedProxy: true })
+  // 管理端经 BFF 转发:共享平台 Key,支持按模型查询音色与删除音色
+  const audioSender = createAudioSender({ ...clientOptions, sharedPlatformKey: true })
   const videoSender = createVideoSender(clientOptions)
   const codeBaseUrl = computed(() => inferenceBaseURL())
 

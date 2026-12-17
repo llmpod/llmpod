@@ -6,11 +6,12 @@ import {
   PLAYGROUND_DEFAULT_TTS_PARAMS,
   PLAYGROUND_DEFAULT_VIDEO_PARAMS,
   PLAYGROUND_DEFAULT_VOICE_CLONE_PARAMS,
-  PLAYGROUND_DEFAULT_VOICE_DESIGN_PARAMS,
+  PLAYGROUND_VOICE_DESIGN_PRESETS,
   buildAudioCodeSnapshot,
   buildChatCodeSnapshot,
   buildImageCodeSnapshot,
   buildVideoCodeSnapshot,
+  buildTtsRequestPayload,
   tokenizeCode,
   tokenizeCodeLines,
 } from '../../src'
@@ -187,39 +188,38 @@ describe('playground 多语言代码生成 (code-snippets)', () => {
     expect(byKey.fetch.code).toContain("fetch('https://api.example.com/v1/videos'")
   })
 
-  it('语音调试工坊: 语音识别与翻译、语音合成(含 stream_format/可选 voice)生成准确端点与代码', () => {
+  it('语音调试工坊: 语音识别转写与翻译生成准确端点与参数,不含 language 翻译与时间戳', () => {
     const baseCtx = {
       asr: { model: 'whisper-large-v3', ...PLAYGROUND_DEFAULT_ASR_PARAMS, language: 'zh' },
       asrFileName: 'meeting.wav',
-      tts: { model: 'qwen3-tts', ...PLAYGROUND_DEFAULT_TTS_PARAMS, voice: 'nova', speed: 1.2 },
+      tts: { model: 'qwen3-tts', ...PLAYGROUND_DEFAULT_TTS_PARAMS, voice: 'nova' },
       ttsInput: '欢迎使用语音合成',
-      voiceDesign: {
-        model: 'qwen3-tts-vd',
-        ...PLAYGROUND_DEFAULT_VOICE_DESIGN_PARAMS,
-        voiceName: '知性播客',
-        voiceDescription: '温暖知性女声',
-        previewText: '试听文本',
-      },
       voiceClone: {
         model: 'cosyvoice-v2',
         ...PLAYGROUND_DEFAULT_VOICE_CLONE_PARAMS,
         voiceName: '品牌发言人',
         referenceAudioName: 'speaker.wav',
-        previewText: '复刻试听',
       },
     }
-
     const asrSnap = buildAudioCodeSnapshot({ ...baseCtx, subMode: 'asr' }, 'https://api.example.com/v1')
     expect(asrSnap.endpoint).toBe('POST /v1/audio/transcriptions')
+    expect(asrSnap.variants.map((v) => v.key)).toEqual([
+      'curl',
+      'python',
+      'json',
+      'nodejs',
+      'fetch',
+    ])
     expect(asrSnap.code).toContain('/audio/transcriptions')
     expect(asrSnap.code).toContain('meeting.wav')
+    const asrJson = JSON.parse(asrSnap.variants.find((v) => v.key === 'json')!.code)
+    expect(asrJson).toMatchObject({
+      model: 'whisper-large-v3',
+      response_format: 'verbose_json',
+      language: 'zh',
+      timestamp_granularities: ['segment'],
+    })
 
-    const ttsSnap = buildAudioCodeSnapshot({ ...baseCtx, subMode: 'tts' }, 'https://api.example.com/v1')
-    expect(ttsSnap.endpoint).toBe('POST /v1/audio/speech')
-    expect(ttsSnap.code).toContain('"voice": "nova"')
-    expect(ttsSnap.code).toContain('"speed": 1.2')
-
-    // 翻译任务走 /audio/translations,附带 stream
     const translateSnap = buildAudioCodeSnapshot(
       {
         ...baseCtx,
@@ -236,77 +236,398 @@ describe('playground 多语言代码生成 (code-snippets)', () => {
     )
     expect(translateSnap.endpoint).toBe('POST /v1/audio/translations')
     expect(translateSnap.code).toContain('/audio/translations')
-    const translateJson = translateSnap.variants.find((v) => v.key === 'json')
-    expect(JSON.parse(translateJson!.code)).toMatchObject({ stream: true })
-    expect(JSON.parse(translateJson!.code)).not.toHaveProperty('language')
-    expect(JSON.parse(translateJson!.code)).not.toHaveProperty('timestamp_granularities')
-
-    // TTS: stream_format 与留空 voice 省略
-    const ttsStreamSnap = buildAudioCodeSnapshot(
-      {
-        ...baseCtx,
-        subMode: 'tts',
-        tts: {
-          model: 'qwen3-tts',
-          ...PLAYGROUND_DEFAULT_TTS_PARAMS,
-          voice: '',
-          streamFormat: 'sse',
-        },
-      },
-      'https://api.example.com/v1',
-    )
-    const ttsJson = ttsStreamSnap.variants.find((v) => v.key === 'json')
-    const ttsPayload = JSON.parse(ttsJson!.code)
-    expect(ttsPayload).toMatchObject({ stream_format: 'sse' })
-    expect(ttsPayload).not.toHaveProperty('voice')
-    expect(ttsStreamSnap.code).toContain('"stream_format": "sse"')
+    const translateJson = translateSnap.variants.find((v) => v.key === 'json')!
+    expect(JSON.parse(translateJson.code)).toMatchObject({ stream: true })
+    expect(JSON.parse(translateJson.code)).not.toHaveProperty('language')
+    expect(JSON.parse(translateJson.code)).not.toHaveProperty('timestamp_granularities')
+    expect(translateSnap.code).toContain('$LLMPOD_API_KEY')
   })
 
-  it('音色设计与复刻: 生成标准两步代码(POST /v1/audio/voices 注册 + POST /v1/audio/speech 试听)', () => {
+  it('TTS 三模式:CustomVoice / VoiceDesign / Base(直链无读取编码、本地编码 Data URI 与 JSON 占位符),seed=0、无 language、SSE .sse', () => {
     const baseCtx = {
       asr: { model: 'whisper-large-v3', ...PLAYGROUND_DEFAULT_ASR_PARAMS },
       asrFileName: 'meeting.wav',
-      tts: { model: 'qwen3-tts', ...PLAYGROUND_DEFAULT_TTS_PARAMS },
-      ttsInput: '试听',
-      voiceDesign: {
-        model: 'qwen3-tts-vd',
-        ...PLAYGROUND_DEFAULT_VOICE_DESIGN_PARAMS,
-        voiceName: '知性播客',
-        voiceDescription: '温暖知性女声',
-        previewText: '试听文本',
-      },
+      tts: { model: 'qwen3-tts', ...PLAYGROUND_DEFAULT_TTS_PARAMS, synthesisMode: 'custom-voice' as const },
+      ttsInput: '欢迎使用语音合成',
       voiceClone: {
         model: 'cosyvoice-v2',
         ...PLAYGROUND_DEFAULT_VOICE_CLONE_PARAMS,
         voiceName: '品牌发言人',
         referenceAudioName: 'speaker.wav',
-        previewText: '复刻试听',
       },
     }
 
-    const vdSnap = buildAudioCodeSnapshot({ ...baseCtx, subMode: 'voice-design' }, 'https://api.example.com/v1')
-    expect(vdSnap.endpoint).toBe('POST /v1/audio/voices')
-    expect(vdSnap.code).toContain('/audio/voices')
-    expect(vdSnap.code).toContain('"type": "prompt"')
-    expect(vdSnap.code).toContain('/audio/speech')
-    expect(vdSnap.code).not.toContain('/audio/voices/design')
-    const vdJson = JSON.parse(vdSnap.variants.find((v) => v.key === 'json')!.code)
-    expect(vdJson).toMatchObject({
-      model: 'qwen3-tts-vd',
-      name: '知性播客',
-      type: 'prompt',
-      prompt: '温暖知性女声',
+    // 1) CustomVoice + seed=0 + sample_rate + max_new_tokens
+    const customParams = {
+      model: 'qwen3-tts',
+      ...PLAYGROUND_DEFAULT_TTS_PARAMS,
+      synthesisMode: 'custom-voice' as const,
+      voice: 'nova',
+      instructions: ' 温柔亲切 ',
+      speed: 1.2,
+      seed: '0',
+      maxNewTokens: '64',
+      sampleRate: 24000 as const,
+    }
+    const customSnap = buildAudioCodeSnapshot(
+      { ...baseCtx, subMode: 'tts', tts: customParams },
+      'https://api.example.com/v1',
+    )
+    expect(customSnap.endpoint).toBe('POST /v1/audio/speech')
+    expect(customSnap.variants.map((v) => v.key)).toEqual([
+      'curl',
+      'python',
+      'json',
+      'nodejs',
+      'fetch',
+    ])
+    const customJson = customSnap.variants.find((v) => v.key === 'json')!
+    const customPayload = JSON.parse(customJson.code)
+    expect(customPayload).toEqual(
+      buildTtsRequestPayload(customParams, '欢迎使用语音合成'),
+    )
+    expect(customPayload).toMatchObject({
+      model: 'qwen3-tts',
+      input: '欢迎使用语音合成',
+      voice: 'nova',
+      instructions: '温柔亲切',
+      speed: 1.2,
+      seed: 0,
+      max_new_tokens: 64,
+      sample_rate: 24000,
+      response_format: 'mp3',
+    })
+    expect(customPayload).not.toHaveProperty('language')
+    expect(customPayload).not.toHaveProperty('task_type')
+    expect(customSnap.code).toContain('--output speech.mp3')
+    const customByKey = Object.fromEntries(customSnap.variants.map((v) => [v.key, v]))
+    expect(customByKey.python.code).toContain('from openai import OpenAI')
+    expect(customByKey.python.code).toContain('speech.mp3')
+    expect(customByKey.nodejs.code).toContain('client.audio.speech.create')
+    expect(customByKey.fetch.code).toContain("fetch('https://api.example.com/v1/audio/speech'")
+    for (const variant of customSnap.variants) {
+      expect(variant.code).not.toMatch(/sk-[A-Za-z0-9]{8,}/)
+      if (variant.key !== 'json') {
+        expect(variant.code).toContain('LLMPOD_API_KEY')
+      }
+    }
+
+    // 2) VoiceDesign(文字描述)
+    const designParams = {
+      model: 'qwen3-tts',
+      ...PLAYGROUND_DEFAULT_TTS_PARAMS,
+      synthesisMode: 'voice-design' as const,
+      voice: 'should-not-send',
+      instructions: 'should-not-send',
+      voiceDesignInstructions: ' 温暖知性女声 ',
+    }
+    const designSnap = buildAudioCodeSnapshot(
+      { ...baseCtx, subMode: 'tts', tts: designParams },
+      'https://api.example.com/v1',
+    )
+    const designPayload = JSON.parse(designSnap.variants.find((v) => v.key === 'json')!.code)
+    expect(designPayload).toEqual(buildTtsRequestPayload(designParams, '欢迎使用语音合成'))
+    expect(designPayload).toMatchObject({
+      task_type: 'VoiceDesign',
+      instructions: '温暖知性女声',
+    })
+    expect(designPayload).not.toHaveProperty('voice')
+    expect(designPayload).not.toHaveProperty('ref_audio')
+    expect(designPayload).not.toHaveProperty('ref_text')
+    expect(designPayload).not.toHaveProperty('x_vector_only_mode')
+    expect(designPayload).not.toHaveProperty('language')
+
+    // 3) Base 直链:不出现任何文件读取或编码逻辑
+    const urlParams = {
+      model: 'qwen3-tts',
+      ...PLAYGROUND_DEFAULT_TTS_PARAMS,
+      synthesisMode: 'base' as const,
+      refAudioSource: 'url' as const,
+      refAudioUrl: 'https://cdn.example.com/ref.wav',
+      refText: ' 样本原文 ',
+    }
+    const urlSnap = buildAudioCodeSnapshot(
+      { ...baseCtx, subMode: 'tts', tts: urlParams },
+      'https://api.example.com/v1',
+    )
+    const urlPayload = JSON.parse(urlSnap.variants.find((v) => v.key === 'json')!.code)
+    expect(urlPayload).toEqual(buildTtsRequestPayload(urlParams, '欢迎使用语音合成'))
+    expect(urlPayload).toMatchObject({
+      task_type: 'Base',
+      ref_audio: 'https://cdn.example.com/ref.wav',
+      ref_text: '样本原文',
+    })
+    expect(urlPayload).not.toHaveProperty('x_vector_only_mode')
+    expect(urlPayload).not.toHaveProperty('voice')
+    expect(urlPayload).not.toHaveProperty('instructions')
+    for (const variant of urlSnap.variants) {
+      expect(variant.code).not.toContain('base64')
+      expect(variant.code).not.toContain('readFileSync')
+      expect(variant.code).not.toContain('createReadStream')
+      expect(variant.code).not.toContain('open(')
+    }
+
+    // 直链 + 无原文 -> x_vector_only_mode: true
+    const urlNoText = buildAudioCodeSnapshot(
+      {
+        ...baseCtx,
+        subMode: 'tts',
+        tts: { ...urlParams, refText: '' },
+      },
+      'https://api.example.com/v1',
+    )
+    const urlNoTextPayload = JSON.parse(
+      urlNoText.variants.find((v) => v.key === 'json')!.code,
+    )
+    expect(urlNoTextPayload).toMatchObject({ x_vector_only_mode: true })
+    expect(urlNoTextPayload).not.toHaveProperty('ref_text')
+
+    // 4) Base 本地参考音频:cURL/Python/Node/Fetch 读取本地文件并编码 Data URI,JSON 仅占位符
+    const localParams = {
+      model: 'qwen3-tts',
+      ...PLAYGROUND_DEFAULT_TTS_PARAMS,
+      synthesisMode: 'base' as const,
+      refAudioSource: 'local' as const,
+      refAudioLocalName: 'speaker.wav',
+      refText: '本地原文',
+    }
+    const localSnap = buildAudioCodeSnapshot(
+      { ...baseCtx, subMode: 'tts', tts: localParams },
+      'https://api.example.com/v1',
+    )
+    const localByKey = Object.fromEntries(localSnap.variants.map((v) => [v.key, v]))
+    const localJsonPayload = JSON.parse(localByKey.json.code)
+    expect(localJsonPayload).toEqual(
+      buildTtsRequestPayload(localParams, '欢迎使用语音合成', {
+        refAudioValue: 'data:audio/wav;base64,<BASE64_AUDIO>',
+      }),
+    )
+    expect(localJsonPayload.ref_audio).toBe('data:audio/wav;base64,<BASE64_AUDIO>')
+    expect(localJsonPayload).toMatchObject({
+      task_type: 'Base',
+      ref_text: '本地原文',
+    })
+    expect(localJsonPayload).not.toHaveProperty('language')
+    for (const key of ['curl', 'python', 'nodejs', 'fetch']) {
+      const code = localByKey[key].code
+      expect(code).toContain('base64')
+      expect(code).toContain('speaker.wav')
+      expect(code).toContain('data:audio/wav;base64,')
+      expect(code).not.toContain('<BASE64_AUDIO>')
+    }
+    expect(localByKey.curl.code).toContain('AUDIO_B64=$(base64')
+    expect(localByKey.python.code).toContain('base64.b64encode')
+    expect(localByKey.python.code).toContain('open("speaker.wav", "rb")')
+    expect(localByKey.nodejs.code).toContain('fs.readFileSync("speaker.wav")')
+    expect(localByKey.fetch.code).toContain('fs.readFileSync("speaker.wav")')
+
+    // 5) SSE:有效格式 wav / 语速 1 / 保存 .sse 扩展名
+    const sseParams = {
+      model: 'qwen3-tts',
+      ...PLAYGROUND_DEFAULT_TTS_PARAMS,
+      synthesisMode: 'custom-voice' as const,
+      voice: 'nova',
+      responseFormat: 'mp3' as const,
+      speed: 1.5,
+      streamFormat: 'sse' as const,
+      sampleRate: 8000 as const,
+      seed: '0',
+    }
+    const sseSnap = buildAudioCodeSnapshot(
+      { ...baseCtx, subMode: 'tts', tts: sseParams },
+      'https://api.example.com/v1',
+    )
+    const sseByKey = Object.fromEntries(sseSnap.variants.map((v) => [v.key, v]))
+    const ssePayload = JSON.parse(sseByKey.json.code)
+    expect(ssePayload).toEqual(buildTtsRequestPayload(sseParams, '欢迎使用语音合成'))
+    expect(ssePayload).toMatchObject({
+      response_format: 'wav',
+      speed: 1,
+      stream_format: 'sse',
+      sample_rate: 8000,
+      seed: 0,
+    })
+    expect(ssePayload).not.toHaveProperty('language')
+    expect(sseByKey.curl.code).toContain('curl -N -X POST')
+    expect(sseByKey.curl.code).toContain('--output speech.sse')
+    expect(sseByKey.python.code).toContain('speech.sse')
+    expect(sseByKey.nodejs.code).toContain('speech.sse')
+    expect(sseByKey.fetch.code).toContain('speech.sse')
+
+    // 音频流同样使用有效 wav 格式
+    const audioStreamSnap = buildAudioCodeSnapshot(
+      {
+        ...baseCtx,
+        subMode: 'tts',
+        tts: { ...sseParams, streamFormat: 'audio' as const },
+      },
+      'https://api.example.com/v1',
+    )
+    const audioStreamPayload = JSON.parse(
+      audioStreamSnap.variants.find((v) => v.key === 'json')!.code,
+    )
+    expect(audioStreamPayload).toMatchObject({
+      response_format: 'wav',
+      speed: 1,
+      stream_format: 'audio',
     })
 
-    const vcSnap = buildAudioCodeSnapshot({ ...baseCtx, subMode: 'voice-clone' }, 'https://api.example.com/v1')
-    expect(vcSnap.endpoint).toBe('POST /v1/audio/voices')
-    expect(vcSnap.code).toContain('audio_sample')
-    expect(vcSnap.code).toContain('speaker.wav')
-    expect(vcSnap.code).toContain('/audio/speech')
-    expect(vcSnap.code).not.toContain('/audio/voices/clone')
-    const vcFetch = vcSnap.variants.find((v) => v.key === 'fetch')!
-    expect(vcFetch.code).toContain("form.append('audio_sample', referenceAudioFile)")
-    expect(vcFetch.code).toContain("fetch('https://api.example.com/v1/audio/speech'")
+    // 空参数占位:model / 描述 / 直链 / 音色为空时生成稳定占位,不因空值报错或抖动
+    const fallbackDesign = buildAudioCodeSnapshot(
+      {
+        ...baseCtx,
+        subMode: 'tts',
+        tts: {
+          ...PLAYGROUND_DEFAULT_TTS_PARAMS,
+          model: '',
+          synthesisMode: 'voice-design' as const,
+          voiceDesignInstructions: '',
+        },
+      },
+      'https://api.example.com/v1',
+    )
+    const fallbackDesignByKey = Object.fromEntries(
+      fallbackDesign.variants.map((v) => [v.key, v]),
+    )
+    const fallbackDesignPayload = JSON.parse(fallbackDesignByKey.json.code)
+    expect(fallbackDesignPayload).toMatchObject({
+      model: 'your-tts-model',
+      task_type: 'VoiceDesign',
+      instructions: PLAYGROUND_VOICE_DESIGN_PRESETS[0].voiceDescription,
+    })
+    expect(fallbackDesignByKey.python.code).toContain('requests.post')
+    expect(fallbackDesignByKey.python.code).not.toContain('client.audio.speech')
+
+    const fallbackBaseUrl = buildAudioCodeSnapshot(
+      {
+        ...baseCtx,
+        subMode: 'tts',
+        tts: {
+          ...PLAYGROUND_DEFAULT_TTS_PARAMS,
+          model: '',
+          synthesisMode: 'base' as const,
+          refAudioSource: 'url' as const,
+          refAudioUrl: '',
+        },
+      },
+      'https://api.example.com/v1',
+    )
+    const fallbackBaseByKey = Object.fromEntries(
+      fallbackBaseUrl.variants.map((v) => [v.key, v]),
+    )
+    const fallbackBasePayload = JSON.parse(fallbackBaseByKey.json.code)
+    expect(fallbackBasePayload).toMatchObject({
+      model: 'your-tts-model',
+      task_type: 'Base',
+      ref_audio: 'https://example.com/reference.wav',
+    })
+    expect(fallbackBaseByKey.python.code).toContain('requests.post')
+    expect(fallbackBaseByKey.python.code).not.toContain('client.audio.speech')
+    expect(fallbackBaseByKey.python.code).not.toContain('base64')
+    expect(fallbackBaseByKey.python.code).not.toContain('open(')
+
+    const fallbackCustomVoice = buildAudioCodeSnapshot(
+      {
+        ...baseCtx,
+        subMode: 'tts',
+        tts: {
+          ...PLAYGROUND_DEFAULT_TTS_PARAMS,
+          model: '',
+          synthesisMode: 'custom-voice' as const,
+          voice: '  ',
+        },
+      },
+      'https://api.example.com/v1',
+    )
+    const fallbackCustomByKey = Object.fromEntries(
+      fallbackCustomVoice.variants.map((v) => [v.key, v]),
+    )
+    const fallbackCustomPayload = JSON.parse(fallbackCustomByKey.json.code)
+    expect(fallbackCustomPayload).toMatchObject({
+      model: 'your-tts-model',
+      voice: '<VOICE_ID>',
+    })
+    expect(fallbackCustomByKey.python.code).toContain('from openai import OpenAI')
+    expect(fallbackCustomByKey.python.code).toContain('client.audio.speech')
+  })
+
+  it('音色上传: 单步 POST /v1/audio/voices multipart(model/name/audio_sample/可选 ref_text),无 /audio/speech 试听', () => {
+    const baseCtx = {
+      asr: { model: 'whisper-large-v3', ...PLAYGROUND_DEFAULT_ASR_PARAMS },
+      asrFileName: 'meeting.wav',
+      tts: { model: 'qwen3-tts', ...PLAYGROUND_DEFAULT_TTS_PARAMS },
+      ttsInput: '试听',
+      voiceClone: {
+        model: 'cosyvoice-v2',
+        ...PLAYGROUND_DEFAULT_VOICE_CLONE_PARAMS,
+        voiceName: 'BrandVoice',
+        referenceAudioName: 'speaker.wav',
+        referenceText: '样本原文',
+      },
+    }
+    const snap = buildAudioCodeSnapshot(
+      { ...baseCtx, subMode: 'voice-clone' },
+      'https://api.example.com/v1',
+    )
+    expect(snap.endpoint).toBe('POST /v1/audio/voices')
+    expect(snap.variants.map((v) => v.key)).toEqual(['curl', 'python', 'json', 'fetch'])
+    expect(snap.code).toContain('audio_sample')
+    expect(snap.code).toContain('speaker.wav')
+    expect(snap.code).toContain('ref_text')
+    expect(snap.code).not.toContain('/audio/speech')
+    for (const variant of snap.variants) {
+      expect(variant.code).not.toContain('/audio/speech')
+      expect(variant.code).not.toContain('preview_text')
+      expect(variant.code).not.toContain('reference_text')
+    }
+    const jsonPayload = JSON.parse(snap.variants.find((v) => v.key === 'json')!.code)
+    expect(jsonPayload).toEqual({
+      model: 'cosyvoice-v2',
+      name: 'brandvoice',
+      audio_sample: '<binary: speaker.wav>',
+      ref_text: '样本原文',
+    })
+    const byKey = Object.fromEntries(snap.variants.map((v) => [v.key, v]))
+    expect(byKey.curl.code).toContain('-F "audio_sample=@speaker.wav"')
+    expect(byKey.curl.code).toContain("-F 'ref_text=样本原文'")
+    expect(byKey.python.code).toContain('files={"audio_sample": audio_file}')
+    expect(byKey.python.code).toContain('"ref_text": "样本原文"')
+    expect(byKey.fetch.code).toContain("form.append('audio_sample', referenceAudioFile)")
+    expect(byKey.fetch.code).toContain("form.append('ref_text', \"样本原文\")")
+    expect(byKey.fetch.code).toContain("fetch('https://api.example.com/v1/audio/voices'")
+
+    // ref_text 留空时省略
+    const noTextSnap = buildAudioCodeSnapshot(
+      {
+        ...baseCtx,
+        subMode: 'voice-clone',
+        voiceClone: { ...baseCtx.voiceClone, referenceText: '   ' },
+      },
+      'https://api.example.com/v1',
+    )
+    const noTextJson = JSON.parse(
+      noTextSnap.variants.find((v) => v.key === 'json')!.code,
+    )
+    expect(noTextJson).not.toHaveProperty('ref_text')
+    for (const variant of noTextSnap.variants) {
+      expect(variant.code).not.toContain('ref_text')
+    }
+
+    // 音色名留空使用稳定占位名,避免 Date.now() 导致抽屉抖动
+    const emptyNameSnap = buildAudioCodeSnapshot(
+      {
+        ...baseCtx,
+        subMode: 'voice-clone',
+        voiceClone: { ...baseCtx.voiceClone, voiceName: '   ' },
+      },
+      'https://api.example.com/v1',
+    )
+    const emptyNameByKey = Object.fromEntries(
+      emptyNameSnap.variants.map((v) => [v.key, v]),
+    )
+    expect(JSON.parse(emptyNameByKey.json.code)).toMatchObject({ name: 'clone-voice' })
+    expect(emptyNameByKey.curl.code).toContain('-F "name=clone-voice"')
+    expect(emptyNameByKey.fetch.code).toContain("form.append('name', \"clone-voice\")")
   })
 })
 

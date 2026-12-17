@@ -18,7 +18,6 @@ vi.mock('@repo/naive-ui', async (importOriginal) => {
     createAudioSender: vi.fn(() => ({
       transcribe: vi.fn(),
       synthesize: vi.fn(),
-      designVoice: vi.fn(),
       cloneVoice: vi.fn(),
     })),
     createVideoSender: vi.fn(() => vi.fn()),
@@ -186,7 +185,7 @@ describe('playground useController', () => {
     expect(createImageSender).toHaveBeenCalledTimes(1)
     expect(createAudioSender).toHaveBeenCalledTimes(1)
     expect(createAudioSender).toHaveBeenCalledWith(
-      expect.objectContaining({ forwardedProxy: true }),
+      expect.objectContaining({ sharedPlatformKey: true }),
     )
 
     controller.activeMode.value = 'image'
@@ -206,7 +205,14 @@ describe('playground useController', () => {
     const audioTab = searchTabs.find((t) => t.tab === 'audio')
     const imageTab = searchTabs.find((t) => t.tab === 'image')
     expect(audioTab?.keywords).toEqual(
-      expect.arrayContaining(['语音翻译', '音色管理']),
+      expect.arrayContaining([
+        '语音翻译',
+        '音色管理',
+        '音色上传',
+        '参考音频',
+        '音色设计',
+        '音色复刻',
+      ]),
     )
     expect(audioTab?.keywords).not.toEqual(
       expect.arrayContaining(['realtime', '实时转录', '实时语音转录', '实时语音通话']),

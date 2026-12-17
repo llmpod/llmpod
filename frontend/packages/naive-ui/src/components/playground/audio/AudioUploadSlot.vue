@@ -19,6 +19,8 @@ interface Props {
   recordingDurationText?: string
   /** 全局无可用模型时的禁用态。 */
   disabled?: boolean
+  /** 是否允许麦克风现场录制(语音合成参考音频本地模式传 false 隐藏录制按钮)。 */
+  allowRecord?: boolean
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -28,6 +30,7 @@ const props = withDefaults(defineProps<Props>(), {
   recording: false,
   recordingDurationText: '00:00',
   disabled: false,
+  allowRecord: true,
 })
 
 const emit = defineEmits<{
@@ -123,8 +126,9 @@ function handleDrop(event: DragEvent) {
     </div>
 
     <!-- 槽位下方紧凑工具条：直接支持麦克风现场录制或更换文件 -->
-    <div class="lm-audio-slot__actions">
+    <div v-if="allowRecord || audioUrl" class="lm-audio-slot__actions">
       <n-button
+        v-if="allowRecord"
         size="tiny"
         :type="recording ? 'error' : 'default'"
         :secondary="recording"
