@@ -1,11 +1,14 @@
 <script setup lang="ts">
 import { RefreshOutline, ArrowDownOutline } from '@vicons/ionicons5'
+import { useDialog, type DialogHandle } from '@repo/hooks'
 import type { VirtualListInst } from 'naive-ui'
 import {
   listDeploymentLogs,
   type DeployLogItem,
+  type EngineCrashLog,
   type ListDeploymentLogsParams,
 } from '@/api/deployment'
+import CrashLogDialog from './CrashLogDialog.vue'
 import {
   buildStaticDisplayRows,
   firstLoadPage,
@@ -228,12 +231,60 @@ onBeforeUnmount(() => {
 /** 过滤变化:重载首屏 */
 watch([level, keyword], () => void loadFirst())
 
-/** 级别 → n-tag 配色 */
-const LEVEL_TAG_TYPE: Record<string, 'default' | 'info' | 'warning' | 'error'> = {
-  debug: 'default',
-  info: 'info',
-  warn: 'warning',
-  error: 'error',
+interface CrashDialogProps {
+  style: Record<string, string>
+  draggable: boolean
+  class: string
+}
+
+const CRASH_DIALOG_FULLSCREEN_STYLE: Record<string, string> = {
+  width: '100vw',
+  maxWidth: '100vw',
+  height: '100vh',
+  maxHeight: '100vh',
+  top: '0',
+  left: '0',
+  margin: '0',
+  borderRadius: '0',
+}
+
+/**
+ * 打开引擎崩溃日志详情弹窗(命令式压入 DialogHost 队列,不卸载 LogTimeline,
+ * 关闭后原编排日志滚动位置自然保留);全屏切换通过 reactive dialogProps + setProps 同步。
+ */
+function openCrashLog(logItem: DeployLogItem, engineLog: EngineCrashLog) {
+  const dialogProps = reactive<CrashDialogProps>({
+    style: { width: '92rem', maxWidth: 'calc(100vw - 3.2rem)' },
+    draggable: true,
+    class: 'crash-log-dialog',
+  })
+  let handle: DialogHandle | null = null
+  let fullscreen = false
+
+  function applyFullscreen(next: boolean) {
+    fullscreen = next
+    dialogProps.style = next
+      ? { ...CRASH_DIALOG_FULLSCREEN_STYLE }
+      : { width: '92rem', maxWidth: 'calc(100vw - 3.2rem)' }
+    dialogProps.draggable = !next
+    dialogProps.class = next
+      ? 'crash-log-dialog crash-log-dialog--fullscreen'
+      : 'crash-log-dialog'
+    handle?.setProps({ fullscreen: next })
+  }
+
+  handle = useDialog({
+    title: '引擎崩溃日志',
+    component: CrashLogDialog,
+    btn: false,
+    props: {
+      logItem,
+      engineLog,
+      fullscreen: false,
+      onToggleFullscreen: () => applyFullscreen(!fullscreen),
+    },
+    dialogProps,
+  })
 }
 </script>
 
@@ -331,7 +382,7 @@ const LEVEL_TAG_TYPE: Record<string, 'default' | 'info' | 'warning' | 'error'> =
               <n-tag
                 size="tiny"
                 :bordered="false"
-                :type="LEVEL_TAG_TYPE[item.item.level] ?? 'default'"
+                :type="item.tagType"
                 class="font-mono ml-[.5rem]"
               >
                 {{ item.tagText }}
@@ -343,8 +394,21 @@ const LEVEL_TAG_TYPE: Record<string, 'default' | 'info' | 'warning' | 'error'> =
               >
                 {{ item.nodeText }}
               </span>
-              <span class="break-all" :class="{ 'text-error': item.item.level === 'error' }">
-                {{ item.item.message ?? '' }}
+              <span
+                class="flex-1 min-w-0 break-all"
+                :class="{ 'text-error': item.item.level === 'error' }"
+              >
+                <span>{{ item.item.message ?? '' }}</span>
+                <n-button
+                  v-if="item.crashLog"
+                  text
+                  type="primary"
+                  size="tiny"
+                  class="crash-log-link ml-[.8rem] font-sans align-baseline"
+                  @click="item.crashLog && openCrashLog(item.item, item.crashLog)"
+                >
+                  查看日志
+                </n-button>
               </span>
             </div>
           </div>
@@ -353,3 +417,9 @@ const LEVEL_TAG_TYPE: Record<string, 'default' | 'info' | 'warning' | 'error'> =
     </div>
   </div>
 </template>
+
+<style scoped>
+.crash-log-link {
+  color: var(--c-primary-text) !important;
+}
+</style>

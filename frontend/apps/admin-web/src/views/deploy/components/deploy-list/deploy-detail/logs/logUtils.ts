@@ -1,4 +1,4 @@
-import type { DeployLogItem } from '@/api/deployment'
+import type { DeployLogItem, EngineCrashLog } from '@/api/deployment'
 import { NODE_STEP_LABEL } from '../useStore'
 
 /**
@@ -45,6 +45,82 @@ export function firstLoadPage(total: number, pageSize: number): number {
 /** tail-log 容器名:`llmpod-<deployment_id 前 8 位>-<instance_id>`(文档 §1 不变量) */
 export function containerNameFor(deploymentId: string, instanceId: string): string {
   return `llmpod-${deploymentId.slice(0, 8)}-${instanceId}`
+}
+
+/** 日志行 n-tag 配色类型 */
+export type LogTagType = 'default' | 'info' | 'warning' | 'error'
+
+/**
+ * 日志行 tag 配色:crash_log 强制 warning(后端该步骤 level 常为 info,但崩溃日志需警示色);
+ * 其余按级别映射,未知默认 default。
+ */
+export function logTagType(step: string, level: string): LogTagType {
+  if (step === 'crash_log') return 'warning'
+  switch (level) {
+    case 'debug':
+      return 'default'
+    case 'info':
+      return 'info'
+    case 'warn':
+      return 'warning'
+    case 'error':
+      return 'error'
+    default:
+      return 'default'
+  }
+}
+
+/** 提取崩溃日志(仅 step=crash_log 且 extra.engine_log 为非 null 对象;正文与堆栈全空视为无效返回 null) */
+export function extractCrashLog(
+  item: Pick<DeployLogItem, 'step' | 'extra'>,
+): EngineCrashLog | null {
+  if (item.step !== 'crash_log') return null
+  const extra = item.extra
+  if (!extra || typeof extra !== 'object') return null
+  const raw = extra.engine_log
+  if (!raw || typeof raw !== 'object') return null
+  const record = raw as Record<string, unknown>
+  const tail = typeof record.tail === 'string' ? record.tail : ''
+  const traceback = typeof record.traceback === 'string' ? record.traceback : null
+  const lines =
+    typeof record.lines === 'number' && Number.isFinite(record.lines) ? record.lines : null
+  const truncated = record.truncated === true
+  const hasTail = tail.trim().length > 0
+  const hasTraceback = typeof traceback === 'string' && traceback.trim().length > 0
+  if (!hasTail && !hasTraceback) return null
+  return { tail, traceback, lines, truncated }
+}
+
+/** 崩溃日志容器名:extra.container_name > extra.instance_id 拼容器名 > message 正则提取 > '—' */
+export function resolveCrashContainerName(
+  item: Pick<DeployLogItem, 'deployment_id' | 'message' | 'extra'>,
+): string {
+  const extra = item.extra
+  const containerName = extra?.container_name
+  if (typeof containerName === 'string' && containerName) return containerName
+  const instanceId = extra?.instance_id
+  if (typeof instanceId === 'string' && instanceId) {
+    return containerNameFor(item.deployment_id, instanceId)
+  }
+  if (typeof item.message === 'string') {
+    const matched = item.message.match(/容器\s*([^\s）)]+)/)
+    if (matched?.[1]) return matched[1]
+  }
+  return '—'
+}
+
+/**
+ * 静态日志文本切行:空串返回 [];\r\n 与 \r 归一化为 \n 后按 \n 切分;
+ * 以 \n 结尾时移除切分出的末尾空串,保留中间空行与每行原始前导空格。
+ */
+export function splitLogTextToLines(text: string): string[] {
+  if (!text) return []
+  const normalized = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n')
+  const lines = normalized.split('\n')
+  if (lines.length > 1 && lines[lines.length - 1] === '') {
+    lines.pop()
+  }
+  return lines
 }
 
 /**
@@ -340,6 +416,10 @@ export type StaticDisplayRow =
       timeTitle: string
       /** 步骤 tag 文本 */
       tagText: string
+      /** 步骤 tag 配色(crash_log 强制 warning) */
+      tagType: LogTagType
+      /** 崩溃日志内容(仅 step=crash_log 且 engine_log 有效时非空) */
+      crashLog: EngineCrashLog | null
       /** 节点展示名;编排事件(无 node)为 null */
       nodeText: string | null
     }
@@ -383,6 +463,8 @@ export function buildStaticDisplayRows(logs: DeployLogItem[]): StaticDisplayRow[
       folded,
       timeTitle: Number.isNaN(curTs) ? cur.created_at : formatAbsoluteTimeFromTs(curTs),
       tagText: stepTitle(cur.step, cur.extra),
+      tagType: logTagType(cur.step, cur.level),
+      crashLog: extractCrashLog(cur),
       nodeText: nodeDisplayName(cur),
     })
     prevTs = curTs
@@ -403,6 +485,10 @@ export type DisplayRow =
       timeTitle: string
       /** 步骤 tag 文本 */
       tagText: string
+      /** 步骤 tag 配色 */
+      tagType: LogTagType
+      /** 崩溃日志内容(仅 step=crash_log 且 engine_log 有效时非空) */
+      crashLog: EngineCrashLog | null
       /** 节点展示名;编排事件(无 node)为 null */
       nodeText: string | null
     }
@@ -426,6 +512,8 @@ export function buildDisplayRows(logs: DeployLogItem[], now: number): DisplayRow
         timeText: row.folded ? '·' : formatRelativeTimeFromTs(row.ts, row.item.created_at, now),
         timeTitle: row.timeTitle,
         tagText: row.tagText,
+        tagType: row.tagType,
+        crashLog: row.crashLog,
         nodeText: row.nodeText,
       }
     }

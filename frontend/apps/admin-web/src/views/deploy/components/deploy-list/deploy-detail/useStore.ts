@@ -63,6 +63,7 @@ export const NODE_STEP_LABEL: Record<string, string> = {
   start_instance: '启动实例',
   orchestration: '编排',
   scale: '扩缩容',
+  crash_log: '崩溃日志',
   wait_ready: '等待就绪',
 }
 

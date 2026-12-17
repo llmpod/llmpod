@@ -546,6 +546,18 @@ export interface DeployNodeSummaryItem {
   updated_at: string | null
 }
 
+/** 崩溃日志 extra.engine_log 结构(step === 'crash_log') */
+export interface EngineCrashLog {
+  /** 保留的日志正文 */
+  tail: string
+  /** 异常堆栈(无堆栈时为空) */
+  traceback?: string | null
+  /** 清洗后的有效日志总行数(可能大于实际展示行数) */
+  lines?: number | null
+  /** 是否发生截断 */
+  truncated?: boolean
+}
+
 /** 部署全流程日志项(GET /{id}/logs;对应后端 DeployLogSchema,created_at 升序) */
 export interface DeployLogItem {
   /** 日志 ID(自增;增量按行去重用) */
@@ -554,7 +566,7 @@ export interface DeployLogItem {
   /** 节点 ID(编排事件为空;实例生命周期事件有值) */
   node_id: string | null
   task_id: string | null
-  /** 编排:queued/staging_model/pull_image/start_head/head_health_check/start_workers/worker_health_check/finalize/running;事件:submit/start/stop/stopping/start_instance/orchestration/scale;wait_ready 已废弃(历史数据兜底) */
+  /** 编排:queued/staging_model/pull_image/start_head/head_health_check/start_workers/worker_health_check/finalize/running;事件:submit/start/stop/stopping/start_instance/orchestration/scale;crash_log(引擎崩溃现场日志,extra.engine_log 见 EngineCrashLog);wait_ready 已废弃(历史数据兜底) */
   step: string
   /** debug | info | warn | error */
   level: string

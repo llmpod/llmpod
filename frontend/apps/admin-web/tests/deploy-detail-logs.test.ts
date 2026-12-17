@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+import { nextTick } from 'vue'
 import { mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -12,6 +13,16 @@ vi.mock('@/api/deployment', () => ({
 vi.mock('@/api/tail-log', () => ({
   tailContainerLog: vi.fn(),
 }))
+vi.mock('@repo/hooks', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@repo/hooks')>()
+  return {
+    ...actual,
+    useDialog: vi.fn(),
+    copyToClipboard: vi.fn(),
+    message: { success: vi.fn(), error: vi.fn(), warning: vi.fn() },
+  }
+})
+const { virtualListScrollTo } = vi.hoisted(() => ({ virtualListScrollTo: vi.fn() }))
 // n-virtual-list 依赖 ResizeObserver 测量视口(happy-dom 下高度为 0 → 视口窗口恒空),
 // 以全量渲染插槽的桩替代(对齐 VueFlow 桩惯例):文本断言照常,不测虚拟窗口本身
 vi.mock('naive-ui', async (importOriginal) => {
@@ -21,6 +32,11 @@ vi.mock('naive-ui', async (importOriginal) => {
     NVirtualList: {
       name: 'NVirtualList',
       props: ['items', 'itemSize', 'itemResizable', 'keyField', 'paddingTop', 'paddingBottom'],
+      methods: {
+        scrollTo(options: unknown) {
+          virtualListScrollTo(options)
+        },
+      },
       template:
         '<div><template v-for="(item, index) in items" :key="item[keyField]"><slot :item="item" :index="index" /></template></div>',
     },
@@ -33,16 +49,20 @@ vi.mock('@/views/deploy/components/deploy-list/useStore', async (importOriginal)
   return actual
 })
 
-import { listDeploymentLogs, type DeployLogItem } from '@/api/deployment'
+import { listDeploymentLogs, type DeployLogItem, type EngineCrashLog } from '@/api/deployment'
 import { tailContainerLog } from '@/api/tail-log'
 import type { DeploymentInstance } from '@/api/deployment'
+import { copyToClipboard, message, useDialog } from '@repo/hooks'
 import ContainerConsole from '@/views/deploy/components/deploy-list/deploy-detail/logs/ContainerConsole.vue'
+import CrashLogDialog from '@/views/deploy/components/deploy-list/deploy-detail/logs/CrashLogDialog.vue'
 import LogTimeline from '@/views/deploy/components/deploy-list/deploy-detail/logs/LogTimeline.vue'
 import {
   buildDisplayRows,
+  buildStaticDisplayRows,
   buildTimelineRows,
   containerNameFor,
   extractConsoleSelectionText,
+  extractCrashLog,
   findConsoleMatchIndices,
   firstLoadPage,
   formatAbsoluteTime,
@@ -50,11 +70,14 @@ import {
   highlightAnsiHtml,
   htmlToPlainText,
   isSameSecond,
+  logTagType,
   mergeConsoleLines,
   mergeLogsById,
   nodeDisplayName,
   normalizeConsoleSelection,
+  resolveCrashContainerName,
   shiftConsoleSelectionPoint,
+  splitLogTextToLines,
   stepTitle,
 } from '@/views/deploy/components/deploy-list/deploy-detail/logs/logUtils'
 
@@ -92,8 +115,27 @@ function makeInstance(overrides: Partial<DeploymentInstance> = {}): DeploymentIn
   } as DeploymentInstance
 }
 
+function makeCrashLog(overrides: Partial<DeployLogItem> = {}): DeployLogItem {
+  return makeLog({
+    step: 'crash_log',
+    level: 'info',
+    message: '引擎崩溃现场日志（容器 llmpod-d1-i0）',
+    extra: {
+      container_name: 'llmpod-d1-i0',
+      engine_log: {
+        tail: 'line-1\nline-2\n',
+        traceback: 'Traceback (most recent call last):\nValueError: boom',
+        lines: 2,
+        truncated: false,
+      },
+    },
+    ...overrides,
+  })
+}
+
 beforeEach(() => {
   vi.clearAllMocks()
+  vi.mocked(copyToClipboard).mockResolvedValue(undefined)
 })
 
 afterEach(() => {
@@ -441,6 +483,138 @@ describe('logUtils 纯函数', () => {
     // 分组后的新 log:与前一条 log 不同秒,不折叠
     expect(rows[3]?.kind === 'log' && rows[3].timeText).not.toBe('·')
   })
+
+  it('stepTitle:crash_log 映射为崩溃日志', () => {
+    expect(stepTitle('crash_log', null)).toBe('崩溃日志')
+  })
+
+  it('logTagType:crash_log 强制 warning;其余按级别映射,未知默认 default', () => {
+    expect(logTagType('crash_log', 'info')).toBe('warning')
+    expect(logTagType('crash_log', 'error')).toBe('warning')
+    expect(logTagType('pull_image', 'debug')).toBe('default')
+    expect(logTagType('pull_image', 'info')).toBe('info')
+    expect(logTagType('pull_image', 'warn')).toBe('warning')
+    expect(logTagType('pull_image', 'error')).toBe('error')
+    expect(logTagType('pull_image', 'unknown')).toBe('default')
+  })
+
+  it('extractCrashLog:仅 crash_log 且 engine_log 有效时返回规范化结果', () => {
+    expect(
+      extractCrashLog({
+        step: 'crash_log',
+        extra: {
+          engine_log: {
+            tail: 'line-1\nline-2',
+            traceback: 'Traceback...',
+            lines: 2,
+            truncated: true,
+          },
+        },
+      }),
+    ).toEqual({
+      tail: 'line-1\nline-2',
+      traceback: 'Traceback...',
+      lines: 2,
+      truncated: true,
+    })
+
+    // 仅 tail(非法 lines 归一为 null,traceback 缺省为 null)
+    expect(
+      extractCrashLog({
+        step: 'crash_log',
+        extra: { engine_log: { tail: 'only tail', traceback: null, lines: 'bad' } },
+      }),
+    ).toEqual({ tail: 'only tail', traceback: null, lines: null, truncated: false })
+
+    // 仅 traceback
+    expect(
+      extractCrashLog({
+        step: 'crash_log',
+        extra: { engine_log: { tail: '', traceback: 'stack here', lines: Number.NaN } },
+      }),
+    ).toEqual({ tail: '', traceback: 'stack here', lines: null, truncated: false })
+
+    // 空内容(正文与堆栈全空白)-> null
+    expect(
+      extractCrashLog({
+        step: 'crash_log',
+        extra: { engine_log: { tail: '  \n ', traceback: '   ' } },
+      }),
+    ).toBeNull()
+    // 非 crash_log / extra 无效 / engine_log 非对象 -> null
+    expect(
+      extractCrashLog({ step: 'pull_image', extra: { engine_log: { tail: 'x' } } }),
+    ).toBeNull()
+    expect(extractCrashLog({ step: 'crash_log', extra: null })).toBeNull()
+    expect(extractCrashLog({ step: 'crash_log', extra: { engine_log: null } })).toBeNull()
+    expect(extractCrashLog({ step: 'crash_log', extra: { engine_log: 'raw' } })).toBeNull()
+  })
+
+  it('resolveCrashContainerName:container_name > instance_id 拼接 > message 正则 > —', () => {
+    expect(
+      resolveCrashContainerName({
+        deployment_id: 'd1b2c3d4',
+        message: '容器 llmpod-from-message',
+        extra: { container_name: 'explicit-container' },
+      }),
+    ).toBe('explicit-container')
+    expect(
+      resolveCrashContainerName({
+        deployment_id: 'd1b2c3d4',
+        message: '引擎崩溃现场日志（容器 llmpod-xxx）',
+        extra: { instance_id: 'i0' },
+      }),
+    ).toBe(containerNameFor('d1b2c3d4', 'i0'))
+    expect(
+      resolveCrashContainerName({
+        deployment_id: 'd1b2c3d4',
+        message: '引擎崩溃现场日志（容器 llmpod-xxx）',
+        extra: null,
+      }),
+    ).toBe('llmpod-xxx')
+    expect(
+      resolveCrashContainerName({
+        deployment_id: 'd1b2c3d4',
+        message: '容器 llmpod-ascii) 后续',
+        extra: {},
+      }),
+    ).toBe('llmpod-ascii')
+    expect(
+      resolveCrashContainerName({ deployment_id: 'd1', message: '未识别目标', extra: {} }),
+    ).toBe('—')
+    expect(
+      resolveCrashContainerName({ deployment_id: 'd1', message: null, extra: null }),
+    ).toBe('—')
+  })
+
+  it('splitLogTextToLines:空串/换行归一化/去末尾空行/保留缩进与中间空行', () => {
+    expect(splitLogTextToLines('')).toEqual([])
+    expect(splitLogTextToLines('a\nb\n')).toEqual(['a', 'b'])
+    expect(splitLogTextToLines('a\r\nb\rc')).toEqual(['a', 'b', 'c'])
+    expect(splitLogTextToLines('a\n\nb\n')).toEqual(['a', '', 'b'])
+    expect(splitLogTextToLines('  indented\n    more')).toEqual(['  indented', '    more'])
+    expect(splitLogTextToLines('\n')).toEqual([''])
+  })
+
+  it('buildStaticDisplayRows:预计算 crash_log 的 tagType 与 crashLog', () => {
+    const rows = buildStaticDisplayRows([
+      makeCrashLog({ id: 1 }),
+      makeLog({ id: 2, step: 'pull_image', level: 'warn' }),
+    ])
+    const crashRow = rows[0]
+    expect(crashRow?.kind).toBe('log')
+    if (crashRow?.kind === 'log') {
+      expect(crashRow.tagText).toBe('崩溃日志')
+      expect(crashRow.tagType).toBe('warning')
+      expect(crashRow.crashLog?.tail).toContain('line-1')
+    }
+    const normalRow = rows[1]
+    expect(normalRow?.kind).toBe('log')
+    if (normalRow?.kind === 'log') {
+      expect(normalRow.tagType).toBe('warning')
+      expect(normalRow.crashLog).toBeNull()
+    }
+  })
 })
 
 describe('LogTimeline 时间线', () => {
@@ -552,6 +726,455 @@ describe('LogTimeline 时间线', () => {
     expect(texts[1]).toBe('·')
     expect(texts[2]).not.toBe('·')
 
+    wrapper.unmount()
+  })
+})
+
+describe('LogTimeline 崩溃日志', () => {
+  function mockPage(items: DeployLogItem[]) {
+    return { items, total: items.length, page: 1, page_size: 500, total_pages: 1 }
+  }
+
+  it('crash_log 显示中文标签「崩溃日志」与 warning 配色', async () => {
+    vi.mocked(listDeploymentLogs).mockResolvedValue(
+      mockPage([makeCrashLog({ id: 1, created_at: '2025-06-01T08:30:00Z' })]),
+    )
+    const wrapper = mount(LogTimeline, {
+      props: { deploymentId: 'd1', status: 'stopped' },
+      attachTo: document.body,
+    })
+    await vi.waitFor(() => expect(document.body.textContent).toContain('崩溃日志'))
+    const tag = [...document.body.querySelectorAll('.n-tag')].find(
+      (el) => el.textContent?.trim() === '崩溃日志',
+    )
+    expect(tag).toBeTruthy()
+    // Naive UI Tag 的 type 通过内联 CSS 变量着色(非 class),断言组件 type 与配色变量
+    const tagComponent = wrapper.findAllComponents({ name: 'Tag' })[0]!
+    expect(tagComponent.props('type')).toBe('warning')
+    expect(tagComponent.element.getAttribute('style')).toContain('--n-color')
+    wrapper.unmount()
+  })
+
+  it('有效 engine_log 显示「查看日志」;点击经 useDialog 打开 CrashLogDialog 并支持全屏切换', async () => {
+    const setProps = vi.fn()
+    vi.mocked(useDialog).mockReturnValue({ close: vi.fn(), confirm: vi.fn(), setProps })
+    const crashLogItem = makeCrashLog({ id: 1, created_at: '2025-06-01T08:30:00Z' })
+    vi.mocked(listDeploymentLogs).mockResolvedValue(mockPage([crashLogItem]))
+    const wrapper = mount(LogTimeline, {
+      props: { deploymentId: 'd1', status: 'stopped' },
+      attachTo: document.body,
+    })
+    await vi.waitFor(() => expect(document.body.textContent).toContain('查看日志'))
+    const viewBtn = [...document.body.querySelectorAll('button')].find((btn) =>
+      btn.textContent?.includes('查看日志'),
+    )
+    expect(viewBtn).toBeTruthy()
+    viewBtn!.click()
+    await vi.waitFor(() => expect(useDialog).toHaveBeenCalledTimes(1))
+
+    const options = vi.mocked(useDialog).mock.calls[0]![0]
+    expect(options.title).toBe('引擎崩溃日志')
+    expect(options.component).toBe(CrashLogDialog)
+    expect(options.btn).toBe(false)
+    expect(options.props).toMatchObject({
+      logItem: crashLogItem,
+      fullscreen: false,
+    })
+    expect(options.props?.engineLog).toEqual(extractCrashLog(crashLogItem))
+    expect(options.dialogProps).toMatchObject({
+      style: { width: '92rem', maxWidth: 'calc(100vw - 3.2rem)' },
+      draggable: true,
+      class: 'crash-log-dialog',
+    })
+
+    // 触发全屏切换:reactive dialogProps 更新 + setProps 同步 fullscreen
+    const onToggleFullscreen = options.props?.onToggleFullscreen as () => void
+    onToggleFullscreen()
+    await nextTick()
+    expect(options.dialogProps).toMatchObject({
+      draggable: false,
+      class: 'crash-log-dialog crash-log-dialog--fullscreen',
+    })
+    expect(options.dialogProps?.style).toMatchObject({
+      width: '100vw',
+      maxWidth: '100vw',
+      height: '100vh',
+      maxHeight: '100vh',
+      top: '0',
+      left: '0',
+      margin: '0',
+      borderRadius: '0',
+    })
+    expect(setProps).toHaveBeenCalledWith({ fullscreen: true })
+
+    // 再次切换退出全屏
+    onToggleFullscreen()
+    await nextTick()
+    expect(options.dialogProps).toMatchObject({
+      draggable: true,
+      class: 'crash-log-dialog',
+    })
+    expect(options.dialogProps?.style).toMatchObject({
+      width: '92rem',
+      maxWidth: 'calc(100vw - 3.2rem)',
+    })
+    expect(setProps).toHaveBeenLastCalledWith({ fullscreen: false })
+    wrapper.unmount()
+  })
+
+  it('无效/空 engine_log 不显示「查看日志」', async () => {
+    const emptyLog = makeCrashLog({
+      id: 1,
+      extra: { container_name: 'c1', engine_log: { tail: '   ', traceback: '  ' } },
+    })
+    const noExtraLog = makeCrashLog({ id: 2, extra: null })
+    vi.mocked(listDeploymentLogs).mockResolvedValue(mockPage([emptyLog, noExtraLog]))
+    const wrapper = mount(LogTimeline, {
+      props: { deploymentId: 'd1', status: 'stopped' },
+      attachTo: document.body,
+    })
+    await vi.waitFor(() => expect(document.body.textContent).toContain('崩溃日志'))
+    expect(document.body.textContent).not.toContain('查看日志')
+    wrapper.unmount()
+  })
+})
+
+describe('CrashLogDialog 崩溃日志详情', () => {
+  function mountCrashDialog(
+    overrides: {
+      logItem?: Partial<DeployLogItem>
+      engineLog?: Partial<EngineCrashLog>
+      fullscreen?: boolean
+      onToggleFullscreen?: () => void
+    } = {},
+  ) {
+    const logItem = makeCrashLog(overrides.logItem)
+    const engineLog: EngineCrashLog = {
+      tail: 'INFO boot\nERROR cuda oom\nINFO recovered\n',
+      traceback: null,
+      lines: 3,
+      truncated: false,
+      ...overrides.engineLog,
+    }
+    return mount(CrashLogDialog, {
+      props: {
+        logItem,
+        engineLog,
+        fullscreen: overrides.fullscreen ?? false,
+        onToggleFullscreen: overrides.onToggleFullscreen,
+      },
+      attachTo: document.body,
+    })
+  }
+
+  it('元信息展示容器名/采集时间/有效行数;lines 为空时不展示有效行数', async () => {
+    const wrapper = mountCrashDialog({
+      logItem: {
+        created_at: '2026-01-05T03:04:05',
+        extra: { container_name: 'llmpod-abc:i/1', engine_log: {} },
+      },
+      engineLog: { lines: 12 },
+    })
+    await nextTick()
+    const text = document.body.textContent ?? ''
+    expect(text).toContain('容器名称')
+    expect(text).toContain('llmpod-abc:i/1')
+    expect(text).toContain('采集时间')
+    expect(text).toContain(formatAbsoluteTime('2026-01-05T03:04:05'))
+    expect(text).toContain('有效行数')
+    expect(text).toContain('12 行')
+    wrapper.unmount()
+
+    const noLines = mountCrashDialog({ engineLog: { lines: null } })
+    await nextTick()
+    expect(document.body.textContent).not.toContain('有效行数')
+    noLines.unmount()
+  })
+
+  it('默认选中日志正文并在挂载后滚动到底部,保留前导缩进', async () => {
+    const wrapper = mountCrashDialog({
+      engineLog: {
+        tail: '  INFO line-1\n    INFO line-2\n',
+        traceback: 'Traceback: boom',
+      },
+    })
+    await vi.waitFor(() =>
+      expect(virtualListScrollTo).toHaveBeenCalledWith({ position: 'bottom', behavior: 'auto' }),
+    )
+    const row = wrapper.find('[data-crash-line="0"]')
+    expect(row.text()).toContain('INFO line-1')
+    expect(row.element.innerHTML).toContain('  INFO line-1')
+    expect(row.classes()).toContain('whitespace-pre-wrap')
+    const tailBtn = wrapper.findAll('button').find((btn) => btn.text().includes('日志正文'))!
+    expect(tailBtn.classes()).toContain('crash-log-tab--active')
+    wrapper.unmount()
+  })
+
+  it('traceback 存在时可切换到异常堆栈并滚到顶部;为空时隐藏该 Tab', async () => {
+    const wrapper = mountCrashDialog({
+      engineLog: {
+        tail: 'INFO tail line\n',
+        traceback: 'Traceback (most recent call last):\nValueError: boom',
+      },
+    })
+    await vi.waitFor(() =>
+      expect(virtualListScrollTo).toHaveBeenCalledWith({ position: 'bottom', behavior: 'auto' }),
+    )
+    const tbBtn = wrapper.findAll('button').find((btn) => btn.text().includes('异常堆栈'))!
+    expect(tbBtn).toBeTruthy()
+    virtualListScrollTo.mockClear()
+    await tbBtn.trigger('click')
+    await vi.waitFor(() =>
+      expect(virtualListScrollTo).toHaveBeenCalledWith({ position: 'top', behavior: 'auto' }),
+    )
+    expect(wrapper.text()).toContain('ValueError: boom')
+    expect(wrapper.text()).not.toContain('INFO tail line')
+    wrapper.unmount()
+
+    // traceback 为空或纯空白时隐藏 Tab
+    const noTb = mountCrashDialog({ engineLog: { traceback: '   ' } })
+    await nextTick()
+    expect(noTb.findAll('button').some((btn) => btn.text().includes('异常堆栈'))).toBe(false)
+    noTb.unmount()
+  })
+
+  it('tail 为空而 traceback 非空时默认选中异常堆栈', async () => {
+    const wrapper = mountCrashDialog({
+      engineLog: { tail: '', traceback: 'Traceback: only stack' },
+    })
+    await nextTick()
+    expect(wrapper.find('[data-crash-line="0"]').text()).toContain('Traceback: only stack')
+    // 仅 traceback 有效时隐藏「日志正文」Tab,不展示空白 Tab
+    expect(wrapper.findAll('button').some((btn) => btn.text().includes('日志正文'))).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('无日志内容时复制/下载按钮禁用', async () => {
+    const wrapper = mountCrashDialog({ engineLog: { tail: '', traceback: '' } })
+    await nextTick()
+    const copyBtn = wrapper.findAll('button').find((btn) => btn.text().includes('复制'))!
+    const downloadBtn = wrapper.findAll('button').find((btn) => btn.text().includes('下载'))!
+    expect((copyBtn.element as HTMLButtonElement).disabled).toBe(true)
+    expect((downloadBtn.element as HTMLButtonElement).disabled).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('切换 Tab 时存在搜索命中则定位第一处命中', async () => {
+    const wrapper = mountCrashDialog({
+      engineLog: {
+        tail: 'INFO boom\nERROR boom\n',
+        traceback: 'ValueError: other\nTraceback: boom',
+      },
+    })
+    await nextTick()
+    const searchInput = wrapper.find<HTMLInputElement>('.console-search-input')
+    await searchInput.setValue('boom')
+    await vi.waitFor(() => expect(wrapper.text()).toContain('1 / 2'))
+    virtualListScrollTo.mockClear()
+    const tbBtn = wrapper.findAll('button').find((btn) => btn.text().includes('异常堆栈'))!
+    await tbBtn.trigger('click')
+    await vi.waitFor(() => expect(virtualListScrollTo).toHaveBeenCalledWith({ index: 1 }))
+    wrapper.unmount()
+  })
+
+  it('关键词搜索高亮、命中计数与仅看匹配;无命中展示空态', async () => {
+    const wrapper = mountCrashDialog({
+      engineLog: {
+        tail: 'INFO booting\nERROR cuda oom\nerror retry failed\n',
+        traceback: null,
+      },
+    })
+    await nextTick()
+    const searchInput = wrapper.find<HTMLInputElement>('.console-search-input')
+    await searchInput.setValue('error')
+    await vi.waitFor(() => expect(wrapper.text()).toContain('1 / 2'))
+    expect(wrapper.findAll('mark.console-search-hit')).toHaveLength(2)
+
+    // 下一处匹配
+    const nextBtn = wrapper.find('button[aria-label="下一处匹配"]')
+    await nextBtn.trigger('click')
+    expect(wrapper.text()).toContain('2 / 2')
+
+    // 仅看匹配只保留命中行
+    const onlyBtn = wrapper.findAll('button').find((btn) => btn.text().includes('仅看匹配'))!
+    await onlyBtn.trigger('click')
+    await nextTick()
+    expect(wrapper.findAll('[data-crash-line]')).toHaveLength(2)
+    expect(wrapper.text()).not.toContain('INFO booting')
+
+    // 无命中关键词 -> 仅看匹配空态
+    await searchInput.setValue('no-such-token')
+    await vi.waitFor(() => expect(wrapper.text()).toContain('0 / 0'))
+    await vi.waitFor(() =>
+      expect(wrapper.text()).toContain('未找到包含「no-such-token」的日志'),
+    )
+    wrapper.unmount()
+  })
+
+  it('兼容 ANSI 转义:纯文本用于搜索,高亮不破坏着色', async () => {
+    const wrapper = mountCrashDialog({
+      engineLog: { tail: '\u001b[31mERROR\u001b[0m cuda oom\n', traceback: null },
+    })
+    await nextTick()
+    expect(wrapper.find('[data-crash-line="0"]').text()).toContain('ERROR cuda oom')
+    const searchInput = wrapper.find<HTMLInputElement>('.console-search-input')
+    await searchInput.setValue('error')
+    await vi.waitFor(() => expect(wrapper.text()).toContain('1 / 1'))
+    expect(wrapper.findAll('mark.console-search-hit')).toHaveLength(1)
+    wrapper.unmount()
+  })
+
+  it('自动换行默认开启,切换为不换行使用 whitespace-pre', async () => {
+    const wrapper = mountCrashDialog({
+      engineLog: { tail: '    indented line\n', traceback: null },
+    })
+    await nextTick()
+    expect(wrapper.find('[data-crash-line="0"]').classes()).toContain('whitespace-pre-wrap')
+    const wrapBtn = wrapper.findAll('button').find((btn) => btn.text().includes('自动换行'))!
+    await wrapBtn.trigger('click')
+    expect(wrapper.text()).toContain('不换行')
+    expect(wrapper.find('[data-crash-line="0"]').classes()).toContain('whitespace-pre')
+    wrapper.unmount()
+  })
+
+  it('复制当前激活 Tab 纯文本,成功切换「已复制」1.5s 后复位;失败提示手动复制', async () => {
+    vi.useFakeTimers()
+    try {
+      const wrapper = mountCrashDialog({
+        engineLog: { tail: 'line-1\nline-2\n', traceback: null },
+      })
+      await nextTick()
+      const findCopyBtn = () =>
+        wrapper
+          .findAll('button')
+          .find((btn) => btn.text().includes('复制') || btn.text().includes('已复制'))!
+      await findCopyBtn().trigger('click')
+      await vi.advanceTimersByTimeAsync(0)
+      expect(copyToClipboard).toHaveBeenCalledWith('line-1\nline-2')
+      expect(findCopyBtn().text()).toContain('已复制')
+
+      await vi.advanceTimersByTimeAsync(1500)
+      expect(findCopyBtn().text()).not.toContain('已复制')
+
+      vi.mocked(copyToClipboard).mockRejectedValueOnce(new Error('denied'))
+      await findCopyBtn().trigger('click')
+      await vi.advanceTimersByTimeAsync(0)
+      expect(message.error).toHaveBeenCalledWith('复制失败，请手动复制')
+      wrapper.unmount()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('下载当前激活 Tab 为 .log 文件(文件名净化非法字符;堆栈 Tab 用 traceback)', async () => {
+    const createObjectURL = vi.fn(() => 'blob:mock')
+    const revokeObjectURL = vi.fn()
+    const originalCreate = URL.createObjectURL
+    const originalRevoke = URL.revokeObjectURL
+    Object.defineProperty(URL, 'createObjectURL', {
+      value: createObjectURL,
+      configurable: true,
+      writable: true,
+    })
+    Object.defineProperty(URL, 'revokeObjectURL', {
+      value: revokeObjectURL,
+      configurable: true,
+      writable: true,
+    })
+    let downloadName = ''
+    const clickSpy = vi
+      .spyOn(HTMLAnchorElement.prototype, 'click')
+      .mockImplementation(function (this: HTMLAnchorElement) {
+        downloadName = this.download
+      })
+    try {
+      const wrapper = mountCrashDialog({
+        logItem: { extra: { container_name: 'llmpod:a/b', engine_log: {} } },
+        engineLog: { tail: 'tail-content', traceback: 'traceback-content' },
+      })
+      await nextTick()
+      const findDownloadBtn = () =>
+        wrapper.findAll('button').find((btn) => btn.text().includes('下载'))!
+      await findDownloadBtn().trigger('click')
+      expect(createObjectURL).toHaveBeenCalledTimes(1)
+      expect(downloadName).toBe('llmpod-a-b-crash.log')
+      const blob = createObjectURL.mock.calls[0]![0] as Blob
+      await expect(blob.text()).resolves.toBe('tail-content')
+      expect(revokeObjectURL).toHaveBeenCalledWith('blob:mock')
+
+      // 切到异常堆栈后下载 -> traceback 文件名与内容
+      const tbBtn = wrapper.findAll('button').find((btn) => btn.text().includes('异常堆栈'))!
+      await tbBtn.trigger('click')
+      await nextTick()
+      await findDownloadBtn().trigger('click')
+      expect(downloadName).toBe('llmpod-a-b-traceback.log')
+      const traceBlob = createObjectURL.mock.calls[1]![0] as Blob
+      await expect(traceBlob.text()).resolves.toBe('traceback-content')
+      wrapper.unmount()
+    } finally {
+      clickSpy.mockRestore()
+      Object.defineProperty(URL, 'createObjectURL', {
+        value: originalCreate,
+        configurable: true,
+        writable: true,
+      })
+      Object.defineProperty(URL, 'revokeObjectURL', {
+        value: originalRevoke,
+        configurable: true,
+        writable: true,
+      })
+    }
+  })
+
+  it('全屏切换:触发回调,fullscreen 态按钮文案与布局类切换', async () => {
+    const onToggleFullscreen = vi.fn()
+    const wrapper = mountCrashDialog({
+      engineLog: { tail: 'line-1\n', traceback: null },
+      onToggleFullscreen,
+    })
+    await nextTick()
+    const findFullBtn = () =>
+      wrapper
+        .findAll('button')
+        .find((btn) => btn.text().includes('全屏') || btn.text().includes('退出全屏'))!
+    expect(findFullBtn().text()).toContain('全屏')
+    await findFullBtn().trigger('click')
+    expect(onToggleFullscreen).toHaveBeenCalledTimes(1)
+
+    await wrapper.setProps({ fullscreen: true })
+    expect(findFullBtn().text()).toContain('退出全屏')
+    expect(wrapper.classes()).toContain('h-full')
+    const virtualList = wrapper.findComponent({ name: 'NVirtualList' })
+    expect(virtualList.classes()).toContain('flex-1')
+    expect(virtualList.classes()).toContain('min-h-0')
+    await findFullBtn().trigger('click')
+    expect(onToggleFullscreen).toHaveBeenCalledTimes(2)
+    wrapper.unmount()
+  })
+
+  it('truncated 为 true 时显示截断提示,否则隐藏', async () => {
+    const shown = mountCrashDialog({ engineLog: { truncated: true } })
+    await nextTick()
+    expect(document.body.textContent).toContain('日志内容已截断，仅保留部分现场日志。')
+    shown.unmount()
+
+    const hidden = mountCrashDialog({ engineLog: { truncated: false } })
+    await nextTick()
+    expect(document.body.textContent).not.toContain('日志内容已截断，仅保留部分现场日志。')
+    hidden.unmount()
+  })
+
+  it('虚拟列表 padding 必须为数字;不发起任何额外接口请求', async () => {
+    const wrapper = mountCrashDialog({ engineLog: { tail: 'line-1\nline-2\n' } })
+    await nextTick()
+    const virtualList = wrapper.findComponent({ name: 'NVirtualList' })
+    expect(virtualList.exists()).toBe(true)
+    expect(Number.isFinite(virtualList.props('paddingTop') as number)).toBe(true)
+    expect(Number.isFinite(virtualList.props('paddingBottom') as number)).toBe(true)
+    expect(virtualList.props('paddingTop')).toBe(6)
+    expect(virtualList.props('paddingBottom')).toBe(6)
+    expect(listDeploymentLogs).not.toHaveBeenCalled()
+    expect(tailContainerLog).not.toHaveBeenCalled()
     wrapper.unmount()
   })
 })
