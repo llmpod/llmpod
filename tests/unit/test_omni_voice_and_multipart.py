@@ -180,31 +180,32 @@ def _voice_row(id: int, display_name: str, engine_name: str, api_key_id: int = 1
     )
 
 
-def _target(endpoint_id, priority, operations, engine_type="vllm"):
+def _target(endpoint_id, priority, operations, engine_type="vllm", protocol="openai"):
     return SimpleNamespace(
-        endpoint_id=endpoint_id, priority=priority, operations=operations, protocol="openai", engine_type=engine_type
+        endpoint_id=endpoint_id, priority=priority, operations=operations, protocol=protocol, engine_type=engine_type
     )
 
 
 class TestSpeechCapableTarget:
     def test_highest_priority_endpoint_wins(self):
-        # 与 selector 分组口径一致：priority 大者优先（取 min 会定向到低组端点）
+        # 与 selector 分组口径一致：priority 大者优先（取 min 会定向到低组端点）；
+        # 候选只按协议族过滤，operations 不筛掉同族端点。
         from llmpod.apps.proxyserver.voices_api import _speech_capable_target
 
         entry = SimpleNamespace(
             targets=[
                 _target(10, 0, [OPENAI_AUDIO_SPEECH]),
                 _target(11, 5, [OPENAI_AUDIO_SPEECH]),
-                _target(12, 5, [OPENAI_CHAT]),  # 不承接 speech 面：不在候选
+                _target(12, 5, [OPENAI_CHAT]),
                 _target(13, 9, [OPENAI_CHAT]),
             ]
         )
-        assert _speech_capable_target(entry).endpoint_id == 11
+        assert _speech_capable_target(entry).endpoint_id == 13
 
     def test_no_speech_candidate_returns_none(self):
         from llmpod.apps.proxyserver.voices_api import _speech_capable_target
 
-        entry = SimpleNamespace(targets=[_target(13, 9, [OPENAI_CHAT])])
+        entry = SimpleNamespace(targets=[_target(13, 9, [OPENAI_CHAT], protocol="anthropic")])
         assert _speech_capable_target(entry) is None
 
     def test_external_target_without_operations(self):

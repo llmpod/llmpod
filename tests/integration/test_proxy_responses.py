@@ -130,7 +130,7 @@ async def client():
 
 @pytest.fixture
 async def chat_only_client():
-    """只承接 openai.chat 的 app（验证 responses 请求 503 无可用端点——面级过滤）。"""
+    """openai 族端点即使 operations 只声明 chat，也按协议族承接 responses 请求。"""
     async for value in _proxy_app_client("openai", "/v1/chat/completions", [OPENAI_CHAT]):
         yield value
 
@@ -240,9 +240,38 @@ class TestResponsesRouteContract:
         resp = await c.post("/v1/responses", json={"model": "nope", "input": "hi"}, headers=AUTH)
         assert resp.status_code == 404
 
-    async def test_no_responses_endpoint_503(self, chat_only_client):
-        """路由只有 openai 端点 → responses 请求 503（OpenAI 错误体，无可用端点）。"""
-        c, *_ = chat_only_client
+    async def test_chat_only_fixture_is_not_filtered(self, chat_only_client, monkeypatch):
+        """operations 只有 chat 的 openai 端点仍会收到 responses 请求（不按操作面过滤）。"""
+        c, db, _, app = chat_only_client
+
+        def handler(request):
+            assert request.url.path == "/v1/responses"
+            return httpx.Response(
+                200,
+                json={
+                    "id": "resp_1",
+                    "object": "response",
+                    "created_at": 1,
+                    "model": "internal-m1",
+                    "status": "completed",
+                    "output": [],
+                    "usage": None,
+                },
+            )
+
+        fake_client = httpx.AsyncClient(transport=httpx.MockTransport(handler), timeout=10)
+        monkeypatch.setattr(app_mod, "get_responses_client", lambda *a, **k: fake_client)
+        resp = await c.post("/v1/responses", json=_BODY, headers=AUTH)
+        assert resp.status_code == 200
+        assert resp.json()["model"] == "m1"
+
+    async def test_no_responses_endpoint_503(self, client, monkeypatch):
+        """路由只有非 openai 协议端点时，responses 请求 503（无同协议候选）。"""
+        c, db, *_ = client
+        row = db.all(ModelEndpoint)[0]
+        row.protocol = "anthropic"
+        row.operations = []
+        monkeypatch.setattr(app_mod, "get_responses_client", lambda *_: pytest.fail("unexpected upstream"))
         resp = await c.post("/v1/responses", json=_BODY, headers=AUTH)
         assert resp.status_code == 503
         body = resp.json()

@@ -284,15 +284,29 @@ async def test_external_image_routing(client, monkeypatch, tmp_path, first_statu
     assert row.status == ("success" if expected == 200 else "error")
 
 
-async def test_image_routing_keeps_protocol_and_local_engine_limits(client, monkeypatch):
-    """无兼容候选时，不把图片交给 Anthropic 供应商或仅支持文本的本地部署。"""
+async def test_image_routing_keeps_protocol_isolation(client, monkeypatch):
+    """本地部署按协议族选路：同族本地部署可承接图片请求，不因 operations 声明被筛掉。"""
     c, db, _, _ = client
     _add_failover_endpoint(db)
-    external = await db.get(ModelEndpoint, 11)
-    external.deployment_id = None
-    external.engine_type = "external"
-    external.protocol = "anthropic"
-    external.operations = []
+    local = await db.get(ModelEndpoint, 11)
+    local.operations = [OPENAI_CHAT]
+
+    def handler(request):
+        return httpx.Response(200, json={"data": [{"url": "https://images.test/result.png"}]})
+
+    async with AsyncClient(transport=httpx.MockTransport(handler)) as upstream:
+        monkeypatch.setattr(app_mod, "get_images_client", lambda *_: upstream)
+        response = await c.post("/v1/images/generations", json={"model": "m1", "prompt": "mountain"}, headers=AUTH)
+    assert response.status_code == 200
+
+
+async def test_image_routing_rejects_wrong_protocol(client, monkeypatch):
+    """没有同协议端点时才返回 no_available_endpoint。"""
+    c, db, _, _ = client
+    _add_failover_endpoint(db)
+    for endpoint in db.all(ModelEndpoint):
+        endpoint.protocol = "anthropic"
+        endpoint.operations = []
     monkeypatch.setattr(app_mod, "get_images_client", lambda *_: pytest.fail("unexpected upstream"))
     response = await c.post("/v1/images/generations", json={"model": "m1", "prompt": "mountain"}, headers=AUTH)
     assert response.status_code == 503

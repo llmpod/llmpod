@@ -80,8 +80,7 @@ class TestCapabilities:
         assert a.category_for_task("render") == ModelType.IMAGE
 
     def test_operations_by_category(self):
-        """端点 operations 按类别 + 架构派生。图像端点不低于任何聊天/嵌入能力
-        （否则数据面的「图像-only 端点」过滤失去判据），图生图能力按 pipeline 任务类型区分。"""
+        """端点 operations 按类别 + 架构派生。图生图能力按 pipeline 任务类型区分；网关不按该声明拦截请求。"""
         a = get_adapter("sglang")
         # 架构未知：保守只给生成，不承诺编辑
         assert a.faces_for("openai", ModelType.IMAGE) == [OPENAI_IMAGES_GENERATIONS]

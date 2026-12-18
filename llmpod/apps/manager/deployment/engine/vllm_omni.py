@@ -84,8 +84,8 @@ class VLLMOmniAdapter(VLLMBaseAdapter):
     #
     # 与 SGLang 那份清单**刻意各自独立**：两者证据来源不同（SGLang 逐 release 核过
     # pipeline_config 的 task 声明；这里是 vLLM-Omni 发布说明与外部文档对 FLUX Klein 系
-    # 标注的「文生图/编辑」能力），不能互相担保。未收录的架构一律按「仅文生图」保守处理——
-    # 上游对不支持 image conditioning 的模型回 400，不该由网关把请求路由过去。
+    # 标注的「文生图/编辑」能力），不能互相担保。未收录的架构按「仅文生图」声明——
+    # 编辑能力留给管理端探测或上游 400 反馈，网关不按 operations 拦截请求。
     # **均未真机实测。**
     _TI2I_ARCHITECTURES = frozenset(
         {
@@ -110,10 +110,9 @@ class VLLMOmniAdapter(VLLMBaseAdapter):
     ) -> list[str]:
         """图像端点是否承诺编辑面，取决于 pipeline 是否具备图像条件输入。
 
-        vLLM-Omni 的 ``/v1/images/edits`` 对所有模型都挂着，但对纯文生图模型回 400——
-        按类别一刀切声明两个面会把必然失败的请求路由过去。故以 ``architecture``
-        （diffusers ``_class_name``）区分：命中 TI2I 白名单才保留编辑面，架构未知同样
-        按最保守的「仅生成」处理。
+        vLLM-Omni 的 ``/v1/images/edits`` 对所有模型都挂着，但对纯文生图模型回 400，
+        因此按类别声明前用 ``architecture``（diffusers ``_class_name``）区分：命中 TI2I
+        白名单才声明编辑能力，架构未知按「仅生成」声明。网关按协议族选路，不据此拦截请求。
         """
         faces = super().faces_for(family, model_type, engine_version, architecture, model_ref=model_ref)
         if model_type == ModelType.IMAGE and not (architecture and architecture.casefold() in cls._TI2I_ARCHITECTURES):

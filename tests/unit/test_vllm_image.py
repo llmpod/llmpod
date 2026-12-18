@@ -46,9 +46,9 @@ class TestCapabilities:
         a.validate_category(ModelType.IMAGE)  # 不抛
 
     def test_image_operations_by_architecture(self):
-        """图像端点按模型架构派生承接面：只有具备图像条件输入的 pipeline 才承诺编辑。
+        """图像端点按模型架构派生操作声明：只有具备图像条件输入的 pipeline 才声明编辑。
 
-        架构未知（历史数据/未探测）保守只给生成，避免把 edits 请求路由到必然 400 的上游。
+        架构未知（历史数据/未探测）只声明生成；网关不按 operations 拦截请求，编辑能力由上游响应决定。
         """
         a = get_adapter("vllm-omni")
         assert a.faces_for("openai", ModelType.IMAGE) == [OPENAI_IMAGES_GENERATIONS]

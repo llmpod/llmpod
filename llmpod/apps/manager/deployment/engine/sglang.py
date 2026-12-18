@@ -319,15 +319,14 @@ class SGLangAdapter(EngineAdapter):
         ``/v1/images/edits``（TI2I，multipart），但**两者不是同一个能力**：T2I 纯文生图模型
         收到 edits 请求会回 400 ``input_reference is not supported for T2I models``。
 
-        按 ``model_type=image`` 一刀切声明两个面，会让网关把 edits 请求路由到不支持它的
-        端点，用户只能撞上游 400 才知道。故以 ``architecture``（diffusers ``_class_name``，
-        ``Model.architecture`` 存的值）区分：
+        按 ``model_type=image`` 一刀切声明两个面，会把 T2I 模型声明成支持编辑。
+        故以 ``architecture``（diffusers ``_class_name``，``Model.architecture`` 存的值）区分：
 
         - ``*TI2I*`` 系（如 ``QwenImage21Pipeline``）→ 生成 + 编辑
         - 其余 T2I 系（如 ``StableDiffusion3Pipeline``）→ 仅生成
 
-        ``architecture`` 未知（历史数据/未探测）时按最保守的「仅生成」处理：新端点默认不
-        承诺编辑能力，避免再次放行到必然 400 的路径。
+        ``architecture`` 未知（历史数据/未探测）时按「仅生成」声明：网关不按 operations
+        拦截请求，此类模型的编辑请求由上游自行判定。
         """
         faces = super().faces_for(family, model_type, engine_version, architecture, model_ref=model_ref)
         if model_type == ModelType.IMAGE and not (architecture and _is_ti2i_architecture(architecture)):

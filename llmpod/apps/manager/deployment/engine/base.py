@@ -333,8 +333,8 @@ class EngineAdapter(ABC):
           已裁，此处防御性返回空）。
         - openai 族：按类别得候选面 ∩ supported_operations（引擎面词表在此生效——
           词表没声明的面不投影），再按 protocol_floors 做版本地板裁剪（responses
-          低于地板不进清单，网关据此对老引擎早拒）。版本未知（None，部署未显式选
-          image_tag）不猜测、保守放行，由上游 404 反馈（与镜像解析的保守姿态一致）。
+          低于地板的部署不把它声明进 operations）。版本未知（None，部署未显式选
+          image_tag）不猜测、保守放行（与镜像解析的保守姿态一致）。
         ``architecture`` 供按模型架构细分能力的引擎使用（如图生图是否可用取决于
         pipeline 的任务类型）。同架构不同权重的差异可用 model_ref（来源或模型名）区分。
         """

@@ -245,13 +245,9 @@ def _failure_counts_toward_cooldown(e: Exception, candidate_count: int) -> bool:
 
 
 def _face_candidates(entry: RouteEntry, operation: str) -> tuple[RouteTarget, ...]:
-    """外部供应商按协议族分流，本地部署还须符合引擎实际支持的操作。"""
+    """按请求协议族挑选候选端点；端点声明的 operations 不参与运行时候选过滤，也不做协议转换。"""
     protocol = ADAPTERS[operation].protocol
-    return tuple(
-        t
-        for t in entry.targets
-        if t.protocol == protocol and (t.engine_type == "external" or operation in t.operations)
-    )
+    return tuple(t for t in entry.targets if t.protocol == protocol)
 
 
 def _note_endpoint_success(runtime, target: RouteTarget, hashes: list[str] | None, scope: str) -> None:

@@ -42,7 +42,7 @@ def _endpoint(
     api_key: str | None,
     now: datetime,
 ) -> ModelEndpoint:
-    """端点桩：按族给承接面（protocol=openai 只承接 chat → /v1/messages 无候选）。"""
+    """端点桩：按族声明操作（protocol=openai → /v1/messages 无同协议候选）。"""
     operations = [ANTHROPIC_MESSAGES, ANTHROPIC_COUNT_TOKENS] if protocol == "anthropic" else [OPENAI_CHAT]
     return ModelEndpoint(
         id=endpoint_id,

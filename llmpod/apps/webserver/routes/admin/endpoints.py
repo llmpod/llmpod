@@ -70,7 +70,7 @@ class CreateEndpointItem(BaseModel):
     served_model: str = Field(..., min_length=1, max_length=255, description="上游模型名（如 gpt-4o）")
     name: str | None = Field(None, min_length=1, max_length=255, description="端点展示名；缺省=served_model")
     operations: list[str] | None = Field(
-        None, description="可选探测操作，省略或空数组时只查模型清单，不限制外部端点分流"
+        None, description="可选探测操作，省略或空数组时只查模型清单；不参与网关运行时候选过滤"
     )
 
 
@@ -78,7 +78,7 @@ class CreateEndpointRequest(BaseModel):
     """登记入参：共享一份连接配置，收模型数组（1..100；单条录入即长度 1 的数组）。"""
 
     protocol: str = Field(
-        ..., pattern="^(openai|anthropic)$", description="协议族：openai | anthropic（网关按协议族匹配外部端点）"
+        ..., pattern="^(openai|anthropic)$", description="协议族：openai | anthropic（网关按协议族匹配端点）"
     )
     api_base: str = Field(..., min_length=1, max_length=512, description="转发基址（如 https://api.openai.com/v1）")
     api_key: str | None = Field(None, max_length=255, description="外部 API Key")

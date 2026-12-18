@@ -1356,8 +1356,8 @@ class DeploymentOrchestrator:
                     path=endpoint_path,
                     served_model=model.name,
                     name=name,
-                    # 承接面按族×类别×版本地板裁剪（responses 地板低即整个面不进清单，
-                    # 网关对该面早拒）；operations 是运行时候选过滤判据，不再是词表直抄。
+                    # 承接面按族×类别×版本地板裁剪（responses 地板低则整个面不进声明）；
+                    # operations 是端点声明的能力清单，不参与网关运行时候选过滤。
                     operations=adapter.faces_for(
                         protocol,
                         model.model_type,
