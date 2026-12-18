@@ -77,6 +77,7 @@ function findVoicePanelToggle(wrapper: ReturnType<typeof mount>) {
 beforeEach(() => {
   vi.clearAllMocks()
   hooksMock.confirm.mockResolvedValue(undefined)
+  document.body.innerHTML = ''
 })
 
 describe('AudioWorkspace 音色管理与 API Key 隔离', () => {
@@ -388,5 +389,104 @@ describe('AudioWorkspace 音色管理与 API Key 隔离', () => {
       '当前模型暂无已上传的自定义音色',
     )
     valid.wrapper.unmount()
+  })
+
+  it('语音合成卡片精简展示、细节参数与操作收进详情弹窗,失败重试原地替换且多条展示时间线', async () => {
+    let calls = 0
+    const synthesize = vi.fn(async () => {
+      calls += 1
+      if (calls === 1) {
+        const err = new Error('合成服务暂时不可用') as Error & { status?: number; code?: string }
+        err.status = 503
+        err.code = 'service_unavailable'
+        throw err
+      }
+      return {
+        audioUrl: `blob:tts-${calls}`,
+        audioSizeBytes: 16384,
+        requestId: `req-tts-${calls}`,
+        rawResponse: { request_id: `req-tts-${calls}`, format: 'wav' },
+      }
+    })
+    const listVoices = vi.fn(async () => ({ voices: ['alloy'], uploadedVoices: [] }))
+    const { wrapper } = mountWorkspace({ synthesize, listVoices })
+    await flushAll()
+
+    // 首次合成失败:展示居中失败轻卡片(非旧 alert 横条)
+    await wrapper.find('.lm-audio-studio__input textarea').setValue('您好，欢迎使用语音调试台。')
+    await wrapper.find('.lm-audio-studio__action-btn').trigger('click')
+    await flushAll()
+
+    expect(wrapper.find('.lm-audio-card__error-card').exists()).toBe(true)
+    expect(wrapper.find('.lm-audio-card__error').exists()).toBe(false)
+    expect(wrapper.find('.lm-audio-card__error-msg').text()).toContain('合成服务暂时不可用')
+    expect(wrapper.find('.lm-audio-card__error-tags').text()).toContain('HTTP 503')
+    expect(wrapper.find('.lm-audio-record__timeline').exists()).toBe(false)
+
+    // 点击「重试」原地替换为简洁语音卡片,不残留旧报错
+    const retryBtn = wrapper
+      .findAll('.lm-audio-card__error-actions button')
+      .find((btn) => btn.text().includes('重试'))
+    expect(retryBtn).toBeTruthy()
+    await retryBtn!.trigger('click')
+    await flushAll()
+
+    expect(synthesize).toHaveBeenCalledTimes(2)
+    expect(wrapper.findAll('.lm-audio-record')).toHaveLength(1)
+    expect(wrapper.find('.lm-audio-card__error-card').exists()).toBe(false)
+
+    const card = wrapper.find('.lm-audio-card')
+    expect(card.exists()).toBe(true)
+    expect(card.find('.lm-audio-player').exists()).toBe(true)
+    // 外层卡片不堆砌参数胶囊与底部遥测栏
+    expect(card.find('.lm-audio-card__tags').exists()).toBe(false)
+    expect(card.find('.lm-audio-card__telemetry').exists()).toBe(false)
+    expect(card.text()).not.toContain('req-tts-2')
+    expect(card.text()).not.toContain('复用参数重跑')
+    expect(card.text()).not.toContain('查看完整 JSON 响应')
+
+    // 点击「详情」打开详情弹窗,查看全部参数、遥测指标与操作
+    const detailBtn = card.find('button[aria-label="查看详情"]')
+    expect(detailBtn.exists()).toBe(true)
+    await detailBtn.trigger('click')
+    await flushAll()
+
+    const detailEl = document.querySelector('.lm-audio-detail')
+    expect(detailEl).not.toBeNull()
+    const detailText = detailEl?.textContent ?? ''
+    expect(detailText).toContain('您好，欢迎使用语音调试台。')
+    expect(detailText).toContain('qwen3-tts')
+    expect(detailText).toContain('音色 ID')
+    expect(detailText).toContain('alloy')
+    expect(detailText).toContain('req-tts-2')
+    expect(detailText).toContain('复用参数重跑')
+    expect(detailText).toContain('回填参数')
+    expect(detailText).toContain('完整 JSON')
+
+    // 从详情弹窗打开完整 JSON 响应抽屉
+    const jsonBtn = detailEl?.querySelector<HTMLButtonElement>(
+      'button[aria-label="查看完整 JSON 响应"]',
+    )
+    expect(jsonBtn).not.toBeNull()
+    jsonBtn!.click()
+    await flushAll()
+    expect(document.querySelector('.lm-json-drawer')?.textContent ?? '').toContain('req-tts-2')
+
+    // 从详情弹窗点击「复用参数重跑」产生第 2 条记录并展示多记录时间分隔线
+    const rerunBtn = Array.from(
+      detailEl?.querySelectorAll<HTMLButtonElement>('.lm-audio-detail__actions button') ?? [],
+    ).find((btn) => btn.textContent?.includes('复用参数重跑'))
+    expect(rerunBtn).toBeTruthy()
+    rerunBtn!.click()
+    await flushAll()
+
+    expect(synthesize).toHaveBeenCalledTimes(3)
+    expect(wrapper.findAll('.lm-audio-record')).toHaveLength(2)
+    const timelines = wrapper.findAll('.lm-audio-record__timeline-label')
+    expect(timelines).toHaveLength(2)
+    expect(timelines[0].text()).toMatch(/最新\s*·\s*\d{2}:\d{2}:\d{2}/)
+    expect(timelines[1].text()).toMatch(/^\d{2}:\d{2}:\d{2}$/)
+
+    wrapper.unmount()
   })
 })

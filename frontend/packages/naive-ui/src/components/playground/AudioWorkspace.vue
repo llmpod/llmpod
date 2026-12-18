@@ -5,7 +5,6 @@ import {
   ArrowUndoOutline,
   ChevronDownOutline,
   ChevronUpOutline,
-  CloseCircleOutline,
   CloseOutline,
   CloudUploadOutline,
   CodeSlashOutline,
@@ -13,6 +12,7 @@ import {
   DocumentTextOutline,
   DownloadOutline,
   FlaskOutline,
+  InformationCircleOutline,
   MicOutline,
   MusicalNotesOutline,
   RefreshOutline,
@@ -20,7 +20,7 @@ import {
   TrashBinOutline,
   TrashOutline,
 } from '@vicons/ionicons5'
-import { NButton, NIcon, NInput, NScrollbar, NSlider, NSwitch, NTooltip } from 'naive-ui'
+import { NButton, NIcon, NInput, NModal, NScrollbar, NSlider, NSwitch, NTooltip } from 'naive-ui'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { copyToClipboard } from '../../utils/clipboard'
 import LmSelect from '../form/LmSelect.vue'
@@ -134,6 +134,7 @@ const {
   cancelAsr,
   removeAsrRecord,
   reuseAsrRecord,
+  retryAsrRecord,
   clearAsrRecords,
 
   ttsParams,
@@ -148,7 +149,9 @@ const {
   runTts,
   cancelTts,
   removeTtsRecord,
+  reuseTtsRecord,
   rerunTtsRecord,
+  retryTtsRecord,
   clearTtsRecords,
   toggleTtsLivePlay,
   toggleTtsLiveMute,
@@ -165,6 +168,7 @@ const {
   cancelVoiceClone,
   removeVoiceCloneRecord,
   reuseVoiceCloneRecord,
+  retryVoiceCloneRecord,
   clearVoiceCloneRecords,
 } = useAudioPlayground({
   sender: props.sender,
@@ -684,6 +688,11 @@ function handleReuseAsr(record: PlaygroundAsrRecord) {
   message.success('已回填该次语音识别参数')
 }
 
+function handleReuseTts(record: PlaygroundTtsRecord) {
+  reuseTtsRecord(record)
+  message.success('已回填该次语音合成参数')
+}
+
 function handleRerunTts(record: PlaygroundTtsRecord) {
   if (props.apiKeyMissingReason) {
     emit('api-key-invalid')
@@ -695,9 +704,65 @@ function handleRerunTts(record: PlaygroundTtsRecord) {
   message.success('已复用参数并重新发起语音合成')
 }
 
+function handleRetryTts(record: PlaygroundTtsRecord) {
+  if (props.apiKeyMissingReason) {
+    emit('api-key-invalid')
+    message.warning(props.apiKeyMissingReason)
+    return
+  }
+  if (!hasSubModeModels.value) return
+  void retryTtsRecord(record)
+}
+
+function handleRetryAsr(record: PlaygroundAsrRecord) {
+  if (props.apiKeyMissingReason) {
+    emit('api-key-invalid')
+    message.warning(props.apiKeyMissingReason)
+    return
+  }
+  if (!hasSubModeModels.value) return
+  void retryAsrRecord(record)
+}
+
+function handleRetryClone(record: PlaygroundVoiceCloneRecord) {
+  if (props.apiKeyMissingReason) {
+    emit('api-key-invalid')
+    message.warning(props.apiKeyMissingReason)
+    return
+  }
+  if (!hasSubModeModels.value) return
+  void retryVoiceCloneRecord(record)
+}
+
 function handleReuseClone(record: PlaygroundVoiceCloneRecord) {
   reuseVoiceCloneRecord(record)
   message.success('已回填音色上传参数')
+}
+
+function formatRecordTime(timestamp?: number): string {
+  if (!timestamp) return ''
+  const date = new Date(timestamp)
+  if (Number.isNaN(date.getTime())) return ''
+  const hours = String(date.getHours()).padStart(2, '0')
+  const minutes = String(date.getMinutes()).padStart(2, '0')
+  const seconds = String(date.getSeconds()).padStart(2, '0')
+  return `${hours}:${minutes}:${seconds}`
+}
+
+function ttsStreamFormatLabel(format: PlaygroundTtsStreamFormat): string {
+  if (format === 'sse') return 'SSE 流式'
+  if (format === 'audio') return '音频流'
+  return '整包'
+}
+
+function ttsSourceSummary(record: PlaygroundTtsRecord): string {
+  if (record.synthesisMode === 'custom-voice') return record.voice || '上游默认'
+  if (record.synthesisMode === 'base') {
+    return record.refAudioSource === 'local'
+      ? record.refAudioLocalName || '本地文件'
+      : '音频链接'
+  }
+  return '文字描述'
 }
 
 function handleTtsSeekLive(record: PlaygroundTtsRecord, time: number) {
@@ -735,6 +800,55 @@ function openJsonInspector(
   jsonDrawerPayload.value = payload ?? {}
   jsonDrawerVisible.value = true
 }
+
+// ===== 语音调试结果详情弹窗(参数 / 文本 / 遥测 / JSON 统一收纳) =====
+type AudioDetailItem =
+  | { kind: 'tts'; record: PlaygroundTtsRecord }
+  | { kind: 'asr'; record: PlaygroundAsrRecord }
+  | { kind: 'voice-clone'; record: PlaygroundVoiceCloneRecord }
+
+const detailVisible = ref(false)
+const detailItem = ref<AudioDetailItem | null>(null)
+
+const detailModalTitle = computed(() => {
+  if (!detailItem.value) return '调试结果详情'
+  if (detailItem.value.kind === 'tts') return '语音合成详情'
+  if (detailItem.value.kind === 'asr') return '语音识别详情'
+  return '音色上传详情'
+})
+
+function openAudioDetail(item: AudioDetailItem) {
+  detailItem.value = item
+  detailVisible.value = true
+}
+
+function openDetailJson(item: AudioDetailItem) {
+  if (item.kind === 'tts') {
+    openJsonInspector(
+      item.record.status === 'error' ? '失败错误 JSON 详情' : '语音合成完整 JSON 响应',
+      item.record.requestId || `TTS #${item.record.id}`,
+      item.record.rawResponse,
+    )
+    return
+  }
+  if (item.kind === 'asr') {
+    openJsonInspector(
+      item.record.status === 'error' ? '失败错误 JSON 详情' : '语音识别完整 JSON 响应',
+      item.record.requestId || `ASR #${item.record.id}`,
+      item.record.rawResponse,
+    )
+    return
+  }
+  openJsonInspector(
+    item.record.status === 'error' ? '失败错误 JSON 详情' : '音色上传完整 JSON 响应',
+    item.record.requestId || `Clone #${item.record.id}`,
+    item.record.rawResponse,
+  )
+}
+
+watch(detailVisible, (visible) => {
+  if (!visible) jsonDrawerVisible.value = false
+})
 
 function getCodeSnapshot(): PlaygroundCodeSnapshot {
   return buildAudioCodeSnapshot(
@@ -1375,103 +1489,29 @@ defineExpose({ getCodeSnapshot })
 
         <n-scrollbar v-else class="lm-audio-studio__scroll">
           <div class="lm-audio-studio__stream">
-            <article v-for="record in asrRecords" :key="record.id" class="lm-audio-card">
-              <div class="lm-audio-card__head">
-                <div class="lm-audio-card__meta-wrap">
-                  <div class="lm-audio-card__title">{{ record.fileName }}</div>
-                  <div class="lm-audio-card__tags">
-                    <span class="lm-neutral-tag">{{ record.model }}</span>
-                    <span class="lm-neutral-tag">
-                      {{ record.task === 'translate' ? '翻译为英文' : '转写' }}
-                    </span>
-                    <span class="lm-neutral-tag">{{ record.responseFormat }}</span>
-                    <span v-if="record.stream" class="lm-neutral-tag">流式</span>
-                    <span v-if="record.detectedLanguage" class="lm-neutral-tag">
-                      语种: {{ record.detectedLanguage }}
-                    </span>
-                    <span v-if="record.durationSeconds !== undefined" class="lm-neutral-tag">
-                      音频 {{ record.durationSeconds.toFixed(1) }}s
-                    </span>
-                  </div>
-                </div>
-                <div class="lm-audio-card__ops">
-                  <n-button
-                    v-if="record.status === 'running'"
-                    size="tiny"
-                    quaternary
-                    type="error"
-                    @click="cancelAsr(record.id)"
-                  >
-                    取消识别
-                  </n-button>
-                  <template v-else>
-                    <n-button
-                      v-if="record.text"
-                      size="tiny"
-                      quaternary
-                      title="复制识别文本"
-                      @click="handleCopyText(record.text, '识别文本')"
-                    >
-                      <template #icon>
-                        <n-icon :component="CopyOutline" />
-                      </template>
-                      复制
-                    </n-button>
-                    <n-button
-                      v-if="record.text"
-                      size="tiny"
-                      quaternary
-                      title="导出文本/字幕"
-                      @click="handleExportAsrText(record)"
-                    >
-                      <template #icon>
-                        <n-icon :component="DownloadOutline" />
-                      </template>
-                      导出
-                    </n-button>
-                    <n-button
-                      size="tiny"
-                      quaternary
-                      title="删除记录"
-                      @click="removeAsrRecord(record.id)"
-                    >
-                      <template #icon>
-                        <n-icon :component="TrashOutline" />
-                      </template>
-                    </n-button>
-                  </template>
-                </div>
-              </div>
-
-              <AudioPlayerBar
-                v-if="record.audioUrl"
-                :src="record.audioUrl"
-                :stop-token="playbackStopSeq"
-              />
-
-              <div v-if="record.status === 'running'" class="lm-audio-card__loading">
-                <span class="lm-audio-card__spinner" />
-                <span>
-                  {{
-                    record.stream ? '正在流式接收识别结果' : '正在识别音频内容'
-                  }}
-                  · {{ record.elapsedSeconds.toFixed(1) }}s
+            <div
+              v-for="(record, recordIdx) in asrRecords"
+              :key="record.id"
+              class="lm-audio-record"
+            >
+              <div v-if="asrRecords.length > 1" class="lm-audio-record__timeline">
+                <span class="lm-audio-record__timeline-line" />
+                <span class="lm-audio-record__timeline-label">
+                  <template v-if="recordIdx === 0">最新</template>
+                  <template v-if="recordIdx === 0 && formatRecordTime(record.createdAt)"> · </template>
+                  {{ formatRecordTime(record.createdAt) || `#${asrRecords.length - recordIdx}` }}
                 </span>
+                <span class="lm-audio-record__timeline-line" />
               </div>
 
-              <div
-                v-if="record.status === 'running' && record.text"
-                class="lm-audio-card__transcript-wrap"
-              >
-                <div class="lm-audio-card__transcript lm-audio-card__transcript--streaming">
-                  {{ record.text }}
-                </div>
-              </div>
-
-              <div v-else-if="record.status === 'error'" class="lm-audio-card__error">
-                <n-icon :component="CloseCircleOutline" class="lm-audio-card__error-icon" />
-                <div class="lm-audio-card__error-body">
-                  <div class="lm-audio-card__error-msg">{{ record.error || '语音识别失败' }}</div>
+              <!-- 失败态:居中轻卡片,点击重试原地替换 -->
+              <div v-if="record.status === 'error'" class="lm-audio-card__error-wrap">
+                <div class="lm-audio-card__error-card">
+                  <div class="lm-audio-card__error-emblem">
+                    <n-icon :component="AlertCircleOutline" />
+                  </div>
+                  <div class="lm-audio-card__error-title">语音识别失败</div>
+                  <p class="lm-audio-card__error-msg">{{ record.error || '语音识别失败' }}</p>
                   <div v-if="errorTagsOf(record.errorDetail).length" class="lm-audio-card__error-tags">
                     <span
                       v-for="tag in errorTagsOf(record.errorDetail)"
@@ -1481,85 +1521,164 @@ defineExpose({ getCodeSnapshot })
                       {{ tag }}
                     </span>
                   </div>
-                </div>
-              </div>
-
-              <div v-else class="lm-audio-card__transcript-wrap">
-                <div class="lm-audio-card__transcript">
-                  {{ record.text || '（未识别到有效语音文本）' }}
-                </div>
-                <div v-if="record.segments.length > 0" class="lm-audio-card__segments">
-                  <div class="lm-audio-card__segments-title">
-                    <n-icon :component="DocumentTextOutline" />
-                    <span>时间轴分段（{{ record.segments.length }}）</span>
-                  </div>
-                  <div
-                    v-for="(seg, idx) in record.segments"
-                    :key="seg.id ?? idx"
-                    class="lm-audio-card__segment-row"
-                  >
-                    <code class="lm-audio-card__segment-time">
-                      {{ formatAudioTimestamp(seg.start) }} → {{ formatAudioTimestamp(seg.end) }}
-                    </code>
-                    <span class="lm-audio-card__segment-text">{{ seg.text }}</span>
-                  </div>
-                </div>
-              </div>
-
-              <footer class="lm-audio-card__telemetry">
-                <div class="lm-audio-card__metrics">
-                  <span class="lm-metric">
-                    <span class="lm-metric__key">耗时</span>
-                    <code class="lm-metric__val">{{ record.elapsedSeconds.toFixed(1) }}s</code>
-                  </span>
-                  <span class="lm-metric">
-                    <span class="lm-metric__key">大小</span>
-                    <code class="lm-metric__val">{{ formatByteSize(record.fileSize) }}</code>
-                  </span>
-                  <span v-if="record.usageSeconds !== undefined" class="lm-metric">
-                    <span class="lm-metric__key">用量</span>
-                    <code class="lm-metric__val">{{ record.usageSeconds.toFixed(1) }}s</code>
-                  </span>
-                  <span class="lm-metric">
-                    <span class="lm-metric__key">Request ID</span>
-                    <button
-                      v-if="record.requestId"
-                      type="button"
-                      class="lm-metric__copy"
-                      @click="handleCopyText(record.requestId, 'Request ID')"
+                  <div class="lm-audio-card__error-actions">
+                    <n-button
+                      size="small"
+                      type="primary"
+                      secondary
+                      :disabled="!hasSubModeModels"
+                      @click="handleRetryAsr(record)"
                     >
-                      <code>{{ record.requestId }}</code>
-                      <n-icon :component="CopyOutline" />
-                    </button>
-                    <code v-else class="lm-metric__val">—</code>
+                      <template #icon>
+                        <n-icon :component="RefreshOutline" />
+                      </template>
+                      重试
+                    </n-button>
+                    <n-button
+                      size="small"
+                      quaternary
+                      @click="
+                        openJsonInspector(
+                          '失败错误 JSON 详情',
+                          record.requestId || `ASR #${record.id}`,
+                          record.rawResponse,
+                        )
+                      "
+                    >
+                      <template #icon>
+                        <n-icon :component="CodeSlashOutline" />
+                      </template>
+                      JSON
+                    </n-button>
+                    <n-button
+                      size="small"
+                      quaternary
+                      title="移除失败记录"
+                      @click="removeAsrRecord(record.id)"
+                    >
+                      <template #icon>
+                        <n-icon :component="TrashOutline" />
+                      </template>
+                      移除
+                    </n-button>
+                  </div>
+                </div>
+              </div>
+
+              <!-- 正常/识别中态:精简聚焦音频与转写文本,参数与遥测收进详情 -->
+              <article v-else class="lm-audio-card">
+                <div class="lm-audio-card__head">
+                  <div class="lm-audio-card__title" :title="record.fileName">
+                    {{ record.fileName }}
+                  </div>
+                  <div class="lm-audio-card__ops">
+                    <n-button
+                      v-if="record.status === 'running'"
+                      size="tiny"
+                      quaternary
+                      type="error"
+                      @click="cancelAsr(record.id)"
+                    >
+                      取消识别
+                    </n-button>
+                    <template v-else>
+                      <n-button
+                        size="tiny"
+                        quaternary
+                        title="查看参数与遥测详情"
+                        aria-label="查看详情"
+                        @click="openAudioDetail({ kind: 'asr', record })"
+                      >
+                        <template #icon>
+                          <n-icon :component="InformationCircleOutline" />
+                        </template>
+                        详情
+                      </n-button>
+                      <n-button
+                        v-if="record.text"
+                        size="tiny"
+                        quaternary
+                        title="复制识别文本"
+                        aria-label="复制识别文本"
+                        @click="handleCopyText(record.text, '识别文本')"
+                      >
+                        <template #icon>
+                          <n-icon :component="CopyOutline" />
+                        </template>
+                      </n-button>
+                      <n-button
+                        v-if="record.text"
+                        size="tiny"
+                        quaternary
+                        title="导出文本/字幕"
+                        aria-label="导出文本"
+                        @click="handleExportAsrText(record)"
+                      >
+                        <template #icon>
+                          <n-icon :component="DownloadOutline" />
+                        </template>
+                      </n-button>
+                      <n-button
+                        size="tiny"
+                        quaternary
+                        title="删除记录"
+                        aria-label="删除记录"
+                        @click="removeAsrRecord(record.id)"
+                      >
+                        <template #icon>
+                          <n-icon :component="TrashOutline" />
+                        </template>
+                      </n-button>
+                    </template>
+                  </div>
+                </div>
+
+                <AudioPlayerBar
+                  v-if="record.audioUrl"
+                  :src="record.audioUrl"
+                  :stop-token="playbackStopSeq"
+                />
+
+                <div v-if="record.status === 'running'" class="lm-audio-card__loading">
+                  <span class="lm-audio-card__spinner" />
+                  <span>
+                    {{ record.stream ? '正在流式接收识别结果' : '正在识别音频内容' }}
+                    · {{ record.elapsedSeconds.toFixed(1) }}s
                   </span>
                 </div>
-                <div v-if="record.status !== 'running'" class="lm-audio-card__tele-ops">
-                  <n-button size="tiny" quaternary @click="handleReuseAsr(record)">
-                    <template #icon>
-                      <n-icon :component="RefreshOutline" />
-                    </template>
-                    回填参数
-                  </n-button>
-                  <n-button
-                    size="tiny"
-                    quaternary
-                    @click="
-                      openJsonInspector(
-                        record.status === 'error' ? '失败错误 JSON 详情' : '语音识别完整 JSON 响应',
-                        record.requestId || `ASR #${record.id}`,
-                        record.rawResponse,
-                      )
-                    "
-                  >
-                    <template #icon>
-                      <n-icon :component="CodeSlashOutline" />
-                    </template>
-                    查看完整 JSON 响应
-                  </n-button>
+
+                <div
+                  v-if="record.status === 'running' && record.text"
+                  class="lm-audio-card__transcript-wrap"
+                >
+                  <div class="lm-audio-card__transcript lm-audio-card__transcript--streaming">
+                    {{ record.text }}
+                  </div>
                 </div>
-              </footer>
-            </article>
+
+                <div v-else-if="record.status === 'done'" class="lm-audio-card__transcript-wrap">
+                  <div class="lm-audio-card__transcript">
+                    {{ record.text || '（未识别到有效语音文本）' }}
+                  </div>
+                  <div v-if="record.segments.length > 0" class="lm-audio-card__segments">
+                    <div class="lm-audio-card__segments-title">
+                      <n-icon :component="DocumentTextOutline" />
+                      <span>时间轴分段（{{ record.segments.length }}）</span>
+                    </div>
+                    <div
+                      v-for="(seg, idx) in record.segments"
+                      :key="seg.id ?? idx"
+                      class="lm-audio-card__segment-row"
+                    >
+                      <code class="lm-audio-card__segment-time">
+                        {{ formatAudioTimestamp(seg.start) }} → {{ formatAudioTimestamp(seg.end) }}
+                      </code>
+                      <span class="lm-audio-card__segment-text">{{ seg.text }}</span>
+                    </div>
+                  </div>
+                </div>
+              </article>
+            </div>
           </div>
         </n-scrollbar>
 
@@ -1711,131 +1830,32 @@ defineExpose({ getCodeSnapshot })
 
         <n-scrollbar v-else class="lm-audio-studio__scroll">
           <div class="lm-audio-studio__stream">
-            <article v-for="record in ttsRecords" :key="record.id" class="lm-audio-card">
-              <div class="lm-audio-card__head">
-                <div class="lm-audio-card__meta-wrap">
-                  <p class="lm-audio-card__prompt">{{ record.input }}</p>
-                  <div class="lm-audio-card__tags">
-                    <span class="lm-neutral-tag">{{ record.model }}</span>
-                    <span class="lm-neutral-tag">
-                      {{ ttsSynthesisModeLabel(record.synthesisMode) }}
-                    </span>
-                    <span
-                      v-if="record.synthesisMode === 'custom-voice'"
-                      class="lm-neutral-tag"
-                    >
-                      音色: {{ record.voice || '上游默认' }}
-                    </span>
-                    <span v-if="record.synthesisMode === 'base'" class="lm-neutral-tag">
-                      参考音频:
-                      {{
-                        record.refAudioSource === 'local'
-                          ? record.refAudioLocalName || '本地文件'
-                          : '音频链接'
-                      }}
-                    </span>
-                    <span class="lm-neutral-tag">
-                      {{ record.responseFormat.toUpperCase() }} · {{ record.speed.toFixed(2) }}x
-                    </span>
-                    <span v-if="record.streamFormat !== 'none'" class="lm-neutral-tag">
-                      {{ record.streamFormat === 'sse' ? 'SSE 流式' : '音频流' }}
-                    </span>
-                    <span v-if="record.sampleRate" class="lm-neutral-tag">
-                      采样率 {{ record.sampleRate }}Hz
-                    </span>
-                    <span
-                      v-if="parseOptionalSeed(record.seed) !== undefined"
-                      class="lm-neutral-tag"
-                    >
-                      seed: {{ parseOptionalSeed(record.seed) }}
-                    </span>
-                    <span
-                      v-if="parseOptionalMaxNewTokens(record.maxNewTokens) !== undefined"
-                      class="lm-neutral-tag"
-                    >
-                      max_new_tokens: {{ parseOptionalMaxNewTokens(record.maxNewTokens) }}
-                    </span>
-                  </div>
-                  <p
-                    v-if="record.synthesisMode === 'voice-design'"
-                    class="lm-audio-card__subdesc"
-                  >
-                    音色描述：{{ record.voiceDesignInstructions }}
-                  </p>
-                  <p
-                    v-else-if="
-                      record.synthesisMode === 'base' &&
-                      record.refAudioSource === 'url' &&
-                      record.refAudioUrl
-                    "
-                    class="lm-audio-card__subdesc"
-                  >
-                    参考链接：{{ record.refAudioUrl }}
-                  </p>
-                  <p
-                    v-if="record.synthesisMode === 'base' && record.refText"
-                    class="lm-audio-card__subdesc"
-                  >
-                    样本原文：{{ record.refText }}
-                  </p>
-                </div>
-                <div class="lm-audio-card__ops">
-                  <n-button
-                    v-if="record.status === 'running'"
-                    size="tiny"
-                    quaternary
-                    type="error"
-                    @click="cancelTts(record.id)"
-                  >
-                    取消合成
-                  </n-button>
-                  <template v-else>
-                    <n-button
-                      v-if="record.downloadUrl || record.audioUrl"
-                      size="tiny"
-                      quaternary
-                      title="下载音频"
-                      @click="handleDownloadTts(record)"
-                    >
-                      <template #icon>
-                        <n-icon :component="DownloadOutline" />
-                      </template>
-                      下载
-                    </n-button>
-                    <n-button
-                      size="tiny"
-                      quaternary
-                      title="删除记录"
-                      @click="removeTtsRecord(record.id)"
-                    >
-                      <template #icon>
-                        <n-icon :component="TrashOutline" />
-                      </template>
-                    </n-button>
-                  </template>
-                </div>
-              </div>
-
-              <div v-if="record.status === 'running'" class="lm-audio-card__loading">
-                <span class="lm-audio-card__spinner" />
-                <span>
-                  正在合成语音波形 · {{ record.elapsedSeconds.toFixed(1) }}s
-                  <template
-                    v-if="record.streamFormat !== 'none' && (record.streamChunks ?? 0) > 0"
-                  >
-                    · 已接收 {{ record.streamChunks ?? 0 }} 块 /
-                    {{ formatByteSize(record.streamBytes) }}
-                  </template>
+            <div
+              v-for="(record, recordIdx) in ttsRecords"
+              :key="record.id"
+              class="lm-audio-record"
+            >
+              <div v-if="ttsRecords.length > 1" class="lm-audio-record__timeline">
+                <span class="lm-audio-record__timeline-line" />
+                <span class="lm-audio-record__timeline-label">
+                  <template v-if="recordIdx === 0">最新</template>
+                  <template v-if="recordIdx === 0 && formatRecordTime(record.createdAt)"> · </template>
+                  {{ formatRecordTime(record.createdAt) || `#${ttsRecords.length - recordIdx}` }}
                 </span>
+                <span class="lm-audio-record__timeline-line" />
               </div>
 
-              <div v-else-if="record.status === 'error'" class="lm-audio-card__error">
-                <n-icon :component="CloseCircleOutline" class="lm-audio-card__error-icon" />
-                <div class="lm-audio-card__error-body">
-                  <div class="lm-audio-card__error-msg">{{ record.error || '语音合成失败' }}</div>
-                  <div v-if="isPayloadTooLarge(record)" class="lm-audio-card__error-hint">
-                    请求体过大（HTTP 413）：请压缩或裁剪参考音频/文本，或改用可访问的音频直链后重试。
+              <!-- 失败态:居中轻卡片,点击重试原地替换 -->
+              <div v-if="record.status === 'error'" class="lm-audio-card__error-wrap">
+                <div class="lm-audio-card__error-card">
+                  <div class="lm-audio-card__error-emblem">
+                    <n-icon :component="AlertCircleOutline" />
                   </div>
+                  <div class="lm-audio-card__error-title">语音合成失败</div>
+                  <p class="lm-audio-card__error-msg">{{ record.error || '语音合成失败' }}</p>
+                  <p v-if="isPayloadTooLarge(record)" class="lm-audio-card__error-hint">
+                    请求体过大（HTTP 413）：请压缩或裁剪参考音频/文本，或改用可访问的音频直链后重试。
+                  </p>
                   <div v-if="errorTagsOf(record.errorDetail).length" class="lm-audio-card__error-tags">
                     <span
                       v-for="tag in errorTagsOf(record.errorDetail)"
@@ -1845,88 +1865,142 @@ defineExpose({ getCodeSnapshot })
                       {{ tag }}
                     </span>
                   </div>
-                </div>
-              </div>
-
-              <AudioPlayerBar
-                v-if="
-                  (record.status === 'running' &&
-                    (record.streamChunks ?? 0) > 0 &&
-                    record.liveActive) ||
-                  (record.status === 'done' && (record.audioUrl || record.liveActive))
-                "
-                :src="record.audioUrl || ''"
-                :live-active="Boolean(record.liveActive)"
-                :live-playing="Boolean(record.livePlaying)"
-                :live-muted="Boolean(record.liveMuted)"
-                :live-current-time="record.liveCurrentTime ?? 0"
-                :live-total-duration="record.liveTotalDuration ?? null"
-                :stop-token="playbackStopSeq"
-                @toggle-live-play="toggleTtsLivePlay(record.id)"
-                @toggle-live-mute="toggleTtsLiveMute(record.id)"
-                @seek-live="handleTtsSeekLive(record, $event)"
-              />
-
-              <div v-if="record.truncated" class="lm-audio-card__truncated-warning" role="alert">
-                <n-icon :component="AlertCircleOutline" />
-                <span>{{ AUDIO_TRUNCATED_WARNING }}</span>
-              </div>
-
-              <footer class="lm-audio-card__telemetry">
-                <div class="lm-audio-card__metrics">
-                  <span class="lm-metric">
-                    <span class="lm-metric__key">耗时</span>
-                    <code class="lm-metric__val">{{ record.elapsedSeconds.toFixed(1) }}s</code>
-                  </span>
-                  <span class="lm-metric">
-                    <span class="lm-metric__key">大小</span>
-                    <code class="lm-metric__val">{{ formatByteSize(record.audioSizeBytes) }}</code>
-                  </span>
-                  <span class="lm-metric">
-                    <span class="lm-metric__key">Request ID</span>
-                    <button
-                      v-if="record.requestId"
-                      type="button"
-                      class="lm-metric__copy"
-                      @click="handleCopyText(record.requestId, 'Request ID')"
+                  <div class="lm-audio-card__error-actions">
+                    <n-button
+                      size="small"
+                      type="primary"
+                      secondary
+                      :disabled="!hasSubModeModels"
+                      @click="handleRetryTts(record)"
                     >
-                      <code>{{ record.requestId }}</code>
-                      <n-icon :component="CopyOutline" />
-                    </button>
-                    <code v-else class="lm-metric__val">—</code>
+                      <template #icon>
+                        <n-icon :component="RefreshOutline" />
+                      </template>
+                      重试
+                    </n-button>
+                    <n-button
+                      size="small"
+                      quaternary
+                      @click="
+                        openJsonInspector(
+                          '失败错误 JSON 详情',
+                          record.requestId || `TTS #${record.id}`,
+                          record.rawResponse,
+                        )
+                      "
+                    >
+                      <template #icon>
+                        <n-icon :component="CodeSlashOutline" />
+                      </template>
+                      JSON
+                    </n-button>
+                    <n-button
+                      size="small"
+                      quaternary
+                      title="移除失败记录"
+                      @click="removeTtsRecord(record.id)"
+                    >
+                      <template #icon>
+                        <n-icon :component="TrashOutline" />
+                      </template>
+                      移除
+                    </n-button>
+                  </div>
+                </div>
+              </div>
+
+              <!-- 正常/合成中态:极简语音播放器卡片,参数与遥测收进详情弹窗 -->
+              <article v-else class="lm-audio-card">
+                <div class="lm-audio-card__head">
+                  <p class="lm-audio-card__prompt" :title="record.input">{{ record.input }}</p>
+                  <div class="lm-audio-card__ops">
+                    <n-button
+                      v-if="record.status === 'running'"
+                      size="tiny"
+                      quaternary
+                      type="error"
+                      @click="cancelTts(record.id)"
+                    >
+                      取消合成
+                    </n-button>
+                    <template v-else>
+                      <n-button
+                        size="tiny"
+                        quaternary
+                        title="查看参数与遥测详情"
+                        aria-label="查看详情"
+                        @click="openAudioDetail({ kind: 'tts', record })"
+                      >
+                        <template #icon>
+                          <n-icon :component="InformationCircleOutline" />
+                        </template>
+                        详情
+                      </n-button>
+                      <n-button
+                        v-if="record.downloadUrl || record.audioUrl"
+                        size="tiny"
+                        quaternary
+                        title="下载音频"
+                        aria-label="下载音频"
+                        @click="handleDownloadTts(record)"
+                      >
+                        <template #icon>
+                          <n-icon :component="DownloadOutline" />
+                        </template>
+                      </n-button>
+                      <n-button
+                        size="tiny"
+                        quaternary
+                        title="删除记录"
+                        aria-label="删除记录"
+                        @click="removeTtsRecord(record.id)"
+                      >
+                        <template #icon>
+                          <n-icon :component="TrashOutline" />
+                        </template>
+                      </n-button>
+                    </template>
+                  </div>
+                </div>
+
+                <div v-if="record.status === 'running'" class="lm-audio-card__loading">
+                  <span class="lm-audio-card__spinner" />
+                  <span>
+                    正在合成 · {{ record.elapsedSeconds.toFixed(1) }}s
+                    <template
+                      v-if="record.streamFormat !== 'none' && (record.streamChunks ?? 0) > 0"
+                    >
+                      · 已接收 {{ record.streamChunks ?? 0 }} 块 /
+                      {{ formatByteSize(record.streamBytes) }}
+                    </template>
                   </span>
                 </div>
-                <div v-if="record.status !== 'running'" class="lm-audio-card__tele-ops">
-                  <n-button
-                    size="tiny"
-                    quaternary
-                    :disabled="!hasSubModeModels"
-                    @click="handleRerunTts(record)"
-                  >
-                    <template #icon>
-                      <n-icon :component="RefreshOutline" />
-                    </template>
-                    复用参数重跑
-                  </n-button>
-                  <n-button
-                    size="tiny"
-                    quaternary
-                    @click="
-                      openJsonInspector(
-                        record.status === 'error' ? '失败错误 JSON 详情' : '语音合成完整 JSON 响应',
-                        record.requestId || `TTS #${record.id}`,
-                        record.rawResponse,
-                      )
-                    "
-                  >
-                    <template #icon>
-                      <n-icon :component="CodeSlashOutline" />
-                    </template>
-                    查看完整 JSON 响应
-                  </n-button>
+
+                <AudioPlayerBar
+                  v-if="
+                    (record.status === 'running' &&
+                      (record.streamChunks ?? 0) > 0 &&
+                      record.liveActive) ||
+                    (record.status === 'done' && (record.audioUrl || record.liveActive))
+                  "
+                  :src="record.audioUrl || ''"
+                  :live-active="Boolean(record.liveActive)"
+                  :live-playing="Boolean(record.livePlaying)"
+                  :live-muted="Boolean(record.liveMuted)"
+                  :live-current-time="record.liveCurrentTime ?? 0"
+                  :live-total-duration="record.liveTotalDuration ?? null"
+                  :stop-token="playbackStopSeq"
+                  @toggle-live-play="toggleTtsLivePlay(record.id)"
+                  @toggle-live-mute="toggleTtsLiveMute(record.id)"
+                  @seek-live="handleTtsSeekLive(record, $event)"
+                />
+
+                <div v-if="record.truncated" class="lm-audio-card__truncated-warning" role="alert">
+                  <n-icon :component="AlertCircleOutline" />
+                  <span>{{ AUDIO_TRUNCATED_WARNING }}</span>
                 </div>
-              </footer>
-            </article>
+              </article>
+            </div>
           </div>
         </n-scrollbar>
 
@@ -2061,9 +2135,85 @@ defineExpose({ getCodeSnapshot })
 
         <n-scrollbar v-else class="lm-audio-studio__scroll">
           <div class="lm-audio-studio__stream">
-            <article v-for="record in voiceCloneRecords" :key="record.id" class="lm-audio-card">
-              <div class="lm-audio-card__head">
-                <div class="lm-audio-card__meta-wrap">
+            <div
+              v-for="(record, recordIdx) in voiceCloneRecords"
+              :key="record.id"
+              class="lm-audio-record"
+            >
+              <div v-if="voiceCloneRecords.length > 1" class="lm-audio-record__timeline">
+                <span class="lm-audio-record__timeline-line" />
+                <span class="lm-audio-record__timeline-label">
+                  <template v-if="recordIdx === 0">最新</template>
+                  <template v-if="recordIdx === 0 && formatRecordTime(record.createdAt)"> · </template>
+                  {{ formatRecordTime(record.createdAt) || `#${voiceCloneRecords.length - recordIdx}` }}
+                </span>
+                <span class="lm-audio-record__timeline-line" />
+              </div>
+
+              <!-- 失败态:居中轻卡片,点击重试原地替换 -->
+              <div v-if="record.status === 'error'" class="lm-audio-card__error-wrap">
+                <div class="lm-audio-card__error-card">
+                  <div class="lm-audio-card__error-emblem">
+                    <n-icon :component="AlertCircleOutline" />
+                  </div>
+                  <div class="lm-audio-card__error-title">音色上传失败</div>
+                  <p class="lm-audio-card__error-msg">{{ record.error || '音色上传失败' }}</p>
+                  <div v-if="errorTagsOf(record.errorDetail).length" class="lm-audio-card__error-tags">
+                    <span
+                      v-for="tag in errorTagsOf(record.errorDetail)"
+                      :key="tag"
+                      class="lm-audio-card__error-tag"
+                    >
+                      {{ tag }}
+                    </span>
+                  </div>
+                  <div class="lm-audio-card__error-actions">
+                    <n-button
+                      size="small"
+                      type="primary"
+                      secondary
+                      :disabled="!hasSubModeModels"
+                      @click="handleRetryClone(record)"
+                    >
+                      <template #icon>
+                        <n-icon :component="RefreshOutline" />
+                      </template>
+                      重试
+                    </n-button>
+                    <n-button
+                      size="small"
+                      quaternary
+                      @click="
+                        openJsonInspector(
+                          '失败错误 JSON 详情',
+                          record.requestId || `Clone #${record.id}`,
+                          record.rawResponse,
+                        )
+                      "
+                    >
+                      <template #icon>
+                        <n-icon :component="CodeSlashOutline" />
+                      </template>
+                      JSON
+                    </n-button>
+                    <n-button
+                      size="small"
+                      quaternary
+                      title="移除失败记录"
+                      @click="removeVoiceCloneRecord(record.id)"
+                    >
+                      <template #icon>
+                        <n-icon :component="TrashOutline" />
+                      </template>
+                      移除
+                    </n-button>
+                  </div>
+                </div>
+              </div>
+
+              <!-- 正常/上传中态:精简展示音色名、ID 与样本试听,细节收进详情弹窗 -->
+              <article v-else class="lm-audio-card">
+                <div class="lm-audio-card__head">
                   <div class="lm-audio-card__title-row">
                     <span class="lm-audio-card__title">{{ record.voiceName }}</span>
                     <button
@@ -2077,130 +2227,67 @@ defineExpose({ getCodeSnapshot })
                       <n-icon :component="CopyOutline" />
                     </button>
                   </div>
-                  <div class="lm-audio-card__tags">
-                    <span class="lm-neutral-tag">{{ record.model }}</span>
-                    <span class="lm-neutral-tag">样本: {{ record.referenceAudioName }}</span>
-                  </div>
-                </div>
-                <div class="lm-audio-card__ops">
-                  <n-button
-                    v-if="record.status === 'running'"
-                    size="tiny"
-                    quaternary
-                    type="error"
-                    @click="cancelVoiceClone(record.id)"
-                  >
-                    取消
-                  </n-button>
-                  <template v-else>
+                  <div class="lm-audio-card__ops">
                     <n-button
-                      v-if="record.voiceId"
-                      size="tiny"
-                      type="primary"
-                      secondary
-                      @click="handleUseVoiceInTts(record.voiceId, record.model)"
-                    >
-                      用于语音合成
-                    </n-button>
-                    <n-button
+                      v-if="record.status === 'running'"
                       size="tiny"
                       quaternary
-                      title="仅删除本地记录"
-                      @click="removeVoiceCloneRecord(record.id)"
+                      type="error"
+                      @click="cancelVoiceClone(record.id)"
                     >
-                      <template #icon>
-                        <n-icon :component="TrashOutline" />
-                      </template>
-                      仅删本地记录
+                      取消
                     </n-button>
-                  </template>
-                </div>
-              </div>
-
-              <div v-if="record.status === 'running'" class="lm-audio-card__loading">
-                <span class="lm-audio-card__spinner" />
-                <span>
-                  正在上传参考样本并注册音色 · {{ record.elapsedSeconds.toFixed(1) }}s
-                </span>
-              </div>
-
-              <div v-else-if="record.status === 'error'" class="lm-audio-card__error">
-                <n-icon :component="CloseCircleOutline" class="lm-audio-card__error-icon" />
-                <div class="lm-audio-card__error-body">
-                  <div class="lm-audio-card__error-msg">{{ record.error || '音色上传失败' }}</div>
-                  <div v-if="errorTagsOf(record.errorDetail).length" class="lm-audio-card__error-tags">
-                    <span
-                      v-for="tag in errorTagsOf(record.errorDetail)"
-                      :key="tag"
-                      class="lm-audio-card__error-tag"
-                    >
-                      {{ tag }}
-                    </span>
+                    <template v-else>
+                      <n-button
+                        v-if="record.voiceId"
+                        size="tiny"
+                        type="primary"
+                        secondary
+                        @click="handleUseVoiceInTts(record.voiceId, record.model)"
+                      >
+                        用于语音合成
+                      </n-button>
+                      <n-button
+                        size="tiny"
+                        quaternary
+                        title="查看参数与遥测详情"
+                        aria-label="查看详情"
+                        @click="openAudioDetail({ kind: 'voice-clone', record })"
+                      >
+                        <template #icon>
+                          <n-icon :component="InformationCircleOutline" />
+                        </template>
+                        详情
+                      </n-button>
+                      <n-button
+                        size="tiny"
+                        quaternary
+                        title="仅删除本地记录"
+                        aria-label="仅删除本地记录"
+                        @click="removeVoiceCloneRecord(record.id)"
+                      >
+                        <template #icon>
+                          <n-icon :component="TrashOutline" />
+                        </template>
+                      </n-button>
+                    </template>
                   </div>
                 </div>
-              </div>
 
-              <template v-else>
-                <div v-if="record.referenceAudioUrl" class="lm-audio-card__compare">
-                  <div class="lm-audio-card__compare-col">
-                    <span class="lm-audio-card__compare-label">原始参考样本</span>
-                    <AudioPlayerBar
-                      :src="record.referenceAudioUrl"
-                      :stop-token="playbackStopSeq"
-                    />
-                  </div>
-                </div>
-                <div v-if="record.referenceText" class="lm-audio-card__preview-quote">
-                  样本原文：{{ record.referenceText }}
-                </div>
-              </template>
-
-              <footer class="lm-audio-card__telemetry">
-                <div class="lm-audio-card__metrics">
-                  <span class="lm-metric">
-                    <span class="lm-metric__key">耗时</span>
-                    <code class="lm-metric__val">{{ record.elapsedSeconds.toFixed(1) }}s</code>
-                  </span>
-                  <span class="lm-metric">
-                    <span class="lm-metric__key">Request ID</span>
-                    <button
-                      v-if="record.requestId"
-                      type="button"
-                      class="lm-metric__copy"
-                      @click="handleCopyText(record.requestId, 'Request ID')"
-                    >
-                      <code>{{ record.requestId }}</code>
-                      <n-icon :component="CopyOutline" />
-                    </button>
-                    <code v-else class="lm-metric__val">—</code>
+                <div v-if="record.status === 'running'" class="lm-audio-card__loading">
+                  <span class="lm-audio-card__spinner" />
+                  <span>
+                    正在上传参考样本并注册音色 · {{ record.elapsedSeconds.toFixed(1) }}s
                   </span>
                 </div>
-                <div v-if="record.status !== 'running'" class="lm-audio-card__tele-ops">
-                  <n-button size="tiny" quaternary @click="handleReuseClone(record)">
-                    <template #icon>
-                      <n-icon :component="RefreshOutline" />
-                    </template>
-                    回填参数
-                  </n-button>
-                  <n-button
-                    size="tiny"
-                    quaternary
-                    @click="
-                      openJsonInspector(
-                        record.status === 'error' ? '失败错误 JSON 详情' : '音色上传完整 JSON 响应',
-                        record.requestId || `Clone #${record.id}`,
-                        record.rawResponse,
-                      )
-                    "
-                  >
-                    <template #icon>
-                      <n-icon :component="CodeSlashOutline" />
-                    </template>
-                    查看完整 JSON 响应
-                  </n-button>
-                </div>
-              </footer>
-            </article>
+
+                <AudioPlayerBar
+                  v-else-if="record.referenceAudioUrl"
+                  :src="record.referenceAudioUrl"
+                  :stop-token="playbackStopSeq"
+                />
+              </article>
+            </div>
           </div>
         </n-scrollbar>
 
@@ -2283,6 +2370,571 @@ defineExpose({ getCodeSnapshot })
       </template>
 
     </section>
+
+    <!-- 语音调试结果详情弹窗(参数、文本、遥测与扩展操作集中收纳) -->
+    <n-modal
+      v-model:show="detailVisible"
+      preset="card"
+      :bordered="false"
+      :close-on-esc="!jsonDrawerVisible"
+      :style="{ width: '56rem', maxWidth: '94vw' }"
+      :title="detailModalTitle"
+    >
+      <div v-if="detailItem" class="lm-audio-detail">
+        <!-- 1. 语音合成详情 -->
+        <template v-if="detailItem.kind === 'tts'">
+          <div class="lm-audio-detail__body">
+            <div class="lm-audio-detail__block">
+              <div class="lm-audio-detail__block-head">
+                <span class="lm-audio-detail__label">朗读文本</span>
+                <button
+                  type="button"
+                  class="lm-audio-detail__copy-btn"
+                  aria-label="复制朗读文本"
+                  title="复制朗读文本"
+                  @click="handleCopyText(detailItem.record.input, '朗读文本')"
+                >
+                  <n-icon :size="13" :component="CopyOutline" />
+                  <span>复制</span>
+                </button>
+              </div>
+              <p class="lm-audio-detail__text">{{ detailItem.record.input }}</p>
+            </div>
+
+            <div
+              v-if="
+                detailItem.record.synthesisMode === 'voice-design' &&
+                detailItem.record.voiceDesignInstructions
+              "
+              class="lm-audio-detail__block"
+            >
+              <div class="lm-audio-detail__block-head">
+                <span class="lm-audio-detail__label">音色描述</span>
+                <button
+                  type="button"
+                  class="lm-audio-detail__copy-btn"
+                  aria-label="复制音色描述"
+                  title="复制音色描述"
+                  @click="handleCopyText(detailItem.record.voiceDesignInstructions, '音色描述')"
+                >
+                  <n-icon :size="13" :component="CopyOutline" />
+                  <span>复制</span>
+                </button>
+              </div>
+              <p class="lm-audio-detail__text">{{ detailItem.record.voiceDesignInstructions }}</p>
+            </div>
+
+            <div
+              v-if="
+                detailItem.record.synthesisMode === 'custom-voice' &&
+                detailItem.record.instructions.trim()
+              "
+              class="lm-audio-detail__block"
+            >
+              <div class="lm-audio-detail__block-head">
+                <span class="lm-audio-detail__label">风格指令</span>
+                <button
+                  type="button"
+                  class="lm-audio-detail__copy-btn"
+                  aria-label="复制风格指令"
+                  title="复制风格指令"
+                  @click="handleCopyText(detailItem.record.instructions, '风格指令')"
+                >
+                  <n-icon :size="13" :component="CopyOutline" />
+                  <span>复制</span>
+                </button>
+              </div>
+              <p class="lm-audio-detail__text">{{ detailItem.record.instructions }}</p>
+            </div>
+
+            <div
+              v-if="
+                detailItem.record.synthesisMode === 'base' &&
+                detailItem.record.refAudioSource === 'url' &&
+                detailItem.record.refAudioUrl
+              "
+              class="lm-audio-detail__block"
+            >
+              <div class="lm-audio-detail__block-head">
+                <span class="lm-audio-detail__label">参考音频链接</span>
+                <button
+                  type="button"
+                  class="lm-audio-detail__copy-btn"
+                  aria-label="复制参考链接"
+                  title="复制参考链接"
+                  @click="handleCopyText(detailItem.record.refAudioUrl, '参考链接')"
+                >
+                  <n-icon :size="13" :component="CopyOutline" />
+                  <span>复制</span>
+                </button>
+              </div>
+              <p class="lm-audio-detail__text">{{ detailItem.record.refAudioUrl }}</p>
+            </div>
+
+            <div
+              v-if="detailItem.record.synthesisMode === 'base' && detailItem.record.refText"
+              class="lm-audio-detail__block"
+            >
+              <div class="lm-audio-detail__block-head">
+                <span class="lm-audio-detail__label">样本原文</span>
+                <button
+                  type="button"
+                  class="lm-audio-detail__copy-btn"
+                  aria-label="复制样本原文"
+                  title="复制样本原文"
+                  @click="handleCopyText(detailItem.record.refText, '样本原文')"
+                >
+                  <n-icon :size="13" :component="CopyOutline" />
+                  <span>复制</span>
+                </button>
+              </div>
+              <p class="lm-audio-detail__text">{{ detailItem.record.refText }}</p>
+            </div>
+
+            <div class="lm-audio-detail__meta">
+              <div class="lm-audio-detail__meta-item lm-audio-detail__meta-item--full">
+                <span>模型</span>
+                <strong :title="detailItem.record.model">{{ detailItem.record.model }}</strong>
+              </div>
+              <div class="lm-audio-detail__meta-item">
+                <span>合成方式</span>
+                <strong>{{ ttsSynthesisModeLabel(detailItem.record.synthesisMode) }}</strong>
+              </div>
+              <div class="lm-audio-detail__meta-item">
+                <span>{{ detailItem.record.synthesisMode === 'base' ? '参考音频' : '音色' }}</span>
+                <strong :title="ttsSourceSummary(detailItem.record)">
+                  {{ ttsSourceSummary(detailItem.record) }}
+                </strong>
+              </div>
+              <div class="lm-audio-detail__meta-item">
+                <span>输出格式</span>
+                <strong>{{ detailItem.record.responseFormat.toUpperCase() }}</strong>
+              </div>
+              <div class="lm-audio-detail__meta-item">
+                <span>传输方式</span>
+                <strong>{{ ttsStreamFormatLabel(detailItem.record.streamFormat) }}</strong>
+              </div>
+              <div class="lm-audio-detail__meta-item">
+                <span>语速</span>
+                <strong>{{ detailItem.record.speed.toFixed(2) }}x</strong>
+              </div>
+              <div class="lm-audio-detail__meta-item">
+                <span>采样率</span>
+                <strong>
+                  {{ detailItem.record.sampleRate ? `${detailItem.record.sampleRate} Hz` : '默认' }}
+                </strong>
+              </div>
+              <div class="lm-audio-detail__meta-item">
+                <span>音频大小</span>
+                <strong>{{ formatByteSize(detailItem.record.audioSizeBytes) }}</strong>
+              </div>
+              <div class="lm-audio-detail__meta-item">
+                <span>推理耗时</span>
+                <strong>{{ detailItem.record.elapsedSeconds.toFixed(1) }}s</strong>
+              </div>
+              <div
+                v-if="parseOptionalSeed(detailItem.record.seed) !== undefined"
+                class="lm-audio-detail__meta-item"
+              >
+                <div class="lm-audio-detail__meta-head">
+                  <span>随机种子</span>
+                  <button
+                    type="button"
+                    class="lm-audio-detail__meta-copy"
+                    aria-label="复制 Seed"
+                    title="复制 Seed"
+                    @click="handleCopyText(String(parseOptionalSeed(detailItem.record.seed)), 'Seed')"
+                  >
+                    <n-icon :size="12" :component="CopyOutline" />
+                  </button>
+                </div>
+                <strong>{{ parseOptionalSeed(detailItem.record.seed) }}</strong>
+              </div>
+              <div
+                v-if="parseOptionalMaxNewTokens(detailItem.record.maxNewTokens) !== undefined"
+                class="lm-audio-detail__meta-item"
+              >
+                <span>最大生成长度</span>
+                <strong>{{ parseOptionalMaxNewTokens(detailItem.record.maxNewTokens) }}</strong>
+              </div>
+              <div
+                v-if="detailItem.record.requestId"
+                class="lm-audio-detail__meta-item lm-audio-detail__meta-item--full"
+              >
+                <div class="lm-audio-detail__meta-head">
+                  <span>Request ID</span>
+                  <button
+                    type="button"
+                    class="lm-audio-detail__meta-copy"
+                    aria-label="复制 Request ID"
+                    title="复制 Request ID"
+                    @click="handleCopyText(detailItem.record.requestId, 'Request ID')"
+                  >
+                    <n-icon :size="12" :component="CopyOutline" />
+                  </button>
+                </div>
+                <strong :title="detailItem.record.requestId">{{ detailItem.record.requestId }}</strong>
+              </div>
+            </div>
+          </div>
+
+          <div class="lm-audio-detail__actions">
+            <div class="lm-audio-detail__action-grid">
+              <n-button
+                secondary
+                block
+                :disabled="!hasSubModeModels"
+                @click="
+                  handleRerunTts(detailItem.record);
+                  detailVisible = false
+                "
+              >
+                <template #icon>
+                  <n-icon :component="RefreshOutline" />
+                </template>
+                复用参数重跑
+              </n-button>
+              <n-button
+                secondary
+                block
+                @click="
+                  handleReuseTts(detailItem.record);
+                  detailVisible = false
+                "
+              >
+                <template #icon>
+                  <n-icon :component="ArrowUndoOutline" />
+                </template>
+                回填参数
+              </n-button>
+            </div>
+            <div class="lm-audio-detail__action-grid">
+              <n-button
+                quaternary
+                block
+                :disabled="!(detailItem.record.downloadUrl || detailItem.record.audioUrl)"
+                @click="handleDownloadTts(detailItem.record)"
+              >
+                <template #icon>
+                  <n-icon :component="DownloadOutline" />
+                </template>
+                下载音频
+              </n-button>
+              <n-button
+                quaternary
+                block
+                title="查看完整 JSON 响应"
+                aria-label="查看完整 JSON 响应"
+                @click="openDetailJson(detailItem)"
+              >
+                <template #icon>
+                  <n-icon :component="CodeSlashOutline" />
+                </template>
+                完整 JSON
+              </n-button>
+            </div>
+          </div>
+        </template>
+
+        <!-- 2. 语音识别详情 -->
+        <template v-else-if="detailItem.kind === 'asr'">
+          <div class="lm-audio-detail__body">
+            <div class="lm-audio-detail__block">
+              <div class="lm-audio-detail__block-head">
+                <span class="lm-audio-detail__label">识别文本</span>
+                <button
+                  v-if="detailItem.record.text"
+                  type="button"
+                  class="lm-audio-detail__copy-btn"
+                  aria-label="复制识别文本"
+                  title="复制识别文本"
+                  @click="handleCopyText(detailItem.record.text, '识别文本')"
+                >
+                  <n-icon :size="13" :component="CopyOutline" />
+                  <span>复制</span>
+                </button>
+              </div>
+              <p class="lm-audio-detail__text">
+                {{ detailItem.record.text || '（未识别到有效语音文本）' }}
+              </p>
+            </div>
+
+            <div v-if="detailItem.record.prompt.trim()" class="lm-audio-detail__block">
+              <div class="lm-audio-detail__block-head">
+                <span class="lm-audio-detail__label">上下文提示词</span>
+                <button
+                  type="button"
+                  class="lm-audio-detail__copy-btn"
+                  aria-label="复制提示词"
+                  title="复制提示词"
+                  @click="handleCopyText(detailItem.record.prompt, '提示词')"
+                >
+                  <n-icon :size="13" :component="CopyOutline" />
+                  <span>复制</span>
+                </button>
+              </div>
+              <p class="lm-audio-detail__text">{{ detailItem.record.prompt }}</p>
+            </div>
+
+            <div class="lm-audio-detail__meta">
+              <div class="lm-audio-detail__meta-item lm-audio-detail__meta-item--full">
+                <span>模型</span>
+                <strong :title="detailItem.record.model">{{ detailItem.record.model }}</strong>
+              </div>
+              <div class="lm-audio-detail__meta-item lm-audio-detail__meta-item--full">
+                <span>音频文件</span>
+                <strong :title="detailItem.record.fileName">{{ detailItem.record.fileName }}</strong>
+              </div>
+              <div class="lm-audio-detail__meta-item">
+                <span>任务类型</span>
+                <strong>{{ detailItem.record.task === 'translate' ? '翻译为英文' : '转写' }}</strong>
+              </div>
+              <div class="lm-audio-detail__meta-item">
+                <span>返回格式</span>
+                <strong>{{ detailItem.record.responseFormat }}</strong>
+              </div>
+              <div class="lm-audio-detail__meta-item">
+                <span>传输方式</span>
+                <strong>{{ detailItem.record.stream ? '流式' : '整包' }}</strong>
+              </div>
+              <div class="lm-audio-detail__meta-item">
+                <span>识别语种</span>
+                <strong>
+                  {{
+                    detailItem.record.detectedLanguage ||
+                    (detailItem.record.language === 'auto' ? '自动检测' : detailItem.record.language)
+                  }}
+                </strong>
+              </div>
+              <div class="lm-audio-detail__meta-item">
+                <span>音频时长</span>
+                <strong>
+                  {{
+                    detailItem.record.durationSeconds !== undefined
+                      ? `${detailItem.record.durationSeconds.toFixed(1)}s`
+                      : '—'
+                  }}
+                </strong>
+              </div>
+              <div class="lm-audio-detail__meta-item">
+                <span>文件大小</span>
+                <strong>{{ formatByteSize(detailItem.record.fileSize) }}</strong>
+              </div>
+              <div class="lm-audio-detail__meta-item">
+                <span>计费用量</span>
+                <strong>
+                  {{
+                    detailItem.record.usageSeconds !== undefined
+                      ? `${detailItem.record.usageSeconds.toFixed(1)}s`
+                      : '—'
+                  }}
+                </strong>
+              </div>
+              <div class="lm-audio-detail__meta-item">
+                <span>推理耗时</span>
+                <strong>{{ detailItem.record.elapsedSeconds.toFixed(1) }}s</strong>
+              </div>
+              <div
+                v-if="detailItem.record.requestId"
+                class="lm-audio-detail__meta-item lm-audio-detail__meta-item--full"
+              >
+                <div class="lm-audio-detail__meta-head">
+                  <span>Request ID</span>
+                  <button
+                    type="button"
+                    class="lm-audio-detail__meta-copy"
+                    aria-label="复制 Request ID"
+                    title="复制 Request ID"
+                    @click="handleCopyText(detailItem.record.requestId, 'Request ID')"
+                  >
+                    <n-icon :size="12" :component="CopyOutline" />
+                  </button>
+                </div>
+                <strong :title="detailItem.record.requestId">{{ detailItem.record.requestId }}</strong>
+              </div>
+            </div>
+          </div>
+
+          <div class="lm-audio-detail__actions">
+            <div class="lm-audio-detail__action-grid">
+              <n-button
+                secondary
+                block
+                @click="
+                  handleReuseAsr(detailItem.record);
+                  detailVisible = false
+                "
+              >
+                <template #icon>
+                  <n-icon :component="ArrowUndoOutline" />
+                </template>
+                回填参数
+              </n-button>
+              <n-button
+                secondary
+                block
+                :disabled="!detailItem.record.text"
+                @click="handleExportAsrText(detailItem.record)"
+              >
+                <template #icon>
+                  <n-icon :component="DownloadOutline" />
+                </template>
+                导出文本
+              </n-button>
+            </div>
+            <div class="lm-audio-detail__action-grid">
+              <n-button
+                quaternary
+                block
+                :disabled="!detailItem.record.text"
+                @click="handleCopyText(detailItem.record.text, '识别文本')"
+              >
+                <template #icon>
+                  <n-icon :component="CopyOutline" />
+                </template>
+                复制文本
+              </n-button>
+              <n-button
+                quaternary
+                block
+                title="查看完整 JSON 响应"
+                aria-label="查看完整 JSON 响应"
+                @click="openDetailJson(detailItem)"
+              >
+                <template #icon>
+                  <n-icon :component="CodeSlashOutline" />
+                </template>
+                完整 JSON
+              </n-button>
+            </div>
+          </div>
+        </template>
+
+        <!-- 3. 音色上传详情 -->
+        <template v-else>
+          <div class="lm-audio-detail__body">
+            <div v-if="detailItem.record.referenceText" class="lm-audio-detail__block">
+              <div class="lm-audio-detail__block-head">
+                <span class="lm-audio-detail__label">样本原文</span>
+                <button
+                  type="button"
+                  class="lm-audio-detail__copy-btn"
+                  aria-label="复制样本原文"
+                  title="复制样本原文"
+                  @click="handleCopyText(detailItem.record.referenceText, '样本原文')"
+                >
+                  <n-icon :size="13" :component="CopyOutline" />
+                  <span>复制</span>
+                </button>
+              </div>
+              <p class="lm-audio-detail__text">{{ detailItem.record.referenceText }}</p>
+            </div>
+
+            <div class="lm-audio-detail__meta">
+              <div class="lm-audio-detail__meta-item lm-audio-detail__meta-item--full">
+                <span>模型</span>
+                <strong :title="detailItem.record.model">{{ detailItem.record.model }}</strong>
+              </div>
+              <div class="lm-audio-detail__meta-item">
+                <span>音色名称</span>
+                <strong :title="detailItem.record.voiceName">{{ detailItem.record.voiceName }}</strong>
+              </div>
+              <div class="lm-audio-detail__meta-item">
+                <span>参考样本</span>
+                <strong :title="detailItem.record.referenceAudioName">
+                  {{ detailItem.record.referenceAudioName }}
+                </strong>
+              </div>
+              <div
+                v-if="detailItem.record.voiceId"
+                class="lm-audio-detail__meta-item lm-audio-detail__meta-item--full"
+              >
+                <div class="lm-audio-detail__meta-head">
+                  <span>音色 ID</span>
+                  <button
+                    type="button"
+                    class="lm-audio-detail__meta-copy"
+                    aria-label="复制 Voice ID"
+                    title="复制 Voice ID"
+                    @click="handleCopyText(detailItem.record.voiceId, 'Voice ID')"
+                  >
+                    <n-icon :size="12" :component="CopyOutline" />
+                  </button>
+                </div>
+                <strong :title="detailItem.record.voiceId">{{ detailItem.record.voiceId }}</strong>
+              </div>
+              <div class="lm-audio-detail__meta-item">
+                <span>上传耗时</span>
+                <strong>{{ detailItem.record.elapsedSeconds.toFixed(1) }}s</strong>
+              </div>
+              <div class="lm-audio-detail__meta-item">
+                <span>创建时间</span>
+                <strong>{{ formatRecordTime(detailItem.record.createdAt) || '—' }}</strong>
+              </div>
+              <div
+                v-if="detailItem.record.requestId"
+                class="lm-audio-detail__meta-item lm-audio-detail__meta-item--full"
+              >
+                <div class="lm-audio-detail__meta-head">
+                  <span>Request ID</span>
+                  <button
+                    type="button"
+                    class="lm-audio-detail__meta-copy"
+                    aria-label="复制 Request ID"
+                    title="复制 Request ID"
+                    @click="handleCopyText(detailItem.record.requestId, 'Request ID')"
+                  >
+                    <n-icon :size="12" :component="CopyOutline" />
+                  </button>
+                </div>
+                <strong :title="detailItem.record.requestId">{{ detailItem.record.requestId }}</strong>
+              </div>
+            </div>
+          </div>
+
+          <div class="lm-audio-detail__actions">
+            <n-button
+              v-if="detailItem.record.voiceId"
+              type="primary"
+              block
+              @click="
+                handleUseVoiceInTts(detailItem.record.voiceId, detailItem.record.model);
+                detailVisible = false
+              "
+            >
+              用于语音合成
+            </n-button>
+            <div class="lm-audio-detail__action-grid">
+              <n-button
+                secondary
+                block
+                @click="
+                  handleReuseClone(detailItem.record);
+                  detailVisible = false
+                "
+              >
+                <template #icon>
+                  <n-icon :component="ArrowUndoOutline" />
+                </template>
+                回填参数
+              </n-button>
+              <n-button
+                quaternary
+                block
+                title="查看完整 JSON 响应"
+                aria-label="查看完整 JSON 响应"
+                @click="openDetailJson(detailItem)"
+              >
+                <template #icon>
+                  <n-icon :component="CodeSlashOutline" />
+                </template>
+                完整 JSON
+              </n-button>
+            </div>
+          </div>
+        </template>
+      </div>
+    </n-modal>
 
     <!-- 完整 JSON 响应只读抽屉 -->
     <JsonInspectorDrawer
@@ -2764,7 +3416,7 @@ defineExpose({ getCodeSnapshot })
   animation: lm-audio-pulse 1.5s infinite ease-in-out;
 }
 
-/* 结果流与卡片(--c-fill-2 轻浮在纯白画布上，与 lm-image-batch 一致) */
+/* 结果流与精简语音卡片(参数、遥测与扩展操作收纳在详情弹窗) */
 .lm-audio-studio__scroll {
   flex: 1;
   min-height: 0;
@@ -2772,77 +3424,96 @@ defineExpose({ getCodeSnapshot })
 .lm-audio-studio__stream {
   display: flex;
   flex-direction: column;
-  gap: 1.6rem;
+  gap: 1.4rem;
   width: 100%;
   max-width: 96rem;
-  padding: 2rem;
+  padding: 1.6rem 2rem;
   margin: 0 auto;
+}
+.lm-audio-record {
+  display: flex;
+  flex-direction: column;
+  gap: 0.8rem;
+}
+.lm-audio-record__timeline {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+}
+.lm-audio-record__timeline-line {
+  flex: 1;
+  height: 1px;
+  background: var(--c-line);
+}
+.lm-audio-record__timeline-label {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 1.15rem;
+  font-variant-numeric: tabular-nums;
+  color: var(--c-tertiary);
+  white-space: nowrap;
 }
 .lm-audio-card {
   display: flex;
   flex-direction: column;
-  gap: 1.2rem;
-  padding: 1.6rem;
+  gap: 1rem;
+  padding: 1.2rem 1.4rem;
   background: var(--c-fill-2);
   border: 1px solid var(--c-line-strong);
   border-radius: 0.8rem;
 }
 .lm-audio-card__head {
   display: flex;
-  flex-wrap: wrap;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: 1rem;
-}
-.lm-audio-card__meta-wrap {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
-  gap: 0.6rem;
-  min-width: 20rem;
+  min-width: 0;
 }
 .lm-audio-card__title-row {
   display: flex;
+  flex: 1;
   flex-wrap: wrap;
   align-items: center;
   gap: 0.8rem;
+  min-width: 0;
 }
 .lm-audio-card__title {
-  font-size: 1.4rem;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  font-size: 1.35rem;
   font-weight: 600;
   color: var(--c-strong);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.lm-audio-card__title-row .lm-audio-card__title {
+  flex: initial;
 }
 .lm-audio-card__prompt {
+  flex: 1;
+  min-width: 0;
   margin: 0;
-  font-size: 1.4rem;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  font-size: 1.35rem;
   font-weight: 500;
   line-height: 1.5;
   color: var(--c-strong);
   word-break: break-word;
 }
-.lm-audio-card__subdesc {
-  margin: 0;
-  font-size: 1.25rem;
-  line-height: 1.55;
-  color: var(--c-default);
-}
-.lm-audio-card__tags {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0.5rem;
-}
 .lm-audio-card__ops {
   display: flex;
   flex-shrink: 0;
   align-items: center;
-  gap: 0.4rem;
+  gap: 0.25rem;
 }
 .lm-audio-card__loading {
   display: flex;
   align-items: center;
   gap: 0.9rem;
-  padding: 1.2rem 1.4rem;
+  padding: 1rem 1.2rem;
   font-size: 1.25rem;
   color: var(--c-secondary);
   background: var(--c-fill-1);
@@ -2850,58 +3521,83 @@ defineExpose({ getCodeSnapshot })
   border-radius: 0.6rem;
 }
 .lm-audio-card__spinner {
-  width: 1.8rem;
-  height: 1.8rem;
+  width: 1.6rem;
+  height: 1.6rem;
   border: 0.2rem solid var(--c-line-strong);
   border-top-color: rgb(var(--n-primary-color));
   border-radius: 50%;
   animation: lm-audio-spin 0.8s infinite linear;
 }
-.lm-audio-card__error {
+.lm-audio-card__error-wrap {
   display: flex;
-  align-items: flex-start;
-  gap: 0.8rem;
-  padding: 1.2rem 1.4rem;
-  color: var(--c-error-text);
-  background: rgba(var(--n-error-color), 0.06);
-  border: 1px solid rgba(var(--n-error-color), 0.2);
-  border-radius: 0.6rem;
+  justify-content: center;
+  width: 100%;
 }
-.lm-audio-card__error-icon {
-  flex-shrink: 0;
-  margin-top: 0.1rem;
-  font-size: 1.8rem;
-  color: rgb(var(--n-error-color));
-}
-.lm-audio-card__error-body {
+.lm-audio-card__error-card {
+  width: min(100%, 42rem);
   display: flex;
   flex-direction: column;
-  gap: 0.45rem;
-  min-width: 0;
+  align-items: center;
+  gap: 0.8rem;
+  padding: 2.2rem 2rem 1.8rem;
+  text-align: center;
+  background: var(--c-fill-2);
+  border: 1px solid var(--c-line-strong);
+  border-radius: 1rem;
+}
+.lm-audio-card__error-emblem {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 4.2rem;
+  height: 4.2rem;
+  font-size: 2.2rem;
+  color: rgb(var(--n-error-color));
+  background: rgba(var(--n-error-color), 0.1);
+  border-radius: 50%;
+}
+.lm-audio-card__error-title {
+  font-size: 1.45rem;
+  font-weight: 600;
+  color: var(--c-strong);
 }
 .lm-audio-card__error-msg {
-  font-size: 1.3rem;
+  max-width: 36rem;
+  margin: 0;
+  font-size: 1.25rem;
+  line-height: 1.6;
+  color: var(--c-secondary);
   word-break: break-word;
 }
 .lm-audio-card__error-tags {
   display: flex;
   flex-wrap: wrap;
+  justify-content: center;
   gap: 0.4rem;
 }
 .lm-audio-card__error-tag {
-  padding: 0.1rem 0.6rem;
+  padding: 0.15rem 0.65rem;
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 1.1rem;
-  background: rgba(var(--n-error-color), 0.12);
+  color: var(--c-error-text);
+  background: rgba(var(--n-error-color), 0.08);
   border-radius: 0.4rem;
+}
+.lm-audio-card__error-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 0.6rem;
+  margin-top: 0.4rem;
 }
 .lm-audio-card__transcript-wrap {
   display: flex;
   flex-direction: column;
-  gap: 1rem;
+  gap: 0.8rem;
 }
 .lm-audio-card__transcript {
-  padding: 1.2rem 1.4rem;
+  padding: 1rem 1.2rem;
   font-size: 1.35rem;
   line-height: 1.7;
   color: var(--c-strong);
@@ -2915,7 +3611,7 @@ defineExpose({ getCodeSnapshot })
   display: flex;
   flex-direction: column;
   gap: 0.5rem;
-  padding: 1rem 1.2rem;
+  padding: 0.9rem 1.1rem;
   background: var(--c-fill-1);
   border: 1px solid var(--c-line);
   border-radius: 0.6rem;
@@ -2944,84 +3640,147 @@ defineExpose({ getCodeSnapshot })
 .lm-audio-card__segment-text {
   color: var(--c-default);
 }
-.lm-audio-card__preview-quote {
-  padding: 0.8rem 1.1rem;
-  font-size: 1.25rem;
-  color: var(--c-default);
-  background: var(--c-fill-1);
-  border: 1px solid var(--c-line);
-  border-left: 0.3rem solid var(--c-primary-edge);
-  border-radius: 0.5rem;
-}
 .lm-audio-card__transcript--streaming {
   border-style: dashed;
   border-color: var(--c-primary-edge);
 }
-.lm-audio-card__compare {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(24rem, 1fr));
-  gap: 1.2rem;
-}
-.lm-audio-card__compare-col {
+
+.lm-audio-detail {
   display: flex;
   flex-direction: column;
-  gap: 0.6rem;
-  padding: 1rem 1.2rem;
-  background: var(--c-fill-1);
-  border: 1px solid var(--c-line);
-  border-radius: 0.6rem;
+  gap: 1.4rem;
+  max-height: 70vh;
 }
-.lm-audio-card__compare-label {
-  font-size: 1.2rem;
-  font-weight: 500;
-  color: var(--c-secondary);
-}
-.lm-audio-card__telemetry {
+.lm-audio-detail__body {
+  flex: 1;
+  min-height: 0;
   display: flex;
-  flex-wrap: wrap;
+  flex-direction: column;
+  gap: 1.2rem;
+  overflow-y: auto;
+  padding-right: 0.2rem;
+  scrollbar-width: thin;
+  scrollbar-color: var(--c-line-strong) transparent;
+}
+.lm-audio-detail__body::-webkit-scrollbar {
+  width: 0.4rem;
+}
+.lm-audio-detail__body::-webkit-scrollbar-thumb {
+  background: var(--c-line-strong);
+  border-radius: 99rem;
+}
+.lm-audio-detail__block {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+.lm-audio-detail__block-head {
+  display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 1rem;
-  padding-top: 1rem;
-  border-top: 1px solid var(--c-line);
+  gap: 0.8rem;
 }
-.lm-audio-card__metrics {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 1.4rem;
-}
-.lm-audio-card__tele-ops {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0.4rem;
-}
-
-.lm-neutral-tag {
-  padding: 0.15rem 0.65rem;
-  font-size: 1.15rem;
-  line-height: 1.45;
-  color: var(--c-default);
-  white-space: nowrap;
-  background: var(--c-fill-4);
-  border: 1px solid var(--c-line-strong);
-  border-radius: 0.4rem;
-}
-.lm-metric {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.45rem;
+.lm-audio-detail__label {
   font-size: 1.2rem;
-}
-.lm-metric__key {
   color: var(--c-secondary);
 }
-.lm-metric__val {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-variant-numeric: tabular-nums;
-  color: var(--c-default);
+.lm-audio-detail__copy-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.15rem 0.5rem;
+  font-size: 1.15rem;
+  color: var(--c-secondary);
+  cursor: pointer;
+  background: transparent;
+  border: none;
+  border-radius: 0.4rem;
+  transition: color 0.15s ease, background-color 0.15s ease;
 }
+.lm-audio-detail__copy-btn:hover {
+  color: var(--c-strong);
+  background: var(--c-fill-4);
+}
+.lm-audio-detail__text {
+  margin: 0;
+  padding: 0.8rem 1rem;
+  max-height: 12rem;
+  overflow-y: auto;
+  font-size: 1.3rem;
+  line-height: 1.6;
+  color: var(--c-default);
+  background: var(--c-fill-4);
+  border-radius: 0.6rem;
+  word-break: break-word;
+  white-space: pre-wrap;
+  scrollbar-width: thin;
+  scrollbar-color: var(--c-line-strong) transparent;
+}
+.lm-audio-detail__meta {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.8rem;
+}
+.lm-audio-detail__meta-item {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  min-width: 0;
+  padding: 0.8rem 1rem;
+  font-size: 1.2rem;
+  color: var(--c-secondary);
+  background: var(--c-fill-4);
+  border-radius: 0.6rem;
+}
+.lm-audio-detail__meta-item--full {
+  grid-column: span 2;
+}
+.lm-audio-detail__meta-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem;
+}
+.lm-audio-detail__meta-copy {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2rem;
+  height: 2rem;
+  padding: 0;
+  color: var(--c-secondary);
+  cursor: pointer;
+  background: transparent;
+  border: none;
+  border-radius: 0.4rem;
+  transition: color 0.15s ease, background-color 0.15s ease;
+}
+.lm-audio-detail__meta-copy:hover {
+  color: var(--c-strong);
+  background: var(--c-fill-1);
+}
+.lm-audio-detail__meta-item strong {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-weight: 600;
+  color: var(--c-strong);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.lm-audio-detail__actions {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.8rem;
+  padding-top: 1.2rem;
+  border-top: 1px solid var(--c-line);
+}
+.lm-audio-detail__action-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.8rem;
+}
+
 .lm-metric__copy {
   display: inline-flex;
   align-items: center;
@@ -3375,6 +4134,8 @@ defineExpose({ getCodeSnapshot })
   margin-top: 0.15rem;
 }
 .lm-audio-card__error-hint {
+  max-width: 36rem;
+  margin: 0;
   font-size: 1.2rem;
   line-height: 1.5;
   color: var(--c-default);

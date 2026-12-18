@@ -340,6 +340,8 @@ export interface PlaygroundImageBatch {
   negativePrompt: string
   guidanceScale: number
   status: 'generating' | 'done' | 'error'
+  /** 批次创建时间戳(ms),用于多批次展示时间先后顺序。 */
+  createdAt?: number
   /** 已耗时(秒)。 */
   elapsedSeconds: number
   images: PlaygroundGeneratedImage[]
@@ -575,6 +577,8 @@ export interface PlaygroundAsrRecord {
   temperature: number
   prompt: string
   status: 'running' | 'done' | 'error'
+  /** 记录创建时间戳(ms),用于多记录时间先后区分。 */
+  createdAt?: number
   elapsedSeconds: number
   durationSeconds?: number
   usageSeconds?: number
@@ -662,6 +666,8 @@ export interface PlaygroundTtsRecord {
   seed: string
   maxNewTokens: string
   status: 'running' | 'done' | 'error'
+  /** 记录创建时间戳(ms),用于多记录时间先后区分。 */
+  createdAt?: number
   elapsedSeconds: number
   audioUrl: string
   downloadUrl?: string
@@ -734,6 +740,8 @@ export interface PlaygroundVoiceCloneRecord {
   referenceAudioUrl: string
   referenceText: string
   status: 'running' | 'done' | 'error'
+  /** 记录创建时间戳(ms),用于多记录时间先后区分。 */
+  createdAt?: number
   elapsedSeconds: number
   requestId?: string
   rawResponse?: Record<string, unknown> | null

@@ -1106,4 +1106,83 @@ describe('useAudioPlayground 交互', () => {
     expect(revokeSpy).not.toHaveBeenCalledWith(expect.stringContaining('tts-out'))
     revokeSpy.mockRestore()
   })
+
+  it('retryTtsRecord / retryAsrRecord / retryVoiceCloneRecord 原地重试并保留音频样本与时间戳', async () => {
+    const createSpy = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:retry-sample')
+    const revokeSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+    let ttsCalls = 0
+    let asrCalls = 0
+    let cloneCalls = 0
+    const sender = createMockAudioSender({
+      synthesize: vi.fn(async (req) => {
+        ttsCalls += 1
+        if (ttsCalls === 1) throw new Error('合成服务超时')
+        expect(req.refAudioBlob).toBeInstanceOf(File)
+        return {
+          audioUrl: 'blob:tts-retried',
+          audioSizeBytes: 4096,
+          requestId: 'req-tts-retry',
+        }
+      }),
+      transcribe: vi.fn(async (req) => {
+        asrCalls += 1
+        if (asrCalls === 1) throw new Error('识别服务繁忙')
+        expect(req.audioFile).toBeInstanceOf(File)
+        return { text: '重试识别成功', requestId: 'req-asr-retry' }
+      }),
+      cloneVoice: vi.fn(async (req) => {
+        cloneCalls += 1
+        if (cloneCalls === 1) throw new Error('上传失败')
+        expect(req.referenceAudioBlob).toBeInstanceOf(File)
+        return { voiceId: 'vc_retried', voiceName: '重试音色', requestId: 'req-vc-retry' }
+      }),
+    })
+
+    const studio = useAudioPlayground({ sender })
+
+    // 1) TTS(参考音频本地文件) 失败后原地重试
+    studio.ttsParams.model = 'qwen3-tts'
+    studio.ttsParams.synthesisMode = 'base'
+    studio.setTtsRefAudioSource('local')
+    studio.setTtsRefAudioFile(new File(['wav'], 'ref.wav', { type: 'audio/wav' }))
+    studio.ttsInput.value = '原地重试合成'
+    await studio.runTts()
+    expect(studio.ttsRecords.value).toHaveLength(1)
+    expect(studio.ttsRecords.value[0].status).toBe('error')
+    expect(typeof studio.ttsRecords.value[0].createdAt).toBe('number')
+
+    await studio.retryTtsRecord(studio.ttsRecords.value[0])
+    expect(studio.ttsRecords.value).toHaveLength(1)
+    expect(studio.ttsRecords.value[0].status).toBe('done')
+    expect(studio.ttsRecords.value[0].audioUrl).toBe('blob:tts-retried')
+
+    // 2) ASR 失败后原地重试
+    studio.asrParams.model = 'whisper-v3'
+    studio.setAsrAudioFile(new File(['wav'], 'asr.wav', { type: 'audio/wav' }))
+    await studio.runAsr()
+    expect(studio.asrRecords.value).toHaveLength(1)
+    expect(studio.asrRecords.value[0].status).toBe('error')
+    expect(typeof studio.asrRecords.value[0].createdAt).toBe('number')
+
+    await studio.retryAsrRecord(studio.asrRecords.value[0])
+    expect(studio.asrRecords.value).toHaveLength(1)
+    expect(studio.asrRecords.value[0].status).toBe('done')
+    expect(studio.asrRecords.value[0].text).toBe('重试识别成功')
+
+    // 3) 音色上传失败后原地重试
+    studio.voiceCloneParams.model = 'qwen3-tts'
+    studio.setCloneReferenceFile(new File(['wav'], 'clone.wav', { type: 'audio/wav' }))
+    await studio.runVoiceClone()
+    expect(studio.voiceCloneRecords.value).toHaveLength(1)
+    expect(studio.voiceCloneRecords.value[0].status).toBe('error')
+    expect(typeof studio.voiceCloneRecords.value[0].createdAt).toBe('number')
+
+    await studio.retryVoiceCloneRecord(studio.voiceCloneRecords.value[0])
+    expect(studio.voiceCloneRecords.value).toHaveLength(1)
+    expect(studio.voiceCloneRecords.value[0].status).toBe('done')
+    expect(studio.voiceCloneRecords.value[0].voiceId).toBe('vc_retried')
+
+    createSpy.mockRestore()
+    revokeSpy.mockRestore()
+  })
 })

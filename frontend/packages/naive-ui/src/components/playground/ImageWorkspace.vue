@@ -4,7 +4,6 @@ import {
   AlertCircleOutline,
   ArrowUndoOutline,
   CloseOutline,
-  CloseCircleOutline,
   CodeSlashOutline,
   CopyOutline,
   DocumentOutline,
@@ -92,6 +91,7 @@ const {
   removeImage,
   reuseBatch,
   rerunBatch,
+  retryBatch,
   clear,
 } = useImagePlayground({
   sender: props.sender,
@@ -258,6 +258,26 @@ function handleReuseOnly(batch: PlaygroundImageBatch) {
   message.success('已回填该批次参数')
 }
 
+/** 失败态原地重试:移除旧失败卡片并立即按原参数重跑,避免报错与新结果混排。 */
+function handleRetryError(batch: PlaygroundImageBatch) {
+  if (!hasModels.value) return
+  const target =
+    !props.enableImageEdit && batch.subMode === 'i2i'
+      ? { ...batch, subMode: 't2i' as const }
+      : batch
+  void retryBatch(target)
+}
+
+function formatBatchTime(timestamp?: number): string {
+  if (!timestamp) return ''
+  const date = new Date(timestamp)
+  if (Number.isNaN(date.getTime())) return ''
+  const hours = String(date.getHours()).padStart(2, '0')
+  const minutes = String(date.getMinutes()).padStart(2, '0')
+  const seconds = String(date.getSeconds()).padStart(2, '0')
+  return `${hours}:${minutes}:${seconds}`
+}
+
 function handleDownload(image: PlaygroundGeneratedImage, batch: PlaygroundImageBatch) {
   if (image.isArchive) {
     triggerMediaDownload(image.url, image.fileName || `llmpod-${batch.model}-${image.id}.zip`)
@@ -278,8 +298,45 @@ async function handleCopyText(value: string, label: string) {
   }
 }
 
-function aspectRatioStyle(ratio: string): string {
-  return ratio.replace(':', ' / ')
+/** 从像素尺寸(如 1024x1536)或画幅比(如 9:16)解析宽高比数值;auto 或无效串返回 null。 */
+function parseAspectRatioValue(raw?: string | null): number | null {
+  if (!raw) return null
+  const match = raw.trim().match(/^(\d+(?:\.\d+)?)\s*[:x×]\s*(\d+(?:\.\d+)?)$/i)
+  if (!match) return null
+  const width = Number(match[1])
+  const height = Number(match[2])
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+    return null
+  }
+  return width / height
+}
+
+function resolveCardRatio(batch: PlaygroundImageBatch, imageSize?: string): number | null {
+  return (
+    parseAspectRatioValue(imageSize) ??
+    parseAspectRatioValue(batch.size) ??
+    parseAspectRatioValue(batch.aspectRatio)
+  )
+}
+
+function cardLayoutStyle(
+  batch: PlaygroundImageBatch,
+  imageSize?: string,
+  fallbackRatio?: number,
+): Record<string, string> | undefined {
+  const ratio = resolveCardRatio(batch, imageSize) ?? fallbackRatio ?? null
+  if (ratio === null) return undefined
+  const normalized = String(Number(ratio.toFixed(4)))
+  return {
+    '--lm-card-ratio': normalized,
+    aspectRatio: normalized,
+  }
+}
+
+function batchGridClass(count: number): string {
+  if (count <= 1) return 'lm-image-batch__grid--cols-1'
+  if (count === 2) return 'lm-image-batch__grid--cols-2'
+  return 'lm-image-batch__grid--cols-many'
 }
 
 function batchErrorTags(batch: PlaygroundImageBatch): string[] {
@@ -374,7 +431,10 @@ function handleFullscreenDownload(index: number) {
 }
 
 watch(lightboxVisible, (visible) => {
-  if (!visible) fullscreenViewerVisible.value = false
+  if (!visible) {
+    fullscreenViewerVisible.value = false
+    jsonDrawerVisible.value = false
+  }
 })
 
 function getCodeSnapshot(): PlaygroundCodeSnapshot {
@@ -443,9 +503,23 @@ defineExpose({ getCodeSnapshot })
         <div v-if="enableImageEdit && params.subMode === 'i2i'" class="lm-playground__field">
           <div class="lm-playground__label-row">
             <span class="lm-playground__label lm-playground__label--required">参考图（可多张）</span>
-            <span v-if="params.referenceImages.length > 0" class="lm-playground__value">
-              {{ params.referenceImages.length }} 张
-            </span>
+            <div v-if="params.referenceImages.length > 0" class="lm-image-studio__ref-ops">
+              <span class="lm-playground__value">{{ params.referenceImages.length }} 张</span>
+              <n-button
+                secondary
+                type="error"
+                size="tiny"
+                class="lm-image-studio__ref-clear"
+                title="清空全部参考图"
+                aria-label="清空全部参考图"
+                @click="clearReferenceImages"
+              >
+                <template #icon>
+                  <n-icon :component="TrashOutline" />
+                </template>
+                清空
+              </n-button>
+            </div>
           </div>
           <div class="lm-image-studio__ref-grid">
             <div
@@ -471,19 +545,13 @@ defineExpose({ getCodeSnapshot })
               :title="params.referenceImages.length > 0 ? '继续添加' : '参考图'"
               :subtitle="
                 params.referenceImages.length > 0
-                  ? '可继续添加多张'
+                  ? ''
                   : '点击、拖拽，或在结果卡片悬停「设为参考图」'
               "
               @select="
                 params.referenceImages.length > 0 ? addReferenceFile($event) : setReferenceFile($event)
               "
             />
-          </div>
-          <div v-if="params.referenceImages.length > 0" class="lm-image-studio__ref-hint">
-            <span>支持多张原图编辑（单次请求体上限 64MB）</span>
-            <n-button text size="tiny" @click="clearReferenceImages">
-              清空参考图
-            </n-button>
           </div>
 
           <div class="lm-image-studio__mask-field">
@@ -759,237 +827,257 @@ defineExpose({ getCodeSnapshot })
         </div>
       </div>
 
-      <!-- 有调试输出记录时启用滚动容器 -->
-      <n-scrollbar v-else class="lm-image-studio__scroll">
-        <div class="lm-image-studio__stream">
-          <article v-for="batch in batches" :key="batch.id" class="lm-image-batch">
-            <div class="lm-image-batch__head">
-              <div class="lm-image-batch__meta-wrap">
-                <p class="lm-image-batch__prompt">{{ batch.prompt }}</p>
-                <div class="lm-image-batch__meta-tags">
-                  <span class="lm-neutral-tag">{{ batch.model }}</span>
-                  <span class="lm-neutral-tag">
-                    {{ batch.subMode === 'i2i' ? '图生图' : '文生图' }}
-                  </span>
-                  <span class="lm-neutral-tag">
-                    {{ batch.quality === 'hd' ? '高清' : '标准' }} · CFG {{ batch.guidanceScale }}
-                  </span>
-                </div>
-              </div>
-              <div class="lm-image-batch__ops">
-                <n-button
-                  v-if="batch.status === 'generating'"
-                  size="tiny"
-                  quaternary
-                  type="error"
-                  @click="cancelBatch(batch.id)"
-                >
-                  取消推理
-                </n-button>
-                <n-button v-else size="tiny" quaternary title="删除记录" @click="removeBatch(batch.id)">
-                  <template #icon>
-                    <n-icon :component="TrashOutline" />
-                  </template>
-                </n-button>
-              </div>
-            </div>
-
-            <!-- 推理中骨架网格 -->
-            <div
-              v-if="batch.status === 'generating'"
-              class="lm-image-batch__grid"
-              :class="`lm-image-batch__grid--cols-${Math.min(Math.max(batch.images.length || batch.count, 1), 2)}`"
+      <!-- 有调试输出记录时启用滚动容器(通过 container-type: size 感知可视区尺寸,少图自动贴合视口免滚动) -->
+      <div v-else class="lm-image-studio__scroll-wrap">
+        <n-scrollbar class="lm-image-studio__scroll">
+          <div
+            class="lm-image-studio__stream"
+            :class="{ 'lm-image-studio__stream--single': batches.length === 1 }"
+          >
+            <article
+              v-for="(batch, batchIdx) in batches"
+              :key="batch.id"
+              class="lm-image-batch"
+              :class="`lm-image-batch--${batch.status}`"
             >
-              <template v-if="batch.images.length > 0">
-                <div
-                  v-for="img in batch.images"
-                  :key="img.id"
-                  class="lm-image-card lm-image-card--partial"
-                  :style="{ aspectRatio: aspectRatioStyle(batch.aspectRatio) }"
-                >
-                  <img
-                    :src="img.url"
-                    :alt="batch.prompt"
-                    class="lm-image-card__img"
-                    decoding="async"
-                  />
-                  <span class="lm-image-card__partial">预览中</span>
-                  <span v-if="img.size" class="lm-image-card__size">{{ img.size }}</span>
-                </div>
-              </template>
-              <template v-else>
-                <div
-                  v-for="idx in batch.count"
-                  :key="idx"
-                  class="lm-image-batch__skeleton"
-                  :style="{ aspectRatio: aspectRatioStyle(batch.aspectRatio) }"
-                >
-                  <span class="lm-image-batch__spinner" />
-                  <span class="lm-image-batch__skeleton-text">
-                    正在推理第 {{ idx }} / {{ batch.count }} 张 · {{ batch.elapsedSeconds.toFixed(1) }}s
-                  </span>
-                </div>
-              </template>
-            </div>
+              <!-- 多批次时以极简时间分隔线标明先后顺序;单批次保持纯图零干扰 -->
+              <div v-if="batches.length > 1" class="lm-image-batch__timeline">
+                <span class="lm-image-batch__timeline-line" />
+                <span class="lm-image-batch__timeline-label">
+                  <template v-if="batchIdx === 0">最新</template>
+                  <template v-if="batchIdx === 0 && formatBatchTime(batch.createdAt)"> · </template>
+                  {{ formatBatchTime(batch.createdAt) || `#${batches.length - batchIdx}` }}
+                </span>
+                <span class="lm-image-batch__timeline-line" />
+              </div>
 
-            <!-- 失败态 -->
-            <div v-else-if="batch.status === 'error'" class="lm-image-batch__error">
-              <n-icon :component="CloseCircleOutline" class="lm-image-batch__error-icon" />
-              <div class="lm-image-batch__error-body">
-                <div class="lm-image-batch__error-msg">{{ batch.error || '图像推理失败' }}</div>
-                <div v-if="batchErrorTags(batch).length" class="lm-image-batch__error-tags">
-                  <span
-                    v-for="tag in batchErrorTags(batch)"
-                    :key="tag"
-                    class="lm-image-batch__error-tag"
+              <!-- 推理中:极简状态行 + 骨架/流式预览网格 -->
+              <template v-if="batch.status === 'generating'">
+                <div class="lm-image-batch__status-bar">
+                  <span class="lm-image-batch__status-text">
+                    <i class="lm-image-studio__pulse-dot" />
+                    正在推理 · {{ batch.elapsedSeconds.toFixed(1) }}s
+                  </span>
+                  <n-button
+                    size="tiny"
+                    quaternary
+                    type="error"
+                    @click="cancelBatch(batch.id)"
                   >
-                    {{ tag }}
-                  </span>
+                    取消推理
+                  </n-button>
                 </div>
-              </div>
-            </div>
+                <div
+                  class="lm-image-batch__grid"
+                  :class="batchGridClass(Math.max(batch.images.length || batch.count, 1))"
+                >
+                  <template v-if="batch.images.length > 0">
+                    <div
+                      v-for="img in batch.images"
+                      :key="img.id"
+                      class="lm-image-card lm-image-card--partial"
+                      :class="{ 'lm-image-card--auto': resolveCardRatio(batch, img.size) === null }"
+                      :style="cardLayoutStyle(batch, img.size)"
+                    >
+                      <img
+                        :src="img.url"
+                        :alt="batch.prompt"
+                        class="lm-image-card__img"
+                        decoding="async"
+                      />
+                      <span class="lm-image-card__partial">预览中</span>
+                    </div>
+                  </template>
+                  <template v-else>
+                    <div
+                      v-for="idx in batch.count"
+                      :key="idx"
+                      class="lm-image-batch__skeleton"
+                      :style="cardLayoutStyle(batch, undefined, 1)"
+                    >
+                      <span class="lm-image-batch__spinner" />
+                      <span class="lm-image-batch__skeleton-text">
+                        第 {{ idx }} / {{ batch.count }} 张
+                      </span>
+                    </div>
+                  </template>
+                </div>
+              </template>
 
-            <!-- 完成态结果网格 -->
-            <div
-              v-else
-              class="lm-image-batch__grid"
-              :class="`lm-image-batch__grid--cols-${Math.min(batch.images.length, 2)}`"
-            >
-              <div
-                v-for="img in batch.images"
-                :key="img.id"
-                class="lm-image-card"
-                :class="{ 'lm-image-card--archive': img.isArchive }"
-                :style="img.isArchive ? undefined : { aspectRatio: aspectRatioStyle(batch.aspectRatio) }"
-                @click="img.isArchive ? undefined : openLightbox(batch, img)"
-              >
-                <template v-if="img.isArchive">
-                  <div class="lm-image-card__archive">
-                    <n-icon :component="DocumentOutline" class="lm-image-card__archive-icon" />
-                    <span class="lm-image-card__archive-name">{{ img.fileName || 'images.zip' }}</span>
+              <!-- 失败态:居中轻卡片(替代占满整行的 alert 横条),点击重试直接原地替换 -->
+              <div v-else-if="batch.status === 'error'" class="lm-image-batch__error-wrap">
+                <div class="lm-image-batch__error-card">
+                  <div class="lm-image-batch__error-emblem">
+                    <n-icon :component="AlertCircleOutline" />
+                  </div>
+                  <div class="lm-image-batch__error-title">图像生成失败</div>
+                  <p class="lm-image-batch__error-msg">{{ batch.error || '图像推理失败' }}</p>
+                  <div v-if="batchErrorTags(batch).length" class="lm-image-batch__error-tags">
+                    <span
+                      v-for="tag in batchErrorTags(batch)"
+                      :key="tag"
+                      class="lm-image-batch__error-tag"
+                    >
+                      {{ tag }}
+                    </span>
+                  </div>
+                  <div class="lm-image-batch__error-actions">
                     <n-button
                       size="small"
                       type="primary"
                       secondary
-                      @click.stop="handleDownload(img, batch)"
+                      :disabled="!hasModels"
+                      @click="handleRetryError(batch)"
                     >
                       <template #icon>
-                        <n-icon :component="DownloadOutline" />
+                        <n-icon :component="RefreshOutline" />
                       </template>
-                      下载 ZIP
+                      重试
                     </n-button>
-                  </div>
-                  <div class="lm-image-card__archive-ops" @click.stop>
-                    <n-button size="tiny" quaternary title="删除文件" @click.stop="removeImage(batch.id, img.id)">
+                    <n-button size="small" quaternary @click="openJsonInspector(batch)">
+                      <template #icon>
+                        <n-icon :component="CodeSlashOutline" />
+                      </template>
+                      JSON
+                    </n-button>
+                    <n-button size="small" quaternary title="移除失败记录" @click="removeBatch(batch.id)">
                       <template #icon>
                         <n-icon :component="TrashOutline" />
                       </template>
+                      移除
                     </n-button>
                   </div>
-                </template>
-                <template v-else>
-                  <img :src="img.url" :alt="batch.prompt" class="lm-image-card__img" decoding="async" />
-                  <span v-if="img.size" class="lm-image-card__size">{{ img.size }}</span>
-                  <div class="lm-image-card__overlay" @click.stop>
-                    <button
-                      type="button"
-                      class="lm-image-card__btn"
-                      title="高清大图预览"
-                      @click="openLightbox(batch, img)"
-                    >
-                      <n-icon :component="ExpandOutline" />
-                      预览
-                    </button>
-                    <button
-                      v-if="enableImageEdit"
-                      type="button"
-                      class="lm-image-card__btn"
-                      title="作为图生图参考底图"
-                      @click="handleUseAsReference(img.url)"
-                    >
-                      <n-icon :component="ImageOutline" />
-                      设为参考图
-                    </button>
-                    <button
-                      type="button"
-                      class="lm-image-card__btn"
-                      title="下载原图"
-                      @click="handleDownload(img, batch)"
-                    >
-                      <n-icon :component="DownloadOutline" />
-                    </button>
-                    <button
-                      type="button"
-                      class="lm-image-card__btn"
-                      title="删除单图"
-                      @click="removeImage(batch.id, img.id)"
-                    >
+                </div>
+              </div>
+
+              <!-- 完成态:空图像兜底 -->
+              <div v-else-if="batch.images.length === 0" class="lm-image-batch__empty-result">
+                <span>未返回图像结果</span>
+                <div class="lm-image-batch__error-ops">
+                  <n-button size="tiny" quaternary @click="openJsonInspector(batch)">
+                    <template #icon>
+                      <n-icon :component="CodeSlashOutline" />
+                    </template>
+                    JSON
+                  </n-button>
+                  <n-button size="tiny" quaternary title="删除记录" @click="removeBatch(batch.id)">
+                    <template #icon>
                       <n-icon :component="TrashOutline" />
-                    </button>
-                  </div>
-                </template>
-              </div>
-            </div>
-
-            <!-- 底部固定工程遥测栏:耗时 / 实际 Seed / 分辨率 / Request ID + 复用参数重跑 / 查看 JSON -->
-            <footer class="lm-image-batch__telemetry">
-              <div class="lm-image-batch__metrics">
-                <span class="lm-metric">
-                  <span class="lm-metric__key">耗时</span>
-                  <code class="lm-metric__val">{{ batch.elapsedSeconds.toFixed(1) }}s</code>
-                </span>
-                <span class="lm-metric">
-                  <span class="lm-metric__key">Seed</span>
-                  <button
-                    v-if="batch.actualSeed || batch.seed"
-                    type="button"
-                    class="lm-metric__copy"
-                    title="点击复制 Seed"
-                    @click="handleCopyText(batch.actualSeed || batch.seed, 'Seed')"
-                  >
-                    <code>{{ batch.actualSeed || batch.seed }}</code>
-                    <n-icon :component="CopyOutline" />
-                  </button>
-                  <code v-else class="lm-metric__val">随机</code>
-                </span>
-                <span class="lm-metric">
-                  <span class="lm-metric__key">分辨率</span>
-                  <code class="lm-metric__val">{{ batch.size }}</code>
-                </span>
-                <span class="lm-metric">
-                  <span class="lm-metric__key">Request ID</span>
-                  <button
-                    v-if="batch.requestId"
-                    type="button"
-                    class="lm-metric__copy"
-                    title="点击复制 Request ID"
-                    @click="handleCopyText(batch.requestId, 'Request ID')"
-                  >
-                    <code>{{ batch.requestId }}</code>
-                    <n-icon :component="CopyOutline" />
-                  </button>
-                  <code v-else class="lm-metric__val">—</code>
-                </span>
+                    </template>
+                  </n-button>
+                </div>
               </div>
 
-              <div v-if="batch.status !== 'generating'" class="lm-image-batch__tele-ops">
-                <n-button size="tiny" quaternary :disabled="!hasModels" @click="handleRerun(batch)">
-                  <template #icon>
-                    <n-icon :component="RefreshOutline" />
+              <!-- 完成态:纯图片画廊网格,详细参数与遥测收纳在详情弹窗 -->
+              <div
+                v-else
+                class="lm-image-batch__grid"
+                :class="batchGridClass(batch.images.length)"
+              >
+                <div
+                  v-for="img in batch.images"
+                  :key="img.id"
+                  class="lm-image-card"
+                  :class="{
+                    'lm-image-card--archive': img.isArchive,
+                    'lm-image-card--auto': !img.isArchive && resolveCardRatio(batch, img.size) === null,
+                  }"
+                  :style="img.isArchive ? undefined : cardLayoutStyle(batch, img.size)"
+                  @click="img.isArchive ? undefined : openLightbox(batch, img)"
+                >
+                  <template v-if="img.isArchive">
+                    <div class="lm-image-card__archive">
+                      <n-icon :component="DocumentOutline" class="lm-image-card__archive-icon" />
+                      <span class="lm-image-card__archive-name">{{ img.fileName || 'images.zip' }}</span>
+                      <div class="lm-image-card__archive-actions">
+                        <n-button
+                          size="small"
+                          type="primary"
+                          secondary
+                          @click.stop="handleDownload(img, batch)"
+                        >
+                          <template #icon>
+                            <n-icon :component="DownloadOutline" />
+                          </template>
+                          下载 ZIP
+                        </n-button>
+                        <n-button
+                          size="small"
+                          quaternary
+                          @click.stop="openJsonInspector(batch)"
+                        >
+                          <template #icon>
+                            <n-icon :component="CodeSlashOutline" />
+                          </template>
+                          JSON
+                        </n-button>
+                      </div>
+                    </div>
+                    <div class="lm-image-card__archive-ops" @click.stop>
+                      <n-button
+                        size="tiny"
+                        quaternary
+                        :disabled="!hasModels"
+                        title="复用参数重跑"
+                        @click.stop="handleRerun(batch)"
+                      >
+                        <template #icon>
+                          <n-icon :component="RefreshOutline" />
+                        </template>
+                      </n-button>
+                      <n-button size="tiny" quaternary title="删除文件" @click.stop="removeImage(batch.id, img.id)">
+                        <template #icon>
+                          <n-icon :component="TrashOutline" />
+                        </template>
+                      </n-button>
+                    </div>
                   </template>
-                  复用参数重跑
-                </n-button>
-                <n-button size="tiny" quaternary @click="openJsonInspector(batch)">
-                  <template #icon>
-                    <n-icon :component="CodeSlashOutline" />
+                  <template v-else>
+                    <img :src="img.url" :alt="batch.prompt" class="lm-image-card__img" decoding="async" />
+                    <div class="lm-image-card__overlay" @click.stop>
+                      <button
+                        type="button"
+                        class="lm-image-card__btn"
+                        title="查看详情"
+                        @click="openLightbox(batch, img)"
+                      >
+                        <n-icon :component="ExpandOutline" />
+                        详情
+                      </button>
+                      <button
+                        v-if="enableImageEdit"
+                        type="button"
+                        class="lm-image-card__btn"
+                        title="作为图生图参考底图"
+                        @click="handleUseAsReference(img.url)"
+                      >
+                        <n-icon :component="ImageOutline" />
+                        设为参考图
+                      </button>
+                      <button
+                        type="button"
+                        class="lm-image-card__btn"
+                        title="下载原图"
+                        @click="handleDownload(img, batch)"
+                      >
+                        <n-icon :component="DownloadOutline" />
+                      </button>
+                      <button
+                        type="button"
+                        class="lm-image-card__btn"
+                        title="删除单图"
+                        @click="removeImage(batch.id, img.id)"
+                      >
+                        <n-icon :component="TrashOutline" />
+                      </button>
+                    </div>
                   </template>
-                  查看完整 JSON 响应
-                </n-button>
+                </div>
               </div>
-            </footer>
-          </article>
-        </div>
-      </n-scrollbar>
+            </article>
+          </div>
+        </n-scrollbar>
+      </div>
 
       <!-- 底部通栏吸底输入区(超宽屏居中限宽 96rem,移除冗余参数胶囊) -->
       <footer class="lm-image-studio__composer">
@@ -1101,8 +1189,8 @@ defineExpose({ getCodeSnapshot })
       v-model:show="lightboxVisible"
       preset="card"
       :bordered="false"
-      :close-on-esc="!fullscreenViewerVisible"
-      :style="{ width: '88rem', maxWidth: '94vw' }"
+      :close-on-esc="!fullscreenViewerVisible && !jsonDrawerVisible"
+      :style="{ width: '92rem', maxWidth: '94vw' }"
       title="生成结果详情"
     >
       <div v-if="lightboxItem" class="lm-lightbox">
@@ -1164,26 +1252,79 @@ defineExpose({ getCodeSnapshot })
               </div>
               <p class="lm-lightbox__text">{{ lightboxItem.image.revisedPrompt }}</p>
             </div>
+            <div v-if="lightboxItem.batch.negativePrompt.trim()" class="lm-lightbox__block">
+              <div class="lm-lightbox__block-head">
+                <div class="lm-lightbox__label">反向提示词</div>
+                <button
+                  type="button"
+                  class="lm-lightbox__copy-btn"
+                  aria-label="复制反向提示词"
+                  title="复制反向提示词"
+                  @click="handleCopyText(lightboxItem.batch.negativePrompt, '反向提示词')"
+                >
+                  <n-icon :size="13" :component="CopyOutline" />
+                  <span>复制</span>
+                </button>
+              </div>
+              <p class="lm-lightbox__text">{{ lightboxItem.batch.negativePrompt }}</p>
+            </div>
             <div class="lm-lightbox__meta">
-              <div class="lm-lightbox__meta-item">
+              <div class="lm-lightbox__meta-item lm-lightbox__meta-item--full">
                 <span>模型</span>
-                <strong>{{ lightboxItem.batch.model }}</strong>
+                <strong :title="lightboxItem.batch.model">{{ lightboxItem.batch.model }}</strong>
+              </div>
+              <div class="lm-lightbox__meta-item">
+                <span>生成类型</span>
+                <strong>{{ lightboxItem.batch.subMode === 'i2i' ? '图生图' : '文生图' }}</strong>
+              </div>
+              <div class="lm-lightbox__meta-item">
+                <span>画质</span>
+                <strong>{{ lightboxItem.batch.quality === 'hd' ? '高清' : '标准' }}</strong>
               </div>
               <div class="lm-lightbox__meta-item">
                 <span>分辨率</span>
                 <strong>{{ lightboxItem.image.size || lightboxItem.batch.size }}</strong>
               </div>
               <div class="lm-lightbox__meta-item">
-                <span>Seed</span>
-                <strong>{{ lightboxItem.batch.actualSeed || lightboxItem.batch.seed || '随机' }}</strong>
+                <span>引导系数 CFG</span>
+                <strong>{{ lightboxItem.batch.guidanceScale }}</strong>
+              </div>
+              <div class="lm-lightbox__meta-item">
+                <div class="lm-lightbox__meta-head">
+                  <span>Seed</span>
+                  <button
+                    v-if="lightboxItem.batch.actualSeed || lightboxItem.batch.seed"
+                    type="button"
+                    class="lm-lightbox__meta-copy"
+                    aria-label="复制 Seed"
+                    title="复制 Seed"
+                    @click="handleCopyText(lightboxItem.batch.actualSeed || lightboxItem.batch.seed, 'Seed')"
+                  >
+                    <n-icon :size="12" :component="CopyOutline" />
+                  </button>
+                </div>
+                <strong :title="lightboxItem.batch.actualSeed || lightboxItem.batch.seed || '随机'">
+                  {{ lightboxItem.batch.actualSeed || lightboxItem.batch.seed || '随机' }}
+                </strong>
               </div>
               <div class="lm-lightbox__meta-item">
                 <span>推理耗时</span>
                 <strong>{{ lightboxItem.batch.elapsedSeconds.toFixed(1) }}s</strong>
               </div>
               <div v-if="lightboxItem.batch.requestId" class="lm-lightbox__meta-item lm-lightbox__meta-item--full">
-                <span>Request ID</span>
-                <strong>{{ lightboxItem.batch.requestId }}</strong>
+                <div class="lm-lightbox__meta-head">
+                  <span>Request ID</span>
+                  <button
+                    type="button"
+                    class="lm-lightbox__meta-copy"
+                    aria-label="复制 Request ID"
+                    title="复制 Request ID"
+                    @click="handleCopyText(lightboxItem.batch.requestId, 'Request ID')"
+                  >
+                    <n-icon :size="12" :component="CopyOutline" />
+                  </button>
+                </div>
+                <strong :title="lightboxItem.batch.requestId">{{ lightboxItem.batch.requestId }}</strong>
               </div>
             </div>
           </div>
@@ -1199,22 +1340,59 @@ defineExpose({ getCodeSnapshot })
             >
               设为图生图参考底图
             </n-button>
-            <n-button
-              block
-              @click="
-                handleReuseOnly(lightboxItem.batch);
-                lightboxVisible = false
-              "
-            >
-              回填全部参数
-            </n-button>
-            <n-button
-              quaternary
-              block
-              @click="handleDownload(lightboxItem.image, lightboxItem.batch)"
-            >
-              下载原图
-            </n-button>
+            <div class="lm-lightbox__action-grid">
+              <n-button
+                secondary
+                block
+                :disabled="!hasModels"
+                @click="
+                  handleRerun(lightboxItem.batch);
+                  lightboxVisible = false
+                "
+              >
+                <template #icon>
+                  <n-icon :component="RefreshOutline" />
+                </template>
+                复用参数重跑
+              </n-button>
+              <n-button
+                secondary
+                block
+                @click="
+                  handleReuseOnly(lightboxItem.batch);
+                  lightboxVisible = false
+                "
+              >
+                <template #icon>
+                  <n-icon :component="ArrowUndoOutline" />
+                </template>
+                回填全部参数
+              </n-button>
+            </div>
+            <div class="lm-lightbox__action-grid">
+              <n-button
+                quaternary
+                block
+                @click="handleDownload(lightboxItem.image, lightboxItem.batch)"
+              >
+                <template #icon>
+                  <n-icon :component="DownloadOutline" />
+                </template>
+                下载原图
+              </n-button>
+              <n-button
+                quaternary
+                block
+                title="查看完整 JSON 响应"
+                aria-label="查看完整 JSON 响应"
+                @click="openJsonInspector(lightboxItem.batch)"
+              >
+                <template #icon>
+                  <n-icon :component="CodeSlashOutline" />
+                </template>
+                完整 JSON
+              </n-button>
+            </div>
           </div>
         </div>
       </div>
@@ -1366,13 +1544,13 @@ defineExpose({ getCodeSnapshot })
 .lm-image-studio__ref-add--full {
   grid-column: 1 / -1;
 }
-.lm-image-studio__ref-hint {
-  display: flex;
+.lm-image-studio__ref-ops {
+  display: inline-flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 0.6rem;
-  font-size: 1.15rem;
-  color: var(--c-tertiary);
+  gap: 0.8rem;
+}
+.lm-image-studio__ref-clear {
+  flex-shrink: 0;
 }
 .lm-image-studio__mask-field {
   display: flex;
@@ -1482,9 +1660,19 @@ defineExpose({ getCodeSnapshot })
   border-radius: 50%;
   animation: lm-img-pulse 1.5s infinite ease-in-out;
 }
-.lm-image-studio__scroll {
+.lm-image-studio__scroll-wrap {
   flex: 1;
   min-height: 0;
+  width: 100%;
+  container-type: size;
+}
+.lm-image-studio__scroll {
+  height: 100%;
+}
+.lm-image-studio__scroll :deep(.n-scrollbar-content) {
+  min-height: 100%;
+  display: flex;
+  flex-direction: column;
 }
 .lm-image-studio__empty-wrap {
   flex: 1;
@@ -1536,13 +1724,24 @@ defineExpose({ getCodeSnapshot })
   margin-top: 0.8rem;
 }
 .lm-image-studio__stream {
+  --lm-stage-w: min(100%, 92rem);
+  --lm-stage-h: 58vh;
   width: 100%;
   max-width: 96rem;
-  padding: 2rem;
+  padding: 1.6rem 2rem;
   margin: 0 auto;
   display: flex;
   flex-direction: column;
   gap: 1.6rem;
+}
+@supports (width: 100cqw) and (height: 100cqh) {
+  .lm-image-studio__stream {
+    --lm-stage-w: min(calc(100cqw - 4rem), 92rem);
+    --lm-stage-h: calc(100cqh - 4rem);
+  }
+}
+.lm-image-studio__stream--single {
+  margin: auto;
 }
 .lm-image-studio__composer {
   flex-shrink: 0;
@@ -1725,73 +1924,103 @@ defineExpose({ getCodeSnapshot })
   stroke-width: 1.4;
 }
 
-.lm-neutral-tag {
-  padding: 0.15rem 0.65rem;
+.lm-image-batch {
+  --lm-batch-h: var(--lm-stage-h);
+  display: flex;
+  flex-direction: column;
+  gap: 0.8rem;
+}
+.lm-image-batch--generating {
+  --lm-batch-h: calc(var(--lm-stage-h) - 3.6rem);
+}
+.lm-image-batch__timeline {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  margin-bottom: 0.2rem;
+}
+.lm-image-batch__timeline-line {
+  flex: 1;
+  height: 1px;
+  background: var(--c-line);
+}
+.lm-image-batch__timeline-label {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 1.15rem;
-  line-height: 1.45;
-  color: var(--c-default);
-  background: var(--c-fill-4);
-  border: 1px solid var(--c-line-strong);
-  border-radius: 0.4rem;
+  font-variant-numeric: tabular-nums;
+  color: var(--c-tertiary);
   white-space: nowrap;
 }
-
-.lm-image-batch {
+.lm-image-batch__status-bar {
   display: flex;
-  flex-direction: column;
-  gap: 1.2rem;
-  padding: 1.6rem;
-  background: var(--c-fill-2);
-  border: 1px solid var(--c-line-strong);
-  border-radius: 0.8rem;
-}
-.lm-image-batch__head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
-  gap: 1rem;
+  gap: 0.8rem;
 }
-.lm-image-batch__meta-wrap {
-  flex: 1;
-  min-width: 20rem;
-  display: flex;
-  flex-direction: column;
+.lm-image-batch__status-text {
+  display: inline-flex;
+  align-items: center;
   gap: 0.6rem;
-}
-.lm-image-batch__prompt {
-  margin: 0;
-  font-size: 1.4rem;
-  font-weight: 500;
-  line-height: 1.5;
-  color: var(--c-strong);
-  word-break: break-word;
-}
-.lm-image-batch__meta-tags {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0.5rem;
-}
-.lm-image-batch__ops {
-  display: flex;
-  align-items: center;
-  gap: 0.4rem;
-  flex-shrink: 0;
+  font-size: 1.2rem;
+  font-variant-numeric: tabular-nums;
+  color: var(--c-secondary);
 }
 .lm-image-batch__grid {
+  --lm-card-max-h: clamp(22rem, var(--lm-batch-h), 68rem);
+  --lm-card-max-w: min(var(--lm-stage-w), 72rem);
+  width: 100%;
+}
+/* 单图:水平居中并按画布可视高度自适应,竖图也不溢出产生滚动条 */
+.lm-image-batch__grid--cols-1 {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+}
+/* 双图:左右对称并排,贴合可视区高度免滚动 */
+.lm-image-batch__grid--cols-2 {
+  --lm-card-max-h: clamp(22rem, var(--lm-batch-h), 64rem);
+  --lm-card-max-w: calc((var(--lm-stage-w) - 1.6rem) / 2);
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 1.6rem;
+}
+/* 多图(3~4张):居中 2x2 网格,双行合计尽量控制在一屏内 */
+.lm-image-batch__grid--cols-many {
+  --lm-card-max-h: clamp(18rem, calc((var(--lm-batch-h) - 1.2rem) / 2), 36rem);
+  --lm-card-max-w: calc((var(--lm-stage-w) - 1.2rem) / 2);
   display: grid;
+  grid-template-columns: repeat(2, auto);
+  justify-content: center;
+  align-items: center;
   gap: 1.2rem;
 }
-.lm-image-batch__grid--cols-1 {
-  grid-template-columns: minmax(0, 48rem);
+.lm-image-batch__grid > .lm-image-card:not(.lm-image-card--archive):not(.lm-image-card--auto),
+.lm-image-batch__grid > .lm-image-batch__skeleton {
+  flex: 0 1 auto;
+  width: min(var(--lm-card-max-w), calc(var(--lm-card-max-h) * var(--lm-card-ratio, 1)));
 }
-.lm-image-batch__grid--cols-2 {
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+.lm-image-batch__grid > .lm-image-card--auto {
+  flex: 0 1 auto;
+  width: fit-content;
+  max-width: var(--lm-card-max-w);
+}
+.lm-image-card--auto .lm-image-card__img {
+  width: auto;
+  height: auto;
+  max-width: 100%;
+  max-height: var(--lm-card-max-h);
+  object-fit: contain;
 }
 @media (max-width: 640px) {
   .lm-image-batch__grid--cols-2 {
-    grid-template-columns: 1fr;
+    --lm-card-max-w: var(--lm-stage-w);
+    flex-direction: column;
+    gap: 1.2rem;
+  }
+  .lm-image-batch__grid--cols-many {
+    --lm-card-max-w: var(--lm-stage-w);
+    grid-template-columns: auto;
   }
 }
 .lm-image-batch__skeleton {
@@ -1800,9 +2029,9 @@ defineExpose({ getCodeSnapshot })
   align-items: center;
   justify-content: center;
   gap: 1rem;
-  min-height: 18rem;
+  min-height: 12rem;
   border: 1px solid var(--c-line-strong);
-  border-radius: 0.6rem;
+  border-radius: 0.8rem;
   background: linear-gradient(110deg, var(--c-fill-4) 25%, var(--c-primary-tint) 50%, var(--c-fill-4) 75%);
   background-size: 200% 100%;
   animation: lm-img-shimmer 1.8s infinite linear;
@@ -1820,74 +2049,99 @@ defineExpose({ getCodeSnapshot })
   font-variant-numeric: tabular-nums;
   color: var(--c-secondary);
 }
-.lm-image-batch__error {
+.lm-image-batch__error-wrap {
   display: flex;
-  align-items: flex-start;
-  gap: 0.8rem;
-  padding: 1.2rem 1.4rem;
-  color: var(--c-error-text);
-  background: rgba(var(--n-error-color), 0.06);
-  border: 1px solid rgba(var(--n-error-color), 0.2);
-  border-radius: 0.6rem;
+  justify-content: center;
+  width: 100%;
 }
-.lm-image-batch__error-icon {
-  font-size: 1.8rem;
-  flex-shrink: 0;
-  margin-top: 0.1rem;
-  color: rgb(var(--n-error-color));
-}
-.lm-image-batch__error-body {
+.lm-image-batch__error-card {
+  width: min(100%, 42rem);
   display: flex;
   flex-direction: column;
-  gap: 0.5rem;
-  min-width: 0;
+  align-items: center;
+  gap: 0.8rem;
+  padding: 2.2rem 2rem 1.8rem;
+  text-align: center;
+  background: var(--c-fill-2);
+  border: 1px solid var(--c-line-strong);
+  border-radius: 1rem;
+}
+.lm-image-batch__error-emblem {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 4.2rem;
+  height: 4.2rem;
+  font-size: 2.2rem;
+  color: rgb(var(--n-error-color));
+  background: rgba(var(--n-error-color), 0.1);
+  border-radius: 50%;
+}
+.lm-image-batch__error-title {
+  font-size: 1.45rem;
+  font-weight: 600;
+  color: var(--c-strong);
 }
 .lm-image-batch__error-msg {
-  font-size: 1.3rem;
+  max-width: 36rem;
+  margin: 0;
+  font-size: 1.25rem;
+  line-height: 1.6;
+  color: var(--c-secondary);
   word-break: break-word;
 }
 .lm-image-batch__error-tags {
   display: flex;
   flex-wrap: wrap;
+  justify-content: center;
   gap: 0.4rem;
 }
 .lm-image-batch__error-tag {
-  padding: 0.1rem 0.6rem;
+  padding: 0.15rem 0.65rem;
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 1.1rem;
-  background: rgba(var(--n-error-color), 0.12);
+  color: var(--c-error-text);
+  background: rgba(var(--n-error-color), 0.08);
   border-radius: 0.4rem;
 }
-.lm-image-batch__telemetry {
+.lm-image-batch__error-actions {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 0.6rem;
+  margin-top: 0.6rem;
+}
+.lm-image-batch__error-ops {
+  display: flex;
+  align-items: center;
+  gap: 0.2rem;
+  flex-shrink: 0;
+}
+.lm-image-batch__empty-result {
+  width: min(100%, 42rem);
+  margin: 0 auto;
+  display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 1rem;
-  padding-top: 1rem;
-  border-top: 1px solid var(--c-line);
-}
-.lm-image-batch__metrics {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 1.4rem;
-}
-.lm-image-batch__tele-ops {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0.4rem;
+  padding: 1.2rem 1.4rem;
+  font-size: 1.25rem;
+  color: var(--c-secondary);
+  background: var(--c-fill-2);
+  border: 1px solid var(--c-line-strong);
+  border-radius: 0.8rem;
 }
 .lm-image-card--archive {
   display: flex;
   align-items: center;
   justify-content: center;
+  width: min(100%, 42rem);
   min-height: 12rem;
   padding: 1.6rem;
   cursor: default;
   background: var(--c-fill-2);
-  border: 0.1rem solid var(--c-line-strong);
+  border: 1px solid var(--c-line-strong);
 }
 .lm-image-card__archive {
   display: flex;
@@ -1895,6 +2149,11 @@ defineExpose({ getCodeSnapshot })
   align-items: center;
   gap: 1rem;
   text-align: center;
+}
+.lm-image-card__archive-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.6rem;
 }
 .lm-image-card__archive-icon {
   font-size: 3.6rem;
@@ -1911,61 +2170,20 @@ defineExpose({ getCodeSnapshot })
   position: absolute;
   top: 0.6rem;
   right: 0.6rem;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.2rem;
 }
 .lm-image-card__partial {
   position: absolute;
-  top: 0.6rem;
-  left: 0.6rem;
-  padding: 0.15rem 0.6rem;
+  top: 0.8rem;
+  left: 0.8rem;
+  padding: 0.15rem 0.65rem;
   font-size: 1.15rem;
   font-weight: 500;
   color: var(--c-terminal-text);
   background: rgba(0, 0, 0, 0.62);
   border-radius: 99rem;
-}
-.lm-image-card__size {
-  position: absolute;
-  bottom: 0.6rem;
-  left: 0.6rem;
-  padding: 0.1rem 0.5rem;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 1.1rem;
-  color: var(--c-terminal-text);
-  background: rgba(0, 0, 0, 0.55);
-  border-radius: 0.4rem;
-}
-
-.lm-metric {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.45rem;
-  font-size: 1.2rem;
-}
-.lm-metric__key {
-  color: var(--c-secondary);
-}
-.lm-metric__val {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-variant-numeric: tabular-nums;
-  color: var(--c-default);
-}
-.lm-metric__copy {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.3rem;
-  padding: 0.1rem 0.5rem;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 1.15rem;
-  color: var(--c-default);
-  cursor: pointer;
-  background: var(--c-fill-4);
-  border: 1px solid var(--c-line-strong);
-  border-radius: 0.4rem;
-  transition: border-color 0.15s ease;
-}
-.lm-metric__copy:hover {
-  color: var(--c-strong);
-  border-color: var(--c-primary-edge);
 }
 
 .lm-image-card {
@@ -1973,7 +2191,13 @@ defineExpose({ getCodeSnapshot })
   overflow: hidden;
   cursor: pointer;
   background: var(--c-terminal-bg);
-  border-radius: 0.6rem;
+  border: 1px solid var(--c-line-strong);
+  border-radius: 0.8rem;
+  transition: box-shadow 0.2s ease, border-color 0.2s ease;
+}
+.lm-image-card:hover:not(.lm-image-card--archive) {
+  border-color: var(--c-primary-edge);
+  box-shadow: 0 0.6rem 1.8rem rgba(0, 0, 0, 0.08);
 }
 .lm-image-card__img {
   display: block;
@@ -1987,13 +2211,14 @@ defineExpose({ getCodeSnapshot })
 }
 .lm-image-card__overlay {
   position: absolute;
-  inset-inline: 1rem;
-  bottom: 1rem;
+  inset-inline: 0.8rem;
+  bottom: 0.8rem;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: flex-end;
-  gap: 0.6rem;
-  padding: 0.6rem 0.8rem;
+  gap: 0.5rem;
+  padding: 0.5rem 0.7rem;
   background: rgba(0, 0, 0, 0.72);
   backdrop-filter: blur(0.8rem);
   border-radius: 0.6rem;
@@ -2103,7 +2328,7 @@ defineExpose({ getCodeSnapshot })
   outline-offset: 0.1rem;
 }
 .lm-lightbox__side {
-  width: 28rem;
+  width: 31rem;
   flex-shrink: 0;
   min-height: 0;
   max-height: 70vh;
@@ -2211,12 +2436,37 @@ defineExpose({ getCodeSnapshot })
 .lm-lightbox__meta-item {
   display: flex;
   flex-direction: column;
-  gap: 0.2rem;
+  gap: 0.25rem;
+  min-width: 0;
   padding: 0.8rem 1rem;
   font-size: 1.2rem;
   color: var(--c-secondary);
   background: var(--c-fill-4);
   border-radius: 0.6rem;
+}
+.lm-lightbox__meta-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem;
+}
+.lm-lightbox__meta-copy {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2rem;
+  height: 2rem;
+  padding: 0;
+  color: var(--c-secondary);
+  cursor: pointer;
+  background: transparent;
+  border: none;
+  border-radius: 0.4rem;
+  transition: color 0.15s ease, background-color 0.15s ease;
+}
+.lm-lightbox__meta-copy:hover {
+  color: var(--c-strong);
+  background: var(--c-fill-1);
 }
 .lm-lightbox__meta-item--full {
   grid-column: span 2;
@@ -2236,6 +2486,11 @@ defineExpose({ getCodeSnapshot })
   gap: 0.8rem;
   padding-top: 1.2rem;
   border-top: 1px solid var(--c-line);
+}
+.lm-lightbox__action-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.8rem;
 }
 
 .lm-playground__panel {

@@ -256,6 +256,7 @@ export function useImagePlayground(options: UseImagePlaygroundOptions = {}) {
       negativePrompt: snapshot.negativePrompt,
       guidanceScale: snapshot.guidanceScale,
       status: 'generating',
+      createdAt: Date.now(),
       elapsedSeconds: 0,
       images: [],
       rawResponse: null,
@@ -397,6 +398,12 @@ export function useImagePlayground(options: UseImagePlaygroundOptions = {}) {
     await generate(batch.prompt)
   }
 
+  /** 对失败批次执行原地重试:移除旧失败记录并复用参数重新发起生成,避免报错与新图混排。 */
+  async function retryBatch(batch: PlaygroundImageBatch) {
+    removeBatch(batch.id)
+    await rerunBatch(batch)
+  }
+
   function clear() {
     for (const controller of inflightControllers.values()) controller.abort()
     inflightControllers.clear()
@@ -440,6 +447,7 @@ export function useImagePlayground(options: UseImagePlaygroundOptions = {}) {
     removeImage,
     reuseBatch,
     rerunBatch,
+    retryBatch,
     clear,
   }
 }

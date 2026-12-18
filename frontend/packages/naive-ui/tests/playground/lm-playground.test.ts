@@ -681,6 +681,24 @@ describe('LmPlayground 多模态工坊切换与路由自动定位', () => {
       expect(wrapper.find('.lm-image-studio__ref-add').classes()).not.toContain(
         'lm-image-studio__ref-add--full',
       )
+      // 标题行直接提供明确的「清空」按钮，不再额外渲染冗余文字提示行
+      expect(wrapper.find('.lm-image-studio__ref-hint').exists()).toBe(false)
+      expect(wrapper.find('.lm-image-studio__ref-add .lm-upload-slot__sub').exists()).toBe(false)
+      const clearRefBtn = wrapper.find('.lm-image-studio__ref-clear')
+      expect(clearRefBtn.exists()).toBe(true)
+      expect(clearRefBtn.text().trim()).toBe('清空')
+      await clearRefBtn.trigger('click')
+      await nextTick()
+      expect(wrapper.findAll('.lm-image-studio__ref-item')).toHaveLength(0)
+      expect(wrapper.find('.lm-image-studio__ref-add').classes()).toContain(
+        'lm-image-studio__ref-add--full',
+      )
+      expect(wrapper.find('.lm-image-studio__ref-clear').exists()).toBe(false)
+
+      // 再次上传以便后续验证重置参数清空参考图
+      await fileInput.trigger('change')
+      await nextTick()
+      expect(wrapper.findAll('.lm-image-studio__ref-item')).toHaveLength(1)
     } finally {
       createSpy.mockRestore()
       revokeSpy.mockRestore()
@@ -819,7 +837,7 @@ describe('LmPlayground 多模态工坊切换与路由自动定位', () => {
     wrapper.unmount()
   })
 
-  it('图像结果遥测栏透出 Seed/分辨率/Request ID,视频失败队列支持展开堆栈与一键重试', async () => {
+  it('图像结果卡片以纯图片为主、细节与操作收纳在详情弹窗,视频失败队列支持展开堆栈与一键重试', async () => {
     const imageSender = vi.fn(async ({ onMeta }) => {
       onMeta?.({
         requestId: 'req-img-tele',
@@ -866,12 +884,39 @@ describe('LmPlayground 多模态工坊切换与路由自动定位', () => {
     await wrapper.find('.lm-image-studio__gen-btn').trigger('click')
     await flushTicks()
 
-    const teleText = wrapper.find('.lm-image-batch__telemetry').text()
-    expect(teleText).toContain('667788')
-    expect(teleText).toContain('1536x1024')
-    expect(teleText).toContain('req-img-tele')
-    expect(teleText).toContain('复用参数重跑')
-    expect(teleText).toContain('查看完整 JSON 响应')
+    // 卡片外层以纯图片为主:不外显提示词/类型/耗时/遥测栏/分辨率角标
+    const batchCard = wrapper.find('.lm-image-batch')
+    expect(batchCard.exists()).toBe(true)
+    expect(batchCard.find('.lm-image-batch__head').exists()).toBe(false)
+    expect(batchCard.find('.lm-image-batch__telemetry').exists()).toBe(false)
+    expect(batchCard.find('.lm-image-card__size').exists()).toBe(false)
+    expect(batchCard.text()).not.toContain('人像细节验证')
+    expect(batchCard.text()).not.toContain('667788')
+    expect(batchCard.text()).not.toContain('req-img-tele')
+    expect(batchCard.find('.lm-image-card__img').attributes('src')).toBe('https://img/a.png')
+
+    // 点击图片进入结果详情弹窗:全部参数、遥测指标与操作按钮集中在此展示
+    await wrapper.find('.lm-image-card').trigger('click')
+    await flushTicks()
+    const detailText = document.querySelector('.lm-lightbox')?.textContent ?? ''
+    expect(detailText).toContain('人像细节验证')
+    expect(detailText).toContain('flux-pro')
+    expect(detailText).toContain('文生图')
+    expect(detailText).toContain('高清')
+    expect(detailText).toContain('1536x1024')
+    expect(detailText).toContain('667788')
+    expect(detailText).toContain('req-img-tele')
+    expect(detailText).toContain('复用参数重跑')
+    expect(detailText).toContain('完整 JSON')
+
+    // 从详情弹窗可直接打开完整 JSON 响应抽屉
+    const jsonBtn = document.querySelector<HTMLButtonElement>(
+      '.lm-lightbox__actions button[aria-label="查看完整 JSON 响应"]',
+    )
+    expect(jsonBtn).not.toBeNull()
+    jsonBtn!.click()
+    await flushTicks()
+    expect(document.querySelector('.lm-json-drawer')?.textContent ?? '').toContain('req-img-tele')
 
     // 切到视频工坊触发失败 -> 展开堆栈 -> 一键重试成功
     await wrapper.find('.n-tabs-tab[data-name="video"]').trigger('click')

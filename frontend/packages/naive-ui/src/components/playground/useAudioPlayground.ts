@@ -634,6 +634,7 @@ export function useAudioPlayground(options: UseAudioPlaygroundOptions = {}) {
       seed: snapshot.seed,
       maxNewTokens: snapshot.maxNewTokens,
       status: 'running',
+      createdAt: Date.now(),
       elapsedSeconds: 0,
       audioUrl: '',
       streamChunks: 0,
@@ -852,6 +853,13 @@ export function useAudioPlayground(options: UseAudioPlaygroundOptions = {}) {
     await runTts(record.input)
   }
 
+  /** 对失败的 TTS 记录执行原地重试:先回填参数(保住本地参考音频 Blob),再移除旧失败项并重新发起合成。 */
+  async function retryTtsRecord(record: PlaygroundTtsRecord) {
+    reuseTtsRecord(record)
+    removeTtsRecord(record.id)
+    await runTts(record.input)
+  }
+
   function clearTtsRecords() {
     const refUrls = new Set<string>()
     for (const record of [...ttsRecords.value]) {
@@ -883,6 +891,7 @@ export function useAudioPlayground(options: UseAudioPlaygroundOptions = {}) {
   const asrAudioUrl = ref<string | null>(null)
   let asrAudioBlob: Blob | null = null
   const asrRecords = ref<PlaygroundAsrRecord[]>([])
+  const asrRecordBlobs = new Map<number, Blob>()
   const asrRecording = ref(false)
   const asrRecordingSeconds = ref(0)
 
@@ -925,6 +934,7 @@ export function useAudioPlayground(options: UseAudioPlaygroundOptions = {}) {
     const key = `asr:${id}`
     const snapshot: PlaygroundAsrParams = { ...asrParams }
     const blob = asrAudioBlob
+    asrRecordBlobs.set(id, blob)
     const fileName = asrFileName.value || 'audio.wav'
     const record = reactive<PlaygroundAsrRecord>({
       id,
@@ -939,6 +949,7 @@ export function useAudioPlayground(options: UseAudioPlaygroundOptions = {}) {
       temperature: snapshot.temperature,
       prompt: snapshot.prompt,
       status: 'running',
+      createdAt: Date.now(),
       elapsedSeconds: 0,
       text: '',
       segments: [],
@@ -1017,8 +1028,12 @@ export function useAudioPlayground(options: UseAudioPlaygroundOptions = {}) {
 
   function removeAsrRecord(id: number) {
     const idx = asrRecords.value.findIndex((item) => item.id === id)
-    if (idx < 0) return
+    if (idx < 0) {
+      asrRecordBlobs.delete(id)
+      return
+    }
     const [removed] = asrRecords.value.splice(idx, 1)
+    asrRecordBlobs.delete(id)
     if (
       removed.audioUrl &&
       removed.audioUrl !== asrAudioUrl.value &&
@@ -1036,6 +1051,30 @@ export function useAudioPlayground(options: UseAudioPlaygroundOptions = {}) {
     asrParams.responseFormat = record.responseFormat
     asrParams.temperature = record.temperature
     asrParams.prompt = record.prompt
+    const savedBlob = asrRecordBlobs.get(record.id) ?? null
+    if (savedBlob) {
+      const previousUrl = asrAudioUrl.value
+      const nextUrl = record.audioUrl || createManagedUrl(savedBlob) || null
+      asrAudioBlob = savedBlob
+      asrFileName.value = record.fileName
+      asrFileSize.value = record.fileSize
+      asrAudioUrl.value = nextUrl
+      if (
+        previousUrl &&
+        previousUrl !== nextUrl &&
+        !asrRecords.value.some((item) => item.audioUrl === previousUrl)
+      ) {
+        releaseUrl(previousUrl)
+      }
+    }
+  }
+
+  /** 对失败的 ASR 记录执行原地重试:先恢复音频 Blob 与参数,再移除旧失败项并重新识别。 */
+  async function retryAsrRecord(record: PlaygroundAsrRecord) {
+    reuseAsrRecord(record)
+    if (!asrAudioBlob) return
+    removeAsrRecord(record.id)
+    await runAsr()
   }
 
   function clearAsrRecords() {
@@ -1044,6 +1083,7 @@ export function useAudioPlayground(options: UseAudioPlaygroundOptions = {}) {
       inflightControllers.get(key)?.abort()
       inflightControllers.delete(key)
       stopElapsedTimer(key)
+      asrRecordBlobs.delete(record.id)
       if (record.audioUrl && record.audioUrl !== asrAudioUrl.value) {
         releaseUrl(record.audioUrl)
       }
@@ -1115,6 +1155,7 @@ export function useAudioPlayground(options: UseAudioPlaygroundOptions = {}) {
       referenceAudioUrl: snapshot.referenceAudioUrl ?? createManagedUrl(refBlob),
       referenceText: snapshot.referenceText.trim(),
       status: 'running',
+      createdAt: Date.now(),
       elapsedSeconds: 0,
       rawResponse: null,
       error: '',
@@ -1225,6 +1266,14 @@ export function useAudioPlayground(options: UseAudioPlaygroundOptions = {}) {
     }
     voiceCloneParams.referenceAudioUrl = nextUrl
     voiceCloneParams.referenceText = record.referenceText
+  }
+
+  /** 对失败的音色上传记录执行原地重试:先恢复样本 Blob 与参数,再移除旧失败项并重新上传。 */
+  async function retryVoiceCloneRecord(record: PlaygroundVoiceCloneRecord) {
+    reuseVoiceCloneRecord(record)
+    if (!cloneReferenceBlob) return
+    removeVoiceCloneRecord(record.id)
+    await runVoiceClone()
   }
 
   function clearVoiceCloneRecords() {
@@ -1417,6 +1466,7 @@ export function useAudioPlayground(options: UseAudioPlaygroundOptions = {}) {
       cleanupRecorderStream()
       activeVoiceRequest.value?.abort()
       activeVoiceRequest.value = null
+      asrRecordBlobs.clear()
       ttsRecordRefBlobs.clear()
       cloneRecordRefBlobs.clear()
       for (const url of managedUrls) {
@@ -1463,6 +1513,7 @@ export function useAudioPlayground(options: UseAudioPlaygroundOptions = {}) {
     cancelAsr,
     removeAsrRecord,
     reuseAsrRecord,
+    retryAsrRecord,
     clearAsrRecords,
 
     // TTS
@@ -1480,6 +1531,7 @@ export function useAudioPlayground(options: UseAudioPlaygroundOptions = {}) {
     removeTtsRecord,
     reuseTtsRecord,
     rerunTtsRecord,
+    retryTtsRecord,
     clearTtsRecords,
     toggleTtsLivePlay,
     toggleTtsLiveMute,
@@ -1497,6 +1549,7 @@ export function useAudioPlayground(options: UseAudioPlaygroundOptions = {}) {
     cancelVoiceClone,
     removeVoiceCloneRecord,
     reuseVoiceCloneRecord,
+    retryVoiceCloneRecord,
     clearVoiceCloneRecords,
   }
 }

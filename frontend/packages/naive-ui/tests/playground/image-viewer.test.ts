@@ -477,4 +477,219 @@ describe('LmPlayground 图像结果全屏预览', () => {
       }
     }
   })
+
+  it('详情弹窗支持复制 Seed / Request ID / 反向提示词,并可复用参数重跑', async () => {
+    const originalClipboardDescriptor = Object.getOwnPropertyDescriptor(navigator, 'clipboard')
+    const writeText = vi.fn(async () => {})
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    })
+    try {
+      const imageSender = vi.fn(async ({ onMeta }) => {
+        onMeta?.({
+          requestId: 'req-detail-copy',
+          seed: '123456',
+          rawResponse: { request_id: 'req-detail-copy', seed: 123456 },
+        })
+        return [{ id: 'img-detail', url: 'https://img/detail.png', size: '1536x1024' }]
+      })
+      const wrapper = trackWrapper(
+        mountWithProvider(() =>
+          h(LmPlayground, {
+            mode: 'image',
+            models: [{ label: 'flux-pro', value: 'flux-pro', mode: 'image' }],
+            sender: vi.fn(async () => {}),
+            imageSender,
+          }),
+        ),
+      )
+      await flushTicks()
+
+      // 填写反向提示词与主提示词
+      const panelTextareas = wrapper.findAll('.lm-playground__panel textarea')
+      await panelTextareas[panelTextareas.length - 1].setValue('模糊、低画质')
+      await wrapper.find('.lm-image-studio__input textarea').setValue('极简建筑光影')
+      await wrapper.find('.lm-image-studio__gen-btn').trigger('click')
+      await flushPromises()
+      await flushTicks()
+
+      await wrapper.find('.lm-image-card').trigger('click')
+      await flushTicks()
+
+      const side = document.querySelector<HTMLElement>('.lm-lightbox__side')
+      expect(side?.textContent).toContain('反向提示词')
+      expect(side?.textContent).toContain('模糊、低画质')
+
+      const negCopyBtn = side?.querySelector<HTMLButtonElement>(
+        '.lm-lightbox__copy-btn[aria-label="复制反向提示词"]',
+      )
+      const seedCopyBtn = side?.querySelector<HTMLButtonElement>(
+        '.lm-lightbox__meta-copy[aria-label="复制 Seed"]',
+      )
+      const reqCopyBtn = side?.querySelector<HTMLButtonElement>(
+        '.lm-lightbox__meta-copy[aria-label="复制 Request ID"]',
+      )
+      expect(negCopyBtn).not.toBeNull()
+      expect(seedCopyBtn).not.toBeNull()
+      expect(reqCopyBtn).not.toBeNull()
+
+      negCopyBtn!.click()
+      seedCopyBtn!.click()
+      reqCopyBtn!.click()
+      await flushTicks()
+      expect(writeText).toHaveBeenNthCalledWith(1, '模糊、低画质')
+      expect(writeText).toHaveBeenNthCalledWith(2, '123456')
+      expect(writeText).toHaveBeenNthCalledWith(3, 'req-detail-copy')
+
+      // 点击「复用参数重跑」触发二次生成并关闭详情弹窗
+      const rerunBtn = Array.from(
+        document.querySelectorAll<HTMLButtonElement>('.lm-lightbox__actions button'),
+      ).find((btn) => btn.textContent?.includes('复用参数重跑'))
+      expect(rerunBtn).toBeTruthy()
+      rerunBtn!.click()
+      await flushPromises()
+      await flushTicks()
+
+      expect(imageSender).toHaveBeenCalledTimes(2)
+      expect(wrapper.findComponent({ name: 'Modal' }).props('show')).toBe(false)
+      expect(wrapper.findAll('.lm-image-batch')).toHaveLength(2)
+    } finally {
+      if (originalClipboardDescriptor) {
+        Object.defineProperty(navigator, 'clipboard', originalClipboardDescriptor)
+      } else {
+        delete (navigator as unknown as Record<string, unknown>).clipboard
+      }
+    }
+  })
+
+  it('按图数切换居中单图/双图并排/多图网格,单批次垂直居中,且按真实尺寸或 auto 计算比例', async () => {
+    // 1) 1 张 9:16(1024x1536) 图:单批次居中流 + cols-1 + 精确 --lm-card-ratio
+    const single = mountImagePlayground([
+      { id: 'one', url: 'https://img/one.png', size: '1024x1536' },
+    ])
+    await flushTicks()
+    await single.wrapper.find('.lm-image-studio__input textarea').setValue('单张竖图')
+    await single.wrapper.find('.lm-image-studio__gen-btn').trigger('click')
+    await flushPromises()
+    await flushTicks()
+
+    expect(single.wrapper.find('.lm-image-studio__scroll-wrap').exists()).toBe(true)
+    expect(single.wrapper.find('.lm-image-studio__stream--single').exists()).toBe(true)
+    expect(single.wrapper.find('.lm-image-batch__grid--cols-1').exists()).toBe(true)
+    const singleStyle = single.wrapper.find('.lm-image-card').attributes('style') ?? ''
+    expect(singleStyle).toContain('--lm-card-ratio: 0.6667')
+
+    // 再生成第 2 批次后退出单批次垂直居中态,改为顶部流式排列
+    await single.wrapper.find('.lm-image-studio__gen-btn').trigger('click')
+    await flushPromises()
+    await flushTicks()
+    expect(single.wrapper.findAll('.lm-image-batch')).toHaveLength(2)
+    expect(single.wrapper.find('.lm-image-studio__stream--single').exists()).toBe(false)
+
+    // 2) 2 张图:cols-2 左右并排
+    const pair = mountImagePlayground([
+      { id: 'p1', url: 'https://img/p1.png', size: '1536x1024' },
+      { id: 'p2', url: 'https://img/p2.png', size: '1536x1024' },
+    ])
+    await flushTicks()
+    await pair.wrapper.find('.lm-image-studio__input textarea').setValue('双图并排')
+    await pair.wrapper.find('.lm-image-studio__gen-btn').trigger('click')
+    await flushPromises()
+    await flushTicks()
+    expect(pair.wrapper.find('.lm-image-batch__grid--cols-2').exists()).toBe(true)
+    expect(pair.wrapper.find('.lm-image-card').attributes('style')).toContain('--lm-card-ratio: 1.5')
+
+    // 3) 4 张图 + auto 画幅无 size:cols-many 2x2 网格 + lm-image-card--auto
+    const quad = mountImagePlayground([
+      { id: 'q1', url: 'https://img/q1.png' },
+      { id: 'q2', url: 'https://img/q2.png' },
+      { id: 'q3', url: 'https://img/q3.png' },
+      { id: 'q4', url: 'https://img/q4.png' },
+    ])
+    await flushTicks()
+    const autoRatioBtn = quad.wrapper
+      .findAll('.lm-ratio-picker__card')
+      .find((btn) => btn.text().includes('自动'))
+    expect(autoRatioBtn).toBeTruthy()
+    await autoRatioBtn!.trigger('click')
+    await quad.wrapper.find('.lm-image-studio__input textarea').setValue('四张自动比例')
+    await quad.wrapper.find('.lm-image-studio__gen-btn').trigger('click')
+    await flushPromises()
+    await flushTicks()
+
+    expect(quad.wrapper.find('.lm-image-batch__grid--cols-many').exists()).toBe(true)
+    const quadCards = quad.wrapper.findAll('.lm-image-card')
+    expect(quadCards).toHaveLength(4)
+    expect(quadCards[0].classes()).toContain('lm-image-card--auto')
+    expect(quadCards[0].attributes('style') ?? '').not.toContain('--lm-card-ratio')
+  })
+
+  it('失败态以居中轻卡片展示,点击重试原地替换为新图不残留报错,多批次展示时间先后分隔线', async () => {
+    let calls = 0
+    const imageSender = vi.fn(async () => {
+      calls += 1
+      if (calls === 1) {
+        const err = new Error('推理服务繁忙，请稍后重试') as Error & {
+          status?: number
+          code?: string
+        }
+        err.status = 503
+        err.code = 'service_unavailable'
+        throw err
+      }
+      return [{ id: `img-${calls}`, url: `https://img/${calls}.png`, size: '1024x1536' }]
+    })
+
+    const wrapper = trackWrapper(
+      mountWithProvider(() =>
+        h(LmPlayground, {
+          mode: 'image',
+          models: [{ label: 'flux-pro', value: 'flux-pro', mode: 'image' }],
+          sender: vi.fn(async () => {}),
+          imageSender,
+        }),
+      ),
+    )
+    await flushTicks()
+
+    // 首次失败:渲染居中失败轻卡片(非全宽 alert),单批次不渲染时间分隔线
+    await wrapper.find('.lm-image-studio__input textarea').setValue('海边灯塔')
+    await wrapper.find('.lm-image-studio__gen-btn').trigger('click')
+    await flushPromises()
+    await flushTicks()
+
+    expect(wrapper.find('.lm-image-batch__error-card').exists()).toBe(true)
+    expect(wrapper.find('.lm-image-batch__error').exists()).toBe(false)
+    expect(wrapper.find('.lm-image-batch__error-msg').text()).toContain('推理服务繁忙')
+    expect(wrapper.find('.lm-image-batch__error-tags').text()).toContain('HTTP 503')
+    expect(wrapper.find('.lm-image-batch__timeline').exists()).toBe(false)
+
+    // 点击「重试」:原地替换失败卡片为新图,不残留旧报错与图片混排
+    const retryBtn = wrapper
+      .findAll('.lm-image-batch__error-actions button')
+      .find((btn) => btn.text().includes('重试'))
+    expect(retryBtn).toBeTruthy()
+    await retryBtn!.trigger('click')
+    await flushPromises()
+    await flushTicks()
+
+    expect(imageSender).toHaveBeenCalledTimes(2)
+    expect(wrapper.findAll('.lm-image-batch')).toHaveLength(1)
+    expect(wrapper.find('.lm-image-batch__error-card').exists()).toBe(false)
+    expect(wrapper.find('.lm-image-card__img').attributes('src')).toBe('https://img/2.png')
+    expect(wrapper.find('.lm-image-studio__stream--single').exists()).toBe(true)
+    expect(wrapper.find('.lm-image-batch__timeline').exists()).toBe(false)
+
+    // 再生成一轮形成多批次:展示极简时间分隔线并标注顶部为「最新」
+    await wrapper.find('.lm-image-studio__gen-btn').trigger('click')
+    await flushPromises()
+    await flushTicks()
+
+    expect(wrapper.findAll('.lm-image-batch')).toHaveLength(2)
+    const timelines = wrapper.findAll('.lm-image-batch__timeline-label')
+    expect(timelines).toHaveLength(2)
+    expect(timelines[0].text()).toMatch(/最新\s*·\s*\d{2}:\d{2}:\d{2}/)
+    expect(timelines[1].text()).toMatch(/^\d{2}:\d{2}:\d{2}$/)
+  })
 })

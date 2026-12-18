@@ -343,4 +343,30 @@ describe('useImagePlayground', () => {
     expect(revokeSpy).toHaveBeenCalledWith('blob:managed-1')
     revokeSpy.mockRestore()
   })
+
+  it('retryBatch 原地重试失败批次:移除旧失败项并用新时间戳替换,不残留报错记录', async () => {
+    let calls = 0
+    const sender: PlaygroundImageSender = vi.fn(async () => {
+      calls += 1
+      if (calls === 1) throw new Error('上游推理服务超时')
+      return [{ id: 'img-retried', url: 'https://example.com/retried.png' }]
+    })
+    const studio = useImagePlayground({ sender })
+    studio.params.model = 'flux-pro'
+    studio.prompt.value = '失败后重试验证'
+
+    await studio.generate()
+    expect(studio.batches.value).toHaveLength(1)
+    const failed = studio.batches.value[0]
+    expect(failed.status).toBe('error')
+    expect(typeof failed.createdAt).toBe('number')
+
+    await studio.retryBatch(failed)
+    expect(sender).toHaveBeenCalledTimes(2)
+    expect(studio.batches.value).toHaveLength(1)
+    expect(studio.batches.value[0].id).not.toBe(failed.id)
+    expect(studio.batches.value[0].status).toBe('done')
+    expect(studio.batches.value[0].images[0].url).toBe('https://example.com/retried.png')
+    expect(typeof studio.batches.value[0].createdAt).toBe('number')
+  })
 })
