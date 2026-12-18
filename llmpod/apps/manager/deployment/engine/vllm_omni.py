@@ -68,6 +68,16 @@ class VLLMOmniAdapter(VLLMBaseAdapter):
         ParamSuggestion(name="--task-type", hint="模型支持的启动任务类型，如 VoiceDesign"),
     ]
 
+    def param_suggestions_for(self, model_type: str | None) -> list[ParamSuggestion]:
+        if model_type != ModelType.IMAGE:
+            return self.param_suggestions
+        return [
+            *self.param_suggestions,
+            ParamSuggestion(
+                name="--enable-cpu-offload", hint="将暂时不用的模型组件卸载到系统内存，节省显存，可能降低推理速度"
+            ),
+        ]
+
     # 支持图生图（TI2I）的 vLLM-Omni pipeline 架构，按 diffusers ``_class_name`` 的 casefold
     # 形态存放（与 ``Model.architecture`` 存的值同形态，见
     # apps/manager/model_source/inference.py:infer_architecture）。

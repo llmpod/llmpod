@@ -83,6 +83,17 @@ class TestCapabilities:
         a = get_adapter("vllm-omni")
         assert a.supports_multinode_for(ModelType.IMAGE) is False
 
+    def test_cpu_offload_suggestion_is_image_only(self):
+        from llmpod.apps.manager.deployment.topology import _engine_summary
+
+        flag = "--enable-cpu-offload"
+        image = _engine_summary("vllm-omni", ModelType.IMAGE)
+        (suggestion,) = [p for p in image.param_suggestions if p["name"] == flag]
+        assert suggestion["hint"] and not suggestion["default"] and not suggestion["choices"]
+        assert flag not in image.protected_flags
+        tts = _engine_summary("vllm-omni", ModelType.TTS)
+        assert flag not in {p["name"] for p in tts.param_suggestions}
+
 
 class TestEntrypoint:
     def test_image_entrypoint_is_vllm_serve(self):
@@ -134,6 +145,12 @@ class TestImageStartArgs:
         )
         assert "--vae-use-tiling" in args
         assert args.count("--omni") == 1  # 用户重复声明 --omni 被 protected 去重
+
+    def test_cpu_offload_is_opt_in(self):
+        flag = "--enable-cpu-offload"
+        assert flag not in _image_args()
+        args = get_adapter("vllm-omni").assemble_args(_image_instance(), Topology(tp=1), None, {"extra_args": [flag]})
+        assert args.count(flag) == 1
 
 
 class TestImageRejections:
