@@ -827,7 +827,7 @@ wheels = [
 
 [[package]]
 name = "llmpod"
-version = "26.12.8"
+version = "26.12.18"
 source = { editable = "." }
 dependencies = [
     { name = "alembic" },
