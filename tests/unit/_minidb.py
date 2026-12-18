@@ -4,7 +4,7 @@
 语句 AST 真过滤/投影，覆盖 seed / auth / 请求日志等需要真实过滤语义的 service 单测。
 
 支持：
-- where：eq / ne / gt / ge / lt / le / in_ / is_（AND / OR 树递归求值，None 无条件透传）；
+- where：eq / ne / gt / ge / lt / le / in_（含标量子查询）/ is_ / ilike（AND / OR 树递归求值，None 无条件透传）；
 - ORM join（含嵌套）：按「表名 → 行对象」命名空间做笛卡尔积 + onclause 过滤；
 - 投影：实体行 / 多列 tuple / 单列标量 / func.count（含 ``select_from(subquery)`` 计数）；
 - order_by（asc/desc 混排，None 安全）+ offset/limit + distinct；
@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import operator as pyop
+import re
 
 from sqlalchemy.exc import MultipleResultsFound
 from sqlalchemy.sql import operators as sa_operators
@@ -25,7 +26,20 @@ from sqlalchemy.sql.elements import False_ as _SAFalse
 from sqlalchemy.sql.elements import Null
 from sqlalchemy.sql.elements import True_ as _SATrue
 from sqlalchemy.sql.functions import Function
-from sqlalchemy.sql.selectable import Join, Subquery
+from sqlalchemy.sql.selectable import Join, ScalarSelect, Subquery
+
+
+def _like_match(value: str, pattern: str) -> bool:
+    """SQL LIKE/ILIKE 通配匹配（``%`` 任意串、``_`` 单字符），大小写由调用方归一。"""
+    parts = []
+    for ch in pattern:
+        if ch == "%":
+            parts.append(".*")
+        elif ch == "_":
+            parts.append(".")
+        else:
+            parts.append(re.escape(ch))
+    return re.fullmatch("".join(parts), value, re.DOTALL) is not None
 
 
 class _Rows:
@@ -168,6 +182,11 @@ class MiniDB:
         obj = ns.get(col.table.name)
         return None if obj is None else getattr(obj, col.key, None)
 
+    @staticmethod
+    def _unwrap_row(row):
+        """子查询标量投影结果可能是 1-tuple，取首元素（IN 子查询已在 _eval_select 投影）。"""
+        return row[0] if isinstance(row, tuple) and len(row) == 1 else row
+
     def _truthy(self, cond, ns: dict) -> bool:
         left = getattr(cond, "left", None)
         opfn = getattr(cond, "operator", None)
@@ -178,7 +197,13 @@ class MiniDB:
         name = getattr(opfn, "__name__", "")
 
         if name == "in_op":
+            if isinstance(right, ScalarSelect):
+                vals = self._eval_select(right.element)
+                return lval in (self._unwrap_row(v) for v in vals)
             return lval in (getattr(right, "value", None) or [])
+        if name == "ilike_op":
+            pattern = getattr(right, "value", right)
+            return isinstance(lval, str) and _like_match(lval.lower(), str(pattern).lower())
         if isinstance(right, _SATrue):
             return lval == True  # noqa: E712 — col.is_(True) 的常量右值
         if isinstance(right, _SAFalse):

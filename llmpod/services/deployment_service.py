@@ -16,7 +16,7 @@ from collections import defaultdict
 from datetime import datetime, timezone
 from typing import NamedTuple
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import load_only
 
@@ -314,8 +314,12 @@ async def list_deployments(
     status: str | None = None,
     page: int = 1,
     page_size: int = 20,
+    keyword: str | None = None,
 ) -> tuple[list[ModelDeployment], int]:
-    """分页列出部署（可选 cluster_id / status 过滤）。"""
+    """分页列出部署（可选 cluster_id / status / keyword 过滤）。
+
+    ``keyword`` 同时匹配部署名称与所属模型名称（大小写不敏感）。
+    """
     stmt = select(ModelDeployment)
     cnt = select(func.count(ModelDeployment.deployment_id))
     if cluster_id:
@@ -324,6 +328,12 @@ async def list_deployments(
     if status:
         stmt = stmt.where(ModelDeployment.status == status)
         cnt = cnt.where(ModelDeployment.status == status)
+    if keyword and keyword.strip():
+        kw = keyword.strip()
+        matched_models = select(Model.id).where(Model.name.ilike(f"%{kw}%"))
+        cond = or_(ModelDeployment.name.ilike(f"%{kw}%"), ModelDeployment.model_id.in_(matched_models))
+        stmt = stmt.where(cond)
+        cnt = cnt.where(cond)
     total = (await db.execute(cnt)).scalar() or 0
     stmt = stmt.order_by(ModelDeployment.created_at.desc()).offset((page - 1) * page_size).limit(page_size)
     items = list((await db.execute(stmt)).scalars())

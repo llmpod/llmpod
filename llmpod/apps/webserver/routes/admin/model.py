@@ -667,6 +667,7 @@ async def create_model(
 )
 async def list_models(
     model_type: str | None = Query(None, description="按类别过滤：llm|embedding|rerank|image|stt|tts|multimodal"),
+    keyword: str | None = Query(None, description="按模型名称模糊搜索（大小写不敏感）"),
     page: int = Query(1, ge=1, description="页码（从 1 起）"),
     page_size: int = Query(20, ge=1, le=100, description="每页条数，最大100"),
     db: AsyncSession = Depends(get_db),
@@ -676,6 +677,11 @@ async def list_models(
     if model_type:
         stmt = stmt.where(Model.model_type == model_type)
         cnt = cnt.where(Model.model_type == model_type)
+    if keyword and keyword.strip():
+        kw = keyword.strip()
+        cond = Model.name.ilike(f"%{kw}%")
+        stmt = stmt.where(cond)
+        cnt = cnt.where(cond)
     total = (await db.execute(cnt)).scalar() or 0
     stmt = stmt.order_by(Model.created_at.desc()).offset((page - 1) * page_size).limit(page_size)
     models = list((await db.execute(stmt)).scalars())

@@ -381,11 +381,12 @@ async def create_deployment(
 async def list_deployments(
     cluster_id: int | None = Query(None),
     status: str | None = Query(None),
+    keyword: str | None = Query(None, description="按部署名或模型名模糊搜索（大小写不敏感）"),
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     db: AsyncSession = Depends(get_db),
 ):
-    items, total = await deployment_service.list_deployments(db, cluster_id, status, page, page_size)
+    items, total = await deployment_service.list_deployments(db, cluster_id, status, page, page_size, keyword)
     pending = await deployment_service.pending_stops(
         db,
         [
