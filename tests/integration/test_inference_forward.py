@@ -57,8 +57,8 @@ def _install_transport(monkeypatch, handler):
     transport = httpx.MockTransport(handler)
     real_cls = httpx.AsyncClient  # 先捕真类，避免工厂内解析到补丁自身（递归）
 
-    def _client(*_args, **_kwargs):
-        return real_cls(transport=transport)
+    def _client(*args, **kwargs):
+        return real_cls(*args, transport=transport, **kwargs)
 
     monkeypatch.setattr("llmpod.apps.webserver.routes.admin.inference.httpx.AsyncClient", _client)
 
@@ -91,6 +91,22 @@ from llmpod.apps.webserver.auth.deps import get_current_user  # noqa: E402 — f
 
 
 class TestForwardNonStream:
+    @pytest.mark.parametrize(
+        ("path", "read_timeout"),
+        [("images/generations", 1260), ("images/edits", 1260), ("chat/completions", 600), ("audio/speech", 600)],
+    )
+    async def test_forward_read_timeout(self, client, session, monkeypatch, path, read_timeout):
+        from llmpod.config.settings import settings
+
+        monkeypatch.setattr(settings, "upstream_image_timeout", 1200.0)
+
+        def handler(request):
+            assert request.extensions["timeout"]["read"] == read_timeout
+            return _upstream_response(json_body={})
+
+        _install_transport(monkeypatch, handler)
+        assert (await client.post(f"{BASE}/{path}", json={})).status_code == 200
+
     async def test_injects_platform_key_and_builds_url(self, client: AsyncClient, session, monkeypatch):
         captured = {}
 

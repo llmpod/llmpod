@@ -85,7 +85,11 @@ async def _forward(request: Request, path: str, db: AsyncSession):
         if "content-length" in request.headers:
             headers["Content-Length"] = request.headers["content-length"]
 
-    client = httpx.AsyncClient(timeout=httpx.Timeout(connect=10.0, read=600.0, write=30.0, pool=10.0))
+    # 图片调试需等网关完成上游读取并回传结果或 504。
+    read_timeout = 600.0
+    if path.rstrip("/") in ("images/generations", "images/edits"):
+        read_timeout = settings.upstream_image_timeout + 60.0
+    client = httpx.AsyncClient(timeout=httpx.Timeout(connect=10.0, read=read_timeout, write=30.0, pool=10.0))
     try:
         req = client.build_request(
             request.method, url, params=request.query_params.multi_items(), content=body, headers=headers

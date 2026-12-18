@@ -1325,7 +1325,7 @@ async def _handle_inference_request(
             )
 
 
-def _upstream_deadline_seconds(adapter: ProtocolAdapter, payload: dict) -> float:
+def _upstream_deadline_seconds(operation: str, adapter: ProtocolAdapter, payload: dict) -> float:
     """本次转发的上游墙钟上限（秒）。
 
     流式：``forward()`` 经 ``eager_stream`` 在**首个事件**返回，故等待它 = 等首字节，
@@ -1338,6 +1338,8 @@ def _upstream_deadline_seconds(adapter: ProtocolAdapter, payload: dict) -> float
     扩展字段也触发流式分档（omni 语义），multipart 字段集的 ``stream`` 已在
     入站解析时归一为 bool。
     """
+    if operation in IMAGE_OPERATIONS:
+        return settings.upstream_image_timeout
     return settings.upstream_ttfb_timeout if adapter.is_streaming(payload) else settings.upstream_nonstream_timeout
 
 
@@ -1429,7 +1431,7 @@ async def _forward_with_failover(
     hashes = compute_boundary_hashes(operation, body) if runtime.selector.affinity_enabled else None
     scope = f"{entry.name}:{operation}"
 
-    deadline = _upstream_deadline_seconds(adapter, body)
+    deadline = _upstream_deadline_seconds(operation, adapter, body)
     max_retries = entry.failover_max_retries if entry.failover_enabled else 0
     # strict（缓存优先）：亲和没有给出可用目标时选择器直接返回 None（快速失败），
     # 不甩到别的端点；亲和命中的请求失败后也不再换端（见循环内 break）

@@ -120,6 +120,8 @@ class Settings(BaseSettings):
     # 非流式整体墙钟上限：非流式响应只在生成完毕才回包，首字节与整体不可区分，故只能整体限时
     # （超过即按超时失败，不再等引擎）。按最慢的合理生成留足，遇到长文生成请上调。
     upstream_nonstream_timeout: float = 300.0
+    # 图片生成和编辑单独限时，非流式等完整响应，流式等首个事件。
+    upstream_image_timeout: float = Field(default=1200.0, gt=0, allow_inf_nan=False)
     # 端点熔断：连续 N 次上游失败进入冷却窗口。连接失败/超时/断流属端点级故障，单候选也
     # 熔断；上游 5xx 仅多候选时才冷却。HTTP 4xx（请求本身被拒）、连接池排队超时、平台墙钟
     # 超时与端点无关，不计入（见 inference_handler._failure_counts_toward_cooldown）。

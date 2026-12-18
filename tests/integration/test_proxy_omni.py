@@ -1200,6 +1200,49 @@ class TestImages:
             yield value
 
     @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize("face", ["generations", "edits"])
+    async def test_image_timeout_overrides_only_request_read(self, monkeypatch, face, stream):
+        from llmpod.config.settings import settings
+
+        monkeypatch.setattr(settings, "upstream_image_timeout", 1200.0)
+        monkeypatch.setattr(settings, "upstream_nonstream_timeout", 0.01)
+        monkeypatch.setattr(settings, "upstream_ttfb_timeout", 0.01)
+
+        async def handler(request):
+            assert request.extensions["timeout"] == {"connect": 2, "read": 1230, "write": 3, "pool": 4}
+            await asyncio.sleep(0.03)
+            return httpx.Response(200, json={"data": [{"b64_json": _IMAGE_PNG}]})
+
+        timeout = httpx.Timeout(connect=2, read=330, write=3, pool=4)
+        async with AsyncClient(transport=httpx.MockTransport(handler), timeout=timeout) as upstream:
+            monkeypatch.setattr(app_mod, "get_images_client", lambda *a, **k: upstream)
+            async for c, *_ in _proxy_app_client([OPENAI_IMAGES_GENERATIONS, OPENAI_IMAGES_EDITS]):
+                body = {"model": "m1", "prompt": "cat", "stream": stream}
+                if face == "edits":
+                    resp = await c.post("/v1/images/edits", data=body, files={"image": ("x.png", b"png")}, headers=AUTH)
+                else:
+                    resp = await c.post("/v1/images/generations", json=body, headers=AUTH)
+                assert resp.status_code == 200, resp.text
+                assert upstream.timeout.read == 330
+
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_image_deadline_returns_504(self, client, monkeypatch, stream):
+        from llmpod.config.settings import settings
+
+        monkeypatch.setattr(settings, "upstream_image_timeout", 0.05)
+
+        async def handler(request):
+            await asyncio.sleep(10)
+
+        c, *_ = client
+        async with AsyncClient(transport=httpx.MockTransport(handler)) as upstream:
+            monkeypatch.setattr(app_mod, "get_images_client", lambda *a, **k: upstream)
+            body = {"model": "m1", "prompt": "cat", "stream": stream}
+            resp = await asyncio.wait_for(c.post("/v1/images/generations", json=body, headers=AUTH), timeout=2)
+            assert resp.status_code == 504
+            assert resp.json()["error"]["code"] == "upstream_timeout"
+
+    @pytest.mark.parametrize("stream", [False, True])
     @pytest.mark.parametrize(
         "content",
         [

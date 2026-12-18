@@ -34,6 +34,7 @@ from llmpod.apps.proxyserver.protocol.base import (
     rewrite_model_if_present,
 )
 from llmpod.apps.proxyserver.snapshot import RouteTarget
+from llmpod.config.settings import settings
 
 _COMPLETED = ("image_generation.completed", "image_edit.completed")
 _FAILED = ("error", "image_generation.failed", "image_edit.failed", "image_generation.error", "image_edit.error")
@@ -218,7 +219,10 @@ class ImagesAdapter(ProtocolAdapter):
         else:
             headers = bearer_headers(target.api_key)
             request_args = {"content": json_payload(body)}
-        request = client.build_request("POST", url, **request_args, headers=headers)
+        # 只覆盖本次图片请求的读超时，让网关先判定超时，避免误触发端点熔断。
+        timeout = httpx.Timeout(client.timeout)
+        timeout.read = settings.upstream_image_timeout + 30.0
+        request = client.build_request("POST", url, **request_args, headers=headers, timeout=timeout)
         resp = await client.send(request, stream=True)
         content_type = resp.headers.get("content-type", "")
         mime = content_type.partition(";")[0].strip().lower()

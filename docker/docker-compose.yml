@@ -86,6 +86,7 @@ services:
       # 自己，够不到 proxyserver。写死不走 .env：只有本 compose 场景存在这个地址，
       # 应用侧留空才回落 127.0.0.1（dev 两进程同宿主直连）。
       LLMPOD_PROXY_INTERNAL_URL: "http://proxyserver:${PROXY_PORT:-8090}"
+      LLMPOD_UPSTREAM_IMAGE_TIMEOUT: ${LLMPOD_UPSTREAM_IMAGE_TIMEOUT:-1200}
       LLMPOD_MANAGER_WS_PATH: "/ws/node"
       # 管理员引导凭据：留空（默认）= 首启随机生成并落 /app/data/admin_credentials；
       # 配了值 = 用配置值建号。仅首次建库生效，之后改这两项无效（改密走管理后台）。
@@ -166,6 +167,7 @@ services:
       LLMPOD_PROXY_MAX_AUDIO_BODY_BYTES: ${LLMPOD_PROXY_MAX_AUDIO_BODY_BYTES:-33554432}
       # 到所有推理引擎的连接总数上限（各端点共用一个池）；池满后新请求排队，等满即 504
       LLMPOD_UPSTREAM_MAX_CONNECTIONS: ${LLMPOD_UPSTREAM_MAX_CONNECTIONS:-4096}
+      LLMPOD_UPSTREAM_IMAGE_TIMEOUT: ${LLMPOD_UPSTREAM_IMAGE_TIMEOUT:-1200}
     ports:
       - "${HOST_IP:-0.0.0.0}:${PROXY_PORT:-8090}:${PROXY_PORT:-8090}"
     volumes:
