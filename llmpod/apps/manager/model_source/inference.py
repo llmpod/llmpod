@@ -397,6 +397,29 @@ def infer_architecture(config: dict, model_index: dict | None = None) -> str | N
     return None
 
 
+def diffusers_component_bytes(model_index: dict | None, sizes: dict[str, int]) -> int | None:
+    """标准 Diffusers 目录按组件加载，根目录可能还附带独立发布的单文件权重。
+
+    只在有完整主干、VAE 和文本编码器且索引声明了相应组件时排除根目录
+    safetensors。未知布局、缺失大小时保留原估值，子目录中的分片照常累加。
+    """
+    if not model_index or not str(model_index.get("_class_name", "")).endswith("Pipeline"):
+        return None
+    if not any("/" not in name and name.endswith(".safetensors") for name in sizes):
+        return None
+    components = {
+        name.split("/", 1)[0]
+        for name, size in sizes.items()
+        if "/" in name and size > 0 and name.endswith(".safetensors")
+    }
+    required = {"vae", "text_encoder"} | ({"transformer", "unet"} & components)
+    if len(required) < 3 or not required <= components or not all(model_index.get(key) for key in required):
+        return None
+    if any(size <= 0 for size in sizes.values()):
+        return None
+    return sum(size for name, size in sizes.items() if "/" in name or not name.endswith(".safetensors"))
+
+
 def sum_weight_gb(siblings: list[dict]) -> float | None:
     """累加权重文件大小（GB）。siblings 元素形如 ``{rfilename, size}``。无权重文件返回 None。
 

@@ -18,6 +18,7 @@ from typing import NamedTuple
 
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import load_only
 
 from llmpod.apps.manager.deployment.schemas import (
     CardSummary,
@@ -290,6 +291,21 @@ async def load_node_net_ifnames(db: AsyncSession, node_ids: set[str]) -> dict[st
         return {}
     result = await db.execute(select(Node).where(Node.id.in_(node_ids)))
     return {n.id: n.net_ifname or "" for n in result.scalars()}
+
+
+async def pending_stops(db: AsyncSession, deployment_ids: list[str]) -> set[str]:
+    """已下达停止指令但仍有未确认的实例或显卡分配。STOPPING 子态在停止后也会保留。"""
+    if not deployment_ids:
+        return set()
+    instances = select(Instance).options(load_only(Instance.deployment_id, Instance.status)).where(
+        Instance.deployment_id.in_(deployment_ids)
+    )
+    assignments = select(DeploymentGpuAssignment).options(load_only(DeploymentGpuAssignment.deployment_id)).where(
+        DeploymentGpuAssignment.deployment_id.in_(deployment_ids)
+    )
+    pending = {i.deployment_id for i in (await db.execute(instances)).scalars() if i.status != InstanceStatus.STOPPED}
+    pending.update(a.deployment_id for a in (await db.execute(assignments)).scalars())
+    return pending
 
 
 async def list_deployments(

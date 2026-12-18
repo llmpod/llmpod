@@ -45,6 +45,7 @@ class NodeInspector(ModelInspector):
             config=probe.config,
             config_name=probe.config_name,
             weight_files=[entry.path for entry in weights],
+            weight_sizes={entry.path: entry.size for entry in weights},
             total_bytes=sum(entry.size for entry in weights),
             # 节点侧已扫表（None=旧节点未实现，保持不扣减口径）
             ngram_table_bytes=probe.ngram_table_bytes,

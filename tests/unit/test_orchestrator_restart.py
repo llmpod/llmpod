@@ -279,6 +279,17 @@ class TestRestartNodeSource:
 
 
 class TestRestart:
+    @pytest.mark.parametrize("state", ["READY", "STOPPING", "assignment"])
+    async def test_wait_for_stop_confirmation(self, orch, patched_db, state):
+        _seed(patched_db)
+        if state == "assignment":
+            patched_db.preload(DeploymentGpuAssignment(id=1, deployment_id="dep-1"))
+        else:
+            patched_db.all(Instance)[0].status = state
+        with pytest.raises(Conflict, match="正在停止"):
+            await orch.restart("dep-1", force=True)
+        assert patched_db.all(ModelDeployment)[0].status == "stopped"
+
     async def test_restart_reserves_and_resets(self, orch, patched_db):
         """成功：原卡重新预留 VRAM + persist assignment + status→creating/instance→PENDING/phase→PULL_IMAGE。"""
         session = patched_db

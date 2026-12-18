@@ -41,6 +41,7 @@ class ModelProbe(BaseModel):
     config: dict | None = None  # config.json 原文（若目录可读）
     config_name: str | None = None  # 读到的配置文件名：config.json | model_index.json（决定 layout/architecture 取法）
     weight_files: list[str] = []  # 权重文件相对路径（.safetensors/.gguf/.bin/.pt/.pth/.onnx）
+    weight_sizes: dict[str, int] = {}
     total_bytes: int = 0  # 权重文件总字节
     # n-gram 嵌入表总字节（显存预算扣减项；None=没扫（单文件源等），0=扫过没有
     ngram_table_bytes: int | None = None
@@ -89,7 +90,9 @@ def build_local_model_files(
         is_moe = inference.infer_moe(config)
     else:
         is_moe = bool(gguf_meta_obj and gguf_meta_obj.is_moe)
-    size_gb = round(probe.total_bytes / (1024**3), 2) if probe.total_bytes else None
+    component_bytes = inference.diffusers_component_bytes(config, probe.weight_sizes) if is_model_index else None
+    weight_bytes = component_bytes or probe.total_bytes
+    size_gb = round(weight_bytes / 1024**3, 2) if weight_bytes else None
     # 显存预算扣减项（Qwen4Exp PLE 表）：目录源扫过才有值；None 保持 None（单文件源/
     # 旧调用方未传），下游按不扣减处理
     ngram_table_gb = (
@@ -117,6 +120,7 @@ def build_local_model_files(
         mmproj_file=inference.pick_mmproj(probe.weight_files or []),
         quantization=inference.infer_quant(config, probe.weight_files or [], gguf_meta_obj),
         size_gb=size_gb,
+        download_size_gb=round(probe.total_bytes / 1024**3, 2) if component_bytes else None,
         ngram_table_gb=ngram_table_gb,
         num_layers=shape.num_layers,
         kv_layers=shape.kv_layers,
@@ -200,7 +204,7 @@ def _read_local_probe_sync(path: Path) -> ModelProbe:
                 # 等非 UTF-8 编码的 config.json 很常见）——探测失败一律软失败，不 500
                 log.warning("read %s failed for %s: %s", cfg_name, path, e)
 
-    weight_files: list[str] = []
+    weight_sizes: dict[str, int] = {}
     total = 0
     safetensors_paths: list[Path] = []
     for root, _dirs, files in os.walk(path):
@@ -221,7 +225,7 @@ def _read_local_probe_sync(path: Path) -> ModelProbe:
             except OSError:
                 continue
             total += size
-            weight_files.append(str(fp.relative_to(path)))
+            weight_sizes[fp.relative_to(path).as_posix()] = size
             if low.endswith(".safetensors"):
                 safetensors_paths.append(fp)
 
@@ -229,7 +233,8 @@ def _read_local_probe_sync(path: Path) -> ModelProbe:
         exists=True,
         config=config,
         config_name=config_name,
-        weight_files=weight_files,
+        weight_files=list(weight_sizes),
+        weight_sizes=weight_sizes,
         total_bytes=total,
         ngram_table_bytes=sum_ngram_table_bytes(safetensors_paths) if safetensors_paths else 0,
         message=None,

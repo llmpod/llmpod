@@ -153,6 +153,15 @@ def build_model_files(
 
     fmt = inference.infer_format(names)
     size_gb = inference.sum_weight_gb(siblings)
+    download_size_gb = None
+    if model_index and not source_subpath:
+        sizes = {inference._sibling_name(item): item.get("size") for item in siblings}
+        weights = {k: v for k, v in sizes.items() if k.lower().endswith(inference.WEIGHT_EXTS)}
+        if all(isinstance(v, int) for v in weights.values()):
+            component_bytes = inference.diffusers_component_bytes(model_index, weights)
+            if component_bytes:
+                download_size_gb = round(sum(v for v in sizes.values() if isinstance(v, int) and v > 0) / 1024**3, 2)
+                size_gb = round(component_bytes / 1024**3, 2)
     # is_moe：config 有查 num_experts；GGUF 无 config 用远程头部 metadata 探出的结果（None 兜底）
     if config:
         is_moe = inference.infer_moe(config)
@@ -182,6 +191,7 @@ def build_model_files(
         mmproj_file=inference.pick_mmproj(vision_names),
         quantization=inference.infer_quant(config, names, gguf_header),
         size_gb=size_gb,
+        download_size_gb=download_size_gb,
         num_layers=shape.num_layers,
         kv_layers=shape.kv_layers,
         num_attention_heads=shape.num_attention_heads,

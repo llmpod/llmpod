@@ -208,6 +208,7 @@ class UpdateModelRequest(BaseModel):
     is_moe: bool | None = Field(None, description="是否 MoE；不传则不修改")
     is_vision: bool | None = Field(None, description="是否视觉模型；不传则不修改")
     size_gb: float | None = Field(None, description="权重大小（GB）；不传则不修改")
+    download_size_gb: float | None = Field(None, ge=0, description="下载文件总大小（GiB）")
     ngram_table_gb: float | None = Field(
         None,
         description="n-gram 嵌入表大小（GB，Qwen4Exp PLE 表；显存预算按 size_gb − 本值折算）；不传则不修改",
@@ -586,6 +587,7 @@ async def create_model(
         # is_vision 由声明 type 推导（不再从 config 猜）：视觉类别判定走 ModelType 唯一定义处
         is_vision=ModelType.is_vision(request.model_type),
         size_gb=files.size_gb,
+        download_size_gb=files.download_size_gb,
         ngram_table_gb=files.ngram_table_gb,
         format=files.format,
         quantization=files.quantization,
@@ -911,6 +913,8 @@ async def update_model(
         m.is_vision = updates["is_vision"]
     if "size_gb" in updates:
         m.size_gb = updates["size_gb"]
+    if "download_size_gb" in updates:
+        m.download_size_gb = updates["download_size_gb"]
     if "ngram_table_gb" in updates:
         m.ngram_table_gb = updates["ngram_table_gb"]
     if "format" in updates:

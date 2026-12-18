@@ -409,8 +409,11 @@ class PlacementService:
                 # （HF / ModelScope 的清单探测就填了这个字段）。拿不到即 None，节点回落
                 # 固定阈值预检——只有真的不知道体积时才这样，不是所有非 local 源都 None
                 size_bytes = await asyncio.to_thread(_manager_source_size_bytes, model)
-                if size_bytes is None and model.size_gb:
-                    size_bytes = int(model.size_gb * 1024**3)
+                if size_bytes is None:
+                    # Diffusers 可能同时含单文件和组件权重，落盘仍须容纳完整仓库。
+                    disk_gb = max(getattr(model, "download_size_gb", None) or 0, model.size_gb or 0)
+                    if disk_gb:
+                        size_bytes = int(disk_gb * 1024**3)
                 payload = self._build_payload(model, nm.local_dir, node_id)
                 payload = payload.model_copy(update={"total_bytes": size_bytes})
                 task = Task(

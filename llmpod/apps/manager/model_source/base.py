@@ -60,6 +60,7 @@ class ModelFiles(BaseModel):
     )
     quantization: str | None = Field(default=None, description="量化方案：awq|gptq|q4_k_m|none|...")
     size_gb: float | None = Field(default=None, description="权重大小（GB）")
+    download_size_gb: float | None = Field(default=None, ge=0, description="下载文件总大小（GiB）")
     ngram_table_gb: float | None = Field(
         default=None,
         description="n-gram 嵌入表大小（GB，Qwen4Exp PLE 表；引擎默认驻留内存/磁盘不进显存，显存预算按 size_gb 扣除本值；None=未扫描或无表）",

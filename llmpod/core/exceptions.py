@@ -32,6 +32,7 @@ class ErrorCode(str, Enum):
     NOT_FOUND = "NOT_FOUND"
     # 409 资源冲突
     CONFLICT = "CONFLICT"
+    DEPLOYMENT_STOP_PENDING = "DEPLOYMENT_STOP_PENDING"
     # 422 输入校验失败
     VALIDATION_ERROR = "VALIDATION_ERROR"
     # 400 通用业务错误（LLMPodError 兜底，含 ConfigError 及各 app 自定义子类）

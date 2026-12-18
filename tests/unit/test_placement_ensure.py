@@ -111,6 +111,15 @@ class TestEnsurePresentNodeSourceDir:
         finally:
             pl.get_db_context = orig
 
+    async def test_download_budget_includes_alternative_weights(self):
+        session, _ = self._setup("modelscope", "x/model-7", "/store/model-7")
+        model = session.all(Model)[0]
+        model.size_gb = 15
+        model.download_size_gb = 22
+        dispatched = []
+        await self._ensure(session, dispatched)
+        assert dispatched[0][1].payload["total_bytes"] == 22 * 1024**3
+
     async def test_node_source_keeps_imported_local_dir(self):
         """node 源：nm.local_dir 保持导入登记值，复核任务按该路径下发（多副本各走各的路径）。"""
         session, nm = self._setup("node", "/first/node/model-7", "/this/node/model-7")

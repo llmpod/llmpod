@@ -71,7 +71,7 @@ from llmpod.apps.manager.deployment import parallel
 from llmpod.apps.manager.deployment import resource
 from llmpod.apps.manager import dispatch
 from llmpod.config.settings import settings
-from llmpod.core.exceptions import Conflict, LLMPodError, LLMPodValidationError
+from llmpod.core.exceptions import Conflict, ErrorCode, LLMPodError, LLMPodValidationError
 from llmpod.db import get_db_context
 from llmpod.models.instance import Instance
 from llmpod.models.model import Model
@@ -431,6 +431,16 @@ class DeploymentOrchestrator:
             await deployment_service.require_model_copy_present(db, _model)
             if dep.status not in DEPLOYMENT_RESTARTABLE_STATUSES:
                 raise Conflict(f"部署当前状态 {dep.status}，无法启动（仅 stopped/failed 可启动）")
+            # 旧版停止记录可能保留历史分配，沿用原有的启动时重建机制。
+            if (
+                dep.status == DeploymentStatus.STOPPED
+                and dep.phase == DeploymentPhase.STOPPING
+                and await deployment_service.pending_stops(db, [deployment_id])
+            ):
+                raise Conflict(
+                    "部署正在停止，等待实例退出并释放显卡后再启动",
+                    error_code=ErrorCode.DEPLOYMENT_STOP_PENDING,
+                )
             restart_from = dep.status
             dep.status = DeploymentStatus.CREATING
             dep.health_status = None

@@ -82,6 +82,8 @@ class CreateDeploymentRequest(BaseModel):
 class DeploymentActionData(BaseModel):
     """部署 stop/start 后的目标态回执。"""
 
+    stop_pending: bool = False
+
     deployment_id: str = Field(..., description="部署ID")
     status: str = Field(..., description="操作后的部署状态（stopped / creating）")
 
@@ -384,7 +386,18 @@ async def list_deployments(
     db: AsyncSession = Depends(get_db),
 ):
     items, total = await deployment_service.list_deployments(db, cluster_id, status, page, page_size)
-    return PaginatedResponse.result(items, total, page, page_size)
+    pending = await deployment_service.pending_stops(
+        db,
+        [
+            row.deployment_id
+            for row in items
+            if row.status == DeploymentStatus.STOPPED and row.phase == DeploymentPhase.STOPPING
+        ],
+    )
+    rows = [ModelDeploymentOut.model_validate(row) for row in items]
+    for row in rows:
+        row.stop_pending = row.deployment_id in pending
+    return PaginatedResponse.result(rows, total, page, page_size)
 
 
 @deployment_router.get(
@@ -440,6 +453,8 @@ async def get_deployment(
     )
     # last_error 仅 creating/running（启动中/运行中）隐藏——此时不该让用户误读成本轮又失败；
     # stopped/failed 保留（手动停止/重启不清库，失败原因可溯源）
+    if dep.status == DeploymentStatus.STOPPED and dep.phase == DeploymentPhase.STOPPING:
+        detail.deployment.stop_pending = bool(await deployment_service.pending_stops(db, [deployment_id]))
     if dep.status in DEPLOYMENT_ACTIVE_STATUSES:
         detail.deployment.last_error = None
     return success(detail)
@@ -512,7 +527,9 @@ async def stop_deployment(
         await PlacementService().recompute_demand()
     except Exception:
         log.exception("recompute_demand after stop failed (best-effort)")
-    return success(DeploymentActionData(deployment_id=deployment_id, status=DeploymentStatus.STOPPED))
+    return success(
+        DeploymentActionData(deployment_id=deployment_id, status=DeploymentStatus.STOPPED, stop_pending=not all_stopped)
+    )
 
 
 @deployment_router.post(

@@ -853,3 +853,29 @@ class TestInferMaxContext:
         assert inference.infer_max_context({"max_position_embeddings": 0}) is None
         assert inference.infer_max_context({"max_position_embeddings": True}) is None
         assert inference.infer_max_context({"max_position_embeddings": "4096"}) is None
+
+
+def test_diffusers_root_checkpoint_only_counts_toward_download():
+    gb = 1024**3
+    sizes = {
+        "model_index.json": 512,
+        "standalone.safetensors": 7 * gb,
+        "transformer/diffusion_pytorch_model.safetensors": 7 * gb,
+        "text_encoder/model-00001-of-00002.safetensors": 4 * gb,
+        "text_encoder/model-00002-of-00002.safetensors": 3 * gb,
+        "vae/diffusion_pytorch_model.safetensors": gb,
+    }
+    index = {
+        "_class_name": "Flux2KleinPipeline",
+        "transformer": ["diffusers", "Flux2Transformer2DModel"],
+        "text_encoder": ["transformers", "Qwen3ForCausalLM"],
+        "vae": ["diffusers", "AutoencoderKLFlux2"],
+    }
+    siblings = [{"rfilename": name, "size": size} for name, size in sizes.items()]
+    files = build_model_files(siblings, "text-to-image", model_index=index)
+    assert files.download_size_gb == 22
+    assert files.size_gb == 15
+    assert "standalone.safetensors" in files.weight_files
+    for incomplete in [None, {"_class_name": "Flux2KleinPipeline"}, {**index, "vae": None}]:
+        assert build_model_files(siblings, None, model_index=incomplete).size_gb == 22
+    assert inference.diffusers_component_bytes(index, {**sizes, "vae/diffusion_pytorch_model.safetensors": 0}) is None

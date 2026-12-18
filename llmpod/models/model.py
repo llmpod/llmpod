@@ -40,6 +40,7 @@ class Model(Base, IntIdMixin, TimestampMixin):
 
     # ---- 权重信息（原 ModelVersion，合并入此；皆可空）----
     size_gb: Mapped[float | None] = mapped_column(Float, nullable=True, comment="权重大小（GB，可空）")
+    download_size_gb: Mapped[float | None] = mapped_column(Float, nullable=True, comment="下载文件总大小（GiB）")
     ngram_table_gb: Mapped[float | None] = mapped_column(
         Float,
         nullable=True,
