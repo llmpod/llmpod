@@ -3,7 +3,7 @@
 SGLang 主库把 ASR 模型当普通 LLM 服务（内置后端只有 llm/diffusion，
 ``/v1/audio/transcriptions`` 自 0.5.10 起），故不需要 ``--model-type``。
 本文件锁定：类别放行、只声明转写面（无 TTS）、启动参数只带最小骨架、
-版本门（0.5.10）与「只留 tp / 禁多机」的拓扑口径。
+版本门（0.5.10）与 tp/pp/多机的拓扑口径。
 
 TTS（文生音）不在 SGLang 主包里，需独立 sglang-omni 镜像；当前上游镜像跑不通，
 平台暂不宣称支持，故本文件不覆盖。
@@ -69,11 +69,11 @@ class TestCapabilities:
         """SGLang 音频未实测，默认推荐仍取注册顺序在前的 vLLM。"""
         assert recommend_engine("stt") == "vllm"
 
-    def test_stt_tp_only_no_pp(self):
-        assert get_adapter("sglang").supported_parallel_at("0.5.23", model_type=ModelType.STT) == ["tp"]
+    def test_stt_parallel_vocabulary_tp_pp(self):
+        assert get_adapter("sglang").supported_parallel_at("0.5.23", model_type=ModelType.STT) == ["tp", "pp"]
 
-    def test_stt_no_multinode(self):
-        assert get_adapter("sglang").supports_multinode_for(ModelType.STT) is False
+    def test_stt_multinode_supported(self):
+        assert get_adapter("sglang").supports_multinode_for(ModelType.STT) is True
 
     def test_stt_uses_llm_entrypoint(self):
         """转写在 llm 后端上，入口仍是 launch_server 模块（不是 sglang serve 子命令）。"""
@@ -111,6 +111,31 @@ class TestSttStartArgs:
         assert "--tp-size" not in _stt_args(tp=1)
         args = _stt_args(tp=2)
         assert args[args.index("--tp-size") + 1] == "2"
+
+    def test_pp_size_injected(self):
+        inst = _stt_instance()
+        inst.pp = 2
+        args = get_adapter("sglang").generate_start_args(inst, Topology(tp=1, pp=2), {}, engine_version="0.5.23")
+        assert "--pp-size" in args and "2" in args
+
+    def test_multinode_args(self):
+        a = get_adapter("sglang")
+        inst = _stt_instance(tp=2)
+        inst.nnodes = 2
+        inst.master_addr = "10.0.0.1"
+        inst.master_port = 29501
+        args = a.generate_start_args(inst, Topology(tp=2, nnodes=2), {}, engine_version="0.5.23")
+        assert args[args.index("--nnodes") + 1] == "2"
+        assert args[args.index("--node-rank") + 1] == "0"
+        assert args[args.index("--dist-init-addr") + 1] == "10.0.0.1:29501"
+        assert args[args.index("--tp-size") + 1] == "2"
+
+    def test_multinode_structure_expand_accepts(self):
+        insts = get_adapter("sglang").expand_topology(Topology(tp=2, nnodes=2), model_type=ModelType.STT)
+        assert len(insts) == 2
+
+    def test_pp_validated_for_stt(self):
+        get_adapter("sglang").validate_parallel(Topology(tp=1, pp=2), model_type=ModelType.STT)
 
     def test_extra_args_appended(self):
         args = _stt_args(extra_args=["--dtype", "half"])

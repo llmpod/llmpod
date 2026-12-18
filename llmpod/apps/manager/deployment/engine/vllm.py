@@ -86,8 +86,8 @@ class VLLMAdapter(VLLMBaseAdapter):
     }
 
     category_engine_floors = {ModelType.STT: "0.7.3"}
-    category_parallel = {ModelType.STT: ["tp"]}
-    single_node_categories = frozenset({ModelType.STT})
+    # 转写（encoder-decoder）非解码器，但引擎已声明 pp 与多机：豁免类别级 pp 拒绝
+    pp_exempt_categories = frozenset({ModelType.STT})
 
     # 系统必控 flag（与 generate_start_args 硬编码集一致；用户 extra_args 同名被忽略并告警）
     protected_flags = [
@@ -577,6 +577,8 @@ class VLLMAdapter(VLLMBaseAdapter):
             args += ["--tensor-parallel-size", str(tp)]
         if transcription:
             self.validate_instance_parallel(instance, category, engine_version, label="vLLM 语音识别")
+            args += self._pp_args(instance)
+            args += self._multinode_args(instance, engine_version, model_type=category)
             # Whisper 自行确定上下文上限，显存预算跟随调度结果。
             args += self._vram_percent_args(instance)
             return fill_absent_args(args, extra)

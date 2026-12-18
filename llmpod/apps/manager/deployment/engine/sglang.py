@@ -123,8 +123,10 @@ class SGLangAdapter(EngineAdapter):
 
     # 0.5.18 补齐图像服务的 --served-model-name，0.5.10 引入语音转写端点。
     category_engine_floors = {ModelType.IMAGE: "0.5.18", ModelType.STT: "0.5.10"}
-    category_parallel = {ModelType.IMAGE: ["tp"], ModelType.STT: ["tp"]}
-    single_node_categories = frozenset({ModelType.IMAGE, ModelType.STT})
+    category_parallel = {ModelType.IMAGE: ["tp"]}
+    single_node_categories = frozenset({ModelType.IMAGE})
+    # 转写（encoder-decoder）非解码器，但引擎已声明 pp 与多机：豁免类别级 pp 拒绝
+    pp_exempt_categories = frozenset({ModelType.STT})
 
     # 系统必控 flag（与 generate_start_args 硬编码集一致；用户 extra_args 同名被忽略并告警）。
     # --model-type/--output-path/--num-gpus 只用于文生图分支，但列进 protected 后 LLM 侧用户

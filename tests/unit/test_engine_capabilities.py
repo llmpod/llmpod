@@ -204,14 +204,40 @@ def test_every_registered_engine_has_display_name():
 @pytest.mark.parametrize("shape", [{"pp": 2}, {"nnodes": 2}])
 def test_transcription_parallel_limits_match_launch(engine, shape):
     from llmpod.apps.manager.deployment.schemas import InstanceSpec, Topology
-    from llmpod.core.exceptions import LLMPodValidationError
 
     adapter = get_adapter(engine)
     inst = InstanceSpec(task=adapter.task_for("stt"), tp=2, **shape)
-    assert adapter.supported_parallel_at(None, model_type="stt") == ["tp"]
-    assert not adapter.supports_multinode_at(None, model_type="stt")
-    with pytest.raises(LLMPodValidationError, match="不支持"):
-        adapter.generate_start_args(inst, Topology(tp=2, **shape), {})
+    assert adapter.supported_parallel_at(None, model_type="stt") == ["tp", "pp"]
+    assert adapter.supports_multinode_at(None, model_type="stt")
+    assert adapter.generate_start_args(inst, Topology(tp=2, **shape), {})
+
+
+def test_sglang_image_still_single_node_tp_only():
+    """图像（diffusion）未验证多机与 pp，放行 STT 不应波及。"""
+    from llmpod.apps.manager.deployment.schemas import Topology
+    from llmpod.core.exceptions import LLMPodValidationError
+
+    adapter = get_adapter("sglang")
+    assert adapter.supported_parallel_at(None, model_type="image") == ["tp"]
+    assert not adapter.supports_multinode_at(None, model_type="image")
+    with pytest.raises(LLMPodValidationError):
+        adapter.validate_parallel(Topology(tp=1, pp=2), model_type="image")
+    with pytest.raises(LLMPodValidationError):
+        adapter.expand_topology(Topology(tp=2, nnodes=2), model_type="image")
+
+
+@pytest.mark.parametrize("engine", ["vllm", "sglang"])
+def test_stt_pp_architecture_rejection_not_exempted(engine):
+    """STT 类别豁免只跳过类别级拒绝：架构级拒绝（无跨层通道的架构）仍然生效。"""
+    from llmpod.apps.manager.deployment.schemas import Topology
+    from llmpod.core.exceptions import LLMPodValidationError
+
+    with pytest.raises(LLMPodValidationError, match="架构"):
+        get_adapter(engine).validate_parallel(
+            Topology(tp=1, pp=2),
+            architecture="WhisperForAudioClassification",
+            model_type="stt",
+        )
 
 
 def test_category_cannot_enable_pp_missing_from_image():

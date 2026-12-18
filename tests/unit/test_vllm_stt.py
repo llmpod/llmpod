@@ -69,13 +69,52 @@ class TestCapabilities:
     def test_stt_recommends_vllm(self):
         assert recommend_engine("stt") == "vllm"
 
-    def test_stt_tp_only_no_pp(self):
+    def test_stt_parallel_vocabulary_tp_pp(self):
         a = get_adapter("vllm")
-        assert a.supported_parallel_at("0.34.0", model_type=ModelType.STT) == ["tp"]
+        assert a.supported_parallel_at("0.34.0", model_type=ModelType.STT) == ["tp", "pp"]
 
-    def test_stt_no_multinode(self):
+    def test_stt_multinode_supported(self):
         a = get_adapter("vllm")
-        assert a.supports_multinode_for(ModelType.STT) is False
+        assert a.supports_multinode_for(ModelType.STT) is True
+        assert a.supports_multinode_at("0.34.0", model_type=ModelType.STT) is True
+
+
+class TestSttParallel:
+    def test_pp_injects_pipeline_parallel_size(self):
+        inst = _stt_instance()
+        inst.pp = 2
+        args = get_adapter("vllm").generate_start_args(inst, Topology(tp=1, pp=2), {}, engine_version="0.34.0")
+        assert "--pipeline-parallel-size" in args and "2" in args
+
+    def test_multinode_head_and_worker(self):
+        a = get_adapter("vllm")
+        head = _stt_instance(tp=2)
+        head.nnodes = 2
+        head.master_addr = "10.0.0.1"
+        head.master_port = 29501
+        head_args = a.generate_start_args(head, Topology(tp=2, nnodes=2), {}, engine_version="0.34.0")
+        assert head_args[head_args.index("--nnodes") + 1] == "2"
+        assert head_args[head_args.index("--node-rank") + 1] == "0"
+        assert head_args[head_args.index("--master-addr") + 1] == "10.0.0.1"
+        assert head_args[head_args.index("--master-port") + 1] == "29501"
+        assert "--tensor-parallel-size" in head_args
+        assert "--headless" not in head_args
+
+        worker = _stt_instance(tp=2)
+        worker.nnodes = 2
+        worker.node_rank = 1
+        worker.master_addr = "10.0.0.1"
+        worker.master_port = 29501
+        worker_args = a.generate_start_args(worker, Topology(tp=2, nnodes=2), {}, engine_version="0.34.0")
+        assert worker_args[worker_args.index("--node-rank") + 1] == "1"
+        assert "--headless" in worker_args
+
+    def test_multinode_structure_expand_accepts(self):
+        insts = get_adapter("vllm").expand_topology(Topology(tp=2, nnodes=2), model_type=ModelType.STT)
+        assert len(insts) == 2
+
+    def test_pp_validated_for_stt(self):
+        get_adapter("vllm").validate_parallel(Topology(tp=1, pp=2), model_type=ModelType.STT)
 
 
 class TestSttStartArgs:
