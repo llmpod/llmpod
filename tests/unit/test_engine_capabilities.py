@@ -212,18 +212,18 @@ def test_transcription_parallel_limits_match_launch(engine, shape):
     assert adapter.generate_start_args(inst, Topology(tp=2, **shape), {})
 
 
-def test_sglang_image_still_single_node_tp_only():
-    """图像（diffusion）未验证多机与 pp，放行 STT 不应波及。"""
-    from llmpod.apps.manager.deployment.schemas import Topology
-    from llmpod.core.exceptions import LLMPodValidationError
+def test_sglang_image_parallel_limits_match_launch():
+    """图像（diffusion）已声明多机与 pp：能力回显与组装参数一致。"""
+    from llmpod.apps.manager.deployment.schemas import InstanceSpec, Topology
 
     adapter = get_adapter("sglang")
-    assert adapter.supported_parallel_at(None, model_type="image") == ["tp"]
-    assert not adapter.supports_multinode_at(None, model_type="image")
-    with pytest.raises(LLMPodValidationError):
-        adapter.validate_parallel(Topology(tp=1, pp=2), model_type="image")
-    with pytest.raises(LLMPodValidationError):
-        adapter.expand_topology(Topology(tp=2, nnodes=2), model_type="image")
+    assert adapter.supported_parallel_at(None, model_type="image") == ["tp", "pp"]
+    assert adapter.supports_multinode_at(None, model_type="image")
+    inst = InstanceSpec(task=adapter.task_for("image"), tp=2, pp=2, nnodes=2, master_addr="10.0.0.1", master_port=5001)
+    args = adapter.generate_start_args(inst, Topology(tp=2, pp=2, nnodes=2), {})
+    assert args[args.index("--num-gpus") + 1] == "4"
+    assert args[args.index("--nnodes") + 1] == "2"
+    assert args[args.index("--dist-init-addr") + 1] == "10.0.0.1:5001"
 
 
 @pytest.mark.parametrize("engine", ["vllm", "sglang"])
@@ -240,8 +240,8 @@ def test_stt_pp_architecture_rejection_not_exempted(engine):
         )
 
 
-def test_category_cannot_enable_pp_missing_from_image():
+def test_category_cannot_enable_pp_missing_from_version():
     adapter = get_adapter("sglang")
     assert adapter.supported_parallel_at("0.4.2", model_type="llm") == ["tp"]
-    assert adapter.supported_parallel_at("0.5.23", model_type="image") == ["tp"]
+    assert adapter.supported_parallel_at("0.5.23", model_type="image") == ["tp", "pp"]
     assert adapter.supported_parallel_at("0.5.23", model_type="llm") == ["tp", "pp"]

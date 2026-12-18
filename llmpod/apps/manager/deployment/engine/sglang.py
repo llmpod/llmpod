@@ -123,10 +123,8 @@ class SGLangAdapter(EngineAdapter):
 
     # 0.5.18 补齐图像服务的 --served-model-name，0.5.10 引入语音转写端点。
     category_engine_floors = {ModelType.IMAGE: "0.5.18", ModelType.STT: "0.5.10"}
-    category_parallel = {ModelType.IMAGE: ["tp"]}
-    single_node_categories = frozenset({ModelType.IMAGE})
-    # 转写（encoder-decoder）非解码器，但引擎已声明 pp 与多机：豁免类别级 pp 拒绝
-    pp_exempt_categories = frozenset({ModelType.STT})
+    # 转写（encoder-decoder）与图像管线非解码器，但引擎已声明 pp 与多机：豁免类别级 pp 拒绝
+    pp_exempt_categories = frozenset({ModelType.STT, ModelType.IMAGE})
 
     # 系统必控 flag（与 generate_start_args 硬编码集一致；用户 extra_args 同名被忽略并告警）。
     # --model-type/--output-path/--num-gpus 只用于文生图分支，但列进 protected 后 LLM 侧用户
@@ -155,7 +153,7 @@ class SGLangAdapter(EngineAdapter):
         "--served-model-name": "{served_model_name}",
         "--port": "{port}",
         "--tp-size": "{tp}",
-        "--num-gpus": "{tp}",
+        "--num-gpus": "{total_gpus}",
         "--pp-size": "{pp}",
         "--nnodes": "{nnodes}",
         "--node-rank": "{node_rank}",
@@ -420,24 +418,28 @@ class SGLangAdapter(EngineAdapter):
                 args += ["--tool-call-parser", "auto", "--reasoning-parser", "auto"]
 
         # 多机：SGLang 用 --nnodes/--node-rank/--dist-init-addr（非 vLLM 的 master-addr/port）
-        nnodes = instance.nnodes
-        if nnodes > 1:
-            node_rank = instance.node_rank
-            master_addr = instance.master_addr
-            master_port = int(instance.master_port or self.default_master_port)
-            args += [
-                "--nnodes",
-                str(nnodes),
-                "--node-rank",
-                str(node_rank),
-                "--dist-init-addr",
-                f"{master_addr}:{master_port}",
-            ]
+        args += self._multinode_args(instance)
 
         args += ["--mem-fraction-static", str(instance.vram_percent or self.default_gpu_memory_utilization)]
         if vocab is None or vocab.metrics_flag:
             args.append("--enable-metrics")
         return fill_absent_args(args, extra)
+
+    def _multinode_args(self, instance: InstanceSpec) -> list[str]:
+        """多机三件套：LLM 与文生图共用。"""
+        nnodes = instance.nnodes
+        if nnodes <= 1:
+            return []
+        master_addr = instance.master_addr
+        master_port = int(instance.master_port or self.default_master_port)
+        return [
+            "--nnodes",
+            str(nnodes),
+            "--node-rank",
+            str(instance.node_rank),
+            "--dist-init-addr",
+            f"{master_addr}:{master_port}",
+        ]
 
     def _image_args(self, instance: InstanceSpec, topology: Topology) -> list[str]:
         """扩散模型使用独立的 CLI 选项，禁用本地图片落盘。"""
@@ -447,12 +449,17 @@ class SGLangAdapter(EngineAdapter):
         model_id = _IMAGE_MODEL_ID_BY_ARCHITECTURE.get((instance.model_architecture or "").casefold())
         if model_id:
             args += ["--model-id", model_id]
-        tp = instance.tp
-        if tp > 1 or not topology.is_homogeneous:
-            # diffusion server 的 ``num_gpus`` 与 ``tp_size`` 是两个独立字段，前者默认 1，
+        tp = max(1, int(instance.tp))
+        pp = max(1, int(instance.pp))
+        if tp > 1 or pp > 1 or not topology.is_homogeneous:
+            # diffusion server 的 ``num_gpus`` 是跨全部节点的总卡数（每节点跑
+            # num_gpus // nnodes 个 worker），且与 ``tp_size`` 是两个独立字段，前者默认 1
             # 且不会从设备数或 tp 反推；``_validate_parallelism`` 硬校验
-            # ``num_gpus % (dp_size * tp_size * cfg_parallel_degree) == 0``，只发 --tp-size
-            # 会在构造期 ValueError（1 % 2）。故世界大小必须显式给 --num-gpus。
-            args += ["--num-gpus", str(tp), "--tp-size", str(tp)]
+            # ``num_gpus % (dp_size * tp_size * pp_size * cfg_parallel_degree) == 0``，
+            # 只发 --tp-size 会在构造期 ValueError（1 % 2）。故世界大小必须显式给 --num-gpus。
+            args += ["--num-gpus", str(tp * pp), "--tp-size", str(tp)]
+        if pp > 1:
+            args += ["--pp-size", str(pp)]
+        args += self._multinode_args(instance)
 
         return args

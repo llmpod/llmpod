@@ -553,7 +553,8 @@ async def test_heterogeneous_template_keeps_tp_when_first_copy_uses_one_gpu(engi
     result = await _inspect(_media_pool(category), engine=engine, topology=topology)
     command = result["data"]["resolved"]["command"]
     for flag in flags:
-        assert f"{flag} {{tp}}" in command
+        expected = "{total_gpus}" if flag == "--num-gpus" else "{tp}"
+        assert f"{flag} {expected}" in command
 
 
 @pytest.mark.parametrize("category", ["image", "tts"])

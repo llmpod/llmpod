@@ -495,8 +495,7 @@ class EngineAdapter(ABC):
         """拓扑展开（默认 standard：逐份消费各自 tp/pp/nnodes，每 replica 一个 instance）。
 
         llama.cpp 等非对称异构覆盖此方法。透传 ``cls`` 给结构校验（跨机整除钩子）；
-        ``model_type`` 让按类别禁多机/pp 的引擎（SGLang 文生图）在结构校验期就拒，
-        而不是等组装期。
+        ``model_type`` 让按类别门控的引擎在结构校验期就拒，而不是等组装期。
         """
         from llmpod.apps.manager.deployment.scheduler.topology import expand_standard
 

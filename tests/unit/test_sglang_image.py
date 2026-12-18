@@ -254,46 +254,106 @@ class TestVersionGate:
         assert "--model-path" in args
 
 
-class TestTopologyRejections:
-    def test_image_multinode_fail_closed(self):
+class TestTopology:
+    def test_image_multinode_supported(self):
         a = get_adapter("sglang")
-        assert a.supports_multinode_at(None, model_type=ModelType.IMAGE) is False
+        assert a.supports_multinode_at(None, model_type=ModelType.IMAGE) is True
         assert a.supports_multinode_at(None, model_type=ModelType.LLM) is True
 
-    def test_image_multinode_hard_rejected_at_assembly(self):
+    def test_image_multinode_args(self):
+        """图像多机：--num-gpus 是跨全部节点总卡数（tp×pp），其余三件套与 LLM 同款。"""
         a = get_adapter("sglang")
-        inst = _image_instance()
+        inst = _image_instance(tp=2)
         inst.nnodes = 2
-        with pytest.raises(LLMPodValidationError, match="文生图"):
-            a.generate_start_args(inst, Topology(tp=1, nnodes=2), {}, engine_version=None)
+        inst.master_addr = "10.0.0.1"
+        inst.master_port = 29501
+        args = a.generate_start_args(inst, Topology(tp=2, nnodes=2), {}, engine_version="0.5.23")
+        assert args[args.index("--num-gpus") + 1] == "2"
+        assert args[args.index("--tp-size") + 1] == "2"
+        assert args[args.index("--nnodes") + 1] == "2"
+        assert args[args.index("--node-rank") + 1] == "0"
+        assert args[args.index("--dist-init-addr") + 1] == "10.0.0.1:29501"
 
-    def test_image_pp_rejected(self):
+    def test_image_multinode_worker_rank(self):
         a = get_adapter("sglang")
-        with pytest.raises(LLMPodValidationError):
-            a.validate_parallel(Topology(tp=1, pp=2), model_type=ModelType.IMAGE)
-        # LLM 不受影响
-        a.validate_parallel(Topology(tp=1, pp=2), architecture="Qwen2ForCausalLM", model_type=ModelType.LLM)
+        inst = _image_instance(tp=2)
+        inst.nnodes = 2
+        inst.node_rank = 1
+        inst.master_addr = "10.0.0.1"
+        inst.master_port = 29501
+        args = a.generate_start_args(inst, Topology(tp=2, nnodes=2), {}, engine_version="0.5.23")
+        assert args[args.index("--node-rank") + 1] == "1"
+        assert "--headless" not in args  # SGLang 无 --headless，worker 由引擎按 rank 决定不起 HTTP
+
+    def test_image_pp_size_and_total_gpus(self):
+        """pp>1 发 --pp-size，且 --num-gpus 为 tp×pp（上游总卡数口径）。"""
+        a = get_adapter("sglang")
+        inst = _image_instance(tp=2)
+        inst.pp = 2
+        args = a.generate_start_args(inst, Topology(tp=2, pp=2), {}, engine_version="0.5.23")
+        assert args[args.index("--pp-size") + 1] == "2"
+        assert args[args.index("--num-gpus") + 1] == "4"
+        assert args[args.index("--tp-size") + 1] == "2"
+
+    def test_pp_validated_for_image(self):
+        get_adapter("sglang").validate_parallel(Topology(tp=1, pp=2), model_type=ModelType.IMAGE)
 
     def test_image_parallel_words(self):
         a = get_adapter("sglang")
-        assert a.supported_parallel_at(None, model_type=ModelType.IMAGE) == ["tp"]
+        assert a.supported_parallel_at(None, model_type=ModelType.IMAGE) == ["tp", "pp"]
         assert a.supported_parallel_at(None, model_type=ModelType.LLM) == ["tp", "pp"]
 
-    def test_image_pp_hard_rejected_at_assembly(self):
+    def test_image_multinode_expand_accepts(self):
         a = get_adapter("sglang")
-        inst = _image_instance()
-        inst.pp = 2
-        with pytest.raises(LLMPodValidationError, match="文生图"):
-            a.generate_start_args(inst, Topology(tp=1, pp=2), {}, engine_version=None)
-
-    def test_image_multinode_rejected_at_structure_expand(self):
-        """编排路径（adapter.expand_topology）也必须带 model_type 拒绝 image 多机，
-        否则 controller/重驱动直达 _plan 会烧完下载与卡租约才在组装期失败。"""
-        a = get_adapter("sglang")
-        with pytest.raises(LLMPodValidationError, match="不支持多机"):
-            a.expand_topology(Topology(tp=1, nnodes=2), model_type=ModelType.IMAGE)
+        assert len(a.expand_topology(Topology(tp=2, nnodes=2), model_type=ModelType.IMAGE)) == 2
         # LLM 不误伤
         assert a.expand_topology(Topology(tp=2, nnodes=2), model_type=ModelType.LLM)
+
+    def test_image_multinode_invalid_division_rejected(self):
+        """跨机整除沿用 SGLang 现有 stage 规则：pp=1 时等效 tp % nnodes == 0。"""
+        a = get_adapter("sglang")
+        with pytest.raises(LLMPodValidationError):
+            a.expand_topology(Topology(tp=2, nnodes=3), model_type=ModelType.IMAGE)
+
+    def test_image_multinode_pp_stage_rule(self):
+        """SGLang stage 分区规则保持生效：pp 整除 nnodes 合法；tp=2/pp=3/nnodes=2 虽总卡数整除仍拒。"""
+        a = get_adapter("sglang")
+        assert len(a.expand_topology(Topology(tp=1, pp=2, nnodes=2), model_type=ModelType.IMAGE)) == 2
+        with pytest.raises(LLMPodValidationError):
+            a.expand_topology(Topology(tp=2, pp=3, nnodes=2), model_type=ModelType.IMAGE)
+
+    def test_image_multinode_command_template_round_trip(self):
+        """多机图像完整命令模板含多机占位符，渲染后仍能拆回 ``sglang serve``。"""
+        from llmpod.apps.manager.deployment.command import render_command_template
+
+        a = get_adapter("sglang")
+        inst = _image_instance(tp=2)
+        inst.nnodes = 2
+        inst.master_addr = "10.0.0.1"
+        inst.master_port = 29501
+        args = a.generate_start_args(inst, Topology(tp=2, nnodes=2), {}, engine_version="0.5.23")
+        template = a.command_template(a.command_prefix_at(ModelType.IMAGE) + args, inst)
+        assert "{nnodes}" in template and "{node_rank}" in template and "{master_addr}:{master_port}" in template
+        inst.node_rank = 1
+        rendered = render_command_template(template, inst, a)
+        entry, tokens = a.command_run_argv(rendered, "nvidia", model_type=ModelType.IMAGE)
+        assert entry == ["sglang", "serve"]
+        assert tokens[tokens.index("--node-rank") + 1] == "1"
+
+    def test_image_pp_command_template_round_trip(self):
+        """pp>1 时 --num-gpus 占位符要回显出总卡数 tp×pp，不能丢成 tp。"""
+        from llmpod.apps.manager.deployment.command import render_command_template
+
+        a = get_adapter("sglang")
+        inst = _image_instance(tp=2)
+        inst.pp = 2
+        args = a.generate_start_args(inst, Topology(tp=2, pp=2), {}, engine_version="0.5.23")
+        template = a.command_template(a.command_prefix_at(ModelType.IMAGE) + args, inst)
+        assert "--num-gpus {total_gpus}" in template
+        rendered = render_command_template(template, inst, a)
+        entry, tokens = a.command_run_argv(rendered, "nvidia", model_type=ModelType.IMAGE)
+        assert entry == ["sglang", "serve"]
+        assert tokens[tokens.index("--num-gpus") + 1] == "4"
 
 
 class TestCommandTemplateRoundTrip:

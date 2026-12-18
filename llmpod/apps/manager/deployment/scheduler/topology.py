@@ -189,7 +189,7 @@ def expand_standard(topology: Topology, adapter=None, *, model_type: str | None 
 
     返回 InstanceSpec 列表（未分配 node/gpu，由 GpuScheduler + RankResolver 填）。
     ``adapter`` 仅透传给结构校验（跨机整除钩子）；``model_type`` 供按类别门控的引擎
-    （SGLang 文生图禁多机）在结构期拒。
+    在结构期拒。
     """
     validate_topology(topology, adapter=adapter, model_type=model_type)
 

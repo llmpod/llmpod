@@ -26,6 +26,7 @@ COMMAND_PLACEHOLDER_HINTS: dict[str, str] = {
     "port": "平台按节点分配的服务端口（必填，就绪探活用它）",
     "tp": "张量并行度",
     "pp": "流水线并行度",
+    "total_gpus": "本实例总卡数（tp×pp，跨 nnodes 节点分布）",
     "nnodes": "本引擎跨机节点数",
     "node_rank": "本分片在引擎内的序号（head 为 0）",
     "master_addr": "多机 rendezvous 主节点地址（仅 nnodes>1）",
@@ -95,9 +96,7 @@ def validate_command_template(
         given = "、".join(f"{{{name}}}" for name in unknown)
         raise LLMPodValidationError(f"完整启动命令含未知占位符：{given}（支持：{supported}）")
     if "port" not in names:
-        raise LLMPodValidationError(
-            "完整启动命令必须包含 {port} 占位符（平台用它回填服务端口并就绪探活）"
-        )
+        raise LLMPodValidationError("完整启动命令必须包含 {port} 占位符（平台用它回填服务端口并就绪探活）")
     if not has_multinode:
         multi = [name for name in names if name in ("master_addr", "master_port")]
         if multi:
@@ -150,6 +149,7 @@ def render_command_template(command: str, inst: "InstanceSpec", adapter: "Engine
             "port": str(inst.port or ""),
             "tp": str(inst.tp),
             "pp": str(inst.pp),
+            "total_gpus": str(inst.tp * inst.pp),
             "nnodes": str(inst.nnodes),
             "node_rank": str(inst.node_rank),
             "master_addr": str(inst.master_addr or ""),

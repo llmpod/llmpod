@@ -26,6 +26,7 @@ EXPECTED_PLACEHOLDERS = {
     "port",
     "tp",
     "pp",
+    "total_gpus",
     "nnodes",
     "node_rank",
     "master_addr",
