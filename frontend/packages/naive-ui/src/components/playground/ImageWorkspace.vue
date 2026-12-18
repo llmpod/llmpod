@@ -26,6 +26,7 @@ import LmSelect from '../form/LmSelect.vue'
 import { PLAYGROUND_IMAGE_PRESETS } from './presets'
 import AspectRatioPicker from './shared/AspectRatioPicker.vue'
 import { buildImageCodeSnapshot } from './shared/code-snippets'
+import ImageViewerOverlay from './shared/ImageViewerOverlay.vue'
 import JsonInspectorDrawer from './shared/JsonInspectorDrawer.vue'
 import MediaUploadSlot from './shared/MediaUploadSlot.vue'
 import { triggerMediaDownload } from './shared/media-utils'
@@ -316,10 +317,65 @@ const lightboxItem = ref<{ batch: PlaygroundImageBatch; image: PlaygroundGenerat
   null,
 )
 
+const fullscreenViewerVisible = ref(false)
+
+/** 当前详情弹窗所在批次的可预览非归档图片列表。 */
+const lightboxPreviewImages = computed<PlaygroundGeneratedImage[]>(() =>
+  lightboxItem.value
+    ? lightboxItem.value.batch.images.filter((item) => !item.isArchive)
+    : [],
+)
+
+/** 当前详情弹窗图片在全屏预览列表中的索引。 */
+const fullscreenViewerIndex = computed(() => {
+  const current = lightboxItem.value?.image
+  if (!current) return 0
+  const index = lightboxPreviewImages.value.findIndex((item) => item.id === current.id)
+  return index >= 0 ? index : 0
+})
+
+/** 传给全屏预览的图片视图模型:补齐批次分辨率与提示词 alt。 */
+const fullscreenViewerImages = computed(() => {
+  const current = lightboxItem.value
+  if (!current) return []
+  const batch = current.batch
+  return lightboxPreviewImages.value.map((item) => ({
+    id: item.id,
+    url: item.url,
+    alt: batch.prompt,
+    size: item.size || batch.size,
+    fileName: item.fileName,
+  }))
+})
+
 function openLightbox(batch: PlaygroundImageBatch, image: PlaygroundGeneratedImage) {
   lightboxItem.value = { batch, image }
   lightboxVisible.value = true
 }
+
+function openFullscreenViewer() {
+  if (lightboxPreviewImages.value.length === 0) return
+  fullscreenViewerVisible.value = true
+}
+
+/** 全屏切换同批次图片后,同步更新详情弹窗展示的图片与元数据。 */
+function handleFullscreenIndexChange(nextIndex: number) {
+  const current = lightboxItem.value
+  const target = lightboxPreviewImages.value[nextIndex]
+  if (!current || !target) return
+  lightboxItem.value = { batch: current.batch, image: target }
+}
+
+function handleFullscreenDownload(index: number) {
+  const current = lightboxItem.value
+  const target = lightboxPreviewImages.value[index]
+  if (!current || !target) return
+  handleDownload(target, current.batch)
+}
+
+watch(lightboxVisible, (visible) => {
+  if (!visible) fullscreenViewerVisible.value = false
+})
 
 function getCodeSnapshot(): PlaygroundCodeSnapshot {
   return buildImageCodeSnapshot(params, prompt.value, props.codeBaseUrl)
@@ -1045,46 +1101,90 @@ defineExpose({ getCodeSnapshot })
       v-model:show="lightboxVisible"
       preset="card"
       :bordered="false"
+      :close-on-esc="!fullscreenViewerVisible"
       :style="{ width: '88rem', maxWidth: '94vw' }"
       title="生成结果详情"
     >
       <div v-if="lightboxItem" class="lm-lightbox">
         <div class="lm-lightbox__canvas">
-          <img
-            :src="lightboxItem.image.url"
-            :alt="lightboxItem.batch.prompt"
-            class="lm-lightbox__img"
-          />
+          <div class="lm-lightbox__img-stage">
+            <img
+              :src="lightboxItem.image.url"
+              :alt="lightboxItem.batch.prompt"
+              class="lm-lightbox__img"
+              title="点击全屏查看"
+              @click="openFullscreenViewer"
+            />
+            <n-tooltip placement="left">
+              <template #trigger>
+                <button
+                  type="button"
+                  class="lm-lightbox__fullscreen-btn"
+                  aria-label="全屏查看"
+                  @click.stop="openFullscreenViewer"
+                >
+                  <n-icon :size="16" :component="ExpandOutline" />
+                </button>
+              </template>
+              全屏查看
+            </n-tooltip>
+          </div>
         </div>
         <div class="lm-lightbox__side">
-          <div class="lm-lightbox__block">
-            <div class="lm-lightbox__label">提示词</div>
-            <p class="lm-lightbox__text">{{ lightboxItem.batch.prompt }}</p>
-          </div>
-          <div v-if="lightboxItem.image.revisedPrompt" class="lm-lightbox__block">
-            <div class="lm-lightbox__label">模型改写提示词</div>
-            <p class="lm-lightbox__text">{{ lightboxItem.image.revisedPrompt }}</p>
-          </div>
-          <div class="lm-lightbox__meta">
-            <div class="lm-lightbox__meta-item">
-              <span>模型</span>
-              <strong>{{ lightboxItem.batch.model }}</strong>
+          <div class="lm-lightbox__side-body">
+            <div class="lm-lightbox__block">
+              <div class="lm-lightbox__block-head">
+                <div class="lm-lightbox__label">提示词</div>
+                <button
+                  type="button"
+                  class="lm-lightbox__copy-btn"
+                  aria-label="复制提示词"
+                  title="复制提示词"
+                  @click="handleCopyText(lightboxItem.batch.prompt, '提示词')"
+                >
+                  <n-icon :size="13" :component="CopyOutline" />
+                  <span>复制</span>
+                </button>
+              </div>
+              <p class="lm-lightbox__text">{{ lightboxItem.batch.prompt }}</p>
             </div>
-            <div class="lm-lightbox__meta-item">
-              <span>分辨率</span>
-              <strong>{{ lightboxItem.image.size || lightboxItem.batch.size }}</strong>
+            <div v-if="lightboxItem.image.revisedPrompt" class="lm-lightbox__block">
+              <div class="lm-lightbox__block-head">
+                <div class="lm-lightbox__label">模型改写提示词</div>
+                <button
+                  type="button"
+                  class="lm-lightbox__copy-btn"
+                  aria-label="复制改写提示词"
+                  title="复制改写提示词"
+                  @click="handleCopyText(lightboxItem.image.revisedPrompt, '改写提示词')"
+                >
+                  <n-icon :size="13" :component="CopyOutline" />
+                  <span>复制</span>
+                </button>
+              </div>
+              <p class="lm-lightbox__text">{{ lightboxItem.image.revisedPrompt }}</p>
             </div>
-            <div class="lm-lightbox__meta-item">
-              <span>Seed</span>
-              <strong>{{ lightboxItem.batch.actualSeed || lightboxItem.batch.seed || '随机' }}</strong>
-            </div>
-            <div class="lm-lightbox__meta-item">
-              <span>推理耗时</span>
-              <strong>{{ lightboxItem.batch.elapsedSeconds.toFixed(1) }}s</strong>
-            </div>
-            <div v-if="lightboxItem.batch.requestId" class="lm-lightbox__meta-item lm-lightbox__meta-item--full">
-              <span>Request ID</span>
-              <strong>{{ lightboxItem.batch.requestId }}</strong>
+            <div class="lm-lightbox__meta">
+              <div class="lm-lightbox__meta-item">
+                <span>模型</span>
+                <strong>{{ lightboxItem.batch.model }}</strong>
+              </div>
+              <div class="lm-lightbox__meta-item">
+                <span>分辨率</span>
+                <strong>{{ lightboxItem.image.size || lightboxItem.batch.size }}</strong>
+              </div>
+              <div class="lm-lightbox__meta-item">
+                <span>Seed</span>
+                <strong>{{ lightboxItem.batch.actualSeed || lightboxItem.batch.seed || '随机' }}</strong>
+              </div>
+              <div class="lm-lightbox__meta-item">
+                <span>推理耗时</span>
+                <strong>{{ lightboxItem.batch.elapsedSeconds.toFixed(1) }}s</strong>
+              </div>
+              <div v-if="lightboxItem.batch.requestId" class="lm-lightbox__meta-item lm-lightbox__meta-item--full">
+                <span>Request ID</span>
+                <strong>{{ lightboxItem.batch.requestId }}</strong>
+              </div>
             </div>
           </div>
           <div class="lm-lightbox__actions">
@@ -1126,6 +1226,15 @@ defineExpose({ getCodeSnapshot })
       :title="jsonDrawerTitle"
       :subtitle="jsonDrawerSubtitle"
       :payload="jsonDrawerPayload"
+    />
+
+    <!-- 全屏图片预览暗房 -->
+    <ImageViewerOverlay
+      v-model:show="fullscreenViewerVisible"
+      :images="fullscreenViewerImages"
+      :current-index="fullscreenViewerIndex"
+      @update:currentIndex="handleFullscreenIndexChange"
+      @download="handleFullscreenDownload"
     />
   </div>
 </template>
@@ -1913,15 +2022,19 @@ defineExpose({ getCodeSnapshot })
 
 .lm-lightbox {
   display: flex;
+  align-items: stretch;
   gap: 2rem;
+  max-height: 70vh;
 }
 @media (max-width: 767px) {
   .lm-lightbox {
     flex-direction: column;
+    max-height: none;
   }
 }
 .lm-lightbox__canvas {
   flex: 1;
+  min-width: 0;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1932,22 +2045,108 @@ defineExpose({ getCodeSnapshot })
   background: var(--c-terminal-bg);
   border-radius: 0.8rem;
 }
-.lm-lightbox__img {
+.lm-lightbox__img-stage {
+  position: relative;
+  display: inline-block;
+  width: fit-content;
   max-width: 100%;
-  max-height: 64vh;
-  object-fit: contain;
+  max-height: calc(70vh - 3.2rem);
+  line-height: 0;
   border-radius: 0.4rem;
 }
+.lm-lightbox__img {
+  display: block;
+  max-width: 100%;
+  max-height: calc(70vh - 3.2rem);
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  border-radius: 0.4rem;
+  cursor: zoom-in;
+}
+.lm-lightbox__fullscreen-btn {
+  position: absolute;
+  top: 1rem;
+  right: 1rem;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 3.2rem;
+  height: 3.2rem;
+  padding: 0;
+  margin: 0;
+  color: var(--c-terminal-text);
+  cursor: pointer;
+  background: rgba(15, 18, 25, 0.64);
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  border-radius: 0.6rem;
+  box-shadow: 0 0.2rem 0.8rem rgba(0, 0, 0, 0.32);
+  backdrop-filter: blur(0.8rem);
+  appearance: none;
+  transition: background-color 0.18s ease, border-color 0.18s ease, transform 0.18s ease;
+}
+.lm-lightbox__img-stage:hover .lm-lightbox__fullscreen-btn,
+.lm-lightbox__fullscreen-btn:hover,
+.lm-lightbox__fullscreen-btn:focus-visible {
+  background: rgba(15, 18, 25, 0.86);
+  border-color: rgba(255, 255, 255, 0.42);
+}
+.lm-lightbox__fullscreen-btn:hover {
+  transform: scale(1.04);
+}
+.lm-lightbox__fullscreen-btn:active {
+  transform: scale(0.95);
+}
+.lm-lightbox__fullscreen-btn:focus-visible {
+  outline: 0.2rem solid rgba(var(--n-primary-color), 0.6);
+  outline-offset: 0.1rem;
+}
 .lm-lightbox__side {
-  width: 26rem;
+  width: 28rem;
   flex-shrink: 0;
+  min-height: 0;
+  max-height: 70vh;
   display: flex;
   flex-direction: column;
-  gap: 1.6rem;
+  gap: 1.4rem;
+  overflow: hidden;
+}
+.lm-lightbox__side-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1.4rem;
+  overflow-y: auto;
+  padding-right: 0.2rem;
+  scrollbar-width: thin;
+  scrollbar-color: var(--c-line-strong) transparent;
+}
+.lm-lightbox__side-body::-webkit-scrollbar {
+  width: 0.4rem;
+}
+.lm-lightbox__side-body::-webkit-scrollbar-thumb {
+  background: var(--c-line-strong);
+  border-radius: 99rem;
 }
 @media (max-width: 767px) {
+  .lm-lightbox__canvas {
+    min-height: 24rem;
+    max-height: 48vh;
+  }
+  .lm-lightbox__img-stage,
+  .lm-lightbox__img {
+    max-height: calc(48vh - 3.2rem);
+  }
   .lm-lightbox__side {
     width: 100%;
+    max-height: none;
+    overflow: visible;
+  }
+  .lm-lightbox__side-body {
+    overflow-y: visible;
+    padding-right: 0;
   }
 }
 .lm-lightbox__block {
@@ -1955,15 +2154,54 @@ defineExpose({ getCodeSnapshot })
   flex-direction: column;
   gap: 0.5rem;
 }
+.lm-lightbox__block-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.8rem;
+}
 .lm-lightbox__label {
   font-size: 1.2rem;
   color: var(--c-secondary);
 }
+.lm-lightbox__copy-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.15rem 0.5rem;
+  font-size: 1.15rem;
+  color: var(--c-secondary);
+  cursor: pointer;
+  background: transparent;
+  border: none;
+  border-radius: 0.4rem;
+  transition: color 0.15s ease, background-color 0.15s ease;
+}
+.lm-lightbox__copy-btn:hover {
+  color: var(--c-strong);
+  background: var(--c-fill-4);
+}
 .lm-lightbox__text {
   margin: 0;
+  padding: 0.8rem 1rem;
+  max-height: 12rem;
+  overflow-y: auto;
   font-size: 1.3rem;
   line-height: 1.6;
   color: var(--c-default);
+  background: var(--c-fill-4);
+  border-radius: 0.6rem;
+  word-break: break-word;
+  white-space: pre-wrap;
+  scrollbar-width: thin;
+  scrollbar-color: var(--c-line-strong) transparent;
+}
+.lm-lightbox__text::-webkit-scrollbar {
+  width: 0.4rem;
+}
+.lm-lightbox__text::-webkit-scrollbar-thumb {
+  background: var(--c-line-strong);
+  border-radius: 99rem;
 }
 .lm-lightbox__meta {
   display: grid;
@@ -1992,10 +2230,12 @@ defineExpose({ getCodeSnapshot })
   white-space: nowrap;
 }
 .lm-lightbox__actions {
-  margin-top: auto;
+  flex-shrink: 0;
   display: flex;
   flex-direction: column;
   gap: 0.8rem;
+  padding-top: 1.2rem;
+  border-top: 1px solid var(--c-line);
 }
 
 .lm-playground__panel {
