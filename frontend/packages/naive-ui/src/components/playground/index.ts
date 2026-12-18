@@ -9,6 +9,48 @@ export {
   buildImageCodeSnapshot,
   buildVideoCodeSnapshot,
 } from './shared/code-snippets'
+export {
+  canRedoMask,
+  canUndoMask,
+  clampBrushSize,
+  clampMaskPoint,
+  clampMaskZoom,
+  clientToImagePoint,
+  cloneMaskOperation,
+  computeDragRect,
+  createMaskHistory,
+  exportBinaryMaskBlob,
+  exportMaskOverlayBlob,
+  formatMaskZoom,
+  getActiveMaskOperations,
+  hasPotentialMaskSelection,
+  hasSelectedMaskPixels,
+  isNearPolygonStart,
+  MASK_BRUSH_DEFAULT,
+  MASK_BRUSH_MAX,
+  MASK_BRUSH_MIN,
+  MASK_BRUSH_STEP,
+  MASK_TOOL_OPTIONS,
+  MASK_ZOOM_MAX,
+  MASK_ZOOM_MIN,
+  MASK_ZOOM_STEP,
+  pushMaskOperation,
+  redoMaskHistory,
+  renderMaskOperations,
+  shouldAppendMaskPoint,
+  stepBrushSize,
+  stepMaskZoom,
+  undoMaskHistory,
+} from './shared/image-mask-editor'
+export type {
+  MaskDrawMode,
+  MaskHistoryState,
+  MaskOperation,
+  MaskPoint,
+  MaskRect,
+  MaskTool,
+  MaskToolOption,
+} from './shared/image-mask-editor'
 export { tokenizeCode, tokenizeCodeLines } from './shared/highlight-code'
 export type { CodeToken, CodeTokenKind } from './shared/highlight-code'
 export {

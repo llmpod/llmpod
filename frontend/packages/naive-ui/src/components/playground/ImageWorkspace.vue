@@ -3,6 +3,7 @@ import { message } from '@repo/hooks'
 import {
   AlertCircleOutline,
   ArrowUndoOutline,
+  BrushOutline,
   CloseOutline,
   CodeSlashOutline,
   CopyOutline,
@@ -25,6 +26,7 @@ import LmSelect from '../form/LmSelect.vue'
 import { PLAYGROUND_IMAGE_PRESETS } from './presets'
 import AspectRatioPicker from './shared/AspectRatioPicker.vue'
 import { buildImageCodeSnapshot } from './shared/code-snippets'
+import ImageMaskEditorModal, { type MaskApplyPayload } from './shared/ImageMaskEditorModal.vue'
 import ImageViewerOverlay from './shared/ImageViewerOverlay.vue'
 import JsonInspectorDrawer from './shared/JsonInspectorDrawer.vue'
 import MediaUploadSlot from './shared/MediaUploadSlot.vue'
@@ -80,8 +82,10 @@ const {
   setReferenceFromUrl,
   clearReferenceImage,
   clearReferenceImages,
-  setMaskFile,
+  setMaskBlob,
   clearMaskImage,
+  maskOverlayUrl,
+  maskOperations,
   resetParams,
   randomizeSeed,
   toggleSeedLock,
@@ -209,7 +213,7 @@ function handleGenerateClick() {
 
 function handlePromptKeydown(event: KeyboardEvent) {
   if (!hasModels.value) return
-  if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.isComposing) {
+  if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
     event.preventDefault()
     handleGenerateClick()
   }
@@ -239,6 +243,44 @@ function fillNextTestCase() {
 function handleUseAsReference(url: string) {
   setReferenceFromUrl(url)
   message.success('已设为图生图参考底图')
+}
+
+// ===== 参考图可视化遮罩绘制 =====
+const maskEditorVisible = ref(false)
+const primaryReferenceUrl = computed(
+  () => params.referenceImages[0] ?? params.referenceImage ?? null,
+)
+
+watch(primaryReferenceUrl, (url) => {
+  if (!url) maskEditorVisible.value = false
+})
+
+function openMaskEditor() {
+  if (!primaryReferenceUrl.value) return
+  maskEditorVisible.value = true
+}
+
+function handleMaskApply(payload: MaskApplyPayload) {
+  if (!payload.hasMask || !payload.maskBlob) {
+    if (params.maskImage) {
+      clearMaskImage()
+      message.success('已清除局部重绘遮罩')
+    }
+    return
+  }
+  const ok = setMaskBlob(payload.maskBlob, {
+    overlayBlob: payload.overlayBlob,
+    operations: payload.operations,
+  })
+  if (ok) {
+    message.success('已应用局部重绘遮罩')
+  }
+}
+
+function handleClearMask() {
+  if (!params.maskImage) return
+  clearMaskImage()
+  message.success('已清除局部重绘遮罩')
 }
 
 function handleRerun(batch: PlaygroundImageBatch) {
@@ -526,8 +568,23 @@ defineExpose({ getCodeSnapshot })
               v-for="(url, idx) in params.referenceImages"
               :key="`${idx}-${url}`"
               class="lm-image-studio__ref-item"
+              :class="{ 'lm-image-studio__ref-item--masked': idx === 0 && Boolean(params.maskImage) }"
             >
               <img :src="url" alt="参考图" class="lm-image-studio__ref-img" decoding="async" />
+              <img
+                v-if="idx === 0 && maskOverlayUrl"
+                :src="maskOverlayUrl"
+                alt=""
+                aria-hidden="true"
+                class="lm-image-studio__ref-mask-overlay"
+              />
+              <span
+                v-if="idx === 0 && (params.maskImage || params.referenceImages.length > 1)"
+                class="lm-image-studio__ref-badge"
+                :class="{ 'lm-image-studio__ref-badge--active': Boolean(params.maskImage) }"
+              >
+                {{ params.maskImage ? '已绘遮罩' : '主图' }}
+              </span>
               <button
                 type="button"
                 class="lm-image-studio__ref-remove"
@@ -535,6 +592,16 @@ defineExpose({ getCodeSnapshot })
                 @click="removeReferenceImage(idx)"
               >
                 <n-icon :component="CloseOutline" />
+              </button>
+              <button
+                v-if="idx === 0"
+                type="button"
+                class="lm-image-studio__ref-mask-bar"
+                :title="params.maskImage ? '编辑局部重绘遮罩' : '在参考图上绘制局部重绘遮罩'"
+                @click="openMaskEditor"
+              >
+                <n-icon :size="13" :component="BrushOutline" />
+                <span>{{ params.maskImage ? '编辑遮罩' : '绘制遮罩' }}</span>
               </button>
             </div>
             <MediaUploadSlot
@@ -554,16 +621,63 @@ defineExpose({ getCodeSnapshot })
             />
           </div>
 
-          <div class="lm-image-studio__mask-field">
-            <span class="lm-playground__label">遮罩图 Mask（可选）</span>
-            <MediaUploadSlot
-              :preview-url="params.maskImage"
-              compact
-              title="遮罩图"
-              subtitle="白色区域重绘，黑色区域保留"
-              @select="setMaskFile"
-              @clear="clearMaskImage"
-            />
+          <div v-if="primaryReferenceUrl" class="lm-image-studio__mask-field">
+            <div class="lm-playground__label-row">
+              <span class="lm-playground__label">局部重绘遮罩 Mask（可选）</span>
+              <span v-if="params.referenceImages.length > 1" class="lm-image-studio__mask-scope">
+                作用于第 1 张参考图
+              </span>
+            </div>
+
+            <div v-if="params.maskImage" class="lm-image-studio__mask-summary">
+              <button
+                type="button"
+                class="lm-image-studio__mask-thumb-btn"
+                title="点击编辑重绘遮罩"
+                @click="openMaskEditor"
+              >
+                <img :src="params.maskImage" alt="遮罩预览" class="lm-image-studio__mask-thumb" />
+              </button>
+              <div class="lm-image-studio__mask-meta">
+                <span class="lm-image-studio__mask-status">已绘制局部重绘区域</span>
+                <span class="lm-image-studio__mask-desc">白色区域重绘，黑色区域保持不变</span>
+              </div>
+              <div class="lm-image-studio__mask-ops">
+                <n-button secondary size="tiny" @click="openMaskEditor">
+                  <template #icon>
+                    <n-icon :component="BrushOutline" />
+                  </template>
+                  编辑
+                </n-button>
+                <n-button
+                  quaternary
+                  type="error"
+                  size="tiny"
+                  aria-label="清除遮罩"
+                  title="清除遮罩"
+                  @click="handleClearMask"
+                >
+                  <template #icon>
+                    <n-icon :component="TrashOutline" />
+                  </template>
+                </n-button>
+              </div>
+            </div>
+
+            <button
+              v-else
+              type="button"
+              class="lm-image-studio__mask-trigger"
+              @click="openMaskEditor"
+            >
+              <span class="lm-image-studio__mask-trigger-icon">
+                <n-icon :size="16" :component="BrushOutline" />
+              </span>
+              <span class="lm-image-studio__mask-trigger-text">
+                <strong>在参考图上绘制重绘区域</strong>
+                <span>支持画笔涂抹、矩形、椭圆、套索与多边形选区</span>
+              </span>
+            </button>
           </div>
 
           <div class="lm-playground__label-row lm-image-studio__strength-row">
@@ -1152,7 +1266,7 @@ defineExpose({ getCodeSnapshot })
                     </n-button>
                   </div>
                   <div class="lm-image-studio__composer-actions">
-                    <span class="lm-image-studio__shortcut">Ctrl + Enter</span>
+                    <span class="lm-image-studio__shortcut">Enter 发送 · Shift+Enter 换行</span>
                     <n-tooltip :show="tipShow" placement="top">
                       <template #trigger>
                         <span
@@ -1414,6 +1528,14 @@ defineExpose({ getCodeSnapshot })
       @update:currentIndex="handleFullscreenIndexChange"
       @download="handleFullscreenDownload"
     />
+
+    <!-- 参考图局部重绘遮罩画板 -->
+    <ImageMaskEditorModal
+      v-model:show="maskEditorVisible"
+      :image-url="primaryReferenceUrl"
+      :initial-operations="maskOperations"
+      @apply="handleMaskApply"
+    />
   </div>
 </template>
 
@@ -1511,11 +1633,60 @@ defineExpose({ getCodeSnapshot })
   border: 0.1rem solid var(--c-line-strong);
   border-radius: 0.8rem;
 }
+.lm-image-studio__ref-item--masked {
+  border-color: rgba(var(--n-primary-color), 0.72);
+}
 .lm-image-studio__ref-img {
   display: block;
   width: 100%;
   height: 100%;
   object-fit: cover;
+}
+.lm-image-studio__ref-mask-overlay {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  pointer-events: none;
+}
+.lm-image-studio__ref-badge {
+  position: absolute;
+  top: 0.5rem;
+  left: 0.5rem;
+  padding: 0.15rem 0.55rem;
+  font-size: 1rem;
+  font-weight: 500;
+  line-height: 1.4;
+  color: var(--c-terminal-text);
+  pointer-events: none;
+  background: rgba(0, 0, 0, 0.62);
+  border-radius: 0.4rem;
+}
+.lm-image-studio__ref-badge--active {
+  background: rgba(244, 63, 94, 0.85);
+}
+.lm-image-studio__ref-mask-bar {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4rem;
+  height: 2.5rem;
+  padding: 0 0.6rem;
+  font-size: 1.15rem;
+  font-weight: 500;
+  color: var(--c-terminal-text);
+  cursor: pointer;
+  background: linear-gradient(180deg, rgba(0, 0, 0, 0.12) 0%, rgba(0, 0, 0, 0.78) 100%);
+  border: none;
+  transition: background-color 0.18s ease;
+}
+.lm-image-studio__ref-mask-bar:hover {
+  background: rgba(0, 0, 0, 0.84);
 }
 .lm-image-studio__ref-remove {
   position: absolute;
@@ -1559,6 +1730,102 @@ defineExpose({ getCodeSnapshot })
   padding-top: 0.8rem;
   margin-top: 0.4rem;
   border-top: 0.1rem dashed var(--c-line-strong);
+}
+.lm-image-studio__mask-scope {
+  font-size: 1.15rem;
+  color: var(--c-secondary);
+}
+.lm-image-studio__mask-trigger {
+  display: flex;
+  align-items: center;
+  gap: 0.9rem;
+  width: 100%;
+  padding: 0.85rem 1rem;
+  text-align: left;
+  cursor: pointer;
+  background: var(--c-fill-4);
+  border: 0.1rem dashed var(--c-line-strong);
+  border-radius: 0.8rem;
+  transition: border-color 0.18s ease, background-color 0.18s ease;
+}
+.lm-image-studio__mask-trigger:hover {
+  background: rgba(var(--n-primary-color), 0.06);
+  border-color: rgba(var(--n-primary-color), 0.62);
+}
+.lm-image-studio__mask-trigger-icon {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  width: 3rem;
+  height: 3rem;
+  color: var(--c-primary-text);
+  background: rgba(var(--n-primary-color), 0.12);
+  border-radius: 0.7rem;
+}
+.lm-image-studio__mask-trigger-text {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  min-width: 0;
+}
+.lm-image-studio__mask-trigger-text strong {
+  font-size: 1.25rem;
+  font-weight: 500;
+  color: var(--c-strong);
+}
+.lm-image-studio__mask-trigger-text span {
+  font-size: 1.1rem;
+  line-height: 1.35;
+  color: var(--c-secondary);
+}
+.lm-image-studio__mask-summary {
+  display: flex;
+  align-items: center;
+  gap: 0.8rem;
+  padding: 0.65rem 0.8rem;
+  background: var(--c-fill-4);
+  border: 0.1rem solid var(--c-line-strong);
+  border-radius: 0.8rem;
+}
+.lm-image-studio__mask-thumb-btn {
+  flex-shrink: 0;
+  width: 4.2rem;
+  height: 4.2rem;
+  padding: 0;
+  overflow: hidden;
+  cursor: pointer;
+  background: var(--c-terminal-bg);
+  border: 0.1rem solid var(--c-line-strong);
+  border-radius: 0.5rem;
+}
+.lm-image-studio__mask-thumb {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.lm-image-studio__mask-meta {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 0.2rem;
+  min-width: 0;
+}
+.lm-image-studio__mask-status {
+  font-size: 1.2rem;
+  font-weight: 500;
+  color: var(--c-strong);
+}
+.lm-image-studio__mask-desc {
+  font-size: 1.1rem;
+  color: var(--c-secondary);
+}
+.lm-image-studio__mask-ops {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 0.3rem;
 }
 .lm-image-studio__mini-seg {
   display: flex;

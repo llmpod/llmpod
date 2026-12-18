@@ -1254,3 +1254,67 @@ describe('LmPlayground 请求代码抽屉桌面自适应宽度与拖拽', () => 
     }
   })
 })
+
+describe('LmPlayground 图像生成与语音生成 Enter 快捷键统一', () => {
+  it('图像生成输入区: Enter 发送生成, Shift+Enter 换行不触发发送', async () => {
+    const imageSender = vi.fn(async () => [{ id: 'img-1', url: 'https://example.com/1.png' }])
+    const { wrapper } = mountPlayground({
+      initialModel: 'flux-pro',
+      models: [{ label: 'flux-pro', value: 'flux-pro', mode: 'image' }],
+      imageSender,
+    })
+    await flushTicks()
+
+    const textarea = wrapper.find('.lm-image-studio__input textarea')
+    expect(textarea.exists()).toBe(true)
+    expect(wrapper.find('.lm-image-studio__shortcut').text()).toContain('Enter')
+    expect(wrapper.find('.lm-image-studio__shortcut').text()).not.toContain('Ctrl')
+
+    await textarea.setValue('海边灯塔黄昏')
+    await textarea.trigger('keydown', { key: 'Enter', shiftKey: true })
+    await flushTicks()
+    expect(imageSender).not.toHaveBeenCalled()
+
+    await textarea.trigger('keydown', { key: 'Enter' })
+    await flushTicks()
+    expect(imageSender).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+  it('语音生成(TTS)输入区: Enter 发送合成, Shift+Enter 换行不触发发送', async () => {
+    const audioSender = {
+      transcribe: vi.fn(),
+      synthesize: vi.fn(async () => ({
+        audioUrl: 'blob:tts-1',
+        mimeType: 'audio/mpeg',
+      })),
+      listVoices: vi.fn(async () => ({
+        voices: ['serena'],
+        uploadedVoices: [],
+      })),
+    }
+    const { wrapper } = mountPlayground({
+      initialModel: 'qwen3-tts',
+      models: [{ label: 'qwen3-tts', value: 'qwen3-tts', mode: 'audio', modelType: 'tts' }],
+      codeBaseUrl: 'http://192.0.2.10:3000/v1',
+      audioSender,
+    })
+    await flushTicks()
+    await flushTicks()
+
+    const textarea = wrapper.find('.lm-audio-studio__input textarea')
+    expect(textarea.exists()).toBe(true)
+    expect(wrapper.find('.lm-audio-studio__shortcut').text()).toContain('Enter')
+    expect(wrapper.find('.lm-audio-studio__shortcut').text()).not.toContain('Ctrl')
+
+    await textarea.setValue('你好，欢迎使用语音合成。')
+    await textarea.trigger('keydown', { key: 'Enter', shiftKey: true })
+    await flushTicks()
+    expect(audioSender.synthesize).not.toHaveBeenCalled()
+
+    await textarea.trigger('keydown', { key: 'Enter' })
+    await flushTicks()
+    expect(audioSender.synthesize).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+})

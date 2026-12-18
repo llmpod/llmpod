@@ -1,5 +1,6 @@
 import { computed, getCurrentScope, onScopeDispose, reactive, ref } from 'vue'
 import { parsePlaygroundError } from './parse-error'
+import { cloneMaskOperation, type MaskOperation } from './shared/image-mask-editor'
 import { safeRevokeObjectUrl, urlToBlob } from './shared/media-utils'
 import {
   PLAYGROUND_IMAGE_ASPECT_RATIOS,
@@ -70,6 +71,11 @@ export function useImagePlayground(options: UseImagePlaygroundOptions = {}) {
   let referenceEntries: ReferenceEntry[] = []
   let maskBlob: Blob | null = null
   let managedMaskUrl: string | null = null
+  let managedMaskOverlayUrl: string | null = null
+  /** 参考图缩略图上叠加展示的半透明遮罩预览 URL。 */
+  const maskOverlayUrl = ref<string | null>(null)
+  /** 已应用的遮罩矢量操作记录(支持重新打开遮罩编辑器继续编辑与撤销)。 */
+  const maskOperations = ref<MaskOperation[]>([])
   const inflightControllers = new Map<number, AbortController>()
   const elapsedTimers = new Map<number, ReturnType<typeof setInterval>>()
 
@@ -104,6 +110,7 @@ export function useImagePlayground(options: UseImagePlaygroundOptions = {}) {
     }
     referenceEntries = []
     syncReferenceParams()
+    clearMaskImage()
   }
 
   function clearReferenceImage() {
@@ -159,13 +166,14 @@ export function useImagePlayground(options: UseImagePlaygroundOptions = {}) {
     return true
   }
 
-  /** 移除指定位置的参考图。 */
+  /** 移除指定位置的参考图;移除主参考图(首张)时同步清空绑定在其上的遮罩。 */
   function removeReferenceImage(index: number) {
     const entry = referenceEntries[index]
     if (!entry) return
     if (entry.managed) safeRevokeObjectUrl(entry.url)
     referenceEntries = referenceEntries.filter((_, idx) => idx !== index)
     syncReferenceParams()
+    if (index === 0) clearMaskImage()
   }
 
   /** 将已生成的某张图直接设为图生图参考底图。 */
@@ -176,23 +184,62 @@ export function useImagePlayground(options: UseImagePlaygroundOptions = {}) {
     params.subMode = 'i2i'
   }
 
-  /** 设置编辑模式可选遮罩图。 */
-  function setMaskFile(file: File): boolean {
-    if (!validateReferenceFile(file)) return false
-    clearMaskImage()
-    maskBlob = file
+  function createManagedPreviewUrl(
+    blob: Blob,
+    onFallbackDataUrl: (url: string) => void,
+  ): { url: string | null; managed: string | null } {
     if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
-      const objectUrl = URL.createObjectURL(file)
-      managedMaskUrl = objectUrl
-      params.maskImage = objectUrl
-    } else if (typeof FileReader !== 'undefined') {
+      const objectUrl = URL.createObjectURL(blob)
+      return { url: objectUrl, managed: objectUrl }
+    }
+    if (typeof FileReader !== 'undefined') {
       const reader = new FileReader()
       reader.onload = () => {
-        if (typeof reader.result === 'string') params.maskImage = reader.result
+        if (typeof reader.result === 'string') onFallbackDataUrl(reader.result)
       }
-      reader.readAsDataURL(file)
+      reader.readAsDataURL(blob)
     }
+    return { url: null, managed: null }
+  }
+
+  /** 应用画板生成的遮罩 Blob(含可选彩色半透明叠加预览与矢量操作历史)。 */
+  function setMaskBlob(
+    blob: Blob,
+    meta: { overlayBlob?: Blob | null; operations?: readonly MaskOperation[] } = {},
+  ): boolean {
+    if (blob.type && !blob.type.startsWith('image/')) {
+      options.onError?.('遮罩图格式不支持')
+      return false
+    }
+    if (blob.size > maxReferenceBytes) {
+      options.onError?.(`遮罩图超过 ${maxReferenceMB}MB 大小限制`)
+      return false
+    }
+    clearMaskImage()
+    maskBlob = blob
+    const maskPreview = createManagedPreviewUrl(blob, (dataUrl) => {
+      if (maskBlob === blob) params.maskImage = dataUrl
+    })
+    managedMaskUrl = maskPreview.managed
+    if (maskPreview.url) params.maskImage = maskPreview.url
+
+    if (meta.overlayBlob) {
+      const overlayBlob = meta.overlayBlob
+      const overlayPreview = createManagedPreviewUrl(overlayBlob, (dataUrl) => {
+        if (maskBlob === blob) maskOverlayUrl.value = dataUrl
+      })
+      managedMaskOverlayUrl = overlayPreview.managed
+      if (overlayPreview.url) maskOverlayUrl.value = overlayPreview.url
+    }
+
+    maskOperations.value = meta.operations ? meta.operations.map(cloneMaskOperation) : []
     return true
+  }
+
+  /** 设置编辑模式可选遮罩图(兼容文件形式)。 */
+  function setMaskFile(file: File): boolean {
+    if (!validateReferenceFile(file)) return false
+    return setMaskBlob(file)
   }
 
   function clearMaskImage() {
@@ -200,8 +247,14 @@ export function useImagePlayground(options: UseImagePlaygroundOptions = {}) {
       safeRevokeObjectUrl(managedMaskUrl)
       managedMaskUrl = null
     }
+    if (managedMaskOverlayUrl) {
+      safeRevokeObjectUrl(managedMaskOverlayUrl)
+      managedMaskOverlayUrl = null
+    }
     maskBlob = null
     params.maskImage = null
+    maskOverlayUrl.value = null
+    maskOperations.value = []
   }
 
   function resetParams() {
@@ -436,8 +489,11 @@ export function useImagePlayground(options: UseImagePlaygroundOptions = {}) {
     setReferenceFromUrl,
     clearReferenceImage,
     clearReferenceImages,
+    setMaskBlob,
     setMaskFile,
     clearMaskImage,
+    maskOverlayUrl,
+    maskOperations,
     resetParams,
     randomizeSeed,
     toggleSeedLock,

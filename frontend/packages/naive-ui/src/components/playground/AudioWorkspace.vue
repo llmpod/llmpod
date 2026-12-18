@@ -492,9 +492,9 @@ function handlePrimaryAction() {
   else void runVoiceClone()
 }
 
-function handleCtrlEnter(event: KeyboardEvent) {
+function handleEnterSubmit(event: KeyboardEvent) {
   if (!hasSubModeModels.value) return
-  if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.isComposing) {
+  if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
     event.preventDefault()
     handlePrimaryAction()
   }
@@ -2058,7 +2058,7 @@ defineExpose({ getCodeSnapshot })
                         ? '输入需要朗读合成的文本内容，支持中英文混排与标点停顿...'
                         : NO_MODEL_TIP
                     "
-                    @keydown="handleCtrlEnter"
+                    @keydown="handleEnterSubmit"
                   />
                   <div class="lm-audio-studio__composer-bar">
                     <div class="lm-audio-studio__composer-left">
@@ -2087,7 +2087,7 @@ defineExpose({ getCodeSnapshot })
                       </span>
                     </div>
                     <div class="lm-audio-studio__composer-actions">
-                      <span class="lm-audio-studio__shortcut">Ctrl + Enter</span>
+                      <span class="lm-audio-studio__shortcut">Enter 发送 · Shift+Enter 换行</span>
                       <n-tooltip :show="tipShow" placement="top">
                         <template #trigger>
                           <span
@@ -2319,7 +2319,7 @@ defineExpose({ getCodeSnapshot })
                         ? '可选：填写参考样本中实际朗读的原文，可显著提升还原度...'
                         : NO_MODEL_TIP
                     "
-                    @keydown="handleCtrlEnter"
+                    @keydown="handleEnterSubmit"
                   />
                   <div class="lm-audio-studio__composer-bar">
                     <div class="lm-audio-studio__composer-left">
@@ -2337,7 +2337,7 @@ defineExpose({ getCodeSnapshot })
                       </span>
                     </div>
                     <div class="lm-audio-studio__composer-actions">
-                      <span class="lm-audio-studio__shortcut">Ctrl + Enter</span>
+                      <span class="lm-audio-studio__shortcut">Enter 发送 · Shift+Enter 换行</span>
                       <n-tooltip :show="tipShow" placement="top">
                         <template #trigger>
                           <span

@@ -152,16 +152,61 @@ describe('useImagePlayground', () => {
 
     studio.removeReferenceImage(0)
     expect(revokeSpy).toHaveBeenCalledWith('blob:ref-1')
-    expect(studio.params.referenceImages).toEqual(['blob:ref-2'])
-    expect(studio.params.referenceImage).toBe('blob:ref-2')
-
-    studio.clearMaskImage()
+    // 移除主参考图(第 1 张)时自动清空绑定在其上的旧遮罩并释放其 objectURL
     expect(revokeSpy).toHaveBeenCalledWith('blob:mask-1')
     expect(studio.params.maskImage).toBeNull()
+    expect(studio.params.referenceImages).toEqual(['blob:ref-2'])
+    expect(studio.params.referenceImage).toBe('blob:ref-2')
 
     studio.clearReferenceImages()
     expect(revokeSpy).toHaveBeenCalledWith('blob:ref-2')
     expect(studio.params.referenceImages).toEqual([])
+
+    createSpy.mockRestore()
+    revokeSpy.mockRestore()
+  })
+
+  it('画板遮罩 setMaskBlob: 保存叠加预览与操作栈,删除次参考图保留遮罩,替换/清空主参考图自动清除并释放', () => {
+    const createSpy = vi
+      .spyOn(URL, 'createObjectURL')
+      .mockReturnValueOnce('blob:primary-1')
+      .mockReturnValueOnce('blob:secondary-2')
+      .mockReturnValueOnce('blob:drawn-mask')
+      .mockReturnValueOnce('blob:drawn-overlay')
+      .mockReturnValueOnce('blob:primary-new')
+    const revokeSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+
+    const studio = useImagePlayground()
+    expect(studio.addReferenceFile(new File(['1'], 'a.png', { type: 'image/png' }))).toBe(true)
+    expect(studio.addReferenceFile(new File(['2'], 'b.png', { type: 'image/png' }))).toBe(true)
+
+    const maskBlob = new Blob(['mask-png'], { type: 'image/png' })
+    const overlayBlob = new Blob(['overlay-png'], { type: 'image/png' })
+    expect(
+      studio.setMaskBlob(maskBlob, {
+        overlayBlob,
+        operations: [{ kind: 'rect', mode: 'add', rect: { x: 10, y: 20, width: 80, height: 60 } }],
+      }),
+    ).toBe(true)
+    expect(studio.params.maskImage).toBe('blob:drawn-mask')
+    expect(studio.maskOverlayUrl.value).toBe('blob:drawn-overlay')
+    expect(studio.maskOperations.value).toHaveLength(1)
+
+    // 移除第 2 张辅助参考图,不影响主参考图的遮罩
+    studio.removeReferenceImage(1)
+    expect(revokeSpy).toHaveBeenCalledWith('blob:secondary-2')
+    expect(studio.params.maskImage).toBe('blob:drawn-mask')
+    expect(studio.maskOverlayUrl.value).toBe('blob:drawn-overlay')
+    expect(studio.maskOperations.value).toHaveLength(1)
+
+    // 替换主参考图时自动清空旧遮罩与叠加预览并释放 objectURL
+    expect(studio.setReferenceFile(new File(['3'], 'c.png', { type: 'image/png' }))).toBe(true)
+    expect(revokeSpy).toHaveBeenCalledWith('blob:primary-1')
+    expect(revokeSpy).toHaveBeenCalledWith('blob:drawn-mask')
+    expect(revokeSpy).toHaveBeenCalledWith('blob:drawn-overlay')
+    expect(studio.params.maskImage).toBeNull()
+    expect(studio.maskOverlayUrl.value).toBeNull()
+    expect(studio.maskOperations.value).toEqual([])
 
     createSpy.mockRestore()
     revokeSpy.mockRestore()
