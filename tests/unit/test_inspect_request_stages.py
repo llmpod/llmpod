@@ -588,7 +588,11 @@ async def test_sglang_image_options_exclude_llm_flags():
         model_id=1,
         db=db,
     )
-    assert {entry.engine_version for entry in entries["data"]} == {"0.5.19", "0.5.23"}
+    assert {entry.engine_version for entry in entries["data"]} == {
+        "1.0.0",
+        "0.5.23",
+        "0.5.19",
+    }
 
 
 async def test_mixed_driver_versions_leave_image_unpinned():

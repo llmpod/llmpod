@@ -1281,8 +1281,8 @@ class TestSglangLatestVersions:
 class TestSglangListedVersions:
     """部署向导按引擎和模型类别查询，不指定卡型号或驱动。"""
 
-    def test_lists_exactly_two_sglang_05x_versions(self):
-        """放开的两条是 0.5.23 与 0.5.19，其余 0.5.x 一律不出现。"""
+    def test_lists_all_open_sglang_versions(self):
+        """放开的版本：1.0.0、0.5.23、0.5.19；更早的 0.5.x 与 0.5.20～0.5.22 仍隐藏。"""
         from llmpod.apps.webserver.routes.admin.inference_image import list_inference_images
 
         payload = asyncio.run(
@@ -1290,8 +1290,57 @@ class TestSglangListedVersions:
                 engine="sglang", arch=None, engine_version=None, gpu_model=None, driver_version=None, model_type="llm"
             )
         )
-        visible_05x = [e.engine_version for e in payload["data"] if (e.engine_version or "").startswith("0.5")]
-        assert visible_05x == ["0.5.23", "0.5.19"]
+        visible = list(
+            dict.fromkeys(e.engine_version for e in payload["data"] if e.engine_version and e.engine_version >= "0.5")
+        )
+        assert visible == ["1.0.0", "0.5.23", "0.5.19"]
+        # 0.5.10～0.5.22 中除 0.5.19 外仍保持隐藏。
+        for hidden in (
+            "0.5.10",
+            "0.5.10.post1",
+            "0.5.11",
+            "0.5.12",
+            "0.5.12.post1",
+            "0.5.13",
+            "0.5.13.post1",
+            "0.5.14",
+            "0.5.15",
+            "0.5.15.post1",
+            "0.5.16",
+            "0.5.17",
+            "0.5.18",
+            "0.5.20",
+            "0.5.21",
+            "0.5.22",
+        ):
+            assert hidden not in visible
+
+    def test_sglang_100_pinned_turing_excluded_and_not_default(self):
+        """v1.0.0 可按版本精确选中、Turing 被排除，但默认仍落 0.5.23。"""
+        entry = image_catalog.pick_entry(
+            engine="sglang",
+            arch="nvidia",
+            gpu_model="NVIDIA A100-80G",
+            driver_version="595.84",
+            engine_version="1.0.0",
+        )
+        assert entry is not None and entry.image == "lmsysorg/sglang:v1.0.0"
+        assert (
+            image_catalog.pick_entry(
+                engine="sglang",
+                arch="nvidia",
+                gpu_model="NVIDIA GeForce RTX 2080 Ti",
+                driver_version="595.84",
+                engine_version="1.0.0",
+            )
+            is None
+        )
+        assert (
+            image_catalog.pick_image(
+                engine="sglang", arch="nvidia", gpu_model="NVIDIA A100-80G", driver_version="595.84"
+            )
+            == "lmsysorg/sglang:v0.5.23"
+        )
 
     def test_listed_default_matches_real_deployment(self):
         """前端预填用的无上下文解析结果，与带真实卡型号/驱动的解析结果是同一个版本。
