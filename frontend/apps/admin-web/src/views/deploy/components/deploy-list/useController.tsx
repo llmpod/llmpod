@@ -220,10 +220,22 @@ export function useController() {
     }
   }
 
-  const { LmTable, LmPage, LmBatch, param, search, setParam, hasActiveQuery, reset, refresh, data, loading } =
-    useTable<DeployRecord, { status: string }>({
-      request,
-      param: { status: '' },
+  const {
+    LmTable,
+    LmPage,
+    LmBatch,
+    LmSearch,
+    param,
+    search,
+    setParam,
+    hasActiveQuery,
+    reset,
+    refresh,
+    data,
+    loading,
+  } = useTable<DeployRecord, { status: string; keyword: string }>({
+    request,
+    param: { status: '', keyword: '' },
       columns: [
         // useCheckbox 参数会被丢弃且无法禁用行,这里手写选择列:删除中的行不可勾选(与行内删除入口一致)
         {
@@ -431,6 +443,7 @@ export function useController() {
     LmTable,
     LmPage,
     LmBatch,
+    LmSearch,
     statusOptions,
     param,
     detailViewRecord,

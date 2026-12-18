@@ -2,7 +2,16 @@
 import { describe, expect, it, vi } from 'vitest'
 import { effectScope } from 'vue'
 import {
+  buildImageCodeSnapshot,
+  computeCustomRatioBox,
+  extractClipboardImageFiles,
+  extractClipboardImageUrl,
+  formatAspectRatioLabel,
+  isValidImageDimension,
+  parseImageSize,
   PLAYGROUND_DEFAULT_IMAGE_PARAMS,
+  PLAYGROUND_IMAGE_CUSTOM_ASPECT_RATIO,
+  resolveCustomSizeFromInput,
   resolveImageSizeByRatio,
   useImagePlayground,
 } from '../../src'
@@ -413,5 +422,172 @@ describe('useImagePlayground', () => {
     expect(studio.batches.value[0].status).toBe('done')
     expect(studio.batches.value[0].images[0].url).toBe('https://example.com/retried.png')
     expect(typeof studio.batches.value[0].createdAt).toBe('number')
+  })
+
+  it('自定义画幅比例:支持直接宽高、按比例换算、宽高互换、非法值拦截、批次复用回填与重置', async () => {
+    const onError = vi.fn()
+    let capturedSize = ''
+    const sender: PlaygroundImageSender = vi.fn(async (req) => {
+      capturedSize = req.params.size
+      return [{ id: 'img-custom', url: 'https://example.com/custom.png', size: req.params.size }]
+    })
+    const studio = useImagePlayground({ sender, onError })
+    studio.params.model = 'flux-pro'
+    studio.prompt.value = '超宽电影感街景'
+
+    // 1. 首次从预设 16:9 (1536x1024) 切到自定义时自动沿用当前像素尺寸
+    studio.setAspectRatio(PLAYGROUND_IMAGE_CUSTOM_ASPECT_RATIO)
+    expect(studio.isCustomAspectRatio.value).toBe(true)
+    expect(studio.customWidth.value).toBe(1536)
+    expect(studio.customHeight.value).toBe(1024)
+    expect(studio.params.size).toBe('1536x1024')
+
+    // 2. 直接修改宽高并互换
+    studio.setCustomSize(1280, 720)
+    expect(studio.params.size).toBe('1280x720')
+    expect(studio.isCustomSizeValid.value).toBe(true)
+    studio.swapCustomSize()
+    expect(studio.customWidth.value).toBe(720)
+    expect(studio.customHeight.value).toBe(1280)
+    expect(studio.params.size).toBe('720x1280')
+
+    // 3. 按比例字符串换算(支持 21:9、中文冒号与直接像素串),非法输入不破坏已有宽高
+    expect(studio.applyCustomRatioInput('21:9')).toBe(true)
+    expect(studio.customWidth.value).toBe(1536)
+    expect(studio.customHeight.value).toBe(640)
+    expect(studio.params.size).toBe('1536x640')
+    expect(studio.applyCustomRatioInput('1920x1080')).toBe(true)
+    expect(studio.params.size).toBe('1920x1080')
+    expect(studio.applyCustomRatioInput('invalid-ratio')).toBe(false)
+    expect(studio.params.size).toBe('1920x1080')
+
+    // 4. 切回预设后再切回自定义时,保留用户已自定义的宽高
+    studio.setAspectRatio('1:1')
+    expect(studio.params.size).toBe('1024x1024')
+    studio.setAspectRatio(PLAYGROUND_IMAGE_CUSTOM_ASPECT_RATIO)
+    expect(studio.params.size).toBe('1920x1080')
+
+    // 5. 生成透传自定义 size 且代码快照同步
+    await studio.generate()
+    expect(capturedSize).toBe('1920x1080')
+    const snapshot = buildImageCodeSnapshot(studio.params, studio.prompt.value)
+    expect(snapshot.code).toContain('1920x1080')
+
+    // 6. 非法自定义尺寸拦截生成
+    studio.setCustomSize(null, 1080)
+    expect(studio.isCustomSizeValid.value).toBe(false)
+    expect(studio.params.size).toBe('')
+    await studio.generate()
+    expect(sender).toHaveBeenCalledTimes(1)
+    expect(onError).toHaveBeenCalledWith(expect.stringContaining('自定义画幅尺寸'))
+
+    // 7. 复用历史自定义批次自动回填 customWidth/customHeight
+    studio.resetParams()
+    expect(studio.params.aspectRatio).toBe(PLAYGROUND_DEFAULT_IMAGE_PARAMS.aspectRatio)
+    expect(studio.isCustomAspectRatio.value).toBe(false)
+    studio.reuseBatch(studio.batches.value[0])
+    expect(studio.params.aspectRatio).toBe(PLAYGROUND_IMAGE_CUSTOM_ASPECT_RATIO)
+    expect(studio.customWidth.value).toBe(1920)
+    expect(studio.customHeight.value).toBe(1080)
+    expect(studio.params.size).toBe('1920x1080')
+  })
+
+  it('图生图批量追加参考图(粘贴多图与图片链接):校验非法文件、保留已有参考图并切至 i2i', () => {
+    const onError = vi.fn()
+    const createSpy = vi
+      .spyOn(URL, 'createObjectURL')
+      .mockReturnValueOnce('blob:paste-1')
+      .mockReturnValueOnce('blob:paste-2')
+    const studio = useImagePlayground({ onError, maxReferenceMB: 1 })
+
+    const ok1 = new File(['a'], 'clip1.png', { type: 'image/png' })
+    const bad = new File(['txt'], 'note.txt', { type: 'text/plain' })
+    const ok2 = new File(['b'], 'clip2.webp', { type: 'image/webp' })
+
+    const added = studio.addReferenceFiles([ok1, bad, ok2])
+    expect(added).toBe(2)
+    expect(onError).toHaveBeenCalledWith(expect.stringContaining('不支持的文件类型'))
+    expect(studio.params.subMode).toBe('i2i')
+    expect(studio.params.referenceImages).toEqual(['blob:paste-1', 'blob:paste-2'])
+
+    // 追加图片 URL 时不覆盖已有参考图
+    expect(studio.addReferenceFromUrl('https://cdn.example.com/extra.png')).toBe(true)
+    expect(studio.addReferenceFromUrl('   ')).toBe(false)
+    expect(studio.params.referenceImages).toEqual([
+      'blob:paste-1',
+      'blob:paste-2',
+      'https://cdn.example.com/extra.png',
+    ])
+    expect(studio.params.referenceImage).toBe('blob:paste-1')
+
+    createSpy.mockRestore()
+  })
+})
+
+describe('custom aspect ratio & clipboard helpers', () => {
+  it('画幅尺寸解析、校验、比例格式化与线框计算', () => {
+    expect(isValidImageDimension(64)).toBe(true)
+    expect(isValidImageDimension(4096)).toBe(true)
+    expect(isValidImageDimension(63)).toBe(false)
+    expect(isValidImageDimension(4097)).toBe(false)
+    expect(isValidImageDimension(100.5)).toBe(false)
+    expect(isValidImageDimension(null)).toBe(false)
+
+    expect(parseImageSize('1280x720')).toEqual({ width: 1280, height: 720 })
+    expect(parseImageSize(' 1024 × 1536 ')).toEqual({ width: 1024, height: 1536 })
+    expect(parseImageSize('auto')).toBeNull()
+    expect(parseImageSize('32x32')).toBeNull()
+
+    expect(formatAspectRatioLabel(1280, 720)).toBe('16:9')
+    expect(formatAspectRatioLabel(1024, 1024)).toBe('1:1')
+    expect(formatAspectRatioLabel(1024, 577)).toBe('1.77:1')
+
+    expect(resolveCustomSizeFromInput('21:9')).toEqual({ width: 1536, height: 640 })
+    expect(resolveCustomSizeFromInput('3：2')).toEqual({ width: 1280, height: 832 })
+    expect(resolveCustomSizeFromInput('2/3')).toEqual({ width: 832, height: 1280 })
+    expect(resolveCustomSizeFromInput('1440×960')).toEqual({ width: 1440, height: 960 })
+    expect(resolveCustomSizeFromInput('0:9')).toBeNull()
+    expect(resolveCustomSizeFromInput('abc')).toBeNull()
+
+    const wideBox = computeCustomRatioBox(1920, 1080)
+    expect(wideBox.boxWidth).toBeGreaterThan(wideBox.boxHeight)
+    const tallBox = computeCustomRatioBox(720, 1280)
+    expect(tallBox.boxHeight).toBeGreaterThan(tallBox.boxWidth)
+  })
+
+  it('剪贴板图片文件提取:优先 items 避免与 files 重复,无 items 时回退 files', () => {
+    const imgFile = new File(['png'], 'screenshot.png', { type: 'image/png' })
+    const txtFile = new File(['hi'], 'readme.txt', { type: 'text/plain' })
+
+    const withBoth = {
+      items: [
+        { kind: 'string', type: 'text/plain', getAsFile: () => null },
+        { kind: 'file', type: 'image/png', getAsFile: () => imgFile },
+      ],
+      files: [imgFile, txtFile],
+    } as unknown as DataTransfer
+    expect(extractClipboardImageFiles(withBoth)).toEqual([imgFile])
+
+    const filesOnly = {
+      items: [],
+      files: [txtFile, imgFile],
+    } as unknown as DataTransfer
+    expect(extractClipboardImageFiles(filesOnly)).toEqual([imgFile])
+    expect(extractClipboardImageFiles(null)).toEqual([])
+  })
+
+  it('剪贴板图片链接提取:仅识别合法图片 URL 与 data:image Base64,忽略普通文本', () => {
+    const makeDataTransfer = (text: string) =>
+      ({ getData: () => text }) as unknown as DataTransfer
+
+    expect(extractClipboardImageUrl(makeDataTransfer('https://cdn.example.com/cat.png?w=800'))).toBe(
+      'https://cdn.example.com/cat.png?w=800',
+    )
+    expect(
+      extractClipboardImageUrl(makeDataTransfer('data:image/png;base64,iVBORw0KGgo=')),
+    ).toBe('data:image/png;base64,iVBORw0KGgo=')
+    expect(extractClipboardImageUrl(makeDataTransfer('https://example.com/page'))).toBeNull()
+    expect(extractClipboardImageUrl(makeDataTransfer('一只可爱的猫'))).toBeNull()
+    expect(extractClipboardImageUrl(makeDataTransfer('https://a.com/1.png https://a.com/2.png'))).toBeNull()
   })
 })

@@ -1317,4 +1317,108 @@ describe('LmPlayground 图像生成与语音生成 Enter 快捷键统一', () =>
     expect(audioSender.synthesize).toHaveBeenCalledTimes(1)
     wrapper.unmount()
   })
+
+  it('图像工坊自定义画幅比例: 支持展开自定义输入、按比例换算、宽高互换并透传 size', async () => {
+    const imageSender = vi.fn(async () => [{ id: 'img-1', url: 'https://example.com/custom.png' }])
+    const { wrapper } = mountPlayground({
+      initialModel: 'flux-pro',
+      models: [{ label: 'flux-pro', value: 'flux-pro', mode: 'image' }],
+      imageSender,
+    })
+    await flushTicks()
+
+    const ratioCards = wrapper.findAll('.lm-ratio-picker__card')
+    expect(ratioCards.map((btn) => btn.text().trim())).toEqual(['1:1', '16:9', '9:16', '自动', '自定义'])
+    const customBtn = ratioCards.find((btn) => btn.text().trim() === '自定义')
+    expect(customBtn).toBeTruthy()
+    await customBtn!.trigger('click')
+    await nextTick()
+
+    expect(wrapper.find('.lm-image-studio__custom-size').exists()).toBe(true)
+
+    const ratioInput = wrapper.find('.lm-image-studio__ratio-input input')
+    expect(ratioInput.exists()).toBe(true)
+    await ratioInput.setValue('21:9')
+    await ratioInput.trigger('keydown', { key: 'Enter' })
+    await nextTick()
+
+    await wrapper.find('.lm-image-studio__swap-btn').trigger('click')
+    await nextTick()
+
+    const textarea = wrapper.find('.lm-image-studio__input textarea')
+    await textarea.setValue('自定义竖幅海报')
+    await textarea.trigger('keydown', { key: 'Enter' })
+    await flushTicks()
+
+    expect(imageSender).toHaveBeenCalledTimes(1)
+    const sentReq = (imageSender.mock.calls as unknown[][])[0][0] as { params: { size: string; aspectRatio: string } }
+    expect(sentReq.params.aspectRatio).toBe('custom')
+    expect(sentReq.params.size).toBe('640x1536')
+
+    wrapper.unmount()
+  })
+
+  it('图生图参考图支持 Ctrl+V 粘贴填入,切到其他模态(KeepAlive 保活)时不误收粘贴事件', async () => {
+    const createSpy = vi
+      .spyOn(URL, 'createObjectURL')
+      .mockReturnValueOnce('blob:pasted-ref-1')
+      .mockReturnValueOnce('blob:pasted-ref-2')
+    const revokeSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+    try {
+      const { wrapper } = mountPlayground({
+        modes: ['chat', 'image'],
+        initialModel: 'flux-pro',
+        models: [
+          { label: 'deepseek-r1', value: 'deepseek-r1', mode: 'chat' },
+          { label: 'flux-pro', value: 'flux-pro', mode: 'image' },
+        ],
+      })
+      await flushTicks()
+
+      // 切到图生图子模式
+      const i2iBtn = wrapper
+        .findAll('.lm-image-studio__segment-btn')
+        .find((btn) => btn.text().trim() === '图生图 / 编辑')
+      expect(i2iBtn).toBeTruthy()
+      await i2iBtn!.trigger('click')
+      await nextTick()
+
+      const dispatchPasteImage = (name: string) => {
+        const file = new File(['png-bytes'], name, { type: 'image/png' })
+        const event = new Event('paste', { bubbles: true, cancelable: true }) as ClipboardEvent
+        Object.defineProperty(event, 'clipboardData', {
+          value: {
+            items: [{ kind: 'file', type: 'image/png', getAsFile: () => file }],
+            files: [file],
+            getData: () => '',
+          },
+        })
+        window.dispatchEvent(event)
+      }
+
+      dispatchPasteImage('clip-1.png')
+      await nextTick()
+      expect(wrapper.findAll('.lm-image-studio__ref-item')).toHaveLength(1)
+
+      // 切回文本对话模态(KeepAlive 使 ImageWorkspace 失活),粘贴图片不应写入图生图参考图
+      await wrapper.find('.n-tabs-tab[data-name="chat"]').trigger('click')
+      await flushTicks()
+      dispatchPasteImage('clip-ignored.png')
+      await flushTicks()
+
+      // 再切回图像模态,确认仍只有 1 张参考图,且重新激活后可继续粘贴追加
+      await wrapper.find('.n-tabs-tab[data-name="image"]').trigger('click')
+      await flushTicks()
+      expect(wrapper.findAll('.lm-image-studio__ref-item')).toHaveLength(1)
+
+      dispatchPasteImage('clip-2.png')
+      await nextTick()
+      expect(wrapper.findAll('.lm-image-studio__ref-item')).toHaveLength(2)
+
+      wrapper.unmount()
+    } finally {
+      createSpy.mockRestore()
+      revokeSpy.mockRestore()
+    }
+  })
 })

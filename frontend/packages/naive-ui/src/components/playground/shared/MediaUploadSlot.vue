@@ -122,7 +122,10 @@ function handleDrop(event: DragEvent) {
 .lm-upload-slot--compact {
   min-height: 8.6rem;
 }
-.lm-upload-slot:hover:not(.lm-upload-slot--disabled), .lm-upload-slot--dragging {
+.lm-upload-slot:hover:not(.lm-upload-slot--disabled),
+.lm-upload-slot:focus-visible:not(.lm-upload-slot--disabled),
+.lm-upload-slot--dragging {
+  outline: none;
   background: var(--c-primary-tint);
   border-color: var(--c-primary-edge);
 }

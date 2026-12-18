@@ -115,6 +115,7 @@ function handleSelect(value: string) {
 }
 .lm-ratio-picker__label {
   line-height: 1.2;
+  white-space: nowrap;
   font-variant-numeric: tabular-nums;
 }
 </style>

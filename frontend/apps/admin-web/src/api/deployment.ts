@@ -69,7 +69,7 @@ export function toReplicaSeq(seq: number): number {
   return seq + 1
 }
 
-/** 列出部署(GET /api/v1/admin/model-deployments):分页 + cluster_id/status 过滤,前端据此轮询状态 */
+/** 列出部署(GET /api/v1/admin/model-deployments):分页 + cluster_id/status/keyword 过滤,前端据此轮询状态 */
 export function listDeployments(
   params: ListDeploymentsParams,
   signal?: AbortSignal,

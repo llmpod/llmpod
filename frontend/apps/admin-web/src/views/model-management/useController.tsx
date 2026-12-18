@@ -96,8 +96,10 @@ export function useController() {
     { title: '删除', danger: true, onClick: onRemove },
   ]
 
-  const { LmTable, LmPage, LmRefresh, LmColumn, refresh } = useTable<ModelRecord>({
-    request,
+  const { LmTable, LmPage, LmRefresh, LmColumn, LmSearch, hasActiveQuery, reset, refresh } =
+    useTable<ModelRecord, { keyword: string }>({
+      request,
+      param: { keyword: '' },
     columns: [
       { title: '名称', key: 'name', minWidth: 160, hideable: false },
       {
@@ -182,6 +184,9 @@ export function useController() {
     LmPage,
     LmRefresh,
     LmColumn,
+    LmSearch,
+    hasActiveQuery,
+    reset,
     openAdd,
   }
 }

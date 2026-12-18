@@ -153,15 +153,21 @@ const imageCatalogPending = new Map<string, Promise<void>>()
  * 写操作内部 notify → 列表自动刷新,无需父级回调。
  */
 export function useStore() {
-  /** 分页请求(供 useTable.request),支持状态筛选 */
+  /** 分页请求(供 useTable.request),支持状态筛选与关键字服务端搜索 */
   const request = async (
-    params: { page: number; pageSize: number; status?: string },
+    params: { page: number; pageSize: number; status?: string; keyword?: string },
     ctx?: TableRequestContext,
   ) => {
     // useTable 按 config.request.pageSizeField 透传,运行时为 page_size
     const pageSize = (params as { page_size?: number }).page_size ?? params.pageSize
+    const keyword = params.keyword?.trim() || undefined
     const pageData = await listDeployments(
-      { page: params.page, page_size: pageSize, status: params.status || undefined },
+      {
+        page: params.page,
+        page_size: pageSize,
+        status: params.status || undefined,
+        ...(keyword ? { keyword } : {}),
+      },
       ctx?.signal,
     )
     return { data: pageData.items, total: pageData.total }

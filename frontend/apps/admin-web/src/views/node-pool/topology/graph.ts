@@ -8,6 +8,7 @@ import type {
   FlowDeploy,
   FlowGpu,
   FlowModel,
+  FlowNode,
   GpuNodeData,
   NodeNodeData,
 } from './useStore'
@@ -17,6 +18,132 @@ export type ViewMode = 'compact' | 'detail'
 
 /** 画布节点类型:6 类实体 + 聚合块 */
 export type GraphNodeType = 'cluster' | 'node' | 'gpu' | 'deploy' | 'engine' | 'model' | 'aggregate'
+
+/** 右上角图例筛选项(ECharts 交互:默认全部显示,点击置灰隐藏对应类别) */
+export type LegendFilterKey = 'online' | 'busy' | 'warning' | 'offline' | 'inference'
+
+export interface LegendFilterOption {
+  key: LegendFilterKey
+  label: string
+  /** 指示器样式:圆点或线条 */
+  kind: 'dot' | 'line'
+  /** UnoCSS 背景色类 */
+  colorClass: string
+}
+
+export const LEGEND_FILTER_OPTIONS: readonly LegendFilterOption[] = [
+  { key: 'online', label: '在线/运行', kind: 'dot', colorClass: 'bg-success' },
+  { key: 'busy', label: '繁忙', kind: 'dot', colorClass: 'bg-info' },
+  { key: 'warning', label: '维护/部署中', kind: 'dot', colorClass: 'bg-warning' },
+  { key: 'offline', label: '离线/停止', kind: 'dot', colorClass: 'bg-error' },
+  { key: 'inference', label: '推理链路', kind: 'line', colorClass: 'bg-primary' },
+]
+
+const STATUS_LEGEND_KEYS: readonly LegendFilterKey[] = ['online', 'busy', 'warning', 'offline']
+
+function nodeFilterKey(status: FlowNode['status']): LegendFilterKey | null {
+  if (status === 'online') return 'online'
+  if (status === 'busy') return 'busy'
+  if (status === 'maintenance') return 'warning'
+  if (status === 'offline') return 'offline'
+  return null
+}
+
+function gpuFilterKey(status: FlowGpu['status']): LegendFilterKey | null {
+  if (status === 'online') return 'online'
+  if (status === 'stale') return 'warning'
+  if (status === 'offline') return 'offline'
+  return null
+}
+
+function deployFilterKey(status: FlowDeploy['status']): LegendFilterKey | null {
+  if (status === 'running') return 'online'
+  if (status === 'deploying') return 'warning'
+  if (status === 'stopped') return 'offline'
+  return null
+}
+
+export interface FilteredGraphResult {
+  /** 过滤后的集群图数据(隐藏被置灰类别,保留可见实体与必要链路上下文) */
+  data: ClusterGraphData
+  /** 直接可见的图节点 id(用于区分仅作链路上下文带入的节点并弱化展示);无状态隐藏时为 null */
+  directMatchIds: Set<string> | null
+  /** 是否隐藏推理链路连线(edge-flow) */
+  hideInferenceEdges: boolean
+  /** 隐藏筛选后无任何剩余实体 */
+  isEmpty: boolean
+}
+
+/**
+ * 按右上角图例隐藏集合过滤集群图数据(纯函数,ECharts 风格):
+ * - hiddenFilters 为空表示全部展示;
+ * - 隐藏状态类(online/busy/warning/offline)时剔除对应实体,同时为保留的下游实体补齐上游链路节点避免断链;
+ * - 隐藏 inference 时仅隐藏推理链路动画连线(edge-flow),不影响实体展示。
+ */
+export function filterGraphData(
+  data: ClusterGraphData,
+  hiddenFilters: readonly LegendFilterKey[],
+): FilteredGraphResult {
+  if (!hiddenFilters.length) {
+    return { data, directMatchIds: null, hideInferenceEdges: false, isEmpty: false }
+  }
+
+  const hiddenSet = new Set(hiddenFilters)
+  const hideInferenceEdges = hiddenSet.has('inference')
+  const hasStatusHidden = STATUS_LEGEND_KEYS.some((key) => hiddenSet.has(key))
+
+  if (!hasStatusHidden) {
+    return { data, directMatchIds: null, hideInferenceEdges, isEmpty: false }
+  }
+
+  const gpuByUuid = new Map(data.gpus.map((gpu) => [gpu.uuid, gpu]))
+  const keptNodeIds = new Set<string>()
+  const keptGpuUuids = new Set<string>()
+  const keptDeployIds = new Set<string>()
+  const directMatchIds = new Set<string>()
+
+  for (const deploy of data.deploys) {
+    const key = deployFilterKey(deploy.status)
+    if (key && hiddenSet.has(key)) continue
+    keptDeployIds.add(deploy.id)
+    directMatchIds.add(`deploy-${deploy.id}`)
+    for (const gpuUuid of deploy.gpuUuids) {
+      const gpu = gpuByUuid.get(gpuUuid)
+      if (!gpu) continue
+      keptGpuUuids.add(gpu.uuid)
+      keptNodeIds.add(gpu.nodeId)
+    }
+  }
+
+  for (const gpu of data.gpus) {
+    const key = gpuFilterKey(gpu.status)
+    if (key && hiddenSet.has(key)) continue
+    keptGpuUuids.add(gpu.uuid)
+    directMatchIds.add(`gpu-${gpu.uuid}`)
+    keptNodeIds.add(gpu.nodeId)
+  }
+
+  for (const nodeItem of data.nodes) {
+    const key = nodeFilterKey(nodeItem.status)
+    if (key && hiddenSet.has(key)) continue
+    keptNodeIds.add(nodeItem.id)
+    directMatchIds.add(`node-${nodeItem.id}`)
+  }
+
+  const nodes = data.nodes.filter((item) => keptNodeIds.has(item.id))
+  const gpus = data.gpus.filter((item) => keptGpuUuids.has(item.uuid))
+  const deploys = data.deploys.filter((item) => keptDeployIds.has(item.id))
+  const engines = data.engines.filter((item) => deploys.some((deploy) => deploy.engineKey === item.key))
+  const models = data.models.filter((item) => deploys.some((deploy) => deploy.modelId === item.id))
+  const isEmpty = nodes.length === 0 && gpus.length === 0 && deploys.length === 0
+
+  return {
+    data: { cluster: data.cluster, nodes, gpus, deploys, engines, models },
+    directMatchIds,
+    hideInferenceEdges,
+    isEmpty,
+  }
+}
 
 /** 详情面板选中态:节点类型 + 原始记录 */
 export interface PanelSelection {
@@ -48,8 +175,11 @@ function entityNode(
   y: number,
   record: unknown,
   detail: boolean,
+  className?: string,
 ): Node {
-  return { id, type, position: { x, y }, data: { record, detail } }
+  return className
+    ? { id, type, position: { x, y }, data: { record, detail }, class: className }
+    : { id, type, position: { x, y }, data: { record, detail } }
 }
 
 /** 静态结构线 / 推理链路线(颜色由 index.vue 的 .edge-static/.edge-flow 样式控制) */
@@ -68,10 +198,24 @@ export interface BuiltGraph {
   edges: Edge[]
 }
 
-/** 由集群数据 + 视图模式组装 Vue Flow 节点与连线(纯函数) */
-export function buildGraph(data: ClusterGraphData, mode: ViewMode): BuiltGraph {
+/** 由集群数据 + 视图模式 + 可选隐藏图例组装 Vue Flow 节点与连线(纯函数) */
+export function buildGraph(
+  rawData: ClusterGraphData,
+  mode: ViewMode,
+  hiddenFilters: readonly LegendFilterKey[] = [],
+): BuiltGraph {
+  const filtered = filterGraphData(rawData, hiddenFilters)
+  if (filtered.isEmpty) return { nodes: [], edges: [] }
+
+  const { data, directMatchIds, hideInferenceEdges } = filtered
+  const contextClass = (id: string) =>
+    directMatchIds && !directMatchIds.has(id) ? 'node-context' : undefined
   const flowNodes: Node[] = []
   const flowEdges: Edge[] = []
+  const pushEdge = (source: string, target: string, animated: boolean) => {
+    if (animated && hideInferenceEdges) return
+    flowEdges.push(edge(source, target, animated))
+  }
   const clusterId = `cluster-${data.cluster.id}`
   const detail = mode === 'detail'
 
@@ -106,9 +250,9 @@ export function buildGraph(data: ClusterGraphData, mode: ViewMode): BuiltGraph {
     }
     const aggregateId = `aggregate-${data.cluster.id}`
     flowNodes.push(entityNode(aggregateId, 'aggregate', COMPACT_X.aggregate, 0, aggregateRecord, false))
-    flowEdges.push(edge(clusterId, aggregateId, false))
+    pushEdge(clusterId, aggregateId, false)
     for (const deploy of deployList) {
-      flowEdges.push(edge(aggregateId, `deploy-${deploy.id}`, deploy.status === 'running'))
+      pushEdge(aggregateId, `deploy-${deploy.id}`, deploy.status === 'running')
     }
   } else {
     // 详细模式:节点、GPU 全部铺开(GPU 图节点按 uuid 寻址,与部署 gpuUuids 对应)
@@ -130,19 +274,31 @@ export function buildGraph(data: ClusterGraphData, mode: ViewMode): BuiltGraph {
         ),
       }
       const id = `node-${nodeItem.id}`
-      flowNodes.push(entityNode(id, 'node', COLUMN_X.node, columnY(index, nodeList.length, NODE_ROW_GAP), nodeRecord, true))
-      flowEdges.push(edge(clusterId, id, false))
+      flowNodes.push(
+        entityNode(
+          id,
+          'node',
+          COLUMN_X.node,
+          columnY(index, nodeList.length, NODE_ROW_GAP),
+          nodeRecord,
+          true,
+          contextClass(id),
+        ),
+      )
+      pushEdge(clusterId, id, false)
     })
     gpuList.forEach((gpu, index) => {
       const gpuRecord: GpuNodeData = { ...gpu, nodeHost: hostOfGpu(gpu) }
       const id = `gpu-${gpu.uuid}`
-      flowNodes.push(entityNode(id, 'gpu', COLUMN_X.gpu, columnY(index, gpuList.length), gpuRecord, true))
-      flowEdges.push(edge(`node-${gpu.nodeId}`, id, false))
+      flowNodes.push(
+        entityNode(id, 'gpu', COLUMN_X.gpu, columnY(index, gpuList.length), gpuRecord, true, contextClass(id)),
+      )
+      pushEdge(`node-${gpu.nodeId}`, id, false)
     })
     for (const deploy of deployList) {
       for (const gpuUuid of deploy.gpuUuids) {
         if (!allGpuUuids.has(gpuUuid)) continue
-        flowEdges.push(edge(`gpu-${gpuUuid}`, `deploy-${deploy.id}`, deploy.status === 'running'))
+        pushEdge(`gpu-${gpuUuid}`, `deploy-${deploy.id}`, deploy.status === 'running')
       }
     }
   }
@@ -161,9 +317,11 @@ export function buildGraph(data: ClusterGraphData, mode: ViewMode): BuiltGraph {
       modelName: model?.name ?? '--',
     }
     const id = `deploy-${deploy.id}`
-    flowNodes.push(entityNode(id, 'deploy', deployX, columnY(index, deployList.length), deployRecord, detail))
-    if (engine) flowEdges.push(edge(id, `engine-${engine.key}`, deploy.status === 'running'))
-    if (model) flowEdges.push(edge(id, `model-${deploy.modelId}`, deploy.status === 'running'))
+    flowNodes.push(
+      entityNode(id, 'deploy', deployX, columnY(index, deployList.length), deployRecord, detail, contextClass(id)),
+    )
+    if (engine) pushEdge(id, `engine-${engine.key}`, deploy.status === 'running')
+    if (model) pushEdge(id, `model-${deploy.modelId}`, deploy.status === 'running')
   })
   engineList.forEach((engine, index) => {
     const engineRecord: EngineNodeData = {

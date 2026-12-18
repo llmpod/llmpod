@@ -154,4 +154,45 @@ describe('DeployList 首次部署引导 alert', () => {
     await vi.waitFor(() => expect(document.body.textContent).not.toContain('首次部署建议'))
     wrapper.unmount()
   })
+
+  it('关键字搜索无结果时展示「未找到匹配的结果」并隐藏首次部署引导,清空后恢复完整列表', async () => {
+    const wrapper = mount(DeployList, { attachTo: document.body })
+    await vi.waitFor(() => expect(document.body.textContent).toContain('dep'))
+
+    const input = wrapper.find('input[placeholder="搜索部署名、模型名"]')
+    expect(input.exists()).toBe(true)
+
+    // 搜索无结果
+    vi.mocked(listDeployments).mockResolvedValueOnce(emptyPage())
+    await input.setValue('qwen')
+    await input.trigger('keyup.enter')
+
+    await vi.waitFor(() =>
+      expect(listDeployments).toHaveBeenCalledWith(
+        expect.objectContaining({ page: 1, keyword: 'qwen' }),
+        expect.anything(),
+      ),
+    )
+    await vi.waitFor(() => expect(document.body.textContent).toContain('未找到匹配的结果'))
+    expect(document.body.textContent).not.toContain('首次部署建议')
+
+    // 点击「清空筛选」恢复完整列表(不带 keyword)
+    vi.mocked(listDeployments).mockResolvedValueOnce({
+      items: [makeRow()],
+      total: 1,
+      page: 1,
+      page_size: 10,
+      total_pages: 1,
+    })
+    const clearBtn = [...document.body.querySelectorAll('button')].find((btn) =>
+      btn.textContent?.includes('清空筛选'),
+    )
+    expect(clearBtn).toBeTruthy()
+    clearBtn!.click()
+
+    await vi.waitFor(() => expect(listDeployments).toHaveBeenCalledTimes(3))
+    expect(vi.mocked(listDeployments).mock.calls[2][0]).not.toHaveProperty('keyword')
+    await vi.waitFor(() => expect(document.body.textContent).toContain('dep'))
+    wrapper.unmount()
+  })
 })

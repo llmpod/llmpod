@@ -222,11 +222,18 @@ function notify(): void {
  * 弹窗组件内部即可完成「保存 + 提示 + 关闭」,无需父级回调。
  */
 export function useStore() {
-  /** 分页请求(供 useTable.request) */
-  const request = async (params: { page: number; pageSize: number }, ctx?: TableRequestContext) => {
+  /** 分页请求(供 useTable.request),支持按模型名称服务端模糊搜索 */
+  const request = async (
+    params: { page: number; pageSize: number; keyword?: string },
+    ctx?: TableRequestContext,
+  ) => {
     // useTable 按 config.request.pageSizeField 透传,运行时为 page_size
     const pageSize = (params as { page_size?: number }).page_size ?? params.pageSize
-    const pageData = await listModels({ page: params.page, page_size: pageSize }, ctx?.signal)
+    const keyword = params.keyword?.trim() || undefined
+    const pageData = await listModels(
+      { page: params.page, page_size: pageSize, ...(keyword ? { keyword } : {}) },
+      ctx?.signal,
+    )
     return { data: pageData.items, total: pageData.total }
   }
 

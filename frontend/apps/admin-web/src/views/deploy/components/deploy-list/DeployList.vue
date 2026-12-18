@@ -8,6 +8,7 @@ const {
   LmTable,
   LmPage,
   LmBatch,
+  LmSearch,
   statusOptions,
   param,
   detailViewRecord,
@@ -97,6 +98,7 @@ const {
               <n-button @click="openWizard"> 部署向导 </n-button>
             </template>
             <template #header-right>
+              <LmSearch field="keyword" placeholder="搜索部署名、模型名" class="!w-[20rem]" />
               <LmSelect
                 :value="param.status"
                 :options="statusOptions"

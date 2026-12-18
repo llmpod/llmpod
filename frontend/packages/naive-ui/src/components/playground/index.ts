@@ -105,7 +105,17 @@ export type {
 } from './audio/tts-stream'
 export { applyModelDefaults, PLAYGROUND_DEFAULT_SAMPLING, usePlayground } from './usePlayground'
 export {
+  computeCustomRatioBox,
+  extractClipboardImageFiles,
+  extractClipboardImageUrl,
+  formatAspectRatioLabel,
+  isValidImageDimension,
+  parseImageSize,
   PLAYGROUND_DEFAULT_IMAGE_PARAMS,
+  PLAYGROUND_IMAGE_CUSTOM_ASPECT_RATIO,
+  PLAYGROUND_IMAGE_SIZE_MAX,
+  PLAYGROUND_IMAGE_SIZE_MIN,
+  resolveCustomSizeFromInput,
   resolveImageSizeByRatio,
   useImagePlayground,
 } from './useImagePlayground'

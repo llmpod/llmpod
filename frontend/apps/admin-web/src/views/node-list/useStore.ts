@@ -92,19 +92,24 @@ export function progressColor(percent: number): string {
 export interface GpuSummary {
   /** 型号 × 数量,如 A100 × 4 */
   label: string
-  /** 单卡显存,如 80GB */
+  /** 全部 GPU 显存之和(含离线卡),如 60GB */
   vram: string
   /** 驱动版本,未安装显示"未安装" */
   driver: string
 }
 
-/** 由节点 GPU 列表推导汇总信息(同型号取首卡) */
+/** 由节点 GPU 列表推导汇总信息(型号/驱动取首卡,显存为全部 GPU 之和含离线卡) */
 export function gpuSummary(gpus: GpuData[]): GpuSummary {
   const first = gpus[0]
   if (!first) return { label: '—', vram: '—', driver: '—' }
+  const totalVram = Number(
+    gpus
+      .reduce((sum, gpu) => sum + (Number.isFinite(gpu.total_vram_gb) ? gpu.total_vram_gb : 0), 0)
+      .toFixed(2),
+  )
   return {
     label: `${first.name} × ${gpus.length}`,
-    vram: `${first.total_vram_gb}GB`,
+    vram: `${totalVram}GB`,
     driver: first.driver_version ?? '未安装',
   }
 }

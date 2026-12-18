@@ -23,11 +23,16 @@ const {
   currentClusterId,
   mode,
   modeOptions,
+  legendOptions,
+  hiddenFilters,
+  toggleFilter,
+  clearFilters,
   nodes,
   displayEdges,
   selection,
   loading,
   isEmpty,
+  isFilterEmpty,
   closePanel,
   jumpToManage,
 } = useController({
@@ -57,22 +62,32 @@ const {
           {{ item.label }}
         </n-radio-button>
       </n-radio-group>
-      <div class="ml-auto flex items-center gap-[1.2rem] text-xs text-secondary">
-        <span class="flex items-center gap-[.4rem]">
-          <i class="w-[.8rem] h-[.8rem] rounded-full bg-success inline-block" />在线/运行
-        </span>
-        <span class="flex items-center gap-[.4rem]">
-          <i class="w-[.8rem] h-[.8rem] rounded-full bg-info inline-block" />繁忙
-        </span>
-        <span class="flex items-center gap-[.4rem]">
-          <i class="w-[.8rem] h-[.8rem] rounded-full bg-warning inline-block" />维护/部署中
-        </span>
-        <span class="flex items-center gap-[.4rem]">
-          <i class="w-[.8rem] h-[.8rem] rounded-full bg-error inline-block" />离线/停止
-        </span>
-        <span class="flex items-center gap-[.4rem]">
-          <i class="w-[2rem] h-[.2rem] bg-primary inline-block" />推理链路
-        </span>
+      <div class="ml-auto flex items-center gap-[1.2rem] text-xs text-secondary flex-wrap">
+        <button
+          v-for="item in legendOptions"
+          :key="item.key"
+          type="button"
+          :aria-pressed="!hiddenFilters.includes(item.key)"
+          class="flex items-center gap-[.4rem] bg-transparent border-none p-0 cursor-pointer select-none transition-colors"
+          :class="
+            hiddenFilters.includes(item.key)
+              ? 'text-disabled'
+              : 'text-secondary hover:text-default'
+          "
+          @click="toggleFilter(item.key)"
+        >
+          <i
+            v-if="item.kind === 'dot'"
+            class="w-[.8rem] h-[.8rem] rounded-full inline-block shrink-0 transition-colors"
+            :class="hiddenFilters.includes(item.key) ? 'bg-disabled' : item.colorClass"
+          />
+          <i
+            v-else
+            class="w-[2rem] h-[.2rem] inline-block shrink-0 transition-colors"
+            :class="hiddenFilters.includes(item.key) ? 'bg-disabled' : item.colorClass"
+          />
+          <span>{{ item.label }}</span>
+        </button>
         <span class="flex items-center gap-[.4rem]">
           <i class="w-[.8rem] h-[.8rem] rounded-full bg-primary inline-block animate-pulse" />
           每 {{ POLL_INTERVAL_MS / 1000 }} 秒自动刷新
@@ -111,6 +126,13 @@ const {
       <div v-else-if="isEmpty" class="absolute inset-0 z-10 flex items-center justify-center bg-fill-2">
         <n-empty description="暂无集群拓扑数据" />
       </div>
+      <div
+        v-else-if="isFilterEmpty"
+        class="absolute inset-0 z-10 flex flex-col items-center justify-center gap-[1.2rem] bg-fill-2"
+      >
+        <n-empty description="当前筛选条件下暂无匹配节点" />
+        <n-button size="small" @click="clearFilters">清除筛选</n-button>
+      </div>
     </div>
   </LmCard>
 </template>
@@ -125,6 +147,15 @@ const {
 <style>
 /* 画布配色:全部走主题变量,明暗自适应;scoped 无法命中 Vue Flow 内部 DOM,故用全局块 + 前缀限定 */
 .workflow-flow {
+  .vue-flow__node {
+    transition: opacity 0.2s ease;
+  }
+  .vue-flow__node.node-context {
+    opacity: 0.55;
+  }
+  .vue-flow__node.node-context:hover {
+    opacity: 0.9;
+  }
   .vue-flow__edge {
     transition: opacity 0.2s ease;
   }

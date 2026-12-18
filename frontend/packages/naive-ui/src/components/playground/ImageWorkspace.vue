@@ -16,11 +16,22 @@ import {
   LockOpenOutline,
   RefreshOutline,
   ShuffleOutline,
+  SwapHorizontalOutline,
   TrashBinOutline,
   TrashOutline,
 } from '@vicons/ionicons5'
-import { NButton, NIcon, NInput, NModal, NScrollbar, NSlider, NSwitch, NTooltip } from 'naive-ui'
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import {
+  NButton,
+  NIcon,
+  NInput,
+  NInputNumber,
+  NModal,
+  NScrollbar,
+  NSlider,
+  NSwitch,
+  NTooltip,
+} from 'naive-ui'
+import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
 import { copyToClipboard } from '../../utils/clipboard'
 import LmSelect from '../form/LmSelect.vue'
 import { PLAYGROUND_IMAGE_PRESETS } from './presets'
@@ -34,6 +45,7 @@ import { triggerMediaDownload } from './shared/media-utils'
 import { MODEL_HEALTH_META, renderModelOptionLabel } from './shared/model-option'
 import {
   PLAYGROUND_IMAGE_ASPECT_RATIOS,
+  type AspectRatioOption,
   type PlaygroundCodeSnapshot,
   type PlaygroundGeneratedImage,
   type PlaygroundImageBatch,
@@ -42,7 +54,17 @@ import {
   type PlaygroundImageSubMode,
   type PlaygroundModelOption,
 } from './types'
-import { useImagePlayground } from './useImagePlayground'
+import {
+  computeCustomRatioBox,
+  extractClipboardImageFiles,
+  extractClipboardImageUrl,
+  formatAspectRatioLabel,
+  isValidImageDimension,
+  PLAYGROUND_IMAGE_CUSTOM_ASPECT_RATIO,
+  PLAYGROUND_IMAGE_SIZE_MAX,
+  PLAYGROUND_IMAGE_SIZE_MIN,
+  useImagePlayground,
+} from './useImagePlayground'
 
 interface Props {
   models: PlaygroundModelOption[]
@@ -75,11 +97,20 @@ const {
   seedLocked,
   batches,
   activeCount,
+  customWidth,
+  customHeight,
+  isCustomAspectRatio,
+  isCustomSizeValid,
   setAspectRatio,
+  setCustomSize,
+  applyCustomRatioInput,
+  swapCustomSize,
   setReferenceFile,
   addReferenceFile,
+  addReferenceFiles,
   removeReferenceImage,
   setReferenceFromUrl,
+  addReferenceFromUrl,
   clearReferenceImage,
   clearReferenceImages,
   setMaskBlob,
@@ -146,11 +177,76 @@ const currentModelWarning = computed(() => {
   return status ? MODEL_HEALTH_META[status]?.warningText : undefined
 })
 
+const aspectRatioOptions = computed<AspectRatioOption[]>(() => {
+  const box = computeCustomRatioBox(customWidth.value, customHeight.value)
+  const valid =
+    isCustomSizeValid.value && customWidth.value !== null && customHeight.value !== null
+  const ratioLabel = valid
+    ? formatAspectRatioLabel(customWidth.value!, customHeight.value!)
+    : ''
+  return [
+    ...PLAYGROUND_IMAGE_ASPECT_RATIOS,
+    {
+      value: PLAYGROUND_IMAGE_CUSTOM_ASPECT_RATIO,
+      label: '自定义',
+      caption: valid
+        ? `${customWidth.value} × ${customHeight.value}${ratioLabel ? ` (${ratioLabel})` : ''}`
+        : '自定义宽高',
+      size: params.size,
+      boxWidth: box.boxWidth,
+      boxHeight: box.boxHeight,
+    },
+  ]
+})
+
 const currentRatioMeta = computed(
   () =>
-    PLAYGROUND_IMAGE_ASPECT_RATIOS.find((item) => item.value === params.aspectRatio) ??
-    PLAYGROUND_IMAGE_ASPECT_RATIOS[0],
+    aspectRatioOptions.value.find((item) => item.value === params.aspectRatio) ??
+    aspectRatioOptions.value[0],
 )
+
+const customWidthInvalid = computed(
+  () => isCustomAspectRatio.value && !isValidImageDimension(customWidth.value),
+)
+const customHeightInvalid = computed(
+  () => isCustomAspectRatio.value && !isValidImageDimension(customHeight.value),
+)
+
+const currentCustomRatioText = computed(() =>
+  isCustomSizeValid.value && customWidth.value !== null && customHeight.value !== null
+    ? formatAspectRatioLabel(customWidth.value, customHeight.value)
+    : '',
+)
+
+const customRatioDraft = ref('')
+watch(
+  currentCustomRatioText,
+  (next) => {
+    customRatioDraft.value = next
+  },
+  { immediate: true },
+)
+
+function handleCustomWidthChange(value: number | null) {
+  setCustomSize(value, customHeight.value)
+}
+
+function handleCustomHeightChange(value: number | null) {
+  setCustomSize(customWidth.value, value)
+}
+
+function handleCustomRatioCommit() {
+  const trimmed = customRatioDraft.value.trim()
+  if (!trimmed || trimmed === currentCustomRatioText.value) {
+    customRatioDraft.value = currentCustomRatioText.value
+    return
+  }
+  const applied = applyCustomRatioInput(trimmed)
+  if (!applied) {
+    message.warning('请输入有效画幅比例（如 21:9）或像素尺寸（如 1280x720）')
+    customRatioDraft.value = currentCustomRatioText.value
+  }
+}
 
 const SUB_MODES: { value: PlaygroundImageSubMode; label: string }[] = [
   { value: 't2i', label: '文生图' },
@@ -175,6 +271,9 @@ const generateDisabledReason = computed<string | null>(() => {
     !params.referenceImage
   ) {
     return '请先上传或指定参考图'
+  }
+  if (isCustomAspectRatio.value && !isCustomSizeValid.value) {
+    return `请填写有效的自定义画幅尺寸（${PLAYGROUND_IMAGE_SIZE_MIN} ~ ${PLAYGROUND_IMAGE_SIZE_MAX} px）`
   }
   if (prompt.value.trim() === '') return '请输入提示词'
   return null
@@ -479,6 +578,75 @@ watch(lightboxVisible, (visible) => {
   }
 })
 
+// ===== 图生图参考图剪贴板粘贴填入(兼容 KeepAlive 保活隔离) =====
+const isWorkspaceActive = ref(true)
+onMounted(() => {
+  isWorkspaceActive.value = true
+})
+onActivated(() => {
+  isWorkspaceActive.value = true
+})
+onDeactivated(() => {
+  isWorkspaceActive.value = false
+})
+onBeforeUnmount(() => {
+  isWorkspaceActive.value = false
+})
+
+const canPasteReference = computed(
+  () =>
+    isWorkspaceActive.value &&
+    props.enableImageEdit &&
+    params.subMode === 'i2i' &&
+    !maskEditorVisible.value &&
+    !lightboxVisible.value &&
+    !fullscreenViewerVisible.value &&
+    !jsonDrawerVisible.value,
+)
+
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (typeof HTMLElement === 'undefined' || !(target instanceof HTMLElement)) return false
+  const tag = target.tagName
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true
+  return target.isContentEditable || Boolean(target.closest('[contenteditable="true"]'))
+}
+
+function handleWindowPaste(event: ClipboardEvent) {
+  if (!canPasteReference.value) return
+  const imageFiles = extractClipboardImageFiles(event.clipboardData)
+  if (imageFiles.length > 0) {
+    event.preventDefault()
+    const added = addReferenceFiles(imageFiles)
+    if (added > 0) {
+      message.success(added > 1 ? `已粘贴填入 ${added} 张参考图` : '已粘贴填入参考图')
+    }
+    return
+  }
+  if (isEditableTarget(event.target)) return
+  const imageUrl = extractClipboardImageUrl(event.clipboardData)
+  if (imageUrl) {
+    event.preventDefault()
+    if (addReferenceFromUrl(imageUrl)) {
+      message.success('已粘贴填入参考图')
+    }
+  }
+}
+
+let pasteListening = false
+function setPasteListener(active: boolean) {
+  if (typeof window === 'undefined') return
+  if (active && !pasteListening) {
+    window.addEventListener('paste', handleWindowPaste)
+    pasteListening = true
+  } else if (!active && pasteListening) {
+    window.removeEventListener('paste', handleWindowPaste)
+    pasteListening = false
+  }
+}
+
+watch(canPasteReference, (active) => setPasteListener(active), { immediate: true })
+onBeforeUnmount(() => setPasteListener(false))
+
 function getCodeSnapshot(): PlaygroundCodeSnapshot {
   return buildImageCodeSnapshot(params, prompt.value, props.codeBaseUrl)
 }
@@ -613,7 +781,7 @@ defineExpose({ getCodeSnapshot })
               :subtitle="
                 params.referenceImages.length > 0
                   ? ''
-                  : '点击、拖拽，或在结果卡片悬停「设为参考图」'
+                  : '点击、拖拽、Ctrl+V 粘贴，或在结果卡片「设为参考图」'
               "
               @select="
                 params.referenceImages.length > 0 ? addReferenceFile($event) : setReferenceFile($event)
@@ -697,14 +865,84 @@ defineExpose({ getCodeSnapshot })
         <div class="lm-playground__field">
           <div class="lm-playground__label-row">
             <span class="lm-playground__label">画幅比例</span>
-            <span class="lm-playground__value">{{ currentRatioMeta.caption }}</span>
+            <span
+              class="lm-playground__value"
+              :class="{ 'lm-image-studio__ratio-value--invalid': isCustomAspectRatio && !isCustomSizeValid }"
+            >
+              {{ isCustomAspectRatio && !isCustomSizeValid ? '请填写有效宽高' : currentRatioMeta.caption }}
+            </span>
           </div>
           <AspectRatioPicker
             :model-value="params.aspectRatio"
-            :options="PLAYGROUND_IMAGE_ASPECT_RATIOS"
-            :columns="6"
+            :options="aspectRatioOptions"
+            :columns="5"
             @update:model-value="setAspectRatio"
           />
+          <div v-if="isCustomAspectRatio" class="lm-image-studio__custom-size">
+            <div class="lm-image-studio__custom-dims">
+              <n-input-number
+                :value="customWidth"
+                size="small"
+                :min="PLAYGROUND_IMAGE_SIZE_MIN"
+                :max="PLAYGROUND_IMAGE_SIZE_MAX"
+                :step="64"
+                :precision="0"
+                :show-button="false"
+                :status="customWidthInvalid ? 'error' : undefined"
+                placeholder="宽"
+                class="lm-image-studio__dim-input"
+                @update:value="handleCustomWidthChange"
+              >
+                <template #prefix>
+                  <span class="lm-image-studio__dim-prefix">W</span>
+                </template>
+              </n-input-number>
+              <n-tooltip placement="top">
+                <template #trigger>
+                  <button
+                    type="button"
+                    class="lm-image-studio__swap-btn"
+                    aria-label="互换宽高"
+                    @click="swapCustomSize"
+                  >
+                    <n-icon :component="SwapHorizontalOutline" />
+                  </button>
+                </template>
+                互换宽和高
+              </n-tooltip>
+              <n-input-number
+                :value="customHeight"
+                size="small"
+                :min="PLAYGROUND_IMAGE_SIZE_MIN"
+                :max="PLAYGROUND_IMAGE_SIZE_MAX"
+                :step="64"
+                :precision="0"
+                :show-button="false"
+                :status="customHeightInvalid ? 'error' : undefined"
+                placeholder="高"
+                class="lm-image-studio__dim-input"
+                @update:value="handleCustomHeightChange"
+              >
+                <template #prefix>
+                  <span class="lm-image-studio__dim-prefix">H</span>
+                </template>
+              </n-input-number>
+            </div>
+            <div class="lm-image-studio__custom-ratio-row">
+              <n-input
+                v-model:value="customRatioDraft"
+                size="small"
+                placeholder="输入比例如 21:9 或 1280x720 回车换算"
+                class="lm-image-studio__ratio-input"
+                @blur="handleCustomRatioCommit"
+                @keydown.enter.prevent="handleCustomRatioCommit"
+              >
+                <template #prefix>
+                  <span class="lm-image-studio__dim-prefix">比例</span>
+                </template>
+              </n-input>
+            </div>
+          </div>
         </div>
 
         <!-- 流式生成与预览张数 -->
@@ -1614,6 +1852,61 @@ defineExpose({ getCodeSnapshot })
 }
 .lm-image-studio__strength-row {
   margin-top: 0.4rem;
+}
+.lm-image-studio__ratio-value--invalid {
+  color: rgb(var(--n-error-color));
+}
+.lm-image-studio__custom-size {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  padding: 0.8rem;
+  margin-top: 0.2rem;
+  background: var(--c-fill-4);
+  border: 1px solid var(--c-line-strong);
+  border-radius: 0.6rem;
+}
+.lm-image-studio__custom-dims {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+.lm-image-studio__dim-input {
+  flex: 1;
+  min-width: 0;
+}
+.lm-image-studio__dim-prefix {
+  font-size: 1.1rem;
+  font-weight: 500;
+  color: var(--c-secondary);
+}
+.lm-image-studio__swap-btn {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  width: 2.6rem;
+  height: 2.6rem;
+  padding: 0;
+  font-size: 1.4rem;
+  color: var(--c-secondary);
+  cursor: pointer;
+  background: var(--c-fill-1);
+  border: 1px solid var(--c-line-strong);
+  border-radius: 0.5rem;
+  transition: color 0.15s ease, border-color 0.15s ease, background-color 0.15s ease;
+}
+.lm-image-studio__swap-btn:hover {
+  color: var(--c-primary-text);
+  background: var(--c-primary-tint);
+  border-color: var(--c-primary-edge);
+}
+.lm-image-studio__custom-ratio-row {
+  display: flex;
+  align-items: center;
+}
+.lm-image-studio__ratio-input {
+  width: 100%;
 }
 .lm-playground__field.lm-image-studio__switch-row {
   flex-direction: row;

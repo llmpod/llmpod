@@ -208,6 +208,26 @@ describe('request 分页请求', () => {
 
     expect(listDeployments).toHaveBeenCalledWith(expect.anything(), controller.signal)
   })
+
+  it('keyword 服务端搜索:自动 trim 后透传(支持与 status/翻页组合),空串或纯空白不下发', async () => {
+    vi.mocked(listDeployments).mockResolvedValue({
+      items: [],
+      total: 0,
+      page: 2,
+      page_size: 10,
+      total_pages: 0,
+    })
+
+    await store.request({ page: 2, pageSize: 10, status: 'running', keyword: '  qwen  ' })
+    expect(listDeployments).toHaveBeenCalledWith(
+      { page: 2, page_size: 10, status: 'running', keyword: 'qwen' },
+      undefined,
+    )
+
+    vi.mocked(listDeployments).mockClear()
+    await store.request({ page: 1, pageSize: 10, status: '', keyword: '   ' })
+    expect(listDeployments).toHaveBeenCalledWith({ page: 1, page_size: 10 }, undefined)
+  })
 })
 
 describe('modelName 模型名回显', () => {

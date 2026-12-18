@@ -289,6 +289,26 @@ describe('node-list useController 表格列', () => {
     expect(controller.gpuDrawerShow.value).toBe(true)
   })
 
+  it('显存列展示该节点全部 GPU 总显存(含离线卡),无 GPU 显示 —', () => {
+    mountController()
+    const vram = tableOptions().columns.find(
+      (col) => (col as unknown as Record<string, unknown>).key === 'vram',
+    ) as unknown as { render: (row: ComputeNode) => string }
+    expect(vram).toBeTruthy()
+
+    expect(vram.render({ id: 'n0', gpus: [] } as unknown as ComputeNode)).toBe('—')
+    expect(
+      vram.render({
+        id: 'n1',
+        gpus: [
+          { name: 'A100-40GB', total_vram_gb: 40, driver_version: '595.84', status: 'online' },
+          { name: 'RTX 3080', total_vram_gb: 10, driver_version: '595.84', status: 'offline' },
+          { name: 'RTX 3080', total_vram_gb: 10, driver_version: '595.84', status: 'offline' },
+        ],
+      } as unknown as ComputeNode),
+    ).toBe('60GB')
+  })
+
   it('主机名列可点击打开详情抽屉', () => {
     const { controller } = mountController()
     const hostname = tableOptions().columns.find(

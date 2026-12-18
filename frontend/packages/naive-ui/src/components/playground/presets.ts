@@ -41,7 +41,7 @@ export const PLAYGROUND_IMAGE_PRESETS: PlaygroundImagePreset[] = [
   {
     title: '人像细节',
     tag: '人像细节',
-    aspectRatio: '3:4',
+    aspectRatio: '9:16',
     prompt:
       '影棚中景人像特写，亚洲年轻女性工程师自然微笑，清晰真实的皮肤纹理、发丝细节与眼神光，柔光箱 45 度侧逆光，浅景深 85mm 定焦摄影',
   },

@@ -122,6 +122,8 @@ export interface InspectResult {
 export interface ListModelsParams {
   /** 按类别过滤:llm|embedding|rerank|image|stt|tts|multimodal */
   model_type?: string
+  /** 按模型名称模糊搜索(大小写不敏感;不传/空串/纯空白视为不过滤) */
+  keyword?: string
   /** 页码,从1开始 */
   page?: number
   /** 每页条数 */

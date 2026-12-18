@@ -51,7 +51,7 @@ vi.mock('vue-router', () => ({
 
 import { getAllTopologies, type ClusterTopology } from '@/api/topology'
 import TopologyView from '@/views/node-pool/topology/TopologyView.vue'
-import { buildGraph } from '@/views/node-pool/topology/graph'
+import { buildGraph, filterGraphData } from '@/views/node-pool/topology/graph'
 import {
   DEPLOY_HEALTH_MAP,
   DEPLOY_STATUS_MAP,
@@ -199,6 +199,89 @@ describe('topology buildGraph(纯函数)', () => {
     for (const node of backward.nodes) {
       expect(forwardPos.get(node.id)).toEqual(node.position)
     }
+  })
+
+  it('图例隐藏筛选(ECharts 模式):隐藏状态/上下文弱化/隐藏推理链路/compact 模式与全隐藏空态', () => {
+    const data = makeGraphData({
+      nodes: [
+        { id: 'n1', clusterId: 1, hostname: 'gpu-01', ip: '192.0.2.1', status: 'online' } as FlowNode,
+        { id: 'n2', clusterId: 1, hostname: 'gpu-02', ip: '192.0.2.2', status: 'offline' } as FlowNode,
+        { id: 'n3', clusterId: 1, hostname: 'gpu-03', ip: '192.0.2.3', status: 'busy' } as FlowNode,
+        { id: 'n4', clusterId: 1, hostname: 'gpu-04', ip: '192.0.2.4', status: 'maintenance' } as FlowNode,
+      ],
+      gpus: [
+        { id: 1, uuid: 'g1', nodeId: 'n1', name: 'A100', memory: 80, util: 50, status: 'online' } as FlowGpu,
+        // n1 在线但 g-stale 心跳过期:隐藏 online 时应补齐 n1 作为上下文节点并加 node-context
+        { id: 2, uuid: 'g-stale', nodeId: 'n1', name: 'A100', memory: 80, util: 0, status: 'stale' } as FlowGpu,
+        { id: 3, uuid: 'g2', nodeId: 'n2', name: 'A100', memory: 80, util: 0, status: 'offline' } as FlowGpu,
+      ],
+      deploys: [
+        {
+          id: 'd1',
+          clusterId: 1,
+          name: 'prod',
+          status: 'running',
+          gpuUuids: ['g1'],
+          engineKey: 'vllm',
+          modelId: 1,
+          replicas: 1,
+          endpoint: null,
+          healthStatus: 'healthy',
+          replicaSummaries: [],
+        } as FlowDeploy,
+        {
+          id: 'd2',
+          clusterId: 1,
+          name: 'dev',
+          status: 'stopped',
+          gpuUuids: ['g2'],
+          engineKey: 'sglang',
+          modelId: 2,
+          replicas: 1,
+          endpoint: null,
+          healthStatus: null,
+          replicaSummaries: [],
+        } as FlowDeploy,
+      ],
+      engines: [
+        { key: 'vllm', name: 'vLLM', version: '0.9.5' },
+        { key: 'sglang', name: 'SGLang', version: '--' },
+      ],
+      models: [
+        { id: 1, name: 'DeepSeek-V3', category: 'llm', format: 'safetensors', sizeGb: 671 } as FlowModel,
+        { id: 2, name: 'Qwen-32B', category: 'llm', format: 'safetensors', sizeGb: 64 } as FlowModel,
+      ],
+    })
+
+    // 1. 隐藏 online:剔除纯在线实体(g1/d1/vllm/model-1),保留非在线实体;n1 因含 g-stale 作为上下文保留并标 node-context
+    const hideOnline = buildGraph(data, 'detail', ['online'])
+    expect(hideOnline.nodes.map((node) => node.id)).toEqual(
+      expect.arrayContaining(['cluster-1', 'node-n1', 'node-n2', 'node-n3', 'node-n4', 'gpu-g-stale', 'gpu-g2', 'deploy-d2', 'engine-sglang', 'model-2']),
+    )
+    expect(hideOnline.nodes.some((node) => node.id === 'gpu-g1' || node.id === 'deploy-d1')).toBe(false)
+    expect(hideOnline.nodes.find((node) => node.id === 'node-n1')?.class).toBe('node-context')
+    expect(hideOnline.nodes.find((node) => node.id === 'node-n2')?.class).toBeUndefined()
+    expect(hideOnline.nodes.find((node) => node.id === 'gpu-g-stale')?.class).toBeUndefined()
+
+    // 2. 隐藏 inference:节点不变,仅隐藏动画推理链路边(edge-flow),保留静态结构边
+    const hideInference = buildGraph(data, 'detail', ['inference'])
+    expect(hideInference.nodes).toHaveLength(buildGraph(data, 'detail').nodes.length)
+    expect(hideInference.edges.some((edge) => edge.animated)).toBe(false)
+    expect(hideInference.edges.some((edge) => edge.source === 'cluster-1' && edge.target === 'node-n1')).toBe(true)
+
+    // 3. 隐藏 online + warning + offline:仅剩 busy 节点 n3
+    const onlyBusy = buildGraph(data, 'detail', ['online', 'warning', 'offline'])
+    expect(onlyBusy.nodes.map((node) => node.id)).toEqual(['cluster-1', 'node-n3'])
+
+    // 4. compact 模式隐藏 online:聚合块计数与右侧部署随隐藏收窄
+    const compactHideOnline = buildGraph(data, 'compact', ['online'])
+    const aggregate = compactHideOnline.nodes.find((node) => node.type === 'aggregate')!
+    expect(aggregate.data.record).toMatchObject({ nodeCount: 4, gpuTotal: 2, onlineNodes: 1 })
+    expect(compactHideOnline.nodes.filter((node) => node.type === 'deploy').map((node) => node.id)).toEqual(['deploy-d2'])
+
+    // 5. 全部状态隐藏:filterGraphData 返回 isEmpty=true,buildGraph 返回空图
+    expect(filterGraphData(data, ['online', 'busy', 'warning', 'offline']).isEmpty).toBe(true)
+    expect(buildGraph(data, 'detail', ['online', 'busy', 'warning', 'offline'])).toEqual({ nodes: [], edges: [] })
   })
 })
 
@@ -537,6 +620,140 @@ describe('topology useController 轮询刷新', () => {
     expect(jumpButton).toBeTruthy()
     await jumpButton!.trigger('click')
     expect(routerPush).toHaveBeenCalledWith({ name: 'node-list' })
+    wrapper.unmount()
+  })
+
+  it('右上角图例 ECharts 交互:默认全亮/点击置灰隐藏/再次点击恢复/全隐藏空态清除/切模式保留/切集群重置', async () => {
+    vi.mocked(getAllTopologies).mockResolvedValue([
+      {
+        cluster: { id: 1, name: 'cluster-1', type: 'docker', status: 'active' },
+        nodes: [
+          {
+            id: '1-n1',
+            cluster_id: 1,
+            hostname: 'node-online',
+            ip: '192.0.2.1',
+            status: 'online',
+            memory_gb: 64,
+            available_memory_gb: 32,
+            memory_used_gb: 32,
+            memory_percent: 50,
+            cpu_percent: 12,
+          },
+          {
+            id: '1-n2',
+            cluster_id: 1,
+            hostname: 'node-offline',
+            ip: '192.0.2.2',
+            status: 'offline',
+            memory_gb: 64,
+            available_memory_gb: 64,
+            memory_used_gb: 0,
+            memory_percent: 0,
+            cpu_percent: 0,
+          },
+        ],
+        gpus: [],
+        deployments: [],
+        engines: [],
+        models: [],
+      } as unknown as ClusterTopology,
+      {
+        cluster: { id: 2, name: 'cluster-2', type: 'docker', status: 'active' },
+        nodes: [
+          {
+            id: '2-n1',
+            cluster_id: 2,
+            hostname: 'cluster2-online',
+            ip: '192.0.2.9',
+            status: 'online',
+            memory_gb: 64,
+            available_memory_gb: 32,
+            memory_used_gb: 32,
+            memory_percent: 50,
+            cpu_percent: 20,
+          },
+        ],
+        gpus: [],
+        deployments: [],
+        engines: [],
+        models: [],
+      } as unknown as ClusterTopology,
+    ])
+
+    const wrapper = mountView({ clusterId: 1 })
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain('node-online')
+      expect(document.body.textContent).toContain('node-offline')
+    })
+    const fitCountBeforeFilter = fitViewSpy.mock.calls.length
+
+    const findButton = (text: string) =>
+      wrapper.findAll('button').find((button) => button.text().trim() === text)
+
+    const onlineBtn = findButton('在线/运行')!
+    const offlineBtn = findButton('离线/停止')!
+    expect(onlineBtn.attributes('aria-pressed')).toBe('true')
+    expect(offlineBtn.attributes('aria-pressed')).toBe('true')
+
+    // 点击「在线/运行」置灰隐藏:仅剩离线节点并在 VueFlow 同步新节点后重置视角放大聚焦
+    await onlineBtn.trigger('click')
+    await nextTick()
+    expect(onlineBtn.attributes('aria-pressed')).toBe('false')
+    expect(onlineBtn.classes()).toContain('text-disabled')
+    expect(onlineBtn.find('i').classes()).toContain('bg-disabled')
+    expect(document.body.textContent).toContain('node-offline')
+    expect(document.body.textContent).not.toContain('node-online')
+    await vi.waitFor(() => {
+      expect(fitViewSpy.mock.calls.length).toBeGreaterThan(fitCountBeforeFilter)
+    })
+    expect(fitViewSpy).toHaveBeenLastCalledWith({ padding: 0.2, duration: 300 })
+
+    // 再点击「离线/停止」把所有节点都藏掉:展示空态,点「清除筛选」恢复全部
+    await offlineBtn.trigger('click')
+    await nextTick()
+    expect(document.body.textContent).toContain('当前筛选条件下暂无匹配节点')
+    const clearBtn = findButton('清除筛选')
+    expect(clearBtn).toBeTruthy()
+    await clearBtn!.trigger('click')
+    await nextTick()
+    expect(onlineBtn.attributes('aria-pressed')).toBe('true')
+    expect(offlineBtn.attributes('aria-pressed')).toBe('true')
+    expect(document.body.textContent).toContain('node-online')
+    expect(document.body.textContent).toContain('node-offline')
+
+    // 点灰「在线/运行」后切简洁模式应保留隐藏状态;再次点击图例恢复全亮
+    await onlineBtn.trigger('click')
+    await nextTick()
+    const compactRadio = wrapper.find('input[type="radio"][value="compact"]')
+    expect(compactRadio.exists()).toBe(true)
+    await compactRadio.setValue(true)
+    await nextTick()
+    expect(onlineBtn.attributes('aria-pressed')).toBe('false')
+    expect(document.body.textContent).toContain('节点 × 1')
+
+    await onlineBtn.trigger('click')
+    await nextTick()
+    expect(onlineBtn.attributes('aria-pressed')).toBe('true')
+    expect(document.body.textContent).toContain('节点 × 2')
+
+    // 点灰「在线/运行」后切换到集群 2(仅含在线节点):隐藏筛选自动重置,不落入空态
+    await onlineBtn.trigger('click')
+    await nextTick()
+    const selectComp = wrapper.findComponent({ name: 'LmSelect' })
+    expect(selectComp.exists()).toBe(true)
+    selectComp.vm.$emit('update:value', 2)
+    await nextTick()
+    await nextTick()
+    expect(onlineBtn.attributes('aria-pressed')).toBe('true')
+    expect(document.body.textContent).toContain('节点 × 1')
+    expect(document.body.textContent).not.toContain('当前筛选条件下暂无匹配节点')
+
+    // 点聚合块下钻详细模式后可看到集群 2 的在线节点
+    flowHandlers.nodeClick?.({ node: { id: 'aggregate-2', type: 'aggregate' } })
+    await nextTick()
+    expect(document.body.textContent).toContain('cluster2-online')
+
     wrapper.unmount()
   })
 })

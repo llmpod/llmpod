@@ -235,13 +235,29 @@ describe('node-list useStore', () => {
     unsubscribe()
   })
 
-  it('gpuSummary:空列表回退 —,同型号取首卡聚合', () => {
+  it('gpuSummary:空列表回退 —,显存为全部 GPU 之和(含离线卡且修正浮点尾差)', () => {
     expect(gpuSummary([])).toEqual({ label: '—', vram: '—', driver: '—' })
     const summary = gpuSummary([
-      { name: 'A100', total_vram_gb: 80, driver_version: '570' },
-      { name: 'A100', total_vram_gb: 80, driver_version: '570' },
+      { name: 'A100', total_vram_gb: 80, driver_version: '570', status: 'online' },
+      { name: 'A100', total_vram_gb: 80, driver_version: '570', status: 'online' },
     ] as Parameters<typeof gpuSummary>[0])
-    expect(summary).toEqual({ label: 'A100 × 2', vram: '80GB', driver: '570' })
+    expect(summary).toEqual({ label: 'A100 × 2', vram: '160GB', driver: '570' })
+
+    // 混合在线 + 离线卡:40 + 10 + 10 = 60GB
+    const mixed = gpuSummary([
+      { name: 'NVIDIA A100-SXM4-40GB', total_vram_gb: 40, driver_version: '595.84', status: 'online' },
+      { name: 'NVIDIA GeForce RTX 3080', total_vram_gb: 10, driver_version: '595.84', status: 'offline' },
+      { name: 'NVIDIA GeForce RTX 3080', total_vram_gb: 10, driver_version: '595.84', status: 'offline' },
+    ] as Parameters<typeof gpuSummary>[0])
+    expect(mixed).toEqual({ label: 'NVIDIA A100-SXM4-40GB × 3', vram: '60GB', driver: '595.84' })
+
+    // 非整数显存求和不出现 IEEE 754 尾差(31.86 * 3 = 95.58000000000001 → 95.58GB)
+    const fractional = gpuSummary([
+      { name: 'Radeon', total_vram_gb: 31.86, driver_version: null, status: 'online' },
+      { name: 'Radeon', total_vram_gb: 31.86, driver_version: null, status: 'online' },
+      { name: 'Radeon', total_vram_gb: 31.86, driver_version: null, status: 'offline' },
+    ] as Parameters<typeof gpuSummary>[0])
+    expect(fractional.vram).toBe('95.58GB')
 
     const noDriver = gpuSummary([{ name: 'L4', total_vram_gb: 24, driver_version: null }] as Parameters<typeof gpuSummary>[0])
     expect(noDriver.driver).toBe('未安装')

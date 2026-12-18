@@ -60,6 +60,9 @@ beforeEach(() => {
     LmPage: {},
     LmRefresh: {},
     LmColumn: {},
+    LmSearch: {},
+    hasActiveQuery: { value: false },
+    reset: vi.fn(),
     refresh: vi.fn(),
   })
 })
@@ -87,6 +90,23 @@ describe('model-management useStore', () => {
     const controller = new AbortController()
     await store.request({ page: 2, pageSize: 20, page_size: 50 } as { page: number; pageSize: number }, { signal: controller.signal })
     expect(listModels).toHaveBeenCalledWith({ page: 2, page_size: 50 }, controller.signal)
+  })
+
+  it('request 透传 keyword 服务端搜索(trim 后下发),空串或纯空白不下发', async () => {
+    vi.mocked(listModels).mockResolvedValue({
+      items: [],
+      total: 0,
+      page: 1,
+      page_size: 10,
+      total_pages: 0,
+    } as Awaited<ReturnType<typeof listModels>>)
+
+    await store.request({ page: 2, pageSize: 10, keyword: '  Qwen  ' })
+    expect(listModels).toHaveBeenCalledWith({ page: 2, page_size: 10, keyword: 'Qwen' }, undefined)
+
+    vi.mocked(listModels).mockClear()
+    await store.request({ page: 1, pageSize: 10, keyword: '   ' })
+    expect(listModels).toHaveBeenCalledWith({ page: 1, page_size: 10 }, undefined)
   })
 
   it('inspect 透传探测请求', async () => {
@@ -297,6 +317,16 @@ describe('model-management useController', () => {
     const { wrapper } = mountController()
     const titles = operateActions().map((action) => action.title)
     expect(titles).toEqual(['编辑', '新建部署', '删除'])
+    wrapper.unmount()
+  })
+
+  it('表格配置 keyword 搜索参数并暴露 LmSearch/hasActiveQuery/reset', () => {
+    const { controller, wrapper } = mountController()
+    const options = useTableMock.mock.calls[0][0] as { param?: Record<string, unknown> }
+    expect(options.param).toEqual({ keyword: '' })
+    expect(controller.LmSearch).toBeTruthy()
+    expect(controller.hasActiveQuery).toBeTruthy()
+    expect(typeof controller.reset).toBe('function')
     wrapper.unmount()
   })
 })

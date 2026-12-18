@@ -252,13 +252,11 @@ export interface AspectRatioOption {
   boxHeight: number
 }
 
-/** 生图画幅比例选项。 */
+/** 生图画幅比例选项(常用预设;其余比例可通过自定义入口设置)。 */
 export const PLAYGROUND_IMAGE_ASPECT_RATIOS: readonly AspectRatioOption[] = [
   { value: '1:1', label: '1:1', caption: '1024 × 1024', size: '1024x1024', boxWidth: 1.8, boxHeight: 1.8 },
   { value: '16:9', label: '16:9', caption: '1536 × 1024', size: '1536x1024', boxWidth: 2.4, boxHeight: 1.4 },
   { value: '9:16', label: '9:16', caption: '1024 × 1536', size: '1024x1536', boxWidth: 1.4, boxHeight: 2.4 },
-  { value: '4:3', label: '4:3', caption: '1152 × 896', size: '1152x896', boxWidth: 2.1, boxHeight: 1.6 },
-  { value: '3:4', label: '3:4', caption: '896 × 1152', size: '896x1152', boxWidth: 1.6, boxHeight: 2.1 },
   { value: 'auto', label: '自动', caption: '模型自动尺寸', size: 'auto', boxWidth: 1.9, boxHeight: 1.9 },
 ]
 

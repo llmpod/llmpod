@@ -494,6 +494,8 @@ export interface DeploymentDetailOut {
 export interface ListDeploymentsParams {
   cluster_id?: number | null
   status?: string | null
+  /** 按部署名称或所属模型名称模糊搜索(大小写不敏感;不传/空串/纯空白视为不过滤) */
+  keyword?: string
   /** 页码,从 1 开始 */
   page?: number
   page_size?: number

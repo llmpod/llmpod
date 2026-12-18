@@ -1,6 +1,13 @@
 import type { Edge, Node } from '@vue-flow/core'
 import { useNodesInitialized, useVueFlow } from '@vue-flow/core'
-import { buildGraph, type GraphNodeType, type PanelSelection, type ViewMode } from './graph'
+import {
+  buildGraph,
+  LEGEND_FILTER_OPTIONS,
+  type GraphNodeType,
+  type LegendFilterKey,
+  type PanelSelection,
+  type ViewMode,
+} from './graph'
 import { POLL_INTERVAL_MS, useStore, type ClusterGraphData } from './useStore'
 
 export interface TopologyControllerOptions {
@@ -20,14 +27,25 @@ export function useController(options: TopologyControllerOptions) {
   const graphMap = shallowRef<Map<number, ClusterGraphData>>(new Map())
   const loading = ref(true)
 
-  /** 工具栏状态:当前集群 + 视图模式 */
+  /** 工具栏状态:当前集群 + 视图模式 + 右上角图例隐藏集合 */
   const currentClusterId = ref(options.clusterId ?? 0)
   /** 默认进入详细视图(简洁模式仍可手动切换) */
   const mode = ref<ViewMode>('detail')
+  /** 右上角图例隐藏集合(ECharts 交互:默认为空全部显示,点击置灰隐藏) */
+  const hiddenFilters = ref<LegendFilterKey[]>([])
   /** 详情面板选中节点 id:record 经 nodes 实时派生(见下方 selection computed) */
   const selectedNodeId = ref('')
   /** 悬停节点 id:驱动连线高亮/淡出 */
   const hoverNodeId = ref('')
+
+  function toggleFilter(key: LegendFilterKey) {
+    hiddenFilters.value = hiddenFilters.value.includes(key)
+      ? hiddenFilters.value.filter((item) => item !== key)
+      : [...hiddenFilters.value, key]
+  }
+  function clearFilters() {
+    hiddenFilters.value = []
+  }
 
   const nodes = shallowRef<Node[]>([])
   const edges = shallowRef<Edge[]>([])
@@ -36,7 +54,8 @@ export function useController(options: TopologyControllerOptions) {
   /** 全部节点完成尺寸测量后为 true;新节点先渲染、再由 ResizeObserver 异步回填尺寸 */
   const nodesInitialized = useNodesInitialized()
 
-  /** 待处理的视图适配请求计数:节点尺寸就绪后由下方 watch 消费,合并多次切换为一次适配 */
+  /** 待处理的视图适配请求序号与计数:跨异步 tick 去重,合并连续切换为最后一次 */
+  let fitRequestSeq = 0
   let pendingFit = 0
 
   /**
@@ -50,14 +69,24 @@ export function useController(options: TopologyControllerOptions) {
     }
   })
 
-  /** 集群/模式切换后重新适配视图;须等节点尺寸就绪,否则 fitView 漏算未测量节点,视角偏向已测量的 ClusterNode */
-  function refitView() {
-    if (!nodes.value.length) return
+  /**
+   * 集群/模式/图例筛选切换后重新适配视图:
+   * 须先等待两个 nextTick:
+   * 1) 父组件重渲染将新 :nodes 经 watchNodesValue 同步进 VueFlow 内部 store(state.nodes);
+   * 2) NodeWrapper 的 flush:post watcher 将留存节点的新 position 刷到 computedPosition。
+   * 同步完成后:若节点均已完成尺寸测量(nodesInitialized=true)则直接 fitView 缩放聚焦;
+   * 若存在新挂载节点未测量完(nodesInitialized=false),挂起交由上方 watch 待就绪后统一适配。
+   */
+  async function refitView() {
+    const seq = ++fitRequestSeq
+    await nextTick()
+    await nextTick()
+    if (seq !== fitRequestSeq || abortController.signal.aborted || !nodes.value.length) return
     if (nodesInitialized.value) {
+      pendingFit = 0
       fitView({ padding: 0.2, duration: 300 })
       return
     }
-    // 节点尚未完成尺寸测量:标记待处理,由上方 watch 在 nodesInitialized 翻 true 后统一适配
     pendingFit += 1
   }
 
@@ -122,8 +151,7 @@ export function useController(options: TopologyControllerOptions) {
       // 与初始值相同不会触发 watch,统一在此适配视图;等 watchEffect 重建 nodes 后再适配,
       // 否则 nodes 仍为空会被 refitView 跳过
       currentClusterId.value = initialId
-      await nextTick()
-      refitView()
+      void refitView()
     } finally {
       loading.value = false
       document.addEventListener('visibilitychange', onVisibilityChange)
@@ -137,7 +165,7 @@ export function useController(options: TopologyControllerOptions) {
     document.removeEventListener('visibilitychange', onVisibilityChange)
   })
 
-  /** 集群/模式变化 → 重建图 */
+  /** 集群/模式/图例筛选变化 → 重建图 */
   watchEffect(() => {
     const data = graphMap.value.get(currentClusterId.value)
     if (!data) {
@@ -145,7 +173,7 @@ export function useController(options: TopologyControllerOptions) {
       edges.value = []
       return
     }
-    const graph = buildGraph(data, mode.value)
+    const graph = buildGraph(data, mode.value, hiddenFilters.value)
     nodes.value = graph.nodes
     edges.value = graph.edges
   })
@@ -189,13 +217,24 @@ export function useController(options: TopologyControllerOptions) {
     hoverNodeId.value = ''
   })
 
-  /** 集群/模式切换后重新适配视图 */
-  watch([currentClusterId, mode], () => {
-    // 图重建后旧选中/悬停已不在画布,一并重置
-    selectedNodeId.value = ''
-    hoverNodeId.value = ''
-    refitView()
-  })
+  /** 集群/模式/图例筛选切换后重新适配视图 */
+  watch(
+    [currentClusterId, mode, hiddenFilters],
+    ([nextCluster, nextMode], [prevCluster, prevMode]) => {
+      hoverNodeId.value = ''
+      // 切换集群时同步重置筛选与面板选中;切模式保留筛选只清面板选中;切筛选保留仍在画布中的面板选中
+      if (nextCluster !== prevCluster) {
+        selectedNodeId.value = ''
+        if (hiddenFilters.value.length) {
+          hiddenFilters.value = []
+          return
+        }
+      } else if (nextMode !== prevMode) {
+        selectedNodeId.value = ''
+      }
+      void refitView()
+    },
+  )
 
   /** ESC 关闭详情面板 */
   function onKeydown(event: KeyboardEvent) {
@@ -232,6 +271,14 @@ export function useController(options: TopologyControllerOptions) {
   )
   /** 加载完成但无任何 active 集群拓扑 */
   const isEmpty = computed(() => !loading.value && graphMap.value.size === 0)
+  /** 当前集群有拓扑数据,但图例筛选后无匹配节点 */
+  const isFilterEmpty = computed(
+    () =>
+      !loading.value &&
+      graphMap.value.has(currentClusterId.value) &&
+      hiddenFilters.value.length > 0 &&
+      nodes.value.length === 0,
+  )
   const modeOptions = [
     { label: '简洁', value: 'compact' },
     { label: '详细', value: 'detail' },
@@ -242,11 +289,16 @@ export function useController(options: TopologyControllerOptions) {
     currentClusterId,
     mode,
     modeOptions,
+    legendOptions: LEGEND_FILTER_OPTIONS,
+    hiddenFilters,
+    toggleFilter,
+    clearFilters,
     nodes,
     displayEdges,
     selection,
     loading,
     isEmpty,
+    isFilterEmpty,
     closePanel,
     jumpToManage,
   }
