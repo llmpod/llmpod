@@ -357,8 +357,9 @@ async def ensure_reachable(
 
 
 def _probe_url(target: ProbeTarget) -> str:
-    """探测地址：与真实转发同一份 URL 规则（responses 面恒走标准路径不消费行 path——
-    行 path 属于主面，见网关 base.face_url；其余面登记了主路径走主路径、否则接面缺省）。
+    """探测地址：与真实转发同一份 URL 规则（行 path 属于主面，见网关 base.face_url；
+    非主面——responses / speech / images / transcriptions / translations——恒走归一化 api_base
+    加面标准路径，不消费行 path；chat 等主面登记了主路径走主路径、否则接面缺省）。
 
     缺省主路径表与网关适配器同值，由 tests/unit/test_endpoint_probe.py 的一致性守卫
     对着适配器本体锁住——探的地址一旦与真实流量分叉，「探 A 的结论写去 B 的健康」就回来了。

@@ -219,6 +219,61 @@ class TestOmniIsolation:
         assert "--omni" in omni.protected_flags and "--omni" not in standard.protected_flags
         assert "--max-model-len" not in omni.protected_flags and "--max-model-len" in standard.protected_flags
 
+    def test_protected_flags_cover_parallel_and_multinode_args(self):
+        """protected_flags 必须覆盖 generate_start_args（含基类 _pp_args/_multinode_args）硬编码的并行/多机 flag（防漂移）。"""
+        from llmpod.apps.manager.deployment.engine.vllm_omni import VLLMOmniAdapter
+
+        hardcoded = {
+            "--model",
+            "--served-model-name",
+            "--host",
+            "--port",
+            "--tensor-parallel-size",
+            "--omni",
+            "--pipeline-parallel-size",
+            "--nnodes",
+            "--node-rank",
+            "--master-addr",
+            "--master-port",
+            "--headless",
+        }
+        assert hardcoded <= set(VLLMOmniAdapter.protected_flags)
+
+    def test_extra_args_cannot_override_multinode_flags(self):
+        """用户 extra_args 不能覆盖系统拼装的 pp / 多机参数。"""
+        a = get_adapter("vllm-omni")
+        inst = _tts_instance(tp=2)
+        inst.pp = 2
+        inst.nnodes = 2
+        inst.master_addr = "10.0.0.1"
+        inst.master_port = 29501
+        args = a.assemble_args(
+            inst,
+            Topology(tp=2, pp=2, nnodes=2),
+            None,
+            {
+                "extra_args": [
+                    "--pipeline-parallel-size",
+                    "9",
+                    "--nnodes",
+                    "9",
+                    "--node-rank",
+                    "9",
+                    "--master-addr",
+                    "1.2.3.4",
+                    "--master-port",
+                    "1",
+                    "--headless",
+                ]
+            },
+        )
+        assert args[args.index("--pipeline-parallel-size") + 1] == "2"
+        assert args[args.index("--nnodes") + 1] == "2"
+        assert args[args.index("--node-rank") + 1] == "0"
+        assert args[args.index("--master-addr") + 1] == "10.0.0.1"
+        assert args[args.index("--master-port") + 1] == "29501"
+        assert args.count("--headless") == 0
+
     def test_omni_uses_own_command_json_flags(self):
         omni = get_adapter("vllm-omni")
         assert "--stage-overrides" not in get_adapter("vllm").command_json_value_flags

@@ -23,6 +23,7 @@ from decimal import Decimal
 from llmpod.apps.proxyserver.image_size import normalized_size
 from llmpod.apps.proxyserver.snapshot import RouteEntry
 from llmpod.apps.proxyserver.usage_cache import extract_cached_tokens, normalize_anthropic_usage, usage_totals
+from llmpod.config.enums import UsageSource
 from llmpod.models.request_log import IMAGE_SIZE_MAX_CHARS
 from llmpod.config.operations import (
     ANTHROPIC_MESSAGES,
@@ -115,15 +116,15 @@ def _seconds_cost(price: Decimal | None, usage: dict) -> Decimal | None:
 
 def stt_settle_seconds(
     operation: str, usage: dict | None, payload: dict | None, *, local_vllm: bool = False
-) -> tuple[int | float | None, str]:
+) -> tuple[int | float | None, UsageSource]:
     """计量不依赖定价。断流时调用方不提供文件，避免按完整音频补算。"""
     if operation not in TRANSCRIPTION_OPERATIONS:
-        return None, "missing"
+        return None, UsageSource.MISSING
     reported = stt_usage_seconds(usage)
     files = [m for m in (payload or {}).get("__files") or [] if isinstance(m, dict) and m.get("field") == "file"]
     media = stt_usage_seconds(files[0]) if len(files) == 1 else None
     if reported is None:
-        return (media, "media") if media is not None else (None, "missing")
+        return (media, UsageSource.MEDIA) if media is not None else (None, UsageSource.MISSING)
 
     # 本地 vLLM 的普通 JSON 用 ceil(duration)，详细格式上报小数。仅在主文件时长
     # 能核对该取整值时还原精度，保留显式零、不同口径和外部供应商的计量。
@@ -136,8 +137,8 @@ def stt_settle_seconds(
         and 0 < media < reported
         and reported == math.ceil(media)
     ):
-        return media, "media"
-    return reported, "upstream"
+        return media, UsageSource.MEDIA
+    return reported, UsageSource.UPSTREAM
 
 
 # 请求和成品都没有可用尺寸时，沿用原有的 1024 档估算。

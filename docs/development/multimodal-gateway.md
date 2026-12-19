@@ -242,10 +242,10 @@ JSON 使用 `application/json`，multipart 使用带 `boundary` 的 `multipart/f
 | --- | --- | --- |
 | 400 | `invalid_json`、`invalid_body`、`invalid_form`、`missing_model` | 请求体格式错误或缺少模型 |
 | 400 | `invalid_n`、`missing_images`、`unsupported_image_ref`、`invalid_base64`、`invalid_field` | 张数、图片引用、编码或编辑字段不合法 |
-| 400 | `invalid_file`、`missing_voice_name`、`invalid_voice_name`、`voice_error` | 主音频文件或音色名称不合法 |
+| 400 | `invalid_file`、`missing_voice_name`、`invalid_voice_name`、`invalid_audio_ref` | 主音频文件不合法、音色名称不合法或引用了本地音频路径 |
 | 401 / 403 | `invalid_api_key` / `model_not_allowed`、`model_not_published`、`permission_denied` | Key 无效或无调用权限 |
 | 402 / 429 | `insufficient_quota` | 钱包余额或 Key 预算不足 / token 配额不足 |
-| 404 | `model_not_found`、`voice_not_found`、`voice_error` | 模型不存在，或合成、删除时音色不存在或无权使用 |
+| 404 | `model_not_found`、`voice_not_found` | 模型不存在，或合成、删除时音色不存在或无权使用 |
 | 409 | `voice_error` | 同一 Key 下音色名重复 |
 | 413 | `body_too_large` | 超过网关请求体上限 |
 | 400 / 413 / 422 | `upstream_rejected` | 上游拒绝请求 |

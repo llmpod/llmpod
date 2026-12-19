@@ -11,12 +11,16 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 
 import httpx
 import pytest
 
 from llmpod.apps.proxyserver.protocol.anthropic import AnthropicMessagesAdapter
+from llmpod.apps.proxyserver.protocol.audio import SpeechAdapter, TranscriptionsAdapter
+from llmpod.apps.proxyserver.protocol.base import UploadPart
+from llmpod.apps.proxyserver.protocol.images import ImagesAdapter
 from llmpod.apps.proxyserver.protocol.openai import OpenAIChatAdapter
 from llmpod.apps.proxyserver.protocol.responses import OpenAIResponsesAdapter
 from llmpod.apps.webserver.services import endpoint_probe
@@ -26,7 +30,16 @@ from llmpod.apps.webserver.services.endpoint_probe import (
     merge_target,
     probe_endpoint,
 )
-from llmpod.config.operations import ANTHROPIC_MESSAGES, OPENAI_CHAT, OPENAI_RESPONSES
+from llmpod.config.operations import (
+    ANTHROPIC_MESSAGES,
+    OPENAI_AUDIO_SPEECH,
+    OPENAI_AUDIO_TRANSCRIPTIONS,
+    OPENAI_AUDIO_TRANSLATIONS,
+    OPENAI_CHAT,
+    OPENAI_IMAGES_EDITS,
+    OPENAI_IMAGES_GENERATIONS,
+    OPENAI_RESPONSES,
+)
 from llmpod.core.exceptions import ErrorCode, LLMPodValidationError
 
 from _endpoint_probe_helpers import (
@@ -406,21 +419,121 @@ class TestDataPlaneParity:
             for name in ("content-type", "authorization", "x-api-key", "anthropic-version", "anthropic-beta"):
                 assert seen[0].headers.get(name) == forwarded.headers.get(name)
 
+    @pytest.mark.parametrize(
+        ("adapter", "operation", "payload", "files", "response", "compare_content_type"),
+        [
+            (
+                SpeechAdapter(),
+                OPENAI_AUDIO_SPEECH,
+                {"model": "x", "input": "hi", "response_format": "wav"},
+                None,
+                lambda: httpx.Response(200, content=endpoint_probe._probe_wav(), headers={"content-type": "audio/wav"}),
+                True,
+            ),
+            (
+                TranscriptionsAdapter(face_path="/audio/transcriptions", mirror_eligible=False),
+                OPENAI_AUDIO_TRANSCRIPTIONS,
+                {"model": "x", "response_format": "json"},
+                [
+                    UploadPart(
+                        field_name="file",
+                        filename="probe.wav",
+                        content_type="audio/wav",
+                        data=endpoint_probe._probe_wav(),
+                    )
+                ],
+                lambda: httpx.Response(200, json={"text": "ok"}),
+                False,
+            ),
+            (
+                TranscriptionsAdapter(face_path="/audio/translations", mirror_eligible=False),
+                OPENAI_AUDIO_TRANSLATIONS,
+                {"model": "x", "response_format": "json"},
+                [
+                    UploadPart(
+                        field_name="file",
+                        filename="probe.wav",
+                        content_type="audio/wav",
+                        data=endpoint_probe._probe_wav(),
+                    )
+                ],
+                lambda: httpx.Response(200, json={"text": "ok"}),
+                False,
+            ),
+            (
+                ImagesAdapter(face_path="/images/generations"),
+                OPENAI_IMAGES_GENERATIONS,
+                {"model": "x", "prompt": "p", "n": 1, "response_format": "b64_json"},
+                None,
+                lambda: httpx.Response(
+                    200, json={"data": [{"b64_json": base64.b64encode(endpoint_probe._PROBE_PNG).decode()}]}
+                ),
+                True,
+            ),
+            (
+                ImagesAdapter(face_path="/images/edits"),
+                OPENAI_IMAGES_EDITS,
+                {"model": "x", "prompt": "p", "n": 1, "response_format": "b64_json"},
+                [
+                    UploadPart(
+                        field_name="image",
+                        filename="probe.png",
+                        content_type="image/png",
+                        data=endpoint_probe._PROBE_PNG,
+                    )
+                ],
+                lambda: httpx.Response(
+                    200, json={"data": [{"b64_json": base64.b64encode(endpoint_probe._PROBE_PNG).decode()}]}
+                ),
+                False,
+            ),
+        ],
+        ids=["speech", "transcriptions", "translations", "images-generations", "images-edits"],
+    )
+    async def test_multimodal_probe_request_matches_adapter(
+        self, monkeypatch, adapter, operation, payload, files, response, compare_content_type
+    ):
+        """语音 / 转写 / 图像面探测地址与鉴权头也必须与适配器真实转发同源。"""
+        for path in (None, "custom/path"):
+            cfg = probe_target(operation=operation, path=path, api_key="sk-k")
+            seen = install_probe_transport(monkeypatch, lambda request: response())
+
+            await probe_endpoint(cfg)
+            forwarded = await _forward_with_adapter(adapter, cfg, payload, files, response)
+
+            assert str(seen[0].url) == str(forwarded.url)
+            names = ("authorization", "content-type") if compare_content_type else ("authorization",)
+            for name in names:
+                assert seen[0].headers.get(name) == forwarded.headers.get(name)
+
 
 async def _forward_via_adapter(adapter, cfg: ProbeTarget) -> httpx.Request:
     """让适配器真的走一遍 ``forward()``，返回它实际发出的请求。"""
+    return await _forward_with_adapter(adapter, cfg)
+
+
+async def _forward_with_adapter(
+    adapter,
+    cfg: ProbeTarget,
+    payload: dict | None = None,
+    files=None,
+    response=None,
+) -> httpx.Request:
+    """按给定入参与响应跑一遍适配器 ``forward()``，返回它实际发出的请求。"""
     captured: list[httpx.Request] = []
+    request_payload = payload or {"model": "x", "messages": [{"role": "user", "content": "hi"}]}
 
     def handler(request: httpx.Request) -> httpx.Response:
         captured.append(request)
-        return httpx.Response(200, content=b"{}")
+        return response() if response is not None else httpx.Response(200, content=b"{}")
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         await adapter.forward(
             client,
             parity_route_target(cfg),
             alias_name="alias",
-            payload={"model": "x", "messages": [{"role": "user", "content": "hi"}]},
+            payload=request_payload,
+            files=files,
         )
     return captured[0]
 

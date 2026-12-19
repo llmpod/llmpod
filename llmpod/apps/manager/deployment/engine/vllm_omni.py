@@ -59,6 +59,12 @@ class VLLMOmniAdapter(VLLMBaseAdapter):
         "--host",
         "--port",
         "--tensor-parallel-size",
+        "--pipeline-parallel-size",
+        "--nnodes",
+        "--node-rank",
+        "--master-addr",
+        "--master-port",
+        "--headless",
         "--omni",
     ]
     command_json_value_flags = {"--stage-overrides"}

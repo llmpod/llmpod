@@ -28,6 +28,7 @@ from llmpod.apps.proxyserver.usage_cache import (
     upstream_metrics,
     usage_totals,
 )
+from llmpod.config.enums import UsageSource
 from llmpod.config.operations import (
     IMAGE_OPERATIONS,
     OPENAI_AUDIO_SPEECH,
@@ -147,15 +148,15 @@ def _truncate_strings(obj: Any, max_bytes: int) -> tuple[Any, bool]:
     return walk(obj), truncated
 
 
-def _multimodal_metering(record: RequestLogRecord) -> tuple[str | None, dict | None]:
+def _multimodal_metering(record: RequestLogRecord) -> tuple[UsageSource | None, dict | None]:
     """只记上游实际报告的数值，不把本地媒体时长、成品数或估算值混入对账用量。"""
     usage = record.usage or {}
     if record.operation in TRANSCRIPTION_OPERATIONS:
         source = usage.get("usage_source")
     elif record.operation in IMAGE_OPERATIONS and "images" in usage:
-        source = "delivered"
+        source = UsageSource.DELIVERED
     elif record.operation == OPENAI_AUDIO_SPEECH and usage:
-        source = "estimated" if record.usage_estimated else "upstream"
+        source = UsageSource.ESTIMATED if record.usage_estimated else UsageSource.UPSTREAM
     else:
         return None, None
     return source, upstream_metrics(usage.get("upstream_usage")) or None

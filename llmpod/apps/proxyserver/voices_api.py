@@ -62,9 +62,9 @@ log = logging.getLogger("llmpod.proxyserver.voices")
 _VOICES_FACE_PATH = "/audio/voices"
 
 
-def _voice_error(status: int, message: str) -> JSONResponse:
+def _voice_error(status: int, message: str, code: str = "voice_error") -> JSONResponse:
     """音色面错误体（OpenAI 信封，英文——数据面协议错误惯例）。"""
-    return error_response("openai", status, message, "invalid_request_error", "voice_error")
+    return error_response("openai", status, message, "invalid_request_error", code)
 
 
 def _check_voice_result(resp: httpx.Response, *, deleting: bool = False, local: bool = False) -> None:
@@ -320,7 +320,7 @@ async def handle_voice_create(runtime, request: Request, db, redis):
         # 音色成孤儿——长度前置拦截
         return error_response("openai", 400, "voice name too long", "invalid_request_error", "invalid_voice_name")
     if looks_like_engine_name(display_name):
-        return _voice_error(400, "invalid voice name")
+        return _voice_error(400, "invalid voice name", "invalid_voice_name")
 
     try:
         ctx, entry = await _admit(runtime, request, db, redis, model=model)
@@ -452,7 +452,7 @@ async def handle_voice_delete(runtime, request: Request, db, redis, platform_id:
             )
             await db.flush()
             await db.commit()
-        return _voice_error(404, VOICE_NOT_FOUND_MESSAGE)
+        return _voice_error(404, VOICE_NOT_FOUND_MESSAGE, "voice_not_found")
 
     endpoint = None
     if row.endpoint_id is not None:

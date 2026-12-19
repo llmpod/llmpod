@@ -61,7 +61,7 @@ from llmpod.apps.proxyserver.request_logger import RequestLogRecord
 from llmpod.apps.proxyserver.routing import compute_boundary_hashes, route_reason
 from llmpod.apps.proxyserver.snapshot import MaintenanceState, RouteEntry, RouteTarget
 from llmpod.config.constants import PLATFORM_PROXY_KEY_NAME
-from llmpod.config.enums import AffinityFailoverPolicy
+from llmpod.config.enums import AffinityFailoverPolicy, UsageSource
 from llmpod.config.operations import (
     ANTHROPIC_MESSAGES,
     IMAGE_OPERATIONS,
@@ -1746,7 +1746,7 @@ def _complete_transcription_usage(
     else:
         result["seconds"] = seconds
     result["usage_source"] = source
-    return result, source == "media"
+    return result, source == UsageSource.MEDIA
 
 
 def _complete_stream_usage(

@@ -331,6 +331,22 @@ class TestImageRequestCount:
 
 
 class TestSttSettleSeconds:
+    def test_usage_source_enum_values_pinned(self):
+        from llmpod.config.enums import UsageSource
+
+        assert [m.value for m in UsageSource] == ["delivered", "upstream", "estimated", "media", "missing"]
+
+    def test_stt_settle_returns_usage_source_enum(self):
+        from llmpod.config.enums import UsageSource
+
+        payload = {"__files": [{"field": "file", "size": 128000, "seconds": 10.0}]}
+        seconds, source = stt_settle_seconds(OPENAI_AUDIO_TRANSCRIPTIONS, None, payload)
+        assert (seconds, source) == (10.0, UsageSource.MEDIA) and isinstance(source, UsageSource)
+        seconds, source = stt_settle_seconds(OPENAI_AUDIO_TRANSCRIPTIONS, {"seconds": 5.0}, payload)
+        assert (seconds, source) == (5.0, UsageSource.UPSTREAM) and isinstance(source, UsageSource)
+        seconds, source = stt_settle_seconds(OPENAI_CHAT, None, payload)
+        assert (seconds, source) == (None, UsageSource.MISSING) and isinstance(source, UsageSource)
+
     def test_fallback_only_without_upstream_signal(self):
         payload = {"__files": [{"field": "file", "size": 128000, "seconds": 10.0}]}
         for usage in (None, {}):

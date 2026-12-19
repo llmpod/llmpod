@@ -139,6 +139,20 @@ class AffinityFailoverPolicy(StrEnum):
         return [m.value for m in cls]
 
 
+class UsageSource(StrEnum):
+    """多模态用量来源（= ``request_log.usage_source`` 列值与前端 ``RequestLogUsageSource``）。
+
+    取值即 wire 契约（DB 存储值 / 管理端与租户端日志 DTO / 前端文案映射 key），
+    改名或删除是破坏性变更。
+    """
+
+    DELIVERED = "delivered"  # 图片：按实际交付的终图结算
+    UPSTREAM = "upstream"  # 上游响应里直接报告了用量（token / 秒数）
+    ESTIMATED = "estimated"  # 语音合成：上游未报 token，按输入文本估算
+    MEDIA = "media"  # STT：上游缺时长，按上传音频解析出的媒体时长
+    MISSING = "missing"  # STT：时长缺失，免扣
+
+
 class BodyRetentionMode(StrEnum):
     """调用日志 body 块的轮转方式（= ``settings.body_retention_mode``）。
 

@@ -1636,6 +1636,25 @@ class TestVoices:
         assert resp.status_code == 400
         assert resp.json()["error"]["code"] == "invalid_voice_name"
 
+    async def test_create_rejects_engine_like_name(self, client):
+        """形似引擎唯一名的入参一律拒收，与超宽名同用 invalid_voice_name。"""
+        c, *_ = client
+        resp = await c.post(
+            "/v1/audio/voices",
+            data={"model": "m1", "name": "t0k1abcdef"},
+            files={"audio_sample": ("a.wav", b"fake", "audio/wav")},
+            headers=AUTH,
+        )
+        assert resp.status_code == 400
+        assert resp.json()["error"]["code"] == "invalid_voice_name"
+
+    async def test_delete_nonexistent_voice_404_voice_not_found(self, client):
+        """删除查无此名回 404 + voice_not_found（与合成面错误码统一）。"""
+        c, *_ = client
+        resp = await c.delete("/v1/audio/voices/voice_missing", headers=AUTH)
+        assert resp.status_code == 404
+        assert resp.json()["error"]["code"] == "voice_not_found"
+
     async def test_create_flush_integrity_error_maps_409(self, client, monkeypatch):
         """并发同名注册撞唯一索引（预检后的窗口）：flush 的 IntegrityError 回
         与预检同款 409，不打穿成 500。"""
