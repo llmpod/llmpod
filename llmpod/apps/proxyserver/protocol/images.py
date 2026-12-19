@@ -41,6 +41,11 @@ _COMPLETED = ("image_generation.completed", "image_edit.completed")
 _FAILED = ("error", "image_generation.failed", "image_edit.failed", "image_generation.error", "image_edit.error")
 _IMAGE_EVENTS = _COMPLETED + _FAILED + ("image_generation.partial_image", "image_edit.partial_image")
 
+# SGLang diffusion 的 SamplingParams 只认这几个 quality 词（含别名）；OpenAI 风格的
+# standard/hd/auto/low/medium 会触发上游 ValueError → 500 → 网关归一成 502。网关在
+# 转发给 sglang 前剔除不认识的取值，让引擎用自身默认（lossless）。
+_SGLANG_QUALITY_LEVELS = frozenset({"exact", "lossless", "high", "extra-high"})
+
 
 def _is_image(content: bytes, *, file_size: int | None = None) -> bool:
     """检查图像文件标识，整包还检查尾标记。ZIP 只读成员头，不展开整张图。"""
@@ -199,6 +204,16 @@ class ImagesAdapter(ProtocolAdapter):
         body["model"] = target.served_model
         # vllm_xargs 是 vLLM 私有扩展口（调用方自定义模型 API），不透传
         body.pop("vllm_xargs", None)
+        if target.engine_type == "sglang":
+            # sglang 词表与 OpenAI 不同，剔除不认识的取值，缺省走引擎默认（lossless）。
+            value = body.get("quality")
+            if not (isinstance(value, str) and value.strip().lower() in _SGLANG_QUALITY_LEVELS):
+                body.pop("quality", None)
+            # SGLang 缺省 response_format=url，但平台以 --output-path "" 禁用落盘且未配
+            # 云存储，缺省值必然 400（url requires cloud storage）。客户端（在线调试）不传
+            # response_format 时按 OpenAI 惯例期望拿到图，这里补 b64_json。
+            if "response_format" not in body:
+                body["response_format"] = "b64_json"
         # vLLM-Omni 编辑端点认 mask_image；保留官方 mask，追加同内容别名文件件
         if (
             self._form_face
@@ -220,9 +235,11 @@ class ImagesAdapter(ProtocolAdapter):
         else:
             headers = bearer_headers(target.api_key)
             request_args = {"content": json_payload(body)}
-        # 只覆盖本次图片请求的读超时，让网关先判定超时，避免误触发端点熔断。
+        # 只覆盖本次图片请求的读/写超时，让网关先判定超时，避免误触发端点熔断。
+        # 编辑面是 multipart 上传（最大 64MiB），经 tailscale relay/慢链路写请求体也会
+        # 超过通用 write 超时（30s）→ 被错归为 504 upstream_timeout；图片面统一放宽。
         timeout = httpx.Timeout(client.timeout)
-        timeout.read = settings.upstream_image_timeout + 30.0
+        timeout.read = timeout.write = settings.upstream_image_timeout + 30.0
         request = client.build_request("POST", url, **request_args, headers=headers, timeout=timeout)
         resp = await client.send(request, stream=True)
         content_type = resp.headers.get("content-type", "")

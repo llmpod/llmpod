@@ -1211,7 +1211,7 @@ class TestImages:
         monkeypatch.setattr(settings, "upstream_ttfb_timeout", 0.01)
 
         async def handler(request):
-            assert request.extensions["timeout"] == {"connect": 2, "read": 1230, "write": 3, "pool": 4}
+            assert request.extensions["timeout"] == {"connect": 2, "read": 1230, "write": 1230, "pool": 4}
             await asyncio.sleep(0.03)
             return httpx.Response(200, json={"data": [{"b64_json": _IMAGE_PNG}]})
 

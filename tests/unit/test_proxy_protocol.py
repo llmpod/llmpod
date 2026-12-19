@@ -19,6 +19,7 @@ import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 import zipfile
+from dataclasses import replace
 
 import httpx
 import pytest
@@ -874,6 +875,51 @@ class TestImagesAdapter:
         if not vendor:
             assert b"event: image_edit.completed" in terminal[-1].wire
             assert b'"type": "image_edit.completed"' in terminal[-1].wire
+
+    @pytest.mark.parametrize(
+        "engine_type, quality, expect_quality",
+        [
+            ("sglang", "standard", None),
+            ("sglang", "hd", None),
+            ("sglang", "high", "high"),
+            ("sglang", "lossless", "lossless"),
+            ("vllm", "standard", "standard"),
+        ],
+    )
+    async def test_sglang_quality_normalized(self, engine_type, quality, expect_quality):
+        """SGLang 只认 exact/lossless/high；OpenAI 风格值被剔除以免上游 500。"""
+        captured = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            captured["body"] = json.loads(request.content)
+            return httpx.Response(200, json={"created": 1700000000, "data": [{"b64_json": self._PNG}]})
+
+        target = replace(self._target(), engine_type=engine_type)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler), timeout=10) as client:
+            await self._adapter().forward(
+                client,
+                target,
+                alias_name="m1",
+                payload={"model": "m1", "prompt": "cat", "quality": quality},
+            )
+        assert captured["body"].get("quality") == expect_quality
+
+    @pytest.mark.parametrize(
+        "payload, expect_format",
+        [({"model": "m1", "prompt": "cat"}, "b64_json"), ({"model": "m1", "prompt": "cat", "response_format": "url"}, "url")],
+    )
+    async def test_sglang_response_format_defaults_b64(self, payload, expect_format):
+        """SGLang 缺省 response_format=url 且未配云存储必 400；缺省补 b64_json，显式传值保留。"""
+        captured = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            captured["body"] = json.loads(request.content)
+            return httpx.Response(200, json={"created": 1700000000, "data": [{"b64_json": self._PNG}]})
+
+        target = replace(self._target(), engine_type="sglang")
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler), timeout=10) as client:
+            await self._adapter().forward(client, target, alias_name="m1", payload=payload)
+        assert captured["body"].get("response_format") == expect_format
 
     @pytest.mark.parametrize("index_key", ["index", "image_index"])
     async def test_repeated_and_incomplete_stream_completions(self, index_key):
