@@ -569,6 +569,8 @@ class TestPublishesRoutes:
             [{"until_edge": 512.0, "price": "0.1"}],  # float 上界（计费侧只认 int）
             [{"until_edge": True, "price": "0.1"}],  # bool 上界
             [{"price": 10**28}],  # 超 request_log.cost 列宽（结算溢出丢计量行）
+            [{"price": "NaN"}],  # 非有限价（Decimal 比较会抛 InvalidOperation）
+            [{"price": "Infinity"}],  # 非有限价
             [{"unitl_edge": 512, "price": "0.1"}],  # 键名笔误会被当无上界末档
             [{"until_edge": 0, "price": "0.1"}],  # 非正上界
         ],

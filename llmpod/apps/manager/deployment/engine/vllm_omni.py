@@ -1,4 +1,4 @@
-"""vLLM-Omni 引擎适配器（文生图 / 文生音）。
+"""vLLM-Omni 引擎适配器（文生图 / 语音合成）。
 
 与 ``vllm`` 适配器独立注册：镜像不同（``vllm/vllm-omni``）、入口相同但必须显式给
 ``vllm serve --omni``、启动参数不注入任何 chat 侧 flag，支持单机/多机 nvidia 的
@@ -20,12 +20,12 @@ from llmpod.core.exceptions import LLMPodValidationError
 
 _CATEGORY_LABELS = {
     ModelType.IMAGE: "文生图",
-    ModelType.TTS: "文生音",
+    ModelType.TTS: "语音合成",
 }
 
 
 class VLLMOmniAdapter(VLLMBaseAdapter):
-    """vLLM-Omni 适配器（文生图 / 文生音）。"""
+    """vLLM-Omni 适配器（文生图 / 语音合成）。"""
 
     supported_formats = ["safetensors"]
     supported_protocols = ["openai"]

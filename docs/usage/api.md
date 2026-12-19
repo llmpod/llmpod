@@ -12,7 +12,7 @@
 | OpenAI Responses | `POST` | `/v1/responses` |
 | OpenAI Embeddings | `POST` | `/v1/embeddings` |
 | 图像生成 | `POST` | `/v1/images/generations` |
-| 图像编辑 | `POST` | `/v1/images/edits` |
+| 图生图 | `POST` | `/v1/images/edits` |
 | 语音合成 | `POST` | `/v1/audio/speech` |
 | 音频转写 | `POST` | `/v1/audio/transcriptions` |
 | 音频翻译为英文 | `POST` | `/v1/audio/translations` |
@@ -65,8 +65,8 @@ curl --fail-with-body "$LLMPOD_BASE_URL/v1/chat/completions" \
 
 | 操作 | 请求 | 响应与限制 |
 | --- | --- | --- |
-| 生成图片 | JSON，传 `model`、`prompt`，可指定 `n`、`size` | `n` 为正整数，默认 1。常见响应为 `data[].b64_json` 或 `data[].url` |
-| 编辑图片 | multipart，传 `model`、`prompt`、`image`，多图可重复传 `image[]`，可选 `mask` | 也接受 JSON 的 `images` 数组，可内嵌 base64 data URL。远程 URL 引用默认关闭，不支持 `file_id` |
+| 生成图片 | JSON，传 `model`、`prompt`，可指定 `n`、`size` | `n` 为正整数，默认 1。常见响应为 `data[].b64_json` 或 `data[].url`。单次响应上限 32 MiB，超出返回 502 |
+| 编辑图片（图生图） | multipart，传 `model`、`prompt`、`image`，多图可重复传 `image[]`，可选 `mask` | 也接受 JSON 的 `images` 数组，可内嵌 base64 data URL。远程 URL 引用默认关闭，不支持 `file_id`。单次响应上限同上 |
 | 合成语音 | JSON，传 `model`、`input`，可指定 `voice`、`response_format`、`speed` | 通常返回音频字节。支持流式输出的引擎可用 `stream_format` 选择 `audio` 或 `sse` |
 | 转写或翻译 | multipart，传 `model` 和恰好一个 `file` 文件，转写可指定 `language` | 按 `response_format` 返回 JSON 或文本。翻译接口输出英文 |
 
@@ -75,7 +75,10 @@ curl --fail-with-body "$LLMPOD_BASE_URL/v1/chat/completions" \
 curl --fail-with-body "$LLMPOD_BASE_URL/v1/images/generations" \
   -H "Authorization: Bearer $LLMPOD_API_KEY" \
   -H "Content-Type: application/json" \
-  -d '{"model":"<image-alias>","prompt":"雨后的山谷","n":1,"size":"1024x1024"}'
+  -d '{"model":"<image-alias>","prompt":"雨后的山谷","n":1,"size":"1024x1024"}' > out.json
+
+# 把返回的 base64 解成图片文件（需要 jq）
+jq -r '.data[0].b64_json' out.json | base64 -d > out.png
 
 # 编辑图片，多图时重复传 -F 'image[]=@文件名'
 curl --fail-with-body "$LLMPOD_BASE_URL/v1/images/edits" \

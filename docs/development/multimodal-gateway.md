@@ -70,9 +70,11 @@ JSON 使用 `application/json`，multipart 使用带 `boundary` 的 `multipart/f
 
 | 响应 | 内容 |
 | --- | --- |
-| JSON | `data[]` 中的每张图片含 `b64_json` 或 `url`，可带 `size` |
+| JSON | `data[]` 中的每张图片含 `b64_json` 或 `url`，可带 `size`。网关会剔除上游回传的 `data[].file_path`（容器内路径） |
 | 文件 | 单图或 ZIP 字节，上游提供的 `Content-Disposition` 随文件返回 |
 | `text/event-stream` | 生成用 `image_generation.partial_image`、`image_generation.completed`，编辑用 `image_edit.partial_image`、`image_edit.completed`。预览和终图可分别出现多次。事件 JSON 可直接含 `b64_json`，也可在 `data[]` 内返回终图。兼容 `object="image.edit.chunk"` 且 `type="image"` 的终图。单独的 `[DONE]` 不代表已交付图片 |
+
+图片响应体上限 32 MiB，超限按上游失败处理（HTTP 502，`bad_gateway`）。
 
 ### 语音合成
 
@@ -160,7 +162,7 @@ JSON 使用 `application/json`，multipart 使用带 `boundary` 的 `multipart/f
 | `POST /endpoints/{endpoint_id}/delete` | 删除端点及其路由绑定 |
 | `POST /endpoints/test` | 传 `endpoint_id` 复用已存配置，或直接传 `protocol`、`api_base`、`served_model` 及可选 `api_key`。顶层 `operations` 可覆盖本次探测操作，取首项 |
 
-以下示例登记一个同时支持生成和编辑的外部模型。内置部署支持图像生成、语音转写和语音合成。图像编辑取决于引擎和模型架构。音频翻译可使用支持该操作的外部端点，或本地 vLLM 0.9.2 及以上版本部署的多语言 Whisper。平台对 `.en`、`turbo`、`distil-whisper` 变体只开放转写。
+以下示例登记一个同时支持生成和编辑的外部模型。内置部署支持图像生成、语音转写和语音合成。图生图取决于引擎和模型架构。音频翻译可使用支持该操作的外部端点，或本地 vLLM 0.9.2 及以上版本部署的多语言 Whisper。平台对 `.en`、`turbo`、`distil-whisper` 变体只开放转写。
 
 ```json
 {
@@ -228,7 +230,7 @@ JSON 使用 `application/json`，multipart 使用带 `boundary` 的 `multipart/f
 | `stt_seconds`、`cost` | 十进制字符串或 `null`，分别表示计量秒数和费用（元） |
 | `upstream_usage` | 仅管理端返回，上游报告的用量明细对象或 `null`。租户列表和详情均省略该字段 |
 
-详情中的 `request_body`、`response_body` 受快照开关和保留期限限制。上传文件只记录 `__files` 元信息，原始字节响应只记录 `binary_response` 的 `content_type` 和 `size`。准入拒绝和音色管理请求即使带有请求号，也没有对应的推理计量行。
+详情中的 `request_body`、`response_body` 受快照开关和保留期限限制。上传文件只记录 `__files` 元信息，图片响应中的 `data[].b64_json` 在快照里替换为 `[b64_json omitted: N chars]` 占位符（保留 `url`），原始字节响应只记录 `binary_response` 的 `content_type` 和 `size`。准入拒绝和音色管理请求即使带有请求号，也没有对应的推理计量行。
 
 ## 网关错误
 

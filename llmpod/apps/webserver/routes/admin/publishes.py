@@ -63,7 +63,7 @@ def _validate_image_tiers(tiers: list[dict] | None) -> list[dict] | None:
             price = Decimal(str(tier.get("price")))
         except Exception:
             raise ValueError(f"第 {i} 档 price 不可解析（元/张）") from None
-        if not 0 <= price <= NUMERIC_12_6_MAX:
+        if not price.is_finite() or not 0 <= price <= NUMERIC_12_6_MAX:
             raise ValueError(f"第 {i} 档 price 超出 [0, {NUMERIC_12_6_MAX}]")
         until = tier.get("until_edge")
         if until is None:

@@ -538,3 +538,42 @@ async def test_unknown_commit_outcome_does_not_replay_batch(tmp_path, caplog, fa
     await asyncio.gather(*(logger.log(_record(request_id=key)) for key in ("first", "last")))
     assert attempts == [["first", "last"]]
     assert "commit outcome unknown" in caplog.text
+
+
+class TestImageBodyPlaceholder:
+    """图像响应的 b64 不落块：几 MB 的 base64 会撞 32KB 截断产出不可解析残片。"""
+
+    async def test_b64_replaced_with_placeholder_in_stored_body(self, tmp_path):
+        db = FakeSession()
+        store = LocalFileBodyStore(root=tmp_path)
+        logger = RequestLogger(db_factory=None, store=store, snapshot_enabled=lambda: True)
+
+        big_b64 = "A" * 50_000
+        await logger.log(
+            _record(
+                operation="openai.images_generations",
+                response_payload={
+                    "id": "img-1",
+                    "model": "m1",
+                    "data": [{"b64_json": big_b64, "url": "http://x/1.png"}],
+                },
+            ),
+            db=db,
+        )
+
+        row = db.all(RequestLog)[0]
+        stored = json.loads(store.get(row.response_ref))
+        assert "b64_json omitted" in stored["data"][0]["b64_json"]
+        assert stored["data"][0]["url"] == "http://x/1.png"  # 短 URL 保留供排障
+        assert row.truncated is False  # 未撞截断
+
+    async def test_chat_response_untouched(self, tmp_path):
+        db = FakeSession()
+        store = LocalFileBodyStore(root=tmp_path)
+        logger = RequestLogger(db_factory=None, store=store, snapshot_enabled=lambda: True)
+
+        await logger.log(_record(), db=db)
+
+        row = db.all(RequestLog)[0]
+        stored = json.loads(store.get(row.response_ref))
+        assert stored["choices"][0]["message"]["content"] == "hi"

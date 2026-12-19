@@ -1442,6 +1442,68 @@ class TestImages:
         assert row.cost == Decimal("0.1")
         assert row.status == "success"
 
+    async def test_file_path_stripped_and_logged_without_raw_base64(self, client, monkeypatch, tmp_path):
+        """响应剔除容器内 file_path；落账快照里 b64_json 换成占位符，客户端仍拿完整图。"""
+        c, db, _, app = client
+        _attach_logger(app, db, tmp_path)
+        db.all(Route)[0].image_tiers = [{"until_edge": 1024, "price": "0.1"}]
+
+        def handler(request):
+            return httpx.Response(
+                200,
+                json={
+                    "created": 1700000000,
+                    "data": [{"b64_json": _IMAGE_PNG, "file_path": "/outputs/x.png", "size": "1024x1024"}],
+                },
+            )
+
+        fake_client = httpx.AsyncClient(transport=httpx.MockTransport(handler), timeout=10)
+        monkeypatch.setattr(app_mod, "get_images_client", lambda *a, **k: fake_client)
+
+        resp = await c.post(
+            "/v1/images/generations",
+            json={"model": "m1", "prompt": "a cat", "size": "1024x1024"},
+            headers=AUTH,
+        )
+        assert resp.status_code == 200
+        item = resp.json()["data"][0]
+        assert item["b64_json"] == _IMAGE_PNG
+        assert "file_path" not in item
+
+        await asyncio.gather(*app.state.proxy.log_tasks)
+        (row,) = db.all(RequestLog)
+        stored = json.loads(app.state.proxy.logger._store.get(row.response_ref))
+        assert "b64_json omitted" in stored["data"][0]["b64_json"]
+        assert "file_path" not in stored["data"][0]
+
+    async def test_oversized_image_response_is_502_and_logged_as_error(self, client, monkeypatch, tmp_path):
+        from llmpod.apps.proxyserver.protocol.images import ImagesAdapter
+
+        c, db, _, app = client
+        _attach_logger(app, db, tmp_path)
+        monkeypatch.setattr(ImagesAdapter, "max_response_bytes", 100)
+
+        def handler(request):
+            return httpx.Response(
+                200,
+                json={"created": 1700000000, "data": [{"b64_json": _IMAGE_PNG}], "pad": "x" * 200},
+            )
+
+        fake_client = httpx.AsyncClient(transport=httpx.MockTransport(handler), timeout=10)
+        monkeypatch.setattr(app_mod, "get_images_client", lambda *a, **k: fake_client)
+
+        resp = await c.post(
+            "/v1/images/generations",
+            json={"model": "m1", "prompt": "a cat"},
+            headers=AUTH,
+        )
+        assert resp.status_code == 502
+        assert resp.json()["error"]["code"] == "bad_gateway"
+        await asyncio.gather(*app.state.proxy.log_tasks)
+        (row,) = db.all(RequestLog)
+        assert row.status == "error" and row.http_status == 502
+        assert not row.image_count and not row.cost
+
     @pytest.mark.parametrize("n", [False, 0, -1, "1.5", "9" * 5000])
     async def test_invalid_count_rejected_before_forward(self, client, monkeypatch, n):
         c, *_ = client

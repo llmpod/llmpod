@@ -141,6 +141,10 @@ class Settings(BaseSettings):
     # 「两次读之间」，滴答式上游能逐段续命把一次人工操作拖成分钟级。探测是同步等结论的
     # 交互动作，按总时长收敛才符合直觉（长上下文/冷启动模型请上调）。
     endpoint_probe_timeout: float = 15.0
+    # 图像端点探测的墙钟上限（秒）。文生图真实出图远比最小 chat 应答慢：单卡 1024²
+    # 常见 2–50s，冷启动 warmup 更久。沿用 15s 会把能用的端点判成不通（假阴性），
+    # 故单独一档；不改全局默认是因为那会让普通 chat 探测失败也阻塞两分钟。
+    endpoint_probe_image_timeout: float = 120.0
 
     # ===== 会话亲和（前缀 → 端点绑定，提升上游 KV / prompt 缓存命中）=====
     # 把同一会话的连续请求路由回同一上游：引擎侧前缀缓存（vLLM/SGLang 自动前缀缓存、
@@ -227,6 +231,7 @@ class Settings(BaseSettings):
         # 0/负值会让 asyncio.timeout 在首个挂起点立即取消——每个探测都「超时」却从未
         # 发过网络请求，症状极像上游不可达。钳到下限 1s，配置写错退化成保守行为
         self.endpoint_probe_timeout = max(1.0, self.endpoint_probe_timeout)
+        self.endpoint_probe_image_timeout = max(1.0, self.endpoint_probe_image_timeout)
         return self
 
     # ===== 安全 =====

@@ -570,3 +570,93 @@ async def test_speech_probe_does_not_retry_service_errors(monkeypatch, status):
     result = await probe_endpoint(probe_target(operation=OPENAI_AUDIO_SPEECH))
     assert result.status_code == status and not result.healthy
     assert len(seen) == 1
+
+
+def _image_ok_body(b64_len: int = 16) -> str:
+    """合法 PNG 的 b64（has_image 会校验图像文件标识）；要超 64KB 时重复多张。"""
+    base = base64.b64encode(endpoint_probe._PROBE_PNG).decode()
+    count = max(1, b64_len // len(base))
+    return json.dumps({"created": 1, "data": [{"b64_json": base}] * count})
+
+
+class TestImageProbe:
+    async def test_generation_probe_request_body(self, monkeypatch):
+        """文生图探测固定短 prompt、256x256、n=1、显式 b64_json。"""
+        seen = install_probe_transport(monkeypatch, replies(200, _image_ok_body()))
+
+        result = await probe_endpoint(probe_target(operation=OPENAI_IMAGES_GENERATIONS, served_model="flux"))
+
+        assert result.healthy is True
+        assert seen[0].url.path.endswith("/images/generations")
+        body = json.loads(seen[0].content)
+        assert body["model"] == "flux"
+        assert body["prompt"]
+        assert body["size"] == "256x256"
+        assert body["n"] == 1
+        assert body["response_format"] == "b64_json"
+
+    async def test_edits_probe_request_body(self, monkeypatch):
+        """图片编辑探测同时带 size 与 response_format，文件件保留。"""
+        seen = install_probe_transport(monkeypatch, replies(200, _image_ok_body()))
+
+        result = await probe_endpoint(probe_target(operation=OPENAI_IMAGES_EDITS, served_model="flux"))
+
+        assert result.healthy is True
+        assert seen[0].url.path.endswith("/images/edits")
+        assert "multipart/form-data; boundary=" in seen[0].headers["content-type"]
+        content = seen[0].content
+        assert b'name="model"\r\n\r\nflux' in content
+        assert b'name="size"\r\n\r\n256x256' in content
+        assert b'name="response_format"\r\n\r\nb64_json' in content
+        assert b'name="image"' in content
+
+    async def test_image_probe_rejects_response_without_image(self, monkeypatch):
+        install_probe_transport(monkeypatch, replies(200, '{"data":[{"revised_prompt":"x"}]}'))
+
+        result = await probe_endpoint(probe_target(operation=OPENAI_IMAGES_GENERATIONS))
+
+        assert result.healthy is False
+        assert "图像" in (result.detail or "")
+
+    async def test_image_probe_accepts_url_response(self, monkeypatch):
+        install_probe_transport(monkeypatch, replies(200, '{"data":[{"url":"http://x/1.png"}]}'))
+
+        result = await probe_endpoint(probe_target(operation=OPENAI_IMAGES_GENERATIONS))
+
+        assert result.healthy is True
+
+    async def test_image_probe_uses_its_own_body_cap(self, monkeypatch):
+        """大型 b64 在图像上限内应判健康；chat 的 64KB 会误杀。"""
+        big = _image_ok_body(b64_len=200_000)
+        install_probe_transport(monkeypatch, replies(200, big))
+
+        result = await probe_endpoint(probe_target(operation=OPENAI_IMAGES_GENERATIONS))
+
+        assert result.healthy is True
+
+    async def test_image_probe_uses_its_own_timeout(self, monkeypatch):
+        """文生图慢（单卡常见 2–50s、冷启动更久），不能用 chat 的 15s 判死。"""
+        captured: dict = {}
+        real_cls = httpx.AsyncClient
+
+        def _client(*_a, **kw):
+            captured["timeout"] = kw.get("timeout")
+            return real_cls(transport=httpx.MockTransport(replies(200, _image_ok_body())))
+
+        import types
+
+        monkeypatch.setattr(
+            endpoint_probe,
+            "httpx",
+            types.SimpleNamespace(
+                AsyncClient=_client,
+                HTTPError=httpx.HTTPError,
+                InvalidURL=httpx.InvalidURL,
+                TimeoutException=httpx.TimeoutException,
+            ),
+        )
+
+        await probe_endpoint(probe_target(operation=OPENAI_IMAGES_GENERATIONS))
+
+        assert captured["timeout"] == endpoint_probe.settings.endpoint_probe_image_timeout
+        assert captured["timeout"] != endpoint_probe.settings.endpoint_probe_timeout

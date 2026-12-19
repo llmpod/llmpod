@@ -85,6 +85,14 @@ _DETAIL_BYTES = _DETAIL_LIMIT * 4
 # 探测响应体的字节上限：流式收体、超限即断——非流式会把整个响应物化进内存，错配地址
 # （文件服务/大 blob）在墙钟内可灌满管理端内存。最小探测应答（含错误信封）远小于此。
 _PROBE_BODY_BYTES = 64 * 1024
+# 图像探测的提示词与尺寸：太短可能被上游前置校验拒，256 是多数 pipeline 能接受的点
+# （更小会撞边长对齐要求）。
+_IMAGE_PROBE_PROMPT = "a red apple on a white background"
+_IMAGE_PROBE_SIZE = "256x256"
+# 图像探测的响应体上限：一张 256×256 PNG 的 base64 就可能上百 KB，1024² 更是 MB 级。
+# 与网关的响应上限同值；**不复用** _PROBE_BODY_BYTES——把 chat 的上限抬到 32MB 会放大
+# 普通探测的内存风险，也改变了现有用例的语义。
+_IMAGE_PROBE_BODY_BYTES = 32 * 1024 * 1024
 # 模型清单响应体的字节上限：清单比最小探测应答大得多（聚合网关数百模型 × 每条
 # 百余字节），探测的 64KB 会误杀；1MiB 覆盖千级模型仍远离内存风险。
 _MODELS_BODY_BYTES = 1024 * 1024
@@ -267,13 +275,18 @@ async def probe_endpoint(target: ProbeTarget) -> EndpointProbeResult:
         raise LLMPodValidationError(f"端点地址无法解析（api_base={target.api_base!r}）：{e}") from e
     limit = _PROBE_BODY_BYTES
     if target.operation in IMAGE_OPERATIONS:
-        limit = 16 * 1024 * 1024
+        limit = _IMAGE_PROBE_BODY_BYTES
     elif target.operation == OPENAI_AUDIO_SPEECH:
         limit = 4 * 1024 * 1024
+    timeout_s = (
+        settings.endpoint_probe_image_timeout
+        if target.operation in IMAGE_OPERATIONS
+        else settings.endpoint_probe_timeout
+    )
     started = time.perf_counter()
     try:
-        async with asyncio.timeout(settings.endpoint_probe_timeout):
-            async with httpx.AsyncClient(timeout=settings.endpoint_probe_timeout) as client:
+        async with asyncio.timeout(timeout_s):
+            async with httpx.AsyncClient(timeout=timeout_s) as client:
                 for args in _probe_variants(target, request_args):
                     status_code, mime, body_bytes, overflow = await _read_probe(client, url, args, limit)
                     # 仅参数不兼容时尝试另一种语音请求。所有尝试共用墙钟上限。
@@ -287,14 +300,14 @@ async def probe_endpoint(target: ProbeTarget) -> EndpointProbeResult:
         return EndpointProbeResult(
             healthy=False,
             url=url,
-            detail=f"探测超时（超过 {settings.endpoint_probe_timeout:g}s，{type(e).__name__}）",
+            detail=f"探测超时（超过 {timeout_s:g}s，{type(e).__name__}）",
             elapsed_ms=_ms(started),
         )
     except TimeoutError:
         return EndpointProbeResult(
             healthy=False,
             url=url,
-            detail=f"探测超时（超过 {settings.endpoint_probe_timeout:g}s）",
+            detail=f"探测超时（超过 {timeout_s:g}s）",
             elapsed_ms=_ms(started),
         )
     except httpx.HTTPError as e:
@@ -304,15 +317,29 @@ async def probe_endpoint(target: ProbeTarget) -> EndpointProbeResult:
     text = body_bytes[:_DETAIL_BYTES].decode("utf-8", "replace")
     if 200 <= status_code < 300 and not overflow:
         if not _valid_probe_response(target.operation, mime, body_bytes):
+            if target.operation in IMAGE_OPERATIONS:
+                # 保留上游原文：形状不对时运维要靠它判断是「不认这个接口」还是「参数被拒」，
+                # 一句固定文案会把排障线索全抹掉（与其余失败分支「不翻译上游」同口径）
+                detail = (
+                    "图像生成应答缺少 data[0].b64_json/url（已强制 response_format=b64_json）："
+                    f"{_clamp(text)}"
+                )
+            else:
+                detail = _clamp(text)
             return EndpointProbeResult(
-                healthy=False, url=url, status_code=status_code, detail=_clamp(text), elapsed_ms=elapsed_ms
+                healthy=False, url=url, status_code=status_code, detail=detail, elapsed_ms=elapsed_ms
             )
         return EndpointProbeResult(healthy=True, url=url, status_code=status_code, elapsed_ms=elapsed_ms)
     if overflow:
         # 超字节上限的响应不是最小探测应答该有的形状（错配地址指向文件服务/大 blob）；
         # 流式收体即断，整包从未进内存。status_code 置 None：这是**我方的体量判据**
         # 不是上游的拒绝应答，/test 的写回条件（上游真的应答过）不该把它当 down 依据
-        reason = "不是最小 chat 应答的形状" if target.operation == OPENAI_CHAT else "无法验证探测结果"
+        if target.operation == OPENAI_CHAT:
+            reason = "不是最小 chat 应答的形状"
+        elif target.operation in IMAGE_OPERATIONS:
+            reason = "不是图像生成应答的形状"
+        else:
+            reason = "无法验证探测结果"
         return EndpointProbeResult(
             healthy=False,
             url=url,
@@ -426,7 +453,13 @@ def _probe_request(target: ProbeTarget) -> dict:
         }
     if op == OPENAI_IMAGES_EDITS:
         return {
-            "data": {"model": model, "prompt": "Add a white dot", "n": "1"},
+            "data": {
+                "model": model,
+                "prompt": _IMAGE_PROBE_PROMPT,
+                "size": _IMAGE_PROBE_SIZE,
+                "n": "1",
+                "response_format": "b64_json",
+            },
             "files": {"image": ("probe.png", _PROBE_PNG, "image/png")},
             "headers": bearer_auth_headers(target.api_key),
         }
@@ -437,7 +470,13 @@ def _probe_request(target: ProbeTarget) -> dict:
         if settings.endpoint_probe_voice:
             body["voice"] = settings.endpoint_probe_voice
     elif op == OPENAI_IMAGES_GENERATIONS:
-        body = {"model": model, "prompt": "A white dot", "n": 1, "response_format": "b64_json"}
+        body = {
+            "model": model,
+            "prompt": _IMAGE_PROBE_PROMPT,
+            "size": _IMAGE_PROBE_SIZE,
+            "n": 1,
+            "response_format": "b64_json",
+        }
     elif op == OPENAI_RESPONSES:
         body = {"model": model, "input": _PROBE_PROMPT, "max_output_tokens": 16}
     elif op == OPENAI_EMBEDDINGS:

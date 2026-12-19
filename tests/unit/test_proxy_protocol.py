@@ -1011,3 +1011,121 @@ def test_large_wire_json_preserves_extensions_and_encoding_errors(buffer):
     assert json_payload(payload) == json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode(
         "utf8", "surrogatepass"
     )
+
+
+class TestImagesResponseShaping:
+    """图像响应整形：剔除 data[*].file_path，保留其余扩展字段；响应体超上限归一上游异常。"""
+
+    _PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+
+    def _adapter(self):
+        from llmpod.apps.proxyserver.protocol.images import ImagesAdapter
+
+        return ImagesAdapter(face_path="/v1/images/generations")
+
+    def _target(self) -> RouteTarget:
+        return RouteTarget(
+            endpoint_id=1,
+            deployment_id="dep-1",
+            api_base="http://upstream",
+            path=None,
+            served_model="internal-m1",
+            engine_type="vllm",
+            weight=1,
+            priority=0,
+        )
+
+    async def test_file_path_stripped_from_json_with_model(self):
+        def handler(request):
+            return httpx.Response(
+                200,
+                json={
+                    "model": "internal-m1",
+                    "data": [{"b64_json": self._PNG, "file_path": "/outputs/x.png", "size": "1024x1024"}],
+                    "peak_memory_mb": 12.5,
+                },
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            result = await self._adapter().forward(
+                client, self._target(), alias_name="m1", payload={"model": "m1", "prompt": "cat"}
+            )
+        assert result.body["model"] == "m1"
+        assert "file_path" not in result.body["data"][0]
+        assert result.body["data"][0]["b64_json"] == self._PNG
+        assert result.body["data"][0]["size"] == "1024x1024"
+        assert result.body["peak_memory_mb"] == 12.5
+
+    async def test_file_path_stripped_from_json_without_model(self):
+        """无 model 键时原本走原始字节透传；存在 file_path 必须回整形 dict。"""
+        payload = {
+            "created": 1700000000,
+            "data": [{"b64_json": self._PNG, "file_path": "/outputs/x.png"}],
+        }
+
+        def handler(request):
+            return httpx.Response(200, json=payload)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            result = await self._adapter().forward(
+                client, self._target(), alias_name="m1", payload={"model": "m1", "prompt": "cat"}
+            )
+        assert result.raw is None
+        assert "file_path" not in result.body["data"][0]
+        assert result.body["data"][0]["b64_json"] == self._PNG
+
+    async def test_file_path_stripped_from_sse_event(self):
+        frame = {
+            "type": "image_generation.completed",
+            "model": "internal-m1",
+            "b64_json": self._PNG,
+            "file_path": "/outputs/x.png",
+        }
+        wire = f"data: {json.dumps(frame)}\n\n"
+
+        def handler(request):
+            return httpx.Response(200, content=wire, headers={"content-type": "text/event-stream"})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            result = await self._adapter().forward(
+                client, self._target(), alias_name="m1", payload={"model": "m1", "stream": True}
+            )
+            events = [event async for event in result.stream]
+        assert events
+        assert b"file_path" not in events[0].wire
+        assert b"/outputs/x.png" not in events[0].wire
+        assert b'"model": "m1"' in events[0].wire
+
+    async def test_oversized_response_raises_and_is_upstream_error(self, monkeypatch):
+        from llmpod.apps.proxyserver.protocol.images import ImageResponseTooLarge
+
+        adapter = self._adapter()
+        monkeypatch.setattr(adapter, "max_response_bytes", 100)
+
+        def handler(request):
+            return httpx.Response(
+                200,
+                json={"data": [{"b64_json": self._PNG}], "pad": "x" * 200},
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            with pytest.raises(ImageResponseTooLarge):
+                await adapter.forward(client, self._target(), alias_name="m1", payload={"model": "m1", "prompt": "cat"})
+        assert ImageResponseTooLarge in adapter.upstream_errors
+
+    async def test_declared_content_length_over_limit_fails_before_read(self):
+        from llmpod.apps.proxyserver.protocol.images import ImageResponseTooLarge
+
+        adapter = self._adapter()
+        adapter.max_response_bytes = 10
+
+        def handler(request):
+            return httpx.Response(
+                200,
+                headers={"content-type": "application/json", "content-length": "999999999"},
+                content=b"{}",
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            with pytest.raises(ImageResponseTooLarge):
+                await adapter.forward(client, self._target(), alias_name="m1", payload={"model": "m1", "prompt": "cat"})

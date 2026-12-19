@@ -92,6 +92,26 @@ def has_image(item: object) -> bool:
     return _item_size(item, "") is not None
 
 
+def _strip_file_path(payload: dict) -> dict:
+    """剔除上游回传的容器内路径（data[*].file_path 与事件顶层 file_path）。"""
+    changed = False
+    out = dict(payload)
+    if "file_path" in out:
+        out.pop("file_path")
+        changed = True
+    data = out.get("data")
+    if isinstance(data, list):
+        items = []
+        for item in data:
+            if isinstance(item, dict) and "file_path" in item:
+                item = {k: v for k, v in item.items() if k != "file_path"}
+                changed = True
+            items.append(item)
+        if changed:
+            out["data"] = items
+    return out if changed else payload
+
+
 class _ImageDelivery:
     """按终图累计用量。只在请求未指定明确尺寸时按实际尺寸分组。"""
 
@@ -173,11 +193,18 @@ class InvalidImageResponse(ValueError):
     """上游已响应但未交付图像。与 JSON 解析错误同属请求级失败。"""
 
 
+class ImageResponseTooLarge(Exception):
+    """上游图像响应超过平台允许的最大字节数（我方判据，不是上游拒绝）。"""
+
+
 class ImagesAdapter(ProtocolAdapter):
     """文生图 / 图片编辑适配：generations JSON 入站、edits multipart 入站，响应同构。"""
 
     protocol = "openai"
-    upstream_errors = ProtocolAdapter.upstream_errors + (InvalidImageResponse,)
+    upstream_errors = ProtocolAdapter.upstream_errors + (InvalidImageResponse, ImageResponseTooLarge)
+    # 响应体上限：32 MiB。b64 编码后单张 1024² PNG 约 1–3 MB，n 较大时线性增长。
+    # 写成模块常量而非设置项：当前没有按部署调参的需求，可配置会多一个无人改的旋钮。
+    max_response_bytes = 32 * 1024 * 1024
     # 图片 SSE 无 [DONE] 尾哨兵（终态信号是 ``*.completed`` 事件）：靠
     # finish_reason 帧证明正常完成，未见即按中断计
     requires_terminal_event = True
@@ -244,6 +271,12 @@ class ImagesAdapter(ProtocolAdapter):
         resp = await client.send(request, stream=True)
         content_type = resp.headers.get("content-type", "")
         mime = content_type.partition(";")[0].strip().lower()
+        declared = resp.headers.get("content-length")
+        if resp.is_success and declared and declared.isdigit() and int(declared) > self.max_response_bytes:
+            await resp.aclose()
+            raise ImageResponseTooLarge(
+                f"image response content-length {declared} exceeds {self.max_response_bytes}"
+            )
         if resp.is_success and self.is_streaming(payload) and mime == "text/event-stream":
             return await eager_stream(self._stream_images_sse(resp, payload, alias_name))
 
@@ -253,6 +286,8 @@ class ImagesAdapter(ProtocolAdapter):
         finally:
             await resp.aclose()
         resp.raise_for_status()
+        if len(resp.content) > self.max_response_bytes:
+            raise ImageResponseTooLarge(f"image response body exceeds {self.max_response_bytes} bytes")
         delivery = _ImageDelivery(payload)
         if mime == "application/json" or mime.endswith("+json"):
             try:
@@ -264,6 +299,9 @@ class ImagesAdapter(ProtocolAdapter):
             if not delivery.add_batch(dumped.get("data"), dumped.get("size")):
                 raise InvalidImageResponse("no image in upstream response")
             usage = delivery.usage(dumped.get("usage"))
+            stripped = _strip_file_path(dumped)
+            if stripped is not dumped:
+                return ForwardResult(body=rewrite_model_if_present(stripped, alias_name), usage=usage)
             if "model" in dumped:
                 return ForwardResult(body=rewrite_model_if_present(dumped, alias_name), usage=usage)
             # 多 MB 的 b64_json 不需改写时保留原始字节。
@@ -298,6 +336,7 @@ class ImagesAdapter(ProtocolAdapter):
                     yield _stream_error("invalid upstream image event")
                     return
                 parsed = rewrite_model_if_present(parsed, alias_name)
+                parsed = _strip_file_path(parsed)
                 etype = parsed.get("type") or event
                 if event in _IMAGE_EVENTS and etype != event and (event in _COMPLETED or etype in _COMPLETED):
                     yield _stream_error("conflicting upstream image event type")

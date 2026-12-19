@@ -122,6 +122,32 @@ class RequestLogRecord:
     image_size: str | None = None
 
 
+def sanitize_response_payload(operation: str, payload: Any) -> Any:
+    """落账前把图像 base64 换成占位符（只改快照副本，不影响回给客户端的响应）。
+
+    主流图像响应单张 b64 有 1–8 MB，撞 32KB 单字段截断后会写出**不可解析的残片**，
+    既占块容量又毫无排障价值。换成 ``[b64_json omitted: N chars]`` 保留「有图」这个
+    事实；``url`` 很短且能直接复现，保留。
+    """
+    if operation not in IMAGE_OPERATIONS or not isinstance(payload, dict):
+        return payload
+    data = payload.get("data")
+    if not isinstance(data, list):
+        return payload
+    # 无一张带 b64 时原样返回（不新建列表）：这个函数在每次落账的热路径上
+    if not any(isinstance(i, dict) and isinstance(i.get("b64_json"), str) and i["b64_json"] for i in data):
+        return payload
+    out = dict(payload)
+    items = []
+    for item in data:
+        if isinstance(item, dict) and isinstance(item.get("b64_json"), str) and item["b64_json"]:
+            item = dict(item)
+            item["b64_json"] = f"[b64_json omitted: {len(item['b64_json'])} chars]"
+        items.append(item)
+    out["data"] = items
+    return out
+
+
 def _truncate_strings(obj: Any, max_bytes: int) -> tuple[Any, bool]:
     """递归截断超长字段：字符串按 max_bytes 截断，数组按条数上限截断（超限标 truncated）。"""
     truncated = False
@@ -320,7 +346,9 @@ class RequestLogger:
         req_trunc = resp_trunc = False
         if snapshot_enabled:
             req_obj, req_trunc = _truncate_strings(record.request_payload, self._max_field_bytes)
-            resp_obj, resp_trunc = _truncate_strings(record.response_payload, self._max_field_bytes)
+            resp_obj, resp_trunc = _truncate_strings(
+                sanitize_response_payload(record.operation, record.response_payload), self._max_field_bytes
+            )
             try:
                 if req_obj is not None:
                     request_ref = self._store.put(lenient_utf8(canonical_json(req_obj)))
