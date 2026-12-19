@@ -290,6 +290,38 @@ async def test_vllm_stt_text_keeps_usage(monkeypatch, billed_audio, face, local)
 
 
 @pytest.mark.parametrize("face", ["transcriptions", "translations"])
+@pytest.mark.parametrize("local", [True, False])
+async def test_vllm_stt_text_plain_json_envelope_extracts_text_and_keeps_usage(monkeypatch, billed_audio, face, local):
+    """纯文本 Content-Type 下误发 JSON 信封：按 text 响应解包并保留上游用量。"""
+    c, db, _, app, held = billed_audio
+    if not local:
+        db.all(ModelEndpoint)[0].deployment_id = None
+    result = {"text": "你好，世界", "usage": {"type": "duration", "seconds": 3}}
+    async with AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _: httpx.Response(200, content=json.dumps(result).encode(), headers={"content-type": "text/plain"})
+        )
+    ) as upstream:
+        monkeypatch.setattr(app_mod, "get_transcriptions_client", lambda *_: upstream)
+        resp = await c.post(
+            f"/v1/audio/{face}",
+            data={"model": "m1", "response_format": "text"},
+            files={"file": ("clip.mp3", b"test", "audio/mpeg")},
+            headers=AUTH,
+        )
+    assert resp.status_code == 200
+    assert resp.headers["content-type"].startswith("text/plain")
+    if local:
+        assert resp.text == result["text"]
+    else:
+        assert resp.text == json.dumps(result)
+    await asyncio.gather(*app.state.proxy.log_tasks)
+    assert db.all(RequestLog)[0].stt_seconds == (3 if local else None)
+    if local:
+        assert held.settle.await_args.args[0] == Decimal("0.75")
+
+
+@pytest.mark.parametrize("face", ["transcriptions", "translations"])
 @pytest.mark.parametrize(
     ("wire", "expected_status", "seconds"),
     [

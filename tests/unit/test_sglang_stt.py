@@ -2,8 +2,9 @@
 
 SGLang 主库把 ASR 模型当普通 LLM 服务（内置后端只有 llm/diffusion，
 ``/v1/audio/transcriptions`` 自 0.5.10 起），故不需要 ``--model-type``。
-本文件锁定：类别放行、只声明转写面（无 TTS）、启动参数只带最小骨架、
-版本门（0.5.10）与 tp/pp/多机的拓扑口径。
+本文件锁定：只声明转写面（无 TTS）、启动参数只带最小骨架、版本门（0.5.10）
+与 SGLang 专属的多机/并行参数拼装。类别与任务词表、并行与多机声明等共用口径
+在 ``test_engine_capabilities.py`` 按引擎参数化覆盖。
 
 TTS（文生音）不在 SGLang 主包里，需独立 sglang-omni 镜像；当前上游镜像跑不通，
 平台暂不宣称支持，故本文件不覆盖。
@@ -14,28 +15,11 @@ from __future__ import annotations
 import pytest
 
 from llmpod.apps.manager.deployment.engine import get_adapter
-from llmpod.apps.manager.deployment.recommend import recommend_engine
 from llmpod.apps.manager.deployment.schemas import InstanceSpec, Topology
 from llmpod.config.enums import ModelType
 from llmpod.config.operations import OPENAI_AUDIO_TRANSCRIPTIONS, OPENAI_AUDIO_SPEECH
 from llmpod.core.exceptions import LLMPodValidationError
-
-
-def _stt_instance(tp: int = 1, port: int = 8000, model_path: str = "/models/whisper", served: str = "whisper"):
-    return InstanceSpec(
-        instance_id="i1",
-        engine_instance_id="e1",
-        node_rank=0,
-        rank=0,
-        role="full",
-        tp=tp,
-        pp=1,
-        nnodes=1,
-        port=port,
-        model_path=model_path,
-        served_model_name=served,
-        task="transcription",  # = SGLangAdapter.task_for("stt")
-    )
+from tests.unit._fakes import stt_instance as _stt_instance
 
 
 def _stt_args(*, engine_version: str | None = "0.5.23", extra_args: list[str] | None = None, **kw) -> list[str]:
@@ -46,11 +30,6 @@ def _stt_args(*, engine_version: str | None = "0.5.23", extra_args: list[str] | 
 
 
 class TestCapabilities:
-    def test_stt_category_declared(self):
-        a = get_adapter("sglang")
-        assert ModelType.STT in a.supported_categories
-        a.validate_category(ModelType.STT)  # 不抛
-
     def test_stt_operation_declared_without_tts(self):
         """只声明转写面：SGLang 主库没有 /v1/audio/speech（TTS 在独立 sglang-omni 包）。"""
         a = get_adapter("sglang")
@@ -59,21 +38,6 @@ class TestCapabilities:
 
     def test_stt_protocols_openai_only(self):
         assert get_adapter("sglang").protocols_for(ModelType.STT) == ["openai"]
-
-    def test_stt_task_vocabulary(self):
-        a = get_adapter("sglang")
-        assert a.task_for(ModelType.STT) == "transcription"
-        assert a.category_for_task("transcription") == ModelType.STT
-
-    def test_stt_still_recommends_vllm(self):
-        """SGLang 音频未实测，默认推荐仍取注册顺序在前的 vLLM。"""
-        assert recommend_engine("stt") == "vllm"
-
-    def test_stt_parallel_vocabulary_tp_pp(self):
-        assert get_adapter("sglang").supported_parallel_at("0.5.23", model_type=ModelType.STT) == ["tp", "pp"]
-
-    def test_stt_multinode_supported(self):
-        assert get_adapter("sglang").supports_multinode_for(ModelType.STT) is True
 
     def test_stt_uses_llm_entrypoint(self):
         """转写在 llm 后端上，入口仍是 launch_server 模块（不是 sglang serve 子命令）。"""
@@ -129,13 +93,6 @@ class TestSttStartArgs:
         assert args[args.index("--node-rank") + 1] == "0"
         assert args[args.index("--dist-init-addr") + 1] == "10.0.0.1:29501"
         assert args[args.index("--tp-size") + 1] == "2"
-
-    def test_multinode_structure_expand_accepts(self):
-        insts = get_adapter("sglang").expand_topology(Topology(tp=2, nnodes=2), model_type=ModelType.STT)
-        assert len(insts) == 2
-
-    def test_pp_validated_for_stt(self):
-        get_adapter("sglang").validate_parallel(Topology(tp=1, pp=2), model_type=ModelType.STT)
 
     def test_extra_args_appended(self):
         args = _stt_args(extra_args=["--dtype", "half"])

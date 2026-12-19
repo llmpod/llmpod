@@ -212,6 +212,50 @@ def test_transcription_parallel_limits_match_launch(engine, shape):
     assert adapter.generate_start_args(inst, Topology(tp=2, **shape), {})
 
 
+@pytest.mark.parametrize("engine", ["vllm", "sglang"])
+def test_stt_category_declared(engine):
+    from llmpod.config.enums import ModelType
+
+    a = get_adapter(engine)
+    assert ModelType.STT in a.supported_categories
+    a.validate_category(ModelType.STT)
+
+
+@pytest.mark.parametrize("engine", ["vllm", "sglang"])
+def test_stt_task_vocabulary(engine):
+    from llmpod.config.enums import ModelType
+
+    a = get_adapter(engine)
+    assert a.task_for(ModelType.STT) == "transcription"
+    assert a.category_for_task("transcription") == ModelType.STT
+
+
+def test_stt_recommends_vllm():
+    from llmpod.apps.manager.deployment.recommend import recommend_engine
+
+    assert recommend_engine("stt") == "vllm"
+
+
+@pytest.mark.parametrize(("engine", "version"), [("vllm", "0.34.0"), ("sglang", "0.5.23")])
+def test_stt_parallel_and_multinode_declared(engine, version):
+    from llmpod.config.enums import ModelType
+
+    a = get_adapter(engine)
+    assert a.supported_parallel_at(version, model_type=ModelType.STT) == ["tp", "pp"]
+    assert a.supports_multinode_for(ModelType.STT) is True
+    assert a.supports_multinode_at(version, model_type=ModelType.STT) is True
+
+
+@pytest.mark.parametrize("engine", ["vllm", "sglang"])
+def test_stt_expand_topology_and_validate_parallel(engine):
+    from llmpod.apps.manager.deployment.schemas import Topology
+    from llmpod.config.enums import ModelType
+
+    a = get_adapter(engine)
+    assert len(a.expand_topology(Topology(tp=2, nnodes=2), model_type=ModelType.STT)) == 2
+    a.validate_parallel(Topology(tp=1, pp=2), model_type=ModelType.STT)
+
+
 def test_sglang_image_parallel_limits_match_launch():
     """图像（diffusion）已声明多机与 pp：能力回显与组装参数一致。"""
     from llmpod.apps.manager.deployment.schemas import InstanceSpec, Topology

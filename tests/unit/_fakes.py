@@ -122,6 +122,26 @@ def route_target(endpoint_id, priority=0, weight=1, operations=None):
     )
 
 
+def stt_instance(tp: int = 1, port: int = 8000, model_path: str = "/models/whisper", served: str = "whisper"):
+    """STT 适配器用例共用的 InstanceSpec 替身（vLLM / SGLang 语音转写测试共用，避免各造一份）。"""
+    from llmpod.apps.manager.deployment.schemas import InstanceSpec
+
+    return InstanceSpec(
+        instance_id="i1",
+        engine_instance_id="e1",
+        node_rank=0,
+        rank=0,
+        role="full",
+        tp=tp,
+        pp=1,
+        nnodes=1,
+        port=port,
+        model_path=model_path,
+        served_model_name=served,
+        task="transcription",  # = VLLMAdapter/SGLangAdapter.task_for("stt")
+    )
+
+
 class FakeSession:
     """按实体分桶的最小 async session（inspect 系直调用例共用）。
 

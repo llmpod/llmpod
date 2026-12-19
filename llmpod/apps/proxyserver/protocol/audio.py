@@ -216,6 +216,18 @@ class TranscriptionsAdapter(ProtocolAdapter):
             obj = _json_object(resp.content)
             if not resp.content.strip() or (obj is not None and not is_transcription_result(obj)):
                 raise InvalidTranscriptionResponse("no upstream transcription")
+            if (
+                obj is not None
+                and target.deployment_id
+                and target.engine_type == "vllm"
+                and body.get("response_format") == "text"
+            ):
+                # 部分 vLLM 版本接受 text 却仍返回 JSON 信封，且 Content-Type 标成纯文本。
+                return ForwardResult(
+                    raw=lenient_utf8(obj["text"]),
+                    raw_content_type="text/plain",
+                    usage=_transcription_usage(obj),
+                )
             # 纯文本响应没有上游用量，结算时使用解析出的媒体时长。
             return ForwardResult(raw=resp.content, raw_content_type=content_type)
         dumped = parse_wire_json(resp.content, cache_keys=True)
