@@ -4674,7 +4674,7 @@
         "*k40*",
         "*turing*"
       ],
-      "default": true,
+      "default": false,
       "notes": "驱动 ≥580；未实测"
     },
     {
@@ -4702,8 +4702,8 @@
         "*k40*",
         "*turing*"
       ],
-      "default": false,
-      "notes": "驱动 ≥580；未实测；v1.0.0 移除 0.5 废弃 flag；仅 CUDA 13 构建"
+      "default": true,
+      "notes": "驱动 ≥580；仅 CUDA 13 构建"
     },
     {
       "id": "sglang-0519-nvidia-cu129",

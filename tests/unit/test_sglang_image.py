@@ -51,13 +51,13 @@ class TestRegistration:
     def test_diffusion_engine_removed(self):
         assert "sglang-diffusion" not in registered_engines()
 
-    def test_recommend_image_hits_sglang(self):
-        """图像默认引擎是 sglang，即便 vllm-omni 也支持 image（vLLM-Omni 仍 alpha，SGLang 有实测镜像）。
+    def test_recommend_image_hits_vllm_omni(self):
+        """图像默认推荐引擎是 vllm-omni，SGLang diffusion 作为手动可选。
 
-        不随注册顺序漂移：recommend_engine 对 image 有固定优先序 (sglang, vllm-omni)。
+        不随注册顺序漂移：recommend_engine 对 image 有固定优先序 (vllm-omni, sglang)。
         """
-        assert ModelType.IMAGE in get_adapter("vllm-omni").supported_categories  # vllm-omni 确实也支持
-        assert recommend_engine("image") == "sglang"
+        assert ModelType.IMAGE in get_adapter("sglang").supported_categories  # sglang 确实也支持
+        assert recommend_engine("image") == "vllm-omni"
 
     def test_other_categories_recommendation_unchanged(self):
         for mt in ("llm", "multimodal", "embedding", "rerank"):

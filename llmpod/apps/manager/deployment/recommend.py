@@ -22,9 +22,9 @@ from llmpod.apps.manager.deployment.scheduler.gpu import card_reserve, reserve_f
 from llmpod.config.enums import ModelType
 
 # 推荐引擎的类别优先序（仅列需要覆盖注册顺序的类别；未列 = 按注册顺序取首个支持者）。
-# image：vllm-omni（vLLM-Omni，alpha）与 sglang（diffusion，已实测）都支持，但默认给 sglang。
+# image：vllm-omni 与 sglang 都支持，默认给 vllm-omni，sglang diffusion 作为手动可选。
 _CATEGORY_ENGINE_PRIORITY: dict[str, tuple[str, ...]] = {
-    ModelType.IMAGE: ("sglang", "vllm-omni"),
+    ModelType.IMAGE: ("vllm-omni", "sglang"),
 }
 
 
@@ -70,9 +70,8 @@ def recommend_engine(model_type: str | None, model_format: str | None = None) ->
     还需 ``format ∈ supported_formats``——否则会把 gguf 模型错配给只支持 safetensors 的
     vllm/sglang（注册表顺序里它们排在 llamacpp 前）。model_type 为 None 或无匹配 → None。
 
-    **图像类别特判**：sglang 与 vllm-omni 都支持 image，SGLang diffusion 已有 0.5.23 实测镜像，
-    vLLM-Omni 仍为 alpha——故图像默认优先 sglang，不随注册顺序漂移。用户仍可在向导里手动选
-    vllm-omni。文生音只有 vllm-omni 声明支持，按注册顺序自然落到它。
+    **图像类别特判**：sglang 与 vllm-omni 都支持 image，默认优先 vllm-omni，不随注册顺序漂移。
+    用户仍可在向导里手动选 sglang。文生音只有 vllm-omni 声明支持，按注册顺序自然落到它。
     """
     if not model_type:
         return None
