@@ -18,10 +18,12 @@ from typing import Any, AsyncIterator
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
+from pydantic_core import PydanticSerializationError, to_json
 
 from llmpod.apps.proxyserver.snapshot import RouteTarget
 from llmpod.config.settings import settings
 from llmpod.core.encoding import lenient_utf8
+from llmpod.core.engine_http import EngineHTTPClient
 
 # 客户端入站头中需要原样转交给上游的 allowlist。anthropic-version / anthropic-beta
 # 是客户端与上游的能力协商（prompt caching、1M 上下文等 beta），网关替客户端定死
@@ -45,6 +47,8 @@ class StreamEvent:
     # 结束原因（openai ``finish_reason`` / anthropic ``stop_reason``），原样保留不归一：
     # 只有收尾帧带值，取值翻译（哪个值算「被输出上限截断」）由查询侧一处负责。
     finish_reason: str | None = None
+    # 下一条完整 data 帧已在同一上游块内。下游可合并写入，不用等待网络。
+    more_buffered: bool = False
 
 
 @dataclass
@@ -104,7 +108,10 @@ def json_payload(body: dict) -> bytes:
     （``\\ud800`` 转义）解析回 str 后再交给它编码会抛 UnicodeEncodeError——坏输入
     在转发层被打成裸 500。键序保持客户端原样（排序是指纹口径，不是线上口径）。
     """
-    return lenient_utf8(json.dumps(body, ensure_ascii=False, separators=(",", ":")))
+    try:
+        return to_json(body)
+    except PydanticSerializationError:
+        return lenient_utf8(json.dumps(body, ensure_ascii=False, separators=(",", ":")))
 
 
 def multipart_args(body: dict, files: list[UploadPart] | None) -> dict:
@@ -247,7 +254,7 @@ async def eager_stream(gen: AsyncIterator[StreamEvent]) -> ForwardResult:
         first = await it.__anext__()
     except StopAsyncIteration:
         return ForwardResult(stream=_empty_stream())
-    return ForwardResult(stream=_chain(first, it))
+    return ForwardResult(stream=_ChainedStream(first, it))
 
 
 async def _empty_stream() -> AsyncIterator[StreamEvent]:
@@ -256,12 +263,31 @@ async def _empty_stream() -> AsyncIterator[StreamEvent]:
         yield StreamEvent(wire=b"")
 
 
-async def _chain(first: StreamEvent, it: AsyncIterator[StreamEvent]) -> AsyncIterator[StreamEvent]:
-    try:
-        yield first
-        async for ev in it:
-            yield ev
-    finally:
+class _ChainedStream:
+    """回放首帧。下游尚未开始迭代也能关闭已打开的上游连接。"""
+
+    def __init__(self, first: StreamEvent, it: AsyncIterator[StreamEvent]):
+        self.first: StreamEvent | None = first
+        self.it: AsyncIterator[StreamEvent] | None = it
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self) -> StreamEvent:
+        if self.first is not None:
+            first, self.first = self.first, None
+            return first
+        if self.it is None:
+            raise StopAsyncIteration
+        try:
+            return await anext(self.it)
+        except BaseException:
+            await self.aclose()
+            raise
+
+    async def aclose(self):
+        self.first = None
+        it, self.it = self.it, None
         close = getattr(it, "aclose", None)
         if close is not None:
             await close()
@@ -353,24 +379,18 @@ def get_shared_client():
     引擎「活着不回包」由更外层的首字节墙钟上限兜（inference_handler 的
     ``_forward_bounded``，httpx 本身没有独立的 TTFB 超时）。
 
-    连接数上限取自 ``upstream_max_connections``：httpx 一个客户端只有一个池，各端点的
-    连接共用这一个额度，流式响应期间连接一直被占着，上限必须按「所有端点的在途请求
-    总数」来定。保活连接数取同一个值——httpx 默认只保活 20 个，其余用完即关，高并发下
-    每个请求都要重新握手。
+    各端点共享总连接预算，按在途数分配到子池。流式请求占用到响应关闭。
     """
     global _shared_client
 
     if _shared_client is None or _shared_client.is_closed:
-        _shared_client = httpx.AsyncClient(
+        _shared_client = EngineHTTPClient(
+            capacity=settings.upstream_max_connections,
             timeout=httpx.Timeout(
                 connect=settings.upstream_connect_timeout,
                 read=settings.upstream_read_timeout,
                 write=settings.upstream_write_timeout,
                 pool=settings.upstream_pool_timeout,
-            ),
-            limits=httpx.Limits(
-                max_connections=settings.upstream_max_connections,
-                max_keepalive_connections=settings.upstream_max_connections,
             ),
         )
     return _shared_client

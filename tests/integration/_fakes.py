@@ -382,6 +382,20 @@ class _FakePipe:
         self._r = r
         self._ops: list[tuple] = []
 
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        self._ops.clear()
+
+    async def incrby(self, key, amount):
+        self._ops.append(("incrby", key, amount))
+        return self
+
+    async def expire(self, key, seconds):
+        self._ops.append(("expire", key, seconds))
+        return self
+
     def set(self, key, value, ex=None):
         self._ops.append(("set", key, value, ex))
         return self
@@ -396,6 +410,8 @@ class _FakePipe:
             if op[0] == "set":
                 await self._r.set(op[1], op[2], ex=op[3])
                 out.append(True)
+            elif op[0] in ("incrby", "expire"):
+                out.append(await getattr(self._r, op[0])(*op[1:]))
             elif op[0] == "delete":
                 # 真 pipeline 返回删除条数；FakeRedis.delete 无返回值，按请求数对齐
                 out.append(len(op[1]))

@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import AsyncIterator
 
 from starlette.formparsers import MultiPartException
 from starlette.requests import Request
+
+from llmpod.core.encoding import parse_wire_json
 
 
 class BodyTooLargeError(MultiPartException):
@@ -37,4 +38,4 @@ async def read_json_bounded(request: Request, cap: int) -> dict:
     buf = bytearray()
     async for chunk in bounded_body(request, cap):
         buf.extend(chunk)
-    return json.loads(buf)
+    return parse_wire_json(buf)

@@ -59,6 +59,7 @@ class Settings(BaseSettings):
     redis_breaker_failures: int = 5  # 连续失败多少次进入 open（降级）
     redis_breaker_recovery_s: int = 30  # open 后多少秒转半开试探
     redis_fail_mode: str = "open"  # open=限流在降级窗口放行（鉴权始终回源 PG）；closed=维持硬失败 500
+    proxy_gc_threshold: int = Field(default=40_000, ge=0, le=2**31 - 1)  # 0 沿用解释器的 GC 设置
     # 推理请求体大小上限（字节）：读 body 前先按 Content-Length 拒绝、流式读取时
     # 累计超限中断。防匿名大 body 打满内存（鉴权在读 body 之后才发生）。
     proxy_max_body_bytes: int = Field(default=10 * 1024**2, gt=0)
@@ -108,9 +109,9 @@ class Settings(BaseSettings):
     upstream_read_timeout: float = 330.0
     upstream_write_timeout: float = 30.0
     upstream_pool_timeout: float = 10.0
-    # 上游连接池上限：本进程到所有推理引擎的连接总数（各端点共用一个池）。池满后新请求
+    # 上游连接池上限：本进程到所有推理引擎的连接总数（各子池共享总额）。池满后新请求
     # 在池内排队，等满 upstream_pool_timeout 即 504。httpx 默认 100
-    upstream_max_connections: int = 4096
+    upstream_max_connections: int = Field(default=4096, ge=1)
     # 首字节墙钟上限（流式）：forward() 在首个 SSE 事件返回，故等待它=等首字节。引擎「活着但
     # 不回包」（GPU 卡死/死锁）时按此收敛，而不是等到 read 空闲上限。
     # 300s 是为并发压力测试留的：高并发下请求在引擎队列里排队，首字节可能等一分多钟；

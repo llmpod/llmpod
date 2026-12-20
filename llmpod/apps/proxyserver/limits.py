@@ -15,10 +15,13 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from dataclasses import dataclass, field
 
 log = logging.getLogger("llmpod.proxyserver.limits")
 
 _WINDOW_SECONDS = 60
+_USAGE_BATCH_SECONDS = 0.001
+_USAGE_BATCH_LIMIT = 64  # 每个 Key × 模型最多 5 条命令，一批最多 320 条
 
 
 class RateLimitError(Exception):
@@ -38,7 +41,7 @@ class ReservedUsage:
 
     预占挡「先 GET 判再回填」的并发窗口——并发请求各自读到同一旧值全部放行。
     占位计入 (key, amount) 清单；settle 时结算侧按真实 usage 全量加回，这里把
-    占位减掉（净额 = 真实用量）；失败路径全额归还。幂等仅限当前进程内的 guard。
+    占位减掉（净额 = 真实用量）。未消费时全额归还，写入未确认时保留预占供对账。
     """
 
     def __init__(self, request_id: str | None = None):
@@ -46,6 +49,7 @@ class ReservedUsage:
         self.request_id = request_id
         self.entries: list[tuple[str, int]] = []
         self._done = False
+        self._awaiting_confirmation = False
         self._lock = asyncio.Lock()
 
     def add(self, key: str, amount: int) -> None:
@@ -56,13 +60,19 @@ class ReservedUsage:
     def reserved_any(self) -> bool:
         return bool(self.entries)
 
+    def begin_settlement(self) -> None:
+        """已产生用量。写入失败或中途取消时保留预占，按 request_id 对账。"""
+        self._awaiting_confirmation = True
+
     async def settle(self, redis) -> None:
-        """结算侧归还占位（真实用量由 QuotaCounters.settle / record_usage 全量加）。"""
+        """真实用量写入已确认，允许外层清理重试尚未归还的条目。"""
+        self._awaiting_confirmation = False
         await self._give_back(redis)
 
     async def release(self, redis) -> None:
-        """失败路径全额归还（与 settle 同一动作，语义别名）。"""
-        await self._give_back(redis)
+        """只退未消费的预占或已确认结算后的剩余条目。"""
+        if not self._awaiting_confirmation:
+            await self._give_back(redis)
 
     async def _give_back(self, redis) -> None:
         async with self._lock:
@@ -287,6 +297,79 @@ class QuotaCounters:
         await self._redis.incrby(f"llmpod:quota:model:{model}", tokens)
         if reserved is not None:
             await reserved.settle(self._redis)
+
+
+@dataclass(slots=True)
+class _UsageBatch:
+    totals: dict[tuple[int, str], int] = field(default_factory=dict)
+    task: asyncio.Task[None] = field(init=False)
+    waiters: int = 0
+
+
+_pending_usage: dict[tuple, _UsageBatch] = {}
+_usage_writes: set[asyncio.Task[None]] = set()
+
+
+async def _write_usage(redis, totals: dict[tuple[int, str], int], now: float) -> None:
+    async with redis.pipeline(transaction=False) as pipe:
+        limiter = RateLimiter(pipe, clock=lambda: now)
+        counters = QuotaCounters(pipe)
+        for (key_id, model), tokens in totals.items():
+            await limiter.record_usage(key_id=key_id, tokens=tokens)
+            await counters.settle(key_id=key_id, model=model, tokens=tokens)
+        # 写入结果不确定时不能重放，所有调用方都会记录对应的请求号。
+        await pipe.execute()
+
+
+async def write_usage_counters(redis, *, key_id: int, model: str, tokens: int, combine: bool) -> None:
+    """同一计量分钟内批量写入无预占的计数。所有调用方都等 Redis 确认。"""
+    now = time.time()
+    group = (asyncio.get_running_loop(), id(redis), _window_key(now))
+    item = (key_id, model)
+    batch = _pending_usage.get(group)
+    previous = batch.totals.get(item, 0) if batch else 0
+    if not combine or type(tokens) is not int or previous + tokens > 2**63 - 1:
+        await _write_usage(redis, {item: tokens}, now)
+        return
+
+    if batch is None:
+        batch = _pending_usage[group] = _UsageBatch()
+
+        def detach():
+            if _pending_usage.get(group) is batch:
+                del _pending_usage[group]
+
+        async def flush() -> None:
+            await asyncio.sleep(_USAGE_BATCH_SECONDS)
+            detach()
+            await _write_usage(redis, batch.totals, now)
+
+        def finished(task: asyncio.Task[None]) -> None:
+            _usage_writes.discard(task)
+            if task.cancelled():
+                detach()
+            elif not batch.waiters and (exc := task.exception()):
+                # 所有请求都取消后，已没有调用方能记录写失败。
+                log.critical("usage settle failed (totals=%s)", batch.totals, exc_info=exc)
+
+        batch.task = asyncio.create_task(flush())
+        _usage_writes.add(batch.task)
+        batch.task.add_done_callback(finished)
+    batch.totals[item] = previous + tokens
+    if len(batch.totals) >= _USAGE_BATCH_LIMIT:
+        del _pending_usage[group]  # 下一批可以立即建好，不等待前一批 Redis 往返
+    batch.waiters += 1
+    try:
+        await asyncio.shield(batch.task)
+    finally:
+        batch.waiters -= 1
+
+
+async def drain_usage_writes() -> None:
+    """关 Redis 前等待失去所有请求等待者的结算任务。"""
+    pending = [task for task in _usage_writes if task.get_loop() is asyncio.get_running_loop()]
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
 
 
 async def rebuild_quota_counters(db, redis) -> dict[str, int]:

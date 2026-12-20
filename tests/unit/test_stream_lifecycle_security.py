@@ -7,13 +7,14 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from starlette.background import BackgroundTask
 from starlette.responses import StreamingResponse
 
 from llmpod.apps.proxyserver.inference_handler import _attach_stream_close
 from llmpod.apps.proxyserver import inference_handler as handler
 from llmpod.apps.proxyserver.billing import HeldReservation
 from llmpod.apps.proxyserver.limits import ReservedUsage
-from llmpod.apps.proxyserver.protocol.base import ForwardResult, StreamEvent, _chain
+from llmpod.apps.proxyserver.protocol.base import ForwardResult, StreamEvent, eager_stream
 from llmpod.apps.proxyserver.snapshot import RouteEntry
 from llmpod.config.operations import OPENAI_CHAT
 
@@ -34,7 +35,7 @@ class Reserve:
         self.events.append("reserve-release")
 
 
-async def _run_response(response):
+async def _run_response(response, asgi_version="2.4"):
     sent = 0
 
     async def receive():
@@ -48,7 +49,7 @@ async def _run_response(response):
 
     with pytest.raises(asyncio.CancelledError):
         await response(
-            {"type": "http", "asgi": {"version": "3.0", "spec_version": "2.4"}, "method": "GET", "path": "/"},
+            {"type": "http", "asgi": {"version": "3.0", "spec_version": asgi_version}, "method": "GET", "path": "/"},
             receive,
             send,
         )
@@ -70,7 +71,8 @@ async def test_ablation_send_cancel_skips_generator_finally_without_close_hook()
     await response.body_iterator.aclose()
 
 
-async def test_cancel_closes_iterator_before_release():
+@pytest.mark.parametrize("asgi_version", ["2.3", "2.4"])
+async def test_cancel_closes_iterator_before_release(asgi_version):
     events = []
 
     async def body():
@@ -79,14 +81,98 @@ async def test_cancel_closes_iterator_before_release():
         finally:
             events.append("settled")
 
-    response = StreamingResponse(body())
+    response = handler._StreamCloseGuard(body())
     exited = {"exited": True}
     _attach_stream_close(response, Hold(events), Reserve(events), object(), "chat", "r1", exited)
-    await _run_response(response)
+    await _run_response(response, asgi_version)
     assert events == ["settled", "hold-close", "reserve-release"]
 
 
-async def test_chain_close_reaches_upstream_generator():
+async def test_first_frame_sent_before_reentering_queue_and_background_runs_once():
+    events = []
+
+    async def receive():
+        await asyncio.Future()
+
+    async def send(message):
+        if message.get("body"):
+            events.append(message["body"])
+
+    async def body():
+        yield b"first"
+        await asyncio.sleep(0)
+        yield b"second"
+
+    async def background():
+        events.append("background")
+
+    response = handler._StreamCloseGuard(body(), background=BackgroundTask(background))
+    asyncio.get_running_loop().call_soon(events.append, "queued")
+    await response({"type": "http", "asgi": {"spec_version": "2.3"}}, receive, send)
+    assert events == [b"first", "queued", b"second", "background"]
+
+
+@pytest.mark.parametrize("failure", ["disconnect", "send", "receive"])
+async def test_header_interruption_closes_eager_stream_without_consuming_body(monkeypatch, failure):
+    events = []
+
+    async def upstream():
+        try:
+            yield StreamEvent(wire=b"first")
+            pytest.fail("unexpected second read")
+        finally:
+            events.append("upstream-closed")
+
+    async def receive():
+        if failure == "receive":
+            raise ValueError("receive")
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        assert message["type"] == "http.response.start"
+        if failure == "send":
+            raise ValueError("send")
+        await asyncio.Future()
+
+    monkeypatch.setattr(handler.proxy_metrics, "exit_request", lambda: events.append("exit"))
+    result = await eager_stream(upstream())
+    response = await handler.respond(
+        runtime=None,
+        redis=None,
+        ctx=None,
+        entry=None,
+        held=None,
+        reserved=None,
+        target=None,
+        adapter=None,
+        result=result,
+        body={},
+        operation=OPENAI_CHAT,
+        request_id="r1",
+        start=time.monotonic(),
+        retry_count=0,
+        route_reason="weighted",
+    )
+    _attach_stream_close(
+        response,
+        Hold(events),
+        Reserve(events),
+        object(),
+        "chat",
+        "r1",
+        response.stream_exited,
+        on_exit=lambda: events.append("unregistered"),
+    )
+    call = response({"type": "http", "asgi": {"spec_version": "2.3"}}, receive, send)
+    if failure == "disconnect":
+        await asyncio.wait_for(call, 2)
+    else:
+        with pytest.raises(ValueError, match=failure):
+            await asyncio.wait_for(call, 2)
+    assert events == ["upstream-closed", "hold-close", "reserve-release", "exit", "unregistered"]
+
+
+async def test_eager_stream_close_reaches_upstream_generator():
     closed = []
 
     async def upstream():
@@ -96,19 +182,29 @@ async def test_chain_close_reaches_upstream_generator():
         finally:
             closed.append(True)
 
-    source = upstream()
-    first = await source.__anext__()
-    chained = _chain(first, source)
-    assert (await chained.__anext__()).wire == b"first"
-    await chained.aclose()
+    result = await eager_stream(upstream())
+    assert (await anext(result.stream)).wire == b"first"
+    await result.stream.aclose()
     assert closed == [True]
 
 
 @pytest.mark.parametrize(
-    ("asgi_version", "disconnect_at"),
-    [("2.3", phase) for phase in ("body", "close", "usage", "billing", "eof")] + [("2.4", "body")],
+    ("asgi_version", "disconnect_at", "direct_cancel"),
+    [
+        ("2.3", "body", False),
+        ("2.3", "close", False),
+        ("2.3", "usage", False),
+        ("2.3", "billing", False),
+        ("2.3", "eof", False),
+        ("2.4", "body", False),
+        ("2.3", "close", True),
+        ("2.3", "usage", True),
+        ("2.3", "billing", True),
+        ("2.4", "close", True),
+        ("2.4", "billing", True),
+    ],
 )
-async def test_disconnect_finishes_settlement_and_logs_once(monkeypatch, asgi_version, disconnect_at):
+async def test_disconnect_finishes_settlement_and_logs_once(monkeypatch, asgi_version, disconnect_at, direct_cancel):
     """真实 ASGI 取消覆盖整个收尾：已交付内容收费一次、释放预占、写一条日志。"""
     reached, resume, never = asyncio.Event(), asyncio.Event(), asyncio.Event()
     events, records, usage_calls = [], [], []
@@ -147,6 +243,8 @@ async def test_disconnect_finishes_settlement_and_logs_once(monkeypatch, asgi_ve
             events.append("upstream-closed")
 
     async def receive():
+        if direct_cancel:
+            await never.wait()
         await reached.wait()
         events.append("disconnect")
         resume.set()
@@ -211,7 +309,19 @@ async def test_disconnect_finishes_settlement_and_logs_once(monkeypatch, asgi_ve
     )
     _attach_stream_close(response, held, reserved, redis, OPENAI_CHAT, "disconnect-test", response.stream_exited)
     call = response({"type": "http", "asgi": {"spec_version": asgi_version}}, receive, send)
-    if asgi_version == "2.4":
+    if direct_cancel:
+        # 服务停止时可能直接取消 ASGI 任务，独立于客户端断连触发的 AnyIO 取消。
+        task = asyncio.create_task(call)
+        try:
+            await asyncio.wait_for(reached.wait(), timeout=2)
+            for _ in range(2):
+                task.cancel()
+                await asyncio.sleep(0)
+        finally:
+            resume.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=2)
+    elif asgi_version == "2.4":
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(call, timeout=2)
     else:

@@ -12,8 +12,12 @@
 from __future__ import annotations
 
 import base64
+from contextlib import asynccontextmanager
 import io
 import json
+import time
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 import zipfile
 
 import httpx
@@ -21,6 +25,7 @@ import pytest
 
 from llmpod.apps.proxyserver.protocol import OpenAIChatAdapter
 from llmpod.apps.proxyserver.snapshot import RouteTarget
+from llmpod.config.operations import OPENAI_CHAT
 
 
 def _target(
@@ -180,7 +185,150 @@ class TestNonStreamForward:
         assert seen["auth"] is None
 
 
+@asynccontextmanager
+async def _chat_writes(monkeypatch, *blocks):
+    """消费真实 Chat 适配器和响应生成器，记录上游读取边界及最终计量。"""
+    from llmpod.apps.proxyserver import inference_handler as handler
+
+    reads, records = [], []
+
+    class Fragments(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            for block in blocks:
+                reads.append(block)
+                yield block
+
+    monkeypatch.setattr(handler, "proxy_metrics", Mock())
+    monkeypatch.setattr(handler, "settle_usage", AsyncMock())
+    monkeypatch.setattr(handler, "build_record", lambda *a, **kw: kw)
+    monkeypatch.setattr(handler, "spawn_log", lambda runtime, record: records.append(record))
+    target = _target()
+    entry = SimpleNamespace(name="public", targets=(target,))
+    adapter = OpenAIChatAdapter()
+    body = {"model": entry.name, "messages": [], "stream": True}
+    async with _openai_client(lambda request: httpx.Response(200, stream=Fragments())) as client:
+        result = await adapter.forward(client, target, alias_name=entry.name, payload=body)
+        response = await handler.respond(
+            Mock(),
+            None,
+            None,
+            entry,
+            None,
+            None,
+            target,
+            adapter,
+            result,
+            body,
+            OPENAI_CHAT,
+            "chat-test",
+            time.monotonic(),
+            retry_count=0,
+            route_reason="weighted",
+        )
+        try:
+            yield response.body_iterator, reads, records
+        finally:
+            await response.body_iterator.aclose()
+    handler.settle_usage.assert_awaited_once()
+    assert len(records) == 1
+    assert handler.settle_usage.await_args.args[3] == records[0]["usage"]
+
+
+def _delta(text):
+    return {"choices": [{"delta": {"content": text}}]}
+
+
+class TestChatWrites:
+    async def test_first_token_immediate_and_only_complete_buffered_frames_combined(self, monkeypatch):
+        usage = {"prompt_tokens": 2, "completion_tokens": 4, "total_tokens": 6}
+        tail = {"choices": [{"delta": {}, "finish_reason": "stop"}], "usage": usage}
+        first = _sse_lines(_delta("a"), _delta("b"), _delta("c")).split(b"data: [DONE]")[0]
+        last = _sse_lines(_delta("d"), tail)
+        async with _chat_writes(monkeypatch, first + b": ping\r\n\r\nda", last[2:]) as (writes, reads, records):
+            one, two = await anext(writes), await anext(writes)
+            assert one.count(b"data: ") == 1 and b'"a"' in one
+            assert two.count(b"data: ") == 2 and two.index(b'"b"') < two.index(b'"c"')
+            assert len(reads) == 1
+            rest = [block async for block in writes]
+            assert len(rest) == 2 and rest[-1] == b"data: [DONE]\n\n"
+            frames = (one + two + rest[0]).split(b"\n\n")
+            assert [json.loads(f[6:])["model"] for f in frames if f] == ["public"] * 5
+        assert records[0]["response_payload"]["content"] == "abcd"
+        assert records[0]["finish_reason"] == "stop" and records[0]["usage"] == usage
+
+    async def test_bad_frame_keeps_valid_prefix(self, monkeypatch):
+        data = _sse_lines(_delta("a"), _delta("b")).replace(b"[DONE]", b"{broken")
+        async with _chat_writes(monkeypatch, data) as (writes, _, records):
+            assert b'"a"' in await anext(writes)
+            assert b'"b"' in await anext(writes)
+            with pytest.raises(json.JSONDecodeError):
+                await anext(writes)
+        assert records[0]["status"] == "error"
+        assert records[0]["response_payload"]["content"] == "ab"
+
+    async def test_write_limit_does_not_split_large_frames(self, monkeypatch):
+        texts = ["first", "a" * 10000, "b" * 10000, "c" * 20000]
+        async with _chat_writes(monkeypatch, _sse_lines(*map(_delta, texts))) as (writes, _, records):
+            chunks = [chunk async for chunk in writes]
+        assert [json.loads(c[6:])["choices"][0]["delta"]["content"] for c in chunks[:-1]] == texts
+        assert records[0]["response_payload"]["content"] == "".join(texts)
+
+    async def test_disconnect_after_reasoning_skips_unconsumed_content(self, monkeypatch):
+        reasoning = {"choices": [{"delta": {"reasoning_content": "thinking"}}]}
+        data = _sse_lines(reasoning, _delta("unread"), _delta("tail"))
+        async with _chat_writes(monkeypatch, data) as (writes, _, records):
+            first = await anext(writes)
+            assert b"thinking" in first and b"unread" not in first
+        assert records[0]["status"] == "interrupted"
+        assert records[0]["response_payload"]["content"] == ""
+        assert records[0]["usage"]["completion_tokens"] > 0
+
+
 class TestStreamForward:
+    async def test_fragmented_chat_frames_preserve_unicode_and_per_event_metadata(self):
+        """同一网络块内的多帧仍单独交付，JSON 文本中的 Unicode 换行符不是 SSE 边界。"""
+        content = "答\u2028复\u2029完"
+        choices = [
+            {"delta": {"content": content, "reasoning": "think"}, "finish_reason": "stop"},
+            {
+                "delta": {
+                    "content": "!",
+                    "function_call": {"arguments": "first"},
+                    "tool_calls": [{"function": {"arguments": "second"}}],
+                },
+                "finish_reason": "length",
+            },
+        ]
+        payload = json.dumps({"choices": choices, "model": "private"}, ensure_ascii=False).encode()
+
+        class Fragments(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                cut = payload.index("答".encode()) + 1
+                yield b": heartbeat\r\nda"
+                yield b"ta: " + payload[:cut]
+                yield payload[cut:] + b'\r\n\r\ndata: {"usage":{"total_tokens":17}}\n\ndata: [DONE]\r'
+                raise AssertionError("收到 [DONE] 后不应再向上游读数据")
+
+        async with _openai_client(lambda request: httpx.Response(200, stream=Fragments())) as client:
+            result = await OpenAIChatAdapter().forward(client, _target(), alias_name="public", payload={"stream": True})
+            first, second, last = [event async for event in result.stream]
+        assert first.text == content + "!"
+        assert first.billable_text == "thinkfirstsecond"
+        assert first.finish_reason == "stop"
+        assert json.loads(first.wire[6:]) == {"model": "public", "choices": choices}
+        assert second.usage == {"total_tokens": 17}
+        assert last.wire == b"data: [DONE]\n\n"
+
+    async def test_bad_unterminated_frame_preserves_previous_delta_and_error_type(self):
+        body = b'data: {"choices":[{"delta":{"content":"\\ud800"}}]}\n\ndata: {'
+        async with _openai_client(lambda request: httpx.Response(200, content=body)) as client:
+            result = await OpenAIChatAdapter().forward(client, _target(), alias_name="public", payload={"stream": True})
+            first = await anext(result.stream)
+            assert first.text == "\ud800"
+            assert b"\xed\xa0\x80" in first.wire
+            with pytest.raises(json.JSONDecodeError):
+                await anext(result.stream)
+
     async def test_chunks_rewritten_streamed_and_final_usage(self):
         def handler(request: httpx.Request) -> httpx.Response:
             body = _sse_lines(
@@ -524,11 +672,7 @@ class TestResponsePassthrough:
 
 
 class TestSharedClientLimits:
-    """共享 httpx 客户端的连接数上限取自配置。
-
-    上限是本进程到所有引擎的连接总数（httpx 一个客户端一个池），池满后新请求在池内
-    排队、等满 pool 超时即 504。httpx 默认 100，不显式设的话高并发几百就打满。
-    """
+    """共享客户端按配置划分子池，所有引擎共用进程级连接预算。"""
 
     async def test_limits_follow_settings(self, monkeypatch):
         from llmpod.apps.proxyserver.protocol import base
@@ -538,12 +682,15 @@ class TestSharedClientLimits:
         monkeypatch.setattr(settings, "upstream_max_connections", 7777)
         monkeypatch.setattr(base, "_shared_client", None)
         try:
-            limits = base.get_shared_client()._transport._pool._max_connections
-            keepalive = base.get_shared_client()._transport._pool._max_keepalive_connections
+            client = base.get_shared_client()
+            assert base.get_shared_client() is client
+            assert len(client.capacities) > 1
+            assert sum(client.capacities) == 7777
+            assert client._transport._pool._max_connections == client.capacities[0]
+            assert client._transport._pool._max_keepalive_connections == client.capacities[0]
         finally:
             await base.close_shared_clients()
-        assert limits == 7777
-        assert keepalive == 7777  # 保活数跟着上限走：默认只保活 20 个，高并发下每个请求都要重新握手
+        assert client.is_closed
 
     async def test_default_is_above_httpx_builtin(self, monkeypatch):
         """默认值必须明显高于 httpx 内置的 100，否则等于没设。
@@ -560,7 +707,7 @@ class TestSharedClientLimits:
 
         monkeypatch.setattr(base, "_shared_client", None)
         try:
-            configured = base.get_shared_client()._transport._pool._max_connections
+            configured = sum(base.get_shared_client().capacities)
         finally:
             await base.close_shared_clients()
         assert configured == Settings().upstream_max_connections
@@ -764,3 +911,19 @@ class TestImagesAdapter:
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
             with pytest.raises(adapter.upstream_errors):
                 await adapter.forward(client, self._target(), alias_name="m1", payload={"response_format": "file"})
+
+
+@pytest.mark.parametrize("buffer", [bytes, bytearray])
+def test_large_wire_json_preserves_extensions_and_encoding_errors(buffer):
+    from llmpod.apps.proxyserver.protocol.base import json_payload
+    from llmpod.core.encoding import parse_wire_json
+
+    payload = {"image": "x" * (512 * 1024), "中文": "😀", "ids": [2**80, 1.25], "ext": None}
+    assert parse_wire_json(buffer(json_payload(payload))) == payload
+    with pytest.raises(json.JSONDecodeError):
+        parse_wire_json(buffer(json_payload(payload)[:-1]))
+    payload["bad"] = "\ud800"
+    assert parse_wire_json(buffer(json.dumps(payload).encode())) == payload
+    assert json_payload(payload) == json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode(
+        "utf8", "surrogatepass"
+    )

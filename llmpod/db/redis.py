@@ -20,7 +20,10 @@ async def init_redis(settings: Settings):
     """初始化 Redis 异步连接池。"""
     global redis_pool, _redis_client
 
-    redis_pool = aioredis.ConnectionPool(
+    # A burst of usage settlements can briefly occupy every connection.
+    # Wait asynchronously for a returned slot before reporting an outage.
+    redis_pool = aioredis.BlockingConnectionPool(
+        timeout=1.0,
         host=settings.redis_host,
         port=settings.redis_port,
         password=settings.redis_password or None,

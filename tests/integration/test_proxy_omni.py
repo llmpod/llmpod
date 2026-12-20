@@ -123,10 +123,12 @@ async def _proxy_app_client(operations: list[str]):
     async def _redis_gen():
         yield redis
 
-    from llmpod.db import get_db, get_redis
+    from llmpod.db import get_db
+    from llmpod.apps.proxyserver.routes.inference import inference_db, inference_redis
 
     app.dependency_overrides[get_db] = _db_gen
-    app.dependency_overrides[get_redis] = _redis_gen
+    app.dependency_overrides[inference_db] = _db_gen
+    app.dependency_overrides[inference_redis] = _redis_gen
 
     # 音色解析缓存是进程级：用例的 FakeSession 各自独立，进场清、退场清，
     # 互不渗透

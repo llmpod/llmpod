@@ -20,6 +20,7 @@ breaker：连续 ``redis_breaker_failures`` 次失败 → open；open 持续
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 
@@ -29,12 +30,15 @@ log = logging.getLogger("llmpod.apps.proxyserver.redis_guard")
 
 # 熔断器单例（网关进程内唯一；模块级实例 + reset 钩子供测试）
 _breaker = None
+_READ_DELAY = 0.001
+_READ_KEYS = 128
 
 
 class RedisBreaker:
     """连续失败计数熔断：closed（正常）→ open（降级）→ half-open（试探）。"""
 
     def __init__(self, failure_threshold: int, recovery_seconds: float):
+        self.pending_reads: dict[tuple, _ReadBatch] = {}
         self._threshold = failure_threshold
         self._recovery_s = recovery_seconds
         self._failures = 0
@@ -93,6 +97,72 @@ def reset_breaker() -> None:
     _breaker = None
 
 
+class _ReadBatch:
+    """每个等待者单独取结果，批次满或计时到期即从待发队列摘除。"""
+
+    def __init__(self, breaker: RedisBreaker, redis, group: tuple):
+        self.breaker = breaker
+        self.redis = redis
+        self.group = group
+        self.readers: dict[str, set[asyncio.Future]] = {}
+        self.task: asyncio.Task | None = None
+        self.timer = asyncio.get_running_loop().call_later(_READ_DELAY, self._dispatch)
+
+    def _detach(self) -> None:
+        self.timer.cancel()
+        del self.breaker.pending_reads[self.group]
+
+    def _dispatch(self) -> None:
+        self._detach()  # 发出前摘除，密钥撤销后到达的请求不能复用之前的结果
+        self.task = asyncio.create_task(self._fetch())
+
+    async def read(self, key: str):
+        waiter = asyncio.get_running_loop().create_future()
+        readers = self.readers.setdefault(key, set())
+        readers.add(waiter)
+        if len(self.readers) == _READ_KEYS:
+            self._dispatch()
+        try:
+            return await waiter
+        except asyncio.CancelledError:
+            readers.remove(waiter)
+            if not readers:
+                del self.readers[key]
+            if not self.readers:
+                if self.task is None:
+                    self._detach()
+                else:
+                    self.task.cancel()
+            raise
+
+    async def _fetch(self) -> None:
+        keys = list(self.readers)
+        try:
+            if len(keys) == 1:
+                values = [await self.redis.get(keys[0])]
+            else:
+                values = await self.redis.mget(keys)
+            if len(values) != len(keys):
+                raise ValueError("unexpected Redis MGET result length")
+        except asyncio.CancelledError:
+            for readers in self.readers.values():
+                for waiter in readers:
+                    waiter.cancel()
+            raise
+        except Exception as exc:
+            self.breaker.record_failure()
+            for readers in self.readers.values():
+                for waiter in readers:
+                    if not waiter.done():
+                        waiter.set_exception(exc)
+            return
+        self.breaker.record_success()
+        for key, value in zip(keys, values):
+            for waiter in self.readers.get(key, ()):
+                if not waiter.done():
+                    waiter.set_result(value)
+
+
 async def guarded_redis_get(redis, key: str):
     """鉴权缓存读：breaker open 返回哨兵 _BYPASS（跳缓存直查 PG）；异常计失败并上抛。
 
@@ -102,13 +172,11 @@ async def guarded_redis_get(redis, key: str):
     breaker = get_breaker()
     if not breaker.allow():
         return _BYPASS
-    try:
-        out = await redis.get(key)
-    except Exception:
-        breaker.record_failure()
-        raise
-    breaker.record_success()
-    return out
+    group = (asyncio.get_running_loop(), id(redis))
+    batch = breaker.pending_reads.get(group)
+    if batch is None:
+        batch = breaker.pending_reads[group] = _ReadBatch(breaker, redis, group)
+    return await batch.read(key)
 
 
 class _Bypass:

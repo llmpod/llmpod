@@ -14,7 +14,9 @@ import base64
 import logging
 import time
 import uuid
+from collections.abc import Callable, Coroutine
 from dataclasses import replace
+from typing import Any
 from urllib.parse import urlsplit
 
 import anyio
@@ -31,6 +33,7 @@ from llmpod.apps.proxyserver.limits import (
     RateLimitError,
     RateLimiter,
     ReservedUsage,
+    write_usage_counters,
 )
 from llmpod.apps.proxyserver.multipart_in import FormReadError, form_loggable, form_reject_parts, read_multipart
 from llmpod.apps.proxyserver.usage_cache import normalize_anthropic_usage
@@ -67,8 +70,10 @@ from llmpod.config.operations import (
     TRANSCRIPTION_OPERATIONS,
 )
 from llmpod.config.settings import settings
+from llmpod.core.async_cleanup import finish_cleanup
 
 log = logging.getLogger("llmpod.proxyserver")
+_SSE_WRITE_LIMIT = 16 * 1024  # 合并上限，单帧超过该大小时仍完整交付。
 
 
 class HandledError(Exception):
@@ -472,18 +477,33 @@ async def settle_usage(
         if reserved is not None:
             await reserved.release(redis)
         return
+    prepaid = reserved if reserved is not None and reserved.reserved_any else None
+    if prepaid is not None:
+        prepaid.begin_settlement()
     try:
-        await RateLimiter(redis).record_usage(key_id=ctx.key_id, tokens=total)
-        await QuotaCounters(redis).settle(key_id=ctx.key_id, model=model, tokens=total)
-        if reserved is not None:
-            await reserved.settle(redis)
+        await write_usage_counters(redis, key_id=ctx.key_id, model=model, tokens=total, combine=prepaid is None)
+        if prepaid is not None:
+            # 多档预占逐条归还，中途取消会让外层清理重复扣减已归还的档位。
+            await finish_cleanup(prepaid.settle(redis))
+    except asyncio.CancelledError:
+        if reserved is not None and reserved.reserved_any:
+            log.critical(
+                "usage settle cancelled (request_id=%s key=%s model=%s tokens=%s reserved=%s)",
+                reserved.request_id,
+                ctx.key_id,
+                model,
+                total,
+                reserved.entries,
+            )
+        raise
     except Exception:
         log.critical(
-            "usage settle failed (request_id=%s key=%s model=%s tokens=%s)",
+            "usage settle failed (request_id=%s key=%s model=%s tokens=%s reserved=%s)",
             reserved.request_id if reserved is not None else None,
             ctx.key_id,
             model,
             total,
+            reserved.entries if reserved is not None else [],
             exc_info=True,
         )
 
@@ -513,60 +533,83 @@ def _is_streaming_response(result) -> bool:
     return isinstance(result, StreamingResponse)
 
 
+class _StreamCloseGuard(StreamingResponse):
+    """首帧已由适配器读出，直接在当前任务发送，同时保留断连监听和结算兜底。"""
+
+    _finalize: Callable[[], Coroutine[Any, Any, None]] | None = None
+    _upstream: object | None = None
+    stream_exited: dict[str, bool]
+
+    async def _stream_until_disconnect(self, receive, send):
+        # Uvicorn 使用 ASGI 2.3。Starlette 默认另起任务发响应，突发请求会让
+        # 首帧重新排到就绪队列末尾。把监听放入子任务，任意一侧结束即取消另一侧。
+        try:
+            async with anyio.create_task_group() as group:
+
+                async def listen():
+                    try:
+                        await self.listen_for_disconnect(receive)
+                    finally:
+                        group.cancel_scope.cancel()
+
+                group.start_soon(listen)
+                await self.stream_response(send)
+                group.cancel_scope.cancel()
+        except BaseExceptionGroup as errors:
+            # 与 Starlette 一致，单个收发异常保留原类型，多个并发异常一起传递。
+            if len(errors.exceptions) != 1:
+                raise
+            raise errors.exceptions[0] from None
+
+    async def __call__(self, scope, receive, send):
+        try:
+            version = tuple(map(int, scope.get("asgi", {}).get("spec_version", "2.0").split(".")))
+            if scope["type"] != "http" or version >= (2, 4):
+                await super().__call__(scope, receive, send)
+            else:
+                await self._stream_until_disconnect(receive, send)
+                if self.background is not None:
+                    await self.background()
+        finally:
+            if self._finalize is not None:
+                await finish_cleanup(self._finalize())
+
+
 def _attach_stream_close(
     response, held, reserved, redis, operation: str, request_id: str, stream_exited: dict, on_exit=None
 ) -> None:
-    """给流式响应挂「结束/丢弃必调」的资金兜底。
+    """资金兜底按实例挂载。正常结算后 close/release 幂等，在途计数只释放一次。"""
 
-    原理：给该响应实例挂单实例子类，覆写 ``__call__``（ASGI 入口，必被 await——
-    无论生成器是否被消费，starlette 调它时 finally 必执行）。生成器正常收尾/
-    断连时 _stream_body 的 finally 已 settle + exit_request，close() 为 no-op
-    （settle/release 幂等）、exit_request 靠 stream_exited 标记跳过（否则 gauge
-    变负）；生成器被丢弃未消费时 settle/release 都没发生，close() 在此解冻 +
-    补那次唯一的 exit_request。幂等不双调账。
-    ``on_exit``：流真正结束/丢弃时回调（在途请求登记解除等收尾）。
-    注意必须走单实例子类而非改 StreamingResponse 类属性——那是全局共享类，
-    类级 patch 会污染所有后续流式响应。
-    """
-    original_call = type(response).__call__
+    body, upstream = response.body_iterator, response._upstream
 
-    class _StreamCloseGuard(type(response)):
-        async def __call__(self, scope, receive, send):
+    async def finalize():
+        # 发送被取消时主动关闭 body，已产出的部分先走 _stream_body 的 finally。
+        try:
+            await body.aclose()
+            if not stream_exited["exited"]:
+                # 响应头发送失败，生成器未启动，已读首帧的上游仍需显式关闭。
+                close = getattr(upstream, "aclose", None)
+                if close is not None:
+                    await close()
+        except Exception:
+            log.exception("stream iterator close failed (request_id=%s)", request_id)
+        if held is not None:
             try:
-                await original_call(self, scope, receive, send)
-            finally:
+                await held.close(request_id=request_id, meta={"operation": operation})
+            except Exception:
+                log.exception("stream billing close failed (request_id=%s)", request_id)
+        if reserved is not None:
+            try:
+                await reserved.release(redis)
+            except Exception:
+                log.exception("stream reserved usage release failed (request_id=%s)", request_id)
+        if not stream_exited["exited"]:
+            stream_exited["exited"] = True
+            proxy_metrics.exit_request()
+        if on_exit is not None:
+            on_exit()
 
-                async def finalize():
-                    # ASGI 断连可在 send() 处取消响应任务；此时 Starlette 未必
-                    # 主动关闭 body_iterator。先关闭使生成器 finally 以已产出量结算。
-                    try:
-                        await self.body_iterator.aclose()
-                    except Exception:
-                        log.exception("stream iterator close failed (request_id=%s)", request_id)
-                    if held is not None:
-                        try:
-                            await held.close(request_id=request_id, meta={"operation": operation})
-                        except Exception:
-                            log.exception("stream billing close failed (request_id=%s)", request_id)
-                    if reserved is not None:
-                        try:
-                            await reserved.release(redis)
-                        except Exception:
-                            log.exception("stream reserved usage release failed (request_id=%s)", request_id)
-                    if not stream_exited["exited"]:
-                        stream_exited["exited"] = True
-                        proxy_metrics.exit_request()
-                    if on_exit is not None:
-                        on_exit()
-
-                task = asyncio.create_task(finalize())
-                try:
-                    await asyncio.shield(task)
-                except asyncio.CancelledError:
-                    await task
-                    raise
-
-    response.__class__ = _StreamCloseGuard
+    response._finalize = finalize
 
 
 def _billing_meta(target: RouteTarget | None, operation: str, protocol: str, usage: dict | None) -> dict:
@@ -1602,7 +1645,7 @@ async def respond(
         # 挂到响应实例上供 _attach_stream_close 读取——生成器被丢弃未消费时标记仍为
         # False，guard 才补那次 exit_request（否则正常路径会 double dec，gauge 变负）。
         stream_exited = {"exited": False}
-        response = StreamingResponse(
+        response = _StreamCloseGuard(
             _stream_body(
                 runtime,
                 redis,
@@ -1628,6 +1671,7 @@ async def respond(
             # Content-Type 透传（音频协商值不归一，见 SpeechAdapter._stream_raw_audio）
             media_type=result.stream_media_type or "text/event-stream",
         )
+        response._upstream = result.stream
         response.stream_exited = stream_exited
         return response
     usage = result.usage
@@ -1794,8 +1838,14 @@ async def _stream_body(
     error_message: str | None = None
     ttft: int | None = None
     finish_reason: str | None = None
+    pending = bytearray()
+    sent_content = False
     try:
         async for ev in result.stream:
+            if pending and len(pending) + len(ev.wire) > _SSE_WRITE_LIMIT:
+                # 超过合并上限时先交付之前的帧，当前帧尚未进入用量统计。
+                yield bytes(pending)
+                pending.clear()
             if ttft is None:
                 # 首帧即上游首帧（eager_stream 已在 forward 内拉出第一事件）→ TTFT
                 ttft = _elapsed_ms(start)
@@ -1819,7 +1869,22 @@ async def _stream_body(
                 cooldown = operation not in IMAGE_OPERATIONS or len(_face_candidates(entry, operation)) > 1
                 runtime.selector.report_failure(target.endpoint_id, cooldown=cooldown)
             if ev.wire:
-                yield ev.wire
+                # 首段文本（含思考内容）立即发出；后续只合并同一上游读内的
+                # 完整帧，避免突发积压时为每个 token 发起一次 socket 写入。
+                if sent_content and ev.more_buffered and not ev.upstream_error and len(ev.wire) <= _SSE_WRITE_LIMIT:
+                    pending.extend(ev.wire)
+                    continue
+                if pending:
+                    pending.extend(ev.wire)
+                    yield bytes(pending)
+                    pending.clear()
+                else:
+                    yield ev.wire
+                if not sent_content and (ev.text or ev.billable_text):
+                    sent_content = True
+                    if ev.more_buffered:
+                        # 先让其他请求发出首段，再处理这一路已经到达的后续帧。
+                        await asyncio.sleep(0)
             if ev.upstream_error:
                 break
         # 正常收尾的必要条件按协议分两类（适配器 requires_terminal_event 声明，
@@ -1841,10 +1906,14 @@ async def _stream_body(
             cooldown=_failure_counts_toward_cooldown(e, len(_face_candidates(entry, operation))),
         )
         log.warning("stream died mid-flight (endpoint=%s op=%s): %r", target.endpoint_id, operation, e)
+        if pending:
+            # 后一帧解析失败时仍交付已经成功解析的前缀。
+            yield bytes(pending)
         raise
     finally:
-        # Starlette 断连后会持续取消作用域，finally 内的异步结算也必须屏蔽取消。
-        with anyio.CancelScope(shield=True):
+        # ASGI 任务可能被直接取消。关闭上游、结算与落账必须一起完成，
+        # 否则外层 guard 会把已交付的流当成未消费的响应解冻。
+        async def finalize(usage: dict | None) -> None:
             # async for 不会自动关闭嵌套生成器；断连时必须一路关闭到 httpx.stream。
             close = getattr(result.stream, "aclose", None)
             if close is not None:
@@ -1904,3 +1973,5 @@ async def _stream_body(
                 retry_count=retry_count,
                 stream=True,
             )
+
+        await finish_cleanup(finalize(usage))

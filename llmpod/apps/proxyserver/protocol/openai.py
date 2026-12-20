@@ -14,6 +14,7 @@ import json
 from typing import Any, AsyncIterator
 
 import httpx
+from pydantic_core import from_json
 
 from llmpod.apps.proxyserver.protocol.base import (
     ForwardResult,
@@ -25,7 +26,8 @@ from llmpod.apps.proxyserver.protocol.base import (
     json_payload,
 )
 from llmpod.apps.proxyserver.snapshot import RouteTarget
-from llmpod.core.encoding import lenient_utf8
+from llmpod.core.engine_http import EngineBody, open_json
+from llmpod.core.encoding import lenient_utf8, parse_wire_json
 
 
 class OpenAIAdapterBase(ProtocolAdapter):
@@ -56,6 +58,41 @@ def _chat_finish_reason(shaped: Any) -> str | None:
     return None
 
 
+async def _chat_data(resp: EngineBody | httpx.Response) -> AsyncIterator[tuple[str, bool]]:
+    """按收到的文本块切分非空行，只保留末尾未完成的一行。
+
+    SSE 只认 CR 和 LF，不能用 splitlines 拆开 JSON 字符串里的 U+2028 等。
+    Chat 每个 data 行独立成帧，CRLF 多出的空行可直接跳过。
+    """
+    partial: list[str] = []
+    async for block in resp.aiter_text():
+        lines = block.replace("\r", "\n").split("\n")
+        tail = lines.pop()
+        if lines and partial:
+            partial.append(lines[0])
+            lines[0] = "".join(partial)
+            partial.clear()
+        if tail:
+            partial.append(tail)
+        # 只标记已完整收到的下一帧。注释、空行和半行均不应延迟当前帧。
+        frames = []
+        for raw in lines:
+            line = raw.strip()
+            if line.startswith("data:"):
+                frames.append(line[5:].strip())
+        for i, data in enumerate(frames):
+            yield data, i + 1 < len(frames) and frames[i + 1] != "[DONE]"
+            if data == "[DONE]":
+                return
+    if partial and (line := "".join(partial).strip()).startswith("data:"):
+        yield line[5:].strip(), False
+
+
+def _open_chat(client: httpx.AsyncClient, url: str, body: dict, headers: dict, *, stream: bool):
+    content = json_payload(body)
+    return open_json(client, url, content, headers, stream=stream)
+
+
 class OpenAIChatAdapter(OpenAIAdapterBase):
     """openai.chat 适配：全量透传 + model 回写别名 + 流式 SSE。"""
 
@@ -79,9 +116,8 @@ class OpenAIChatAdapter(OpenAIAdapterBase):
         if body.get("stream"):
             return await eager_stream(self._stream_chat(client, url, body, headers, alias_name))
 
-        resp = await client.post(url, content=json_payload(body), headers=headers)
-        resp.raise_for_status()
-        shaped = self._shape_top_level(resp.json(), alias_name)
+        async with _open_chat(client, url, body, headers, stream=False) as resp:
+            shaped = self._shape_top_level(parse_wire_json(await resp.aread()), alias_name)
         usage = shaped.get("usage") if isinstance(shaped, dict) else None
         return ForwardResult(body=shaped, usage=usage, finish_reason=_chat_finish_reason(shaped))
 
@@ -89,46 +125,45 @@ class OpenAIChatAdapter(OpenAIAdapterBase):
         self, client: httpx.AsyncClient, url: str, body: dict, headers: dict, alias_name: str
     ) -> AsyncIterator[StreamEvent]:
         """流式 SSE 逐 chunk 整形 → StreamEvent（model 回写别名），[DONE] 收尾。"""
-        async with client.stream("POST", url, content=json_payload(body), headers=headers) as resp:
-            if resp.is_error:
-                # 错误体在流关闭前读入缓存：raise_for_status 抛出后响应即关，事后
-                # 再读 .text / .json() 会抛 ResponseNotRead——错误落账（error_detail）
-                # 与上游 4xx 透传的原因文本就都拿不到了
-                await resp.aread()
-            resp.raise_for_status()
-            async for line in resp.aiter_lines():
-                line = line.strip()
-                if not line.startswith("data:"):
-                    continue
-                data = line[len("data:") :].strip()
+        async with _open_chat(client, url, body, headers, stream=True) as resp:
+            async for data, more_buffered in _chat_data(resp):
                 if data == "[DONE]":
                     break
-                parsed = json.loads(data)
+                try:
+                    parsed = from_json(data, cache_strings=False)
+                except ValueError:
+                    # 兼容转义的孤立代理项，并保留坏帧的 JSONDecodeError 分类。
+                    parsed = json.loads(data)
                 if not isinstance(parsed, dict):
                     # 畸形上游（data 非对象）：原样透传，不重写 model、不崩溃
                     yield StreamEvent(wire=lenient_utf8(f"data: {json.dumps(parsed, ensure_ascii=False)}\n\n"))
                     continue
-                shaped = self._shape_top_level(parsed, alias_name)
-                parts = [(ch.get("delta") or {}).get("content") for ch in shaped.get("choices") or []]
-                parts = [p for p in parts if p]
+                parsed["model"] = alias_name
+                parts = []
                 extra_parts = []
-                for choice in shaped.get("choices") or []:
+                finish_reason = None
+                for choice in parsed.get("choices") or ():
                     delta = choice.get("delta") or {}
+                    if content := delta.get("content"):
+                        parts.append(content)
+                    if not finish_reason:
+                        finish_reason = choice.get("finish_reason") or None
                     reasoning = delta.get("reasoning_content") or delta.get("reasoning")
                     if reasoning:
                         extra_parts.append(reasoning)
                     if (delta.get("function_call") or {}).get("arguments"):
                         extra_parts.append(delta["function_call"]["arguments"])
-                    for tool in delta.get("tool_calls") or []:
+                    for tool in delta.get("tool_calls") or ():
                         arguments = (tool.get("function") or {}).get("arguments")
                         if arguments:
                             extra_parts.append(arguments)
                 yield StreamEvent(
-                    wire=lenient_utf8(f"data: {json.dumps(shaped, ensure_ascii=False)}\n\n"),
-                    usage=shaped.get("usage"),
+                    wire=b"data: " + json_payload(parsed) + b"\n\n",
+                    usage=parsed.get("usage"),
                     text="".join(parts) if parts else None,
                     billable_text="".join(extra_parts) if extra_parts else None,
-                    finish_reason=_chat_finish_reason(shaped),
+                    finish_reason=finish_reason,
+                    more_buffered=more_buffered,
                 )
         yield StreamEvent(wire=b"data: [DONE]\n\n")
 
@@ -151,7 +186,7 @@ class OpenAIEmbeddingsAdapter(OpenAIAdapterBase):
         url = self._url(target, "/embeddings")
         resp = await client.post(url, content=json_payload(body), headers=self._auth_headers(target.api_key))
         resp.raise_for_status()
-        shaped = self._shape_top_level(resp.json(), alias_name)
+        shaped = self._shape_top_level(parse_wire_json(resp.content), alias_name)
         usage = shaped.get("usage") if isinstance(shaped, dict) else None
         return ForwardResult(body=shaped, usage=usage)
 

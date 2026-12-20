@@ -21,6 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from llmpod.apps.proxyserver.billing import BillingService, reset_frozen_state
 from llmpod.apps.proxyserver.routes import router as inference_router
+from llmpod.apps.proxyserver.routes.inference import chat_completions
 from llmpod.apps.proxyserver.routing import EndpointAffinity, EndpointSelector
 from llmpod.apps.proxyserver.snapshot import ConfigSnapshot, RouteEntry, build_config_snapshot, load_route_entry
 from llmpod.config.enums import AffinityFailoverPolicy
@@ -267,6 +268,11 @@ def create_proxy_app(cfg: Settings | None = None) -> FastAPI:
             register_background_tasks(
                 background_tasks, runtime=runtime, cfg=cfg, body_store=body_store, db_context=get_db_context
             )
+            if cfg.proxy_gc_threshold:
+                # 在接流量前完成启动对象的全代扫描，避免首轮并发建连时集中回收。
+                import gc
+
+                gc.collect()
             yield
         finally:
             await background_tasks.stop()
@@ -277,8 +283,14 @@ def create_proxy_app(cfg: Settings | None = None) -> FastAPI:
                     pending_task.cancel()
                 if pending:
                     await asyncio.gather(*pending, return_exceptions=True)
+            from llmpod.apps.proxyserver.limits import drain_usage_writes
             from llmpod.apps.proxyserver.protocol import close_shared_clients
 
+            try:
+                async with asyncio.timeout(10):
+                    await drain_usage_writes()
+            except TimeoutError:
+                log.error("Timed out draining Redis usage writes")
             await close_shared_clients()
             await close_all_dbs()
 
@@ -297,6 +309,9 @@ def create_proxy_app(cfg: Settings | None = None) -> FastAPI:
         openapi_url="/openapi.json" if cfg.docs_enabled else None,
     )
     app.state.proxy = runtime
+    # Chat 占推理流量的大头。直接注册到主路由，保留 FastAPI 的依赖、
+    # 覆盖和 OpenAPI 契约，省去每次匹配嵌套路由的开销。
+    app.post("/v1/chat/completions")(chat_completions)
     app.include_router(inference_router)
     # 兜底中间件先 add = 内层（贴路由），CORS 后 add = 外层——未捕获异常的
     # 兜底 500 也要经过 CORS 加跨源头，浏览器端才能读到错误体。

@@ -8,7 +8,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import threading
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
+
+import pytest
+from sqlalchemy.exc import DBAPIError, DataError, IntegrityError
 
 from _fakes import FakeSession
 
@@ -364,3 +371,113 @@ async def test_upstream_usage_is_bounded_and_private_without_body_snapshots(tmp_
     assert row.upstream_usage == raw
     assert "upstream_usage" not in RequestLogOut.model_fields
     assert "upstream_usage" in RequestLogAdminOut.model_fields
+
+
+@pytest.mark.parametrize(
+    "payload,op,snapshot,worker",
+    [
+        ({"messages": [{"content": "x" * 65536}]}, "openai.chat", False, False),
+        ({"input": ["hello"]}, "openai.embeddings", False, False),
+        (None, "openai.chat", False, False),
+        ({"messages": [{"content": "hello"}]}, "openai.chat", True, True),
+        ({"messages": [{"content": "first"}, {"content": "next"}]}, "openai.chat", False, True),
+        ({"tools": [{"name": "call"}], "messages": []}, "openai.chat", False, True),
+        ({"input": "hello", "instructions": "rules"}, "openai.responses", False, True),
+        ({"messages": [], "system": "rules"}, "anthropic.messages", False, True),
+    ],
+)
+async def test_log_keeps_variable_size_work_off_event_loop(tmp_path, monkeypatch, payload, op, snapshot, worker):
+    from llmpod.apps.proxyserver.routing import compute_conv_prefix_hash
+
+    db = FakeSession()
+    logger = RequestLogger(db_factory=None, store=LocalFileBodyStore(root=tmp_path), snapshot_enabled=lambda: snapshot)
+    loop_thread = threading.get_ident()
+    prepare = logger._prepare
+    calls = []
+
+    def trace(*args):
+        calls.append(threading.get_ident() != loop_thread)
+        return prepare(*args)
+
+    monkeypatch.setattr(logger, "_prepare", trace)
+    await logger.log(_record(request_payload=payload, operation=op), db=db)
+    assert calls == [worker]
+    row = db.all(RequestLog)[0]
+    assert row.conv_prefix_hash == (compute_conv_prefix_hash(op, payload) if payload is not None else None)
+
+
+async def test_concurrent_log_rows_share_bounded_transactions(tmp_path):
+    batches = []
+
+    @asynccontextmanager
+    async def factory():
+        pending = []
+
+        async def execute(statement, rows):
+            assert statement.table is RequestLog.__table__
+            assert not pending
+            pending.extend(rows)
+            await asyncio.sleep(0)
+
+        yield SimpleNamespace(execute=execute)
+        batches.append(pending)
+
+    logger = RequestLogger(db_factory=factory, store=LocalFileBodyStore(root=tmp_path))
+    await asyncio.gather(*(logger.log(_record(request_id=str(i))) for i in range(70)))
+    assert sorted(map(len, batches)) == [6, 32, 32]
+    request_ids = []
+    for batch in batches:
+        for row in batch:
+            request_ids.append(int(row["request_id"]))
+            assert set(row) == set(RequestLog.__table__.columns.keys()) - {"id", "created_at"}
+            assert row["total_tokens"] == 5
+            assert row["snapshot_disabled"]
+            assert row["conv_prefix_hash"]
+    assert sorted(request_ids) == list(range(70))
+
+
+class _DriverError(Exception):
+    def __init__(self, sqlstate, message):
+        super().__init__(message)
+        self.sqlstate = sqlstate
+
+
+@pytest.mark.parametrize("error", [IntegrityError, DataError, DBAPIError])
+async def test_bad_log_row_does_not_discard_its_neighbors(tmp_path, error):
+    committed = []
+
+    @asynccontextmanager
+    async def factory():
+        pending = []
+
+        async def execute(statement, rows):
+            pending.extend(row["request_id"] for row in rows)
+            if "bad" in pending:
+                raise error("insert", {}, _DriverError("22001", "bad request id"))
+
+        yield SimpleNamespace(execute=execute)
+        committed.extend(pending)
+
+    logger = RequestLogger(db_factory=factory, store=LocalFileBodyStore(root=tmp_path))
+    await asyncio.gather(*(logger.log(_record(request_id=key)) for key in ("first", "bad", "last")))
+    assert committed == ["first", "last"]
+
+
+@pytest.mark.parametrize("failure", ["timeout", "connection"])
+async def test_unknown_commit_outcome_does_not_replay_batch(tmp_path, caplog, failure):
+    attempts = []
+
+    @asynccontextmanager
+    async def factory():
+        async def execute(statement, rows):
+            attempts.append([row["request_id"] for row in rows])
+
+        yield SimpleNamespace(execute=execute)
+        if failure == "connection":
+            raise DBAPIError("commit", {}, _DriverError("08007", "commit outcome unknown"))
+        raise TimeoutError("commit outcome unknown")
+
+    logger = RequestLogger(db_factory=factory, store=LocalFileBodyStore(root=tmp_path))
+    await asyncio.gather(*(logger.log(_record(request_id=key)) for key in ("first", "last")))
+    assert attempts == [["first", "last"]]
+    assert "commit outcome unknown" in caplog.text

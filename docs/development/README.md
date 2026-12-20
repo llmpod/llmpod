@@ -78,6 +78,12 @@ make dev-proxy
 | `make lint` | 运行后端 Ruff 检查 |
 | `make deps-down` | 停止本地 PostgreSQL / Redis，保留数据卷 |
 
+### 网关 I/O 测试
+
+`tests/io/` 单独存放真实网络和数据库用例。运行 `uv run pytest tests/io -m loopback` 可用本机临时 HTTP 服务验证引擎转发，无需运行推理引擎。
+
+运行 `uv run pytest tests/io -m postgres` 前，设置 `LLMPOD_TEST_PG_URL` 指向本机专用测试库，例如 `postgresql+asyncpg://user:password@127.0.0.1:5432/llmpod_tunnel_test`。测试账号需能创建 schema。每个用例创建独立 schema，退出时清理。未配置该变量时，PostgreSQL 用例自动跳过。
+
 ## 项目结构
 
 ```text

@@ -24,6 +24,7 @@ from llmpod.apps.proxyserver.routing.session_affinity import EndpointAffinity
 from llmpod.apps.proxyserver.routing.session_hash import (
     compute_boundary_hashes,
     compute_conv_prefix_hash,
+    prefix_hash_needs_worker,
 )
 
 __all__ = [
@@ -36,5 +37,6 @@ __all__ = [
     "Selection",
     "compute_boundary_hashes",
     "compute_conv_prefix_hash",
+    "prefix_hash_needs_worker",
     "route_reason",
 ]

@@ -23,7 +23,7 @@ from __future__ import annotations
 import hashlib
 import re
 
-from llmpod.config.operations import ANTHROPIC_MESSAGES, NO_SESSION_OPERATIONS, OPENAI_RESPONSES
+from llmpod.config.operations import ANTHROPIC_MESSAGES, NO_SESSION_OPERATIONS, OPENAI_CHAT, OPENAI_RESPONSES
 from llmpod.core.encoding import canonical_json, lenient_utf8
 
 # 开场垫场角色：跨会话几乎一字不差（同产品共用同一段系统提示词），单独成为边界
@@ -83,6 +83,18 @@ def _session_items(operation: str, payload: dict) -> list:
         items = payload.get("input")
         return items if isinstance(items, list) else []
     return payload.get("messages") or []
+
+
+def prefix_hash_needs_worker(operation: str, payload: dict | None) -> bool:
+    """会话指纹需遍历变长输入时在线程池计算。"""
+    if payload is None or operation in NO_SESSION_OPERATIONS:
+        return False
+    # Chat 的指纹只包含 tools 和 messages[:-1]。无工具的单轮请求即使
+    # 最后一条消息有多 MB 图片，实际计算指纹的输入大小也固定。
+    if operation != OPENAI_CHAT or payload.get("tools"):
+        return True
+    messages = payload.get("messages")
+    return not isinstance(messages, list) or len(messages) > 1
 
 
 def compute_conv_prefix_hash(operation: str, payload: dict) -> str | None:

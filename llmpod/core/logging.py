@@ -47,3 +47,8 @@ def setup_logging(level: str = "info") -> None:
     # 将第三方日志记录器设置为 WARNING 级别
     for name in ("uvicorn", "uvicorn.error", "uvicorn.access", "sqlalchemy", "websockets"):
         logging.getLogger(name).setLevel(logging.WARNING)
+
+    # 网关和节点每次转发都有多条协议日志。在日志源过滤，避免构造将被丢弃的
+    # DEBUG 记录及重复的上游访问日志，保留入站访问日志和调试模式。
+    for name in ("httpcore", "httpx", "hpack"):
+        logging.getLogger(name).setLevel(logging.NOTSET if level.lower() in ("debug", "trace") else logging.WARNING)

@@ -8,6 +8,8 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
+
 from prometheus_client import Counter, Gauge, Histogram
 
 from llmpod.apps.proxyserver.usage_cache import extract_cached_tokens, usage_totals
@@ -78,18 +80,27 @@ stream_requests_total = Counter(
 _LABEL_ORDER = _BASE_LABELS
 
 
-def _norm_labels(labels: dict) -> dict:
+def _norm_labels(labels: dict) -> tuple[str, ...]:
     """标签值规范化：None/数值 → str；model_alias 截 255（与 request_log 同限）。"""
-    out = {}
+    out = []
     for key in _LABEL_ORDER:
         val = labels.get(key)
         if val is None:
-            out[key] = ""
+            out.append("")
         elif key == "model_alias":
-            out[key] = str(val)[:255]
+            out.append(str(val)[:255])
         else:
-            out[key] = str(val)
-    return out
+            out.append(str(val))
+    return tuple(out)
+
+
+@lru_cache(maxsize=8192)
+def _bound(metric, labels: tuple[str, ...], *extra: str):
+    """复用已绑定的指标，避免每次计量重复排序和校验同一组标签。
+
+    指标在进程生命周期内一直注册。只缓存子指标引用，计数和采样仍逐次更新。
+    """
+    return metric.labels(*labels, *extra)
 
 
 def enter_request() -> None:
@@ -105,8 +116,8 @@ def exit_request() -> None:
 def record_reject(reason: str, labels: dict) -> None:
     """拒绝打点：requests_total(status=rejected) + rejects_total(reason)。"""
     norm = _norm_labels(labels)
-    requests_total.labels(**norm, status="rejected").inc()
-    rejects_total.labels(**norm, reject_reason=reason).inc()
+    _bound(requests_total, norm, "rejected").inc()
+    _bound(rejects_total, norm, reason).inc()
 
 
 def record_outcome(
@@ -117,31 +128,31 @@ def record_outcome(
     latency_ms 为空（异常路径未计时）时跳过直方图样本；usage 为空跳过 token 计数。
     """
     norm = _norm_labels(labels)
-    requests_total.labels(**norm, status=status).inc()
+    _bound(requests_total, norm, status).inc()
     if retry_count > 0:
-        retries_total.labels(**norm).inc(retry_count)
+        _bound(retries_total, norm).inc(retry_count)
     if stream:
-        stream_requests_total.labels(**norm).inc()
+        _bound(stream_requests_total, norm).inc()
     if usage:
         prompt, completion, total = usage_totals(usage)
         # 缓存命中 token：各引擎嵌套形状不一（OpenAI prompt_tokens_details.cached_tokens /
         # Anthropic cache_read_input_tokens / 顶层 cached_tokens），统一走既有抽取器
         cached = extract_cached_tokens(usage) or 0
         if prompt:
-            tokens_total.labels(**norm, kind="prompt").inc(prompt)
+            _bound(tokens_total, norm, "prompt").inc(prompt)
         if completion:
-            tokens_total.labels(**norm, kind="completion").inc(completion)
+            _bound(tokens_total, norm, "completion").inc(completion)
         if total:
-            tokens_total.labels(**norm, kind="total").inc(total)
+            _bound(tokens_total, norm, "total").inc(total)
         if cached:
-            tokens_total.labels(**norm, kind="cached").inc(cached)
+            _bound(tokens_total, norm, "cached").inc(cached)
     if latency_ms is not None:
-        request_latency_ms.labels(**norm).observe(latency_ms)
+        _bound(request_latency_ms, norm).observe(latency_ms)
 
 
 def record_ttft(labels: dict, ttft_ms_value: int) -> None:
     """TTFT 打点（流式首个事件时调用一次）。"""
-    ttft_ms.labels(**_norm_labels(labels)).observe(ttft_ms_value)
+    _bound(ttft_ms, _norm_labels(labels)).observe(ttft_ms_value)
 
 
 def outcome_labels(ctx, entry, target, operation: str) -> dict:

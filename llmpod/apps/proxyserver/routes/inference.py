@@ -12,6 +12,7 @@ translations / images/edits）——后者经 ``handle_multipart_inference_reque
 from __future__ import annotations
 
 import uuid
+from contextlib import AsyncExitStack, asynccontextmanager
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import Response
@@ -61,6 +62,43 @@ from llmpod.services.model_block_service import active_blocked_route_ids
 router = APIRouter()
 
 
+class _InferenceDB:
+    """推理准入只读查询。快照和缓存命中时，连空的 AsyncSession 也不用建。"""
+
+    def __init__(self, stack: AsyncExitStack):
+        self._stack = stack
+        self._session: AsyncSession | None = None
+
+    async def _open(self) -> AsyncSession:
+        if self._session is None:
+            self._session = await self._stack.enter_async_context(asynccontextmanager(get_db)())
+        return self._session
+
+    async def execute(self, statement):
+        session = await self._open()
+        return await session.execute(statement)
+
+    async def get(self, entity, ident):
+        session = await self._open()
+        return await session.get(entity, ident)
+
+    async def rollback(self) -> None:
+        # 准入完成后、预扣之前就要归还查询连接，不能等到 SSE 结束。
+        if self._session is not None:
+            await self._session.rollback()
+
+
+async def inference_db():
+    """回源时按请求复用 get_db 的会话和异常清理逻辑，计费与落账另开事务。"""
+    async with AsyncExitStack() as stack:
+        yield _InferenceDB(stack)
+
+
+async def inference_redis():
+    """取进程单例无需 I/O。异步依赖避免 FastAPI 每次调用都切换到工作线程。"""
+    return get_redis()
+
+
 async def _voice_endpoint(handler, runtime, request: Request, db, redis, **kwargs):
     """voices 三端点共通出口：响应统一盖 ``x-request-id``（拒绝也带号）。
 
@@ -73,11 +111,10 @@ async def _voice_endpoint(handler, runtime, request: Request, db, redis, **kwarg
     return _stamp_request_id(response, OPENAI_AUDIO_SPEECH, request_id)
 
 
-@router.post("/v1/chat/completions")
 async def chat_completions(
     request: Request,
-    db: AsyncSession = Depends(get_db),
-    redis=Depends(get_redis),
+    db: _InferenceDB = Depends(inference_db),
+    redis=Depends(inference_redis),
 ):
     return await handle_inference_request(
         request.app.state.proxy,
@@ -92,8 +129,8 @@ async def chat_completions(
 @router.post("/v1/messages")
 async def messages(
     request: Request,
-    db: AsyncSession = Depends(get_db),
-    redis=Depends(get_redis),
+    db: _InferenceDB = Depends(inference_db),
+    redis=Depends(inference_redis),
 ):
     return await handle_inference_request(
         request.app.state.proxy,
@@ -108,8 +145,8 @@ async def messages(
 @router.post("/v1/messages/count_tokens")
 async def messages_count_tokens(
     request: Request,
-    db: AsyncSession = Depends(get_db),
-    redis=Depends(get_redis),
+    db: _InferenceDB = Depends(inference_db),
+    redis=Depends(inference_redis),
 ):
     """Anthropic SDK 一等公民方法（Claude Code 用它做上下文 / 自动压缩判断）。
 
@@ -129,8 +166,8 @@ async def messages_count_tokens(
 @router.post("/v1/embeddings")
 async def embeddings(
     request: Request,
-    db: AsyncSession = Depends(get_db),
-    redis=Depends(get_redis),
+    db: _InferenceDB = Depends(inference_db),
+    redis=Depends(inference_redis),
 ):
     return await handle_inference_request(
         request.app.state.proxy,
@@ -145,8 +182,8 @@ async def embeddings(
 @router.post("/v1/rerank")
 async def rerank(
     request: Request,
-    db: AsyncSession = Depends(get_db),
-    redis=Depends(get_redis),
+    db: _InferenceDB = Depends(inference_db),
+    redis=Depends(inference_redis),
 ):
     return await handle_inference_request(
         request.app.state.proxy,
@@ -161,8 +198,8 @@ async def rerank(
 @router.post("/v1/responses")
 async def responses(
     request: Request,
-    db: AsyncSession = Depends(get_db),
-    redis=Depends(get_redis),
+    db: _InferenceDB = Depends(inference_db),
+    redis=Depends(inference_redis),
 ):
     """OpenAI Responses API（Codex 等编码代理的原生协议）。
 
@@ -182,8 +219,8 @@ async def responses(
 @router.post("/v1/audio/speech")
 async def audio_speech(
     request: Request,
-    db: AsyncSession = Depends(get_db),
-    redis=Depends(get_redis),
+    db: _InferenceDB = Depends(inference_db),
+    redis=Depends(inference_redis),
 ):
     """OpenAI TTS（JSON 入站；二进制 / SSE / 裸音频流三种出站形态）。"""
     return await handle_inference_request(
@@ -199,8 +236,8 @@ async def audio_speech(
 @router.post("/v1/audio/transcriptions")
 async def audio_transcriptions(
     request: Request,
-    db: AsyncSession = Depends(get_db),
-    redis=Depends(get_redis),
+    db: _InferenceDB = Depends(inference_db),
+    redis=Depends(inference_redis),
 ):
     """OpenAI STT 转写（multipart 入站：file + model 必填）。"""
     return await handle_multipart_inference_request(
@@ -216,8 +253,8 @@ async def audio_transcriptions(
 @router.post("/v1/audio/translations")
 async def audio_translations(
     request: Request,
-    db: AsyncSession = Depends(get_db),
-    redis=Depends(get_redis),
+    db: _InferenceDB = Depends(inference_db),
+    redis=Depends(inference_redis),
 ):
     """OpenAI STT 翻译（multipart 入站；输出恒英语，无 language 字段）。"""
     return await handle_multipart_inference_request(
@@ -233,8 +270,8 @@ async def audio_translations(
 @router.post("/v1/images/generations")
 async def images_generations(
     request: Request,
-    db: AsyncSession = Depends(get_db),
-    redis=Depends(get_redis),
+    db: _InferenceDB = Depends(inference_db),
+    redis=Depends(inference_redis),
 ):
     """OpenAI 文生图（JSON 入站；b64_json / file 两种响应形态，按张×尺寸计费）。"""
     return await handle_inference_request(
@@ -250,8 +287,8 @@ async def images_generations(
 @router.post("/v1/images/edits")
 async def images_edits(
     request: Request,
-    db: AsyncSession = Depends(get_db),
-    redis=Depends(get_redis),
+    db: _InferenceDB = Depends(inference_db),
+    redis=Depends(inference_redis),
 ):
     """OpenAI 图片编辑（multipart 入站：image / image[] + prompt + mask；JSON
     入站：官方形态 ``images`` 数组，data URL 内嵌图物化成文件件走同一条
@@ -273,7 +310,7 @@ async def images_edits(
 async def voices_list(
     request: Request,
     db: AsyncSession = Depends(get_db),
-    redis=Depends(get_redis),
+    redis=Depends(inference_redis),
 ):
     """音色列举：本 Key 的音色（映射表）；带 ``model`` 时附引擎预置音色。"""
     return await _voice_endpoint(handle_voice_list, request.app.state.proxy, request, db, redis)
@@ -283,7 +320,7 @@ async def voices_list(
 async def voices_create(
     request: Request,
     db: AsyncSession = Depends(get_db),
-    redis=Depends(get_redis),
+    redis=Depends(inference_redis),
 ):
     """音色注册（multipart：model + name + audio_sample | speaker_embedding）。
 
@@ -298,7 +335,7 @@ async def voices_delete(
     platform_id: str,
     request: Request,
     db: AsyncSession = Depends(get_db),
-    redis=Depends(get_redis),
+    redis=Depends(inference_redis),
 ):
     """校验音色归属并从原端点删除音色。外部端点的普通 404 不会清除映射。"""
     return await _voice_endpoint(
@@ -310,7 +347,7 @@ async def voices_delete(
 async def list_models(
     request: Request,
     db: AsyncSession = Depends(get_db),
-    redis=Depends(get_redis),
+    redis=Depends(inference_redis),
 ):
     # 请求号盖章与推理管道同口径（_stamp_request_id，OpenAI 惯例头）：鉴权/
     # 维护拒绝也要带号，客户端 SDK 启动轮询被拒时贴号可反查访问日志

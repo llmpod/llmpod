@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 import httpx
 import pytest
 from httpx import ASGITransport, AsyncClient
-from _fakes import FakeSession
+from _fakes import FakeRedis, FakeSession
 
 import llmpod.apps.proxyserver.routes.inference as app_mod
 from llmpod.apps.proxyserver.app import create_proxy_app
@@ -21,31 +21,6 @@ from llmpod.apps.proxyserver.snapshot import MaintenanceState
 from llmpod.config.operations import OPENAI_CHAT
 from llmpod.models import ApiKey, ModelEndpoint, RequestLog, Route, RouteBinding, Tenant
 from llmpod.services.settings_service import clear_settings_cache
-
-
-class FakeRedis:
-    def __init__(self):
-        self.store: dict[str, str] = {}
-
-    async def get(self, key):
-        return self.store.get(key)
-
-    async def set(self, key, value, ex=None):
-        self.store[key] = str(value)
-
-    async def delete(self, *keys):
-        pass
-
-    async def incr(self, key):
-        self.store[key] = str(int(self.store.get(key, "0")) + 1)
-        return int(self.store[key])
-
-    async def incrby(self, key, amount):
-        self.store[key] = str(int(self.store.get(key, "0")) + amount)
-        return int(self.store[key])
-
-    async def expire(self, key, seconds):
-        return True
 
 
 def _hash(token: str) -> str:
@@ -145,10 +120,12 @@ async def client(monkeypatch):
     async def _redis_gen():
         yield redis
 
-    from llmpod.db import get_db, get_redis
+    from llmpod.db import get_db
+    from llmpod.apps.proxyserver.routes.inference import inference_db, inference_redis
 
     app.dependency_overrides[get_db] = _db_gen
-    app.dependency_overrides[get_redis] = _redis_gen
+    app.dependency_overrides[inference_db] = _db_gen
+    app.dependency_overrides[inference_redis] = _redis_gen
 
     clear_settings_cache()
     monkeypatch.setattr(

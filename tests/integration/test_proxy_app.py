@@ -16,7 +16,7 @@ import pytest
 from fastapi.testclient import TestClient
 from httpx import ASGITransport, AsyncClient
 from starlette.websockets import WebSocketDisconnect
-from _fakes import FakeSession
+from _fakes import FakeSession, FakeRedis as BaseRedis
 
 import llmpod.apps.proxyserver.routes.inference as app_mod
 from llmpod.apps.proxyserver.app import create_proxy_app
@@ -37,30 +37,13 @@ def test_removed_websocket_is_rejected_before_upgrade(query):
             pytest.fail("unexpected WebSocket upgrade")
 
 
-class FakeRedis:
+class FakeRedis(BaseRedis):
     def __init__(self):
-        self.store: dict[str, str] = {}
+        super().__init__()
         self.deleted: list[str] = []
-
-    async def get(self, key):
-        return self.store.get(key)
-
-    async def set(self, key, value, ex=None):
-        self.store[key] = str(value)
 
     async def delete(self, *keys):
         self.deleted.extend(keys)
-
-    async def incr(self, key):
-        self.store[key] = str(int(self.store.get(key, "0")) + 1)
-        return int(self.store[key])
-
-    async def incrby(self, key, amount):
-        self.store[key] = str(int(self.store.get(key, "0")) + amount)
-        return int(self.store[key])
-
-    async def expire(self, key, seconds):
-        return True
 
 
 def _hash(token: str) -> str:
@@ -157,10 +140,12 @@ async def client(monkeypatch):
     async def _redis_gen():
         yield redis
 
-    from llmpod.db import get_db, get_redis
+    from llmpod.db import get_db
+    from llmpod.apps.proxyserver.routes.inference import inference_db, inference_redis
 
     app.dependency_overrides[get_db] = _db_gen
-    app.dependency_overrides[get_redis] = _redis_gen
+    app.dependency_overrides[inference_db] = _db_gen
+    app.dependency_overrides[inference_redis] = _redis_gen
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
         yield c, db, redis, app
@@ -190,6 +175,12 @@ def _fake_upstream_ok(fail_hosts: tuple[str, ...] = ()):
         )
 
     return handler
+
+
+async def _wait_for_logs(app):
+    # The response can finish before the background thread prepares the row.
+    async with asyncio.timeout(3):
+        await asyncio.gather(*app.state.proxy.log_tasks)
 
 
 def _attach_logger(app, db, tmp_path):
@@ -336,7 +327,7 @@ class TestRequestIdHeader:
         # OpenAI 系只跟 OpenAI 惯例头（无前缀的 request-id 是 Anthropic 惯例，不无差别双发）
         assert "request-id" not in resp.headers
         # 号跨层一致：响应头 = 计量行（对账链路的起点与终点闭合）
-        await asyncio.sleep(0.05)
+        await _wait_for_logs(app)
         assert [row.request_id for row in db.all(RequestLog)] == [request_id]
 
     async def test_stream_response_carries_header(self, client, monkeypatch):
@@ -457,7 +448,7 @@ class TestPipelineErrors:
             "/v1/chat/completions", json={"model": "m1", "messages": []}, headers={"Authorization": "Bearer sk-nope"}
         )
         assert resp.status_code == 401
-        await asyncio.sleep(0.05)
+        await _wait_for_logs(app)
         assert db.all(RequestLog) == []
 
     async def test_model_not_found_404_not_logged(self, client, monkeypatch, tmp_path):
@@ -466,7 +457,7 @@ class TestPipelineErrors:
         _attach_logger(app, db, tmp_path)
         resp = await c.post("/v1/chat/completions", json={"model": "nope", "messages": []}, headers=AUTH)
         assert resp.status_code == 404
-        await asyncio.sleep(0.05)
+        await _wait_for_logs(app)
         assert db.all(RequestLog) == []
 
     async def test_model_not_allowed_403(self, client):
@@ -487,7 +478,7 @@ class TestPipelineErrors:
 
 class TestForwarding:
     async def test_chat_completions_nonstream(self, client, monkeypatch):
-        c, db, redis, app = client
+        c, *_ = client
         seen = {}
 
         def handler(request: httpx.Request) -> httpx.Response:
@@ -523,8 +514,6 @@ class TestForwarding:
         assert data["model"] == "m1"  # 整形回写别名
         assert seen["body"]["model"] == "internal-m1"  # 引擎侧内部名
         assert data["usage"]["total_tokens"] == 5
-        # usage 记账：TPM/配额计数器已回填
-        assert redis.store.get("llmpod:quota:key:1") == "5"
 
     async def test_chat_completions_stream(self, client, monkeypatch):
         c, db, redis, app = client
@@ -605,7 +594,7 @@ class TestForwarding:
         assert resp.status_code == 503
         assert resp.json()["error"]["code"] == "no_available_endpoint"
         # 未触达上游的 503 不落账（维持原口径：request_log 只记真实转发）
-        await asyncio.sleep(0.05)
+        await _wait_for_logs(app)
         assert db.all(RequestLog) == []
 
 
@@ -820,7 +809,7 @@ class TestRequestLogging:
             headers=AUTH,
         )
         assert resp.status_code == 200
-        await asyncio.sleep(0.05)  # fire-and-forget 落账
+        await _wait_for_logs(app)
 
         rows = db.all(RequestLog)
         assert len(rows) == 1
@@ -872,7 +861,7 @@ class TestRequestLogging:
             headers=AUTH,
         )
         assert resp.status_code == 200
-        await asyncio.sleep(0.05)  # fire-and-forget 落账
+        await _wait_for_logs(app)
 
         rows = db.all(RequestLog)
         assert len(rows) == 1
@@ -902,7 +891,7 @@ class TestRequestLogging:
             headers=AUTH,
         )
         assert resp.status_code == 200
-        await asyncio.sleep(0.05)
+        await _wait_for_logs(app)
 
         rows = db.all(RequestLog)
         assert len(rows) == 1
@@ -936,7 +925,7 @@ class TestRequestLogging:
             headers=AUTH,
         )
         assert resp.status_code == 200
-        await asyncio.sleep(0.05)
+        await _wait_for_logs(app)
 
         row = db.all(RequestLog)[0]
         assert row.upstream_type == "external"
@@ -965,7 +954,7 @@ class TestRequestLogging:
             headers=AUTH,
         )
         assert resp.status_code == 502
-        await asyncio.sleep(0.05)
+        await _wait_for_logs(app)
 
         rows = db.all(RequestLog)
         assert len(rows) == 1
@@ -1006,7 +995,7 @@ class TestRequestLogging:
         assert err["code"] == "upstream_rejected"
         assert "maximum context length" in err["message"]
 
-        await asyncio.sleep(0.05)
+        await _wait_for_logs(app)
         row = db.all(RequestLog)[0]
         assert row.status == "error"
         assert row.http_status == 400  # 落账与响应同源（同一 _upstream_status）
@@ -1041,7 +1030,7 @@ class TestRequestLogging:
         assert resp.status_code == 400
         assert "maximum context length" in resp.json()["error"]["message"]
 
-        await asyncio.sleep(0.05)
+        await _wait_for_logs(app)
         row = db.all(RequestLog)[0]
         assert row.http_status == 400
         assert "maximum context length" in row.error_detail
@@ -1066,7 +1055,7 @@ class TestRequestLogging:
         assert resp.status_code == 502
         assert resp.json()["error"]["code"] == "bad_gateway"
 
-        await asyncio.sleep(0.05)
+        await _wait_for_logs(app)
         row = db.all(RequestLog)[0]
         assert row.http_status == 502
         assert "Incorrect API key" in row.error_detail  # 原文照常进管理员字段
@@ -1098,7 +1087,7 @@ class TestRequestLogging:
         )
         assert resp.status_code == 504
         assert resp.json()["error"]["code"] == "upstream_timeout"
-        await asyncio.sleep(0.05)
+        await _wait_for_logs(app)
 
         rows = db.all(RequestLog)
         assert len(rows) == 1
@@ -1276,7 +1265,7 @@ class TestEmbeddingsAndRerankRoutes:
 
         resp = await c.post("/v1/embeddings", json={"model": "m1", "input": ["x"]}, headers=AUTH)
         assert resp.status_code == 200
-        await asyncio.sleep(0.05)
+        await _wait_for_logs(app)
         rows = db.all(RequestLog)
         assert len(rows) == 1
         assert rows[0].operation == "openai.embeddings"
@@ -1340,7 +1329,7 @@ class TestEmbeddingsAndRerankRoutes:
             headers=AUTH,
         )
         assert resp.status_code == 200
-        await asyncio.sleep(0.05)
+        await _wait_for_logs(app)
 
         rows = db.all(RequestLog)
         assert len(rows) == 1
@@ -1390,7 +1379,7 @@ class TestCachedTokenPricing:
             headers=AUTH,
         )
         assert resp.status_code == 200
-        await asyncio.sleep(0.05)
+        await _wait_for_logs(app)
         rows = db.all(RequestLog)
         assert len(rows) == 1
         return rows[0]

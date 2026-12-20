@@ -1,0 +1,349 @@
+"""Bounded HTTPX pools for long-lived inference requests."""
+
+from __future__ import annotations
+
+import asyncio
+import codecs
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
+
+import aiohttp
+import httpx
+from yarl import URL
+
+
+class _LeasedStream(httpx.AsyncByteStream):
+    """Hold the slot while the caller is reading a streaming response."""
+
+    def __init__(self, stream: httpx.AsyncByteStream, release: Callable[[], None]):
+        self.stream = stream
+        self.release = release
+
+    def __aiter__(self):
+        return self.stream.__aiter__()
+
+    async def aclose(self):
+        try:
+            await self.stream.aclose()
+        finally:
+            # HTTPX binds the stream back to its response to record elapsed
+            # time. Drop the closed stream so both bodies can be freed now.
+            self.stream = httpx.ByteStream(b"")
+            self.release()
+
+
+class EngineBody(httpx.AsyncByteStream):
+    """Uncompressed UTF-8 engine data, also usable as a raw HTTPX stream."""
+
+    def __init__(self, response: aiohttp.ClientResponse, request: Callable[[], httpx.Request]):
+        self.response = response
+        self.request = request
+
+    async def __aiter__(self):
+        try:
+            async for block in self.response.content.iter_any():
+                yield block
+        except TimeoutError as exc:
+            raise httpx.ReadTimeout("engine response timed out", request=self.request()) from exc
+        except aiohttp.ClientError as exc:
+            raise httpx.RemoteProtocolError("incomplete engine response", request=self.request()) from exc
+
+    async def aread(self) -> bytes:
+        try:
+            return await self.response.content.read()
+        except TimeoutError as exc:
+            raise httpx.ReadTimeout("engine response timed out", request=self.request()) from exc
+        except aiohttp.ClientError as exc:
+            raise httpx.RemoteProtocolError("incomplete engine response", request=self.request()) from exc
+
+    async def aiter_text(self) -> AsyncIterator[str]:
+        decode = codecs.getincrementaldecoder("utf-8")(errors="replace").decode
+        async for chunk in self:
+            yield decode(chunk)
+        if tail := decode(b"", final=True):
+            yield tail
+
+    async def aclose(self):
+        # aiohttp returns fully read connections to the pool automatically.
+        # Release also closes a connection discarded partway through SSE.
+        self.response.release()
+
+
+class _RequestBody(aiohttp.BytesPayload):
+    def __init__(self, data: bytes, timeout: float | None):
+        super().__init__(data)
+        self.timeout = timeout
+
+    async def write_with_length(self, writer, content_length):
+        async with asyncio.timeout(self.timeout):
+            await super().write_with_length(writer, content_length)
+
+
+class _EngineTransport(httpx.AsyncHTTPTransport):
+    """Use aiohttp's native HTTP/1 parser for buffered engine POSTs.
+
+    HTTPX still handles TLS, environment proxy mounts, streaming uploads and
+    management requests. Never retry through the other transport after a send.
+    """
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self._capacity = kwargs["limits"].max_connections
+        self._session: aiohttp.ClientSession | None = None
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        url = request.url
+        if request.method != "POST" or url.scheme != "http" or url.userinfo:
+            return await super().handle_async_request(request)
+        try:
+            body = request.content
+        except httpx.RequestNotRead:
+            return await super().handle_async_request(request)
+
+        t = request.extensions["timeout"]
+        if (
+            not body
+            or len(body) > 1024 * 1024
+            or "transfer-encoding" in request.headers
+            or "expect" in request.headers
+            or request.headers.encoding != "ascii"
+            or t.get("read") == 0
+            or t.get("connect") == 0
+            or t.get("write") == 0
+        ):
+            return await super().handle_async_request(request)
+        response = await self.post_buffered(
+            URL(str(url), encoded=True), request.headers.multi_items(), body, t, lambda: request
+        )
+        try:
+            return httpx.Response(
+                response.status, headers=response.raw_headers, stream=EngineBody(response, lambda: request)
+            )
+        except BaseException:
+            response.release()
+            raise
+
+    async def post_buffered(self, url: URL, headers, body: bytes, t: dict, request: Callable[[], httpx.Request]):
+        if self._session is None:
+            self._session = aiohttp.ClientSession(
+                connector=aiohttp.TCPConnector(limit=self._capacity, keepalive_timeout=5),
+                # Match httpcore's 100 KiB HTTP/1.1 parsing budget for long trace headers.
+                max_field_size=100 * 1024,
+                auto_decompress=False,
+                cookie_jar=aiohttp.DummyCookieJar(),
+                skip_auto_headers={"Accept", "Accept-Encoding", "Content-Type", "User-Agent"},
+            )
+        timeout = aiohttp.ClientTimeout(
+            total=None, connect=t.get("connect"), sock_read=t.get("read"), ceil_threshold=float("inf")
+        )
+        try:
+            return await self._session.post(
+                url,
+                headers=headers,
+                data=_RequestBody(body, t.get("write")),
+                allow_redirects=False,
+                timeout=timeout,
+            )
+        except aiohttp.ConnectionTimeoutError as exc:
+            raise httpx.ConnectTimeout("engine connection timed out", request=request()) from exc
+        except aiohttp.SocketTimeoutError as exc:
+            raise httpx.ReadTimeout("engine response timed out", request=request()) from exc
+        except TimeoutError as exc:
+            raise httpx.WriteTimeout("engine upload timed out", request=request()) from exc
+        except aiohttp.ClientConnectorError as exc:
+            raise httpx.ConnectError("engine connection failed", request=request()) from exc
+        except aiohttp.ClientError as exc:
+            raise httpx.RemoteProtocolError("engine request failed", request=request()) from exc
+
+    async def aclose(self):
+        if self._session is not None:
+            await self._session.close()
+        await super().aclose()
+
+
+class _EnginePool(httpx.AsyncClient):
+    _transport: _EngineTransport
+
+    # Passing transport= to AsyncClient suppresses HTTP_PROXY/NO_PROXY.
+    # Replace only the direct transport, leaving proxy selection to HTTPX.
+    def _init_transport(self, **kwargs):
+        kwargs.pop("transport")
+        return _EngineTransport(**kwargs)
+
+
+class EngineHTTPClient(_EnginePool):
+    """Distribute requests across small pools under one admission limit.
+
+    httpcore scans the pool on each request and release, including idle
+    connections. Split the configured budget exactly, keeping the normal
+    HTTPX environment proxy, TLS, request building and timeout handling.
+    """
+
+    def __init__(self, *, capacity: int, timeout: httpx.Timeout, trust_env: bool = True):
+        if capacity < 1:
+            raise ValueError("engine connection capacity must be positive")
+        self._urls: dict[str, URL] = {}
+        self._slots = asyncio.Semaphore(capacity)
+        count = min(128, max(1, (capacity + 31) // 32))
+        size, extra = divmod(capacity, count)
+        self.capacities = [size + (i < extra) for i in range(count)]
+        self._busy = [0] * count
+        self._ssl = httpx.create_ssl_context(trust_env=trust_env)
+        self._children: dict[int, _EnginePool] = {}
+        super().__init__(verify=self._ssl, trust_env=trust_env, timeout=timeout, limits=self._limits(0))
+
+    def _limits(self, slot: int) -> httpx.Limits:
+        size = self.capacities[slot]
+        return httpx.Limits(max_connections=size, max_keepalive_connections=size)
+
+    async def _lease(self, timeout, request: Callable[[], httpx.Request]) -> tuple[_EnginePool, Callable[[], None]]:
+        if self._slots.locked():
+            try:
+                async with asyncio.timeout(timeout):
+                    await self._slots.acquire()
+            except TimeoutError as exc:
+                raise httpx.PoolTimeout("engine connection pool full", request=request()) from exc
+        else:
+            await self._slots.acquire()
+        # Larger pools come first. The least occupied pool with a free
+        # connection can be chosen without another await.
+        slot = min(range(len(self._busy)), key=self._busy.__getitem__)
+        if self._busy[slot] == self.capacities[slot]:
+            for i, used in enumerate(self._busy):
+                if used < self.capacities[i]:
+                    slot = i
+                    break
+        self._busy[slot] += 1
+        released = False
+
+        def release():
+            nonlocal released
+            if not released:
+                released = True
+                self._busy[slot] -= 1
+                self._slots.release()
+
+        try:
+            if self.is_closed:
+                raise RuntimeError("engine client closed")
+            if slot == 0:
+                return self, release
+            if slot not in self._children:
+                self._children[slot] = _EnginePool(
+                    verify=self._ssl, trust_env=self.trust_env, timeout=self.timeout, limits=self._limits(slot)
+                )
+            return self._children[slot], release
+        except BaseException:
+            release()
+            raise
+
+    async def send(self, request: httpx.Request, **kwargs) -> httpx.Response:
+        timeout = request.extensions.get("timeout", {}).get("pool", self.timeout.pool)
+        pool, release = await self._lease(timeout, lambda: request)
+        try:
+            response = await _EnginePool.send(pool, request, **kwargs)
+            if response.is_closed:
+                # Buffered content is held separately by the response.
+                response.stream = httpx.ByteStream(b"")
+                release()
+            else:
+                assert isinstance(response.stream, httpx.AsyncByteStream)
+                response.stream = _LeasedStream(response.stream, release)
+            return response
+        except BaseException:
+            release()
+            raise
+
+    def direct_url(self, url: str) -> URL | None:
+        """Resolve proxy mounts before taking the direct path. Only cache engine URLs."""
+        if url in self._urls:
+            return self._urls[url]
+        parsed = httpx.URL(url)
+        if (
+            parsed.scheme != "http"
+            or not parsed.host
+            or parsed.userinfo
+            or self._transport_for_url(parsed) is not self._transport
+        ):
+            return None
+        if len(self._urls) >= 256:
+            self._urls.clear()
+        self._urls[url] = dest = URL(str(parsed), encoded=True)
+        return dest
+
+    async def aclose(self):
+        await asyncio.gather(super().aclose(), *(child.aclose() for child in self._children.values()))
+
+    async def __aexit__(self, exc_type, exc_value, traceback):
+        # AsyncClient.__aexit__ closes only its own transports.
+        await self.aclose()
+
+
+@asynccontextmanager
+async def open_json(
+    client: httpx.AsyncClient, url: str, content: bytes, headers: dict[str, str], *, stream: bool
+) -> AsyncIterator[EngineBody | httpx.Response]:
+    """POST adapter-generated JSON, preserving HTTPX errors and content decoding.
+
+    Avoid building HTTPX request/response objects for plain successful engine
+    replies. A stream holds the same slot as a regular client.send() until close.
+    """
+    if (
+        isinstance(client, EngineHTTPClient)
+        and isinstance(client._transport, _EngineTransport)
+        and client.auth is None
+        and not client.follow_redirects
+        and not client.params
+        and not any(client.event_hooks.values())
+        and 0 < len(content) <= 1024 * 1024
+        and all(
+            k.lower() in ("authorization", "content-type") and v.isascii() and k not in client.headers
+            for k, v in headers.items()
+        )
+        and 0 not in (client.timeout.read, client.timeout.connect, client.timeout.write)
+        and not any(k in client.headers for k in ("content-length", "transfer-encoding", "expect"))
+        and (dest := client.direct_url(url)) is not None
+    ):
+
+        def request():
+            return client.build_request("POST", url, content=content, headers=headers)
+
+        pool, release = await client._lease(client.timeout.pool, request)
+        try:
+            response = await pool._transport.post_buffered(
+                dest, [*client.headers.multi_items(), *headers.items()], content, client.timeout.as_dict(), request
+            )
+            try:
+                body = EngineBody(response, request)
+                if (
+                    200 <= response.status < 300
+                    and "Content-Encoding" not in response.headers
+                    and (not stream or "charset" not in response.headers.get("Content-Type", "").lower())
+                ):
+                    yield body
+                else:
+                    # Decode compressed/non-UTF-8 responses on the original stream.
+                    wrapped = httpx.Response(
+                        response.status, headers=response.raw_headers, request=request(), stream=body
+                    )
+                    if not wrapped.is_success:
+                        # A redirect may never end. Streaming callers only
+                        # need buffered error details for 4xx and 5xx.
+                        if not stream or wrapped.is_error:
+                            await wrapped.aread()
+                        wrapped.raise_for_status()
+                    yield wrapped
+            finally:
+                response.release()
+        finally:
+            release()
+    elif stream:
+        async with client.stream("POST", url, content=content, headers=headers) as response:
+            if response.is_error:
+                await response.aread()
+            response.raise_for_status()
+            yield response
+    else:
+        response = await client.post(url, content=content, headers=headers)
+        response.raise_for_status()
+        yield response

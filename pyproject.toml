@@ -23,13 +23,16 @@ dependencies = [
     "redis[hiredis]>=5.0.0",
     # Config
     "pydantic>=2.0.0",
+    "pydantic-core>=2.18.0",  # 网关 JSON 编解码
     "pydantic-settings>=2.0.0",
     # Security
     "bcrypt>=4.0.0",
     # Logging
     "loguru>=0.7.0",
     # HTTP client
-    "httpx>=0.27.0",
+    "httpx>=0.28.0,<0.29",
+    "aiohttp>=3.14.5,<4",  # 引擎直连 HTTP/1.1 与 SSE
+    "yarl>=1.17",
     # WebSocket
     "websockets>=14.0",
     # Metrics（管道埋点 + Prometheus 文本格式 + scraper 解析共用）
@@ -56,7 +59,7 @@ proxy = [
 dev-dependencies = [
     "pytest>=8.0.0",
     "pytest-asyncio>=0.24.0",
-    "httpx>=0.27.0",
+    "httpx>=0.28.0",
     "ruff>=0.7.0",
     "mypy>=1.11.0",
 ]
@@ -78,4 +81,8 @@ extend-exclude = [".claude/worktrees"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+markers = [
+    "loopback: 使用本机临时 HTTP 服务验证网关转发",
+    "postgres: 使用 LLMPOD_TEST_PG_URL 指定的本机 PostgreSQL 测试库",
+]
 testpaths = ["tests"]

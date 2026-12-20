@@ -17,8 +17,10 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any, Callable
 
+from sqlalchemy.exc import DBAPIError, DataError, IntegrityError
+
 from llmpod.apps.proxyserver.bodystore import BodyStore
-from llmpod.apps.proxyserver.routing import compute_conv_prefix_hash
+from llmpod.apps.proxyserver.routing import compute_conv_prefix_hash, prefix_hash_needs_worker
 from llmpod.apps.proxyserver.usage_cache import (
     extract_cached_tokens,
     extract_reasoning_tokens,
@@ -39,6 +41,8 @@ log = logging.getLogger("llmpod.proxyserver.logger")
 DEFAULT_MAX_FIELD_BYTES = 32 * 1024
 _MAX_LIST_ITEMS = 100  # 数组最多保留条数（防 token_ids 等大数组撑爆 BodyStore）
 _TRUNCATE_SUFFIX = "…[truncated]"
+# 计量行无需读回自增主键和创建时间，交给数据库按表定义生成。
+_INSERT_LOGS = RequestLog.__table__.insert().inline()
 
 
 def _clip_upstream_name(name: str | None) -> str | None:
@@ -55,7 +59,7 @@ def _clip_upstream_name(name: str | None) -> str | None:
 
 @dataclass
 class _PreparedRow:
-    """log() 的备料结果（_prepare 在线程池执行）：块引用 + 用量四项 + 亲和哈希。"""
+    """计量行需要的块引用、用量和会话前缀指纹。"""
 
     request_ref: str | None
     response_ref: str | None
@@ -154,6 +158,23 @@ def _multimodal_metering(record: RequestLogRecord) -> tuple[str | None, dict | N
     return source, upstream_metrics(usage.get("upstream_usage")) or None
 
 
+def _is_row_error(exc: Exception) -> bool:
+    """仅对明确拒绝数据的错误拆批。连接中断或提交结果未知时不能重放。"""
+    if isinstance(exc, (DataError, IntegrityError)):
+        return True
+    if not isinstance(exc, DBAPIError):
+        return False
+    # SQLAlchemy 的 asyncpg 方言将字段超长等数据异常包装为通用 DBAPIError。
+    sqlstate = getattr(exc.orig, "sqlstate", None)
+    return isinstance(sqlstate, str) and sqlstate.startswith("22")
+
+
+@dataclass
+class _LogBatch:
+    rows: list[dict[str, Any]] = field(default_factory=list)
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+
 class RequestLogger:
     """异步记账器（BodyStore 块 + PG 计量行；db_factory 生产用，db 直传测试用）。
 
@@ -175,13 +196,45 @@ class RequestLogger:
         self._store = store
         self._max_field_bytes = max_field_bytes
         self._snapshot_enabled = snapshot_enabled
+        self._batch = _LogBatch()
+
+    async def _insert(self, rows: list[dict[str, Any]]) -> None:
+        async with self._db_factory() as session:
+            await session.execute(_INSERT_LOGS, rows)
+
+    async def _enqueue(self, row: dict[str, Any]) -> None:
+        # Reuse the existing log tasks so shutdown still waits for the commit.
+        # Only the first task in a batch writes. Detach before doing any I/O.
+        batch = self._batch
+        batch.rows.append(row)
+        if len(batch.rows) == 32:
+            self._batch = _LogBatch()
+        async with batch.lock:
+            if not batch.rows:
+                return
+            if self._batch is batch:
+                await asyncio.sleep(0.010)
+                if self._batch is batch:
+                    self._batch = _LogBatch()
+            rows, batch.rows = batch.rows, []
+            try:
+                await self._insert(rows)
+            except Exception as exc:
+                if not _is_row_error(exc):
+                    log.exception("request_log batch failed (request_ids=%s)", [item["request_id"] for item in rows])
+                    return
+                if len(rows) == 1:
+                    raise
+                for item in rows:
+                    try:
+                        await self._insert([item])
+                    except Exception:
+                        log.exception("request_log insert failed (request_id=%s)", item["request_id"])
 
     async def log(self, record: RequestLogRecord, db=None) -> None:
         """落账一次调用；块失败降级、行失败告警，均不抛（fire-and-forget 语义）。
 
-        截断/规范化/哈希/gzip 写盘都是 CPU+磁盘活，多 MB 的多模态请求体在事件
-        循环上同步跑会卡住所有在途流式响应——整段备料挪 to_thread，回到循环后
-        只剩 PG 行写入。
+        快照写盘和变长前缀指纹计算在线程池执行，避免阻塞在途流式响应。
         """
         snapshot_on = False
         if self._snapshot_enabled is not None:
@@ -189,10 +242,13 @@ class RequestLogger:
                 snapshot_on = bool(self._snapshot_enabled())
             except Exception:  # noqa: BLE001 — 开关读取失败按关处理，不丢计量
                 log.exception("snapshot switch read failed (request_id=%s)", record.request_id)
-        prepared = await asyncio.to_thread(self._prepare, record, snapshot_on)
+        if snapshot_on or prefix_hash_needs_worker(record.operation, record.request_payload):
+            prepared = await asyncio.to_thread(self._prepare, record, snapshot_on)
+        else:
+            prepared = self._prepare(record, False)
 
         source, upstream = _multimodal_metering(record)
-        row = RequestLog(
+        row = dict(
             request_id=record.request_id,
             tenant_id=record.tenant_id,
             api_key_id=record.api_key_id,
@@ -234,22 +290,18 @@ class RequestLogger:
         )
         try:
             if db is not None:
-                db.add(row)
+                db.add(RequestLog(**row))
                 await db.flush()
                 await db.commit()
             elif self._db_factory is not None:
-                # async with 保证成功提交/异常回滚都走 __aexit__，不泄漏 session/连接
-                async with self._db_factory() as session:
-                    session.add(row)
-                    await session.flush()
-                    # commit 由 get_db_context 的 __aexit__ 负责（成功提交、异常回滚）
+                await self._enqueue(row)
             else:
                 log.error("request_log drop: no db session (request_id=%s)", record.request_id)
         except Exception:  # noqa: BLE001 — 行写失败块留着无害
             log.exception("request_log insert failed (request_id=%s)", record.request_id)
 
     def _prepare(self, record: RequestLogRecord, snapshot_enabled: bool) -> _PreparedRow:
-        """截断 → 块写 → 用量/亲和哈希抽取（同步；log 已挪 to_thread，勿在循环内直调）。
+        """按开关写快照，提取用量和会话前缀指纹。
 
         snapshot_enabled=False 时截断与块写都跳过（truncated 标记只描述落盘快照，
         不落块即无从截断），计量行照落。

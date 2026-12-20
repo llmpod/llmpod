@@ -145,10 +145,12 @@ async def client(monkeypatch):
     async def _redis_gen():
         yield redis
 
-    from llmpod.db import get_db, get_redis
+    from llmpod.db import get_db
+    from llmpod.apps.proxyserver.routes.inference import inference_db, inference_redis
 
     app.dependency_overrides[get_db] = _db_gen
-    app.dependency_overrides[get_redis] = _redis_gen
+    app.dependency_overrides[inference_db] = _db_gen
+    app.dependency_overrides[inference_redis] = _redis_gen
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
         yield c, db, redis, app
