@@ -91,7 +91,7 @@ def _seeded_db() -> FakeSession:
 
 
 class _NullDb:
-    """billing 短事务 session 桩：SQL 原语都被 _WiredBilling 换掉，只剩 commit 要应。
+    """billing 短事务 session 桩：SQL 原语都被 _WiredBilling 换掉，仅需模拟获取连接与提交。
 
     这里刻意不实现 execute——原语若漏桩会直接 AttributeError 炸出来，而不是静默走过。
     """
@@ -101,6 +101,9 @@ class _NullDb:
 
     async def __aexit__(self, *a):
         return False
+
+    async def connection(self):
+        return self
 
     async def commit(self):
         pass
@@ -131,9 +134,10 @@ class _WiredBilling(BillingService):
         self.platform_unfreezes = []
         self.closed = []
 
-    async def _freeze(self, db, *, key_id, tenant_id, amount):
+    async def _reserve(self, db, *, key_id, tenant_id, est, request_id, **kwargs):
         if self.hold_raises:
             raise self.hold_raises
+        self.holds.append((key_id, tenant_id, est, request_id))
 
     async def _freeze_key_budget(self, db, *, key_id, amount):
         if self.platform_freeze_raises:
@@ -143,10 +147,8 @@ class _WiredBilling(BillingService):
     async def _release_key_budget(self, db, *, key_id, est):
         self.platform_unfreezes.append((key_id, est))
 
-    async def _insert_hold(self, db, *, tenant_id, key_id, route_id, request_id, est_amount, expires_at):
-        self.holds.append((key_id, tenant_id, est_amount, request_id))
-
-    async def _settle_balances(self, db, *, tenant_id, key_id, actual, est):
+    async def _settle_tenant(self, db, *, tenant_id, actual, est, request_id, **kwargs):
+        self.closed.append((request_id, "settled"))
         self.settles.append((tenant_id, actual, est))
         return Decimal("0")
 
@@ -156,9 +158,6 @@ class _WiredBilling(BillingService):
     async def _close_hold(self, db, *, request_id, status, close_reason=None):
         self.closed.append((request_id, status))
         return True
-
-    async def _insert_ledger(self, db, **kw):
-        pass
 
     async def _settle_key_budget(self, db, *, key_id, amount, est):
         self.platform_spends.append((key_id, amount))
@@ -260,7 +259,7 @@ class TestBillingWiring:
         _, actual_cost, settled_est = billing.settles[0]
         assert actual_cost == Decimal("3") / 1_000_000 * Decimal("2") + Decimal("2") / 1_000_000 * Decimal("4")
         assert settled_est == est_cost
-        # _close_hold 拿到同一个 request_id：holds 按 request_id 关行，这里断了
+        # 结算拿到同一个 request_id：holds 按 request_id 关行，这里断了
         # （settle 未透传）balance_hold 行会永远停在 frozen，钱包与流水静默分叉
         assert billing.closed == [(hold_request_id, "settled")]
 

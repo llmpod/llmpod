@@ -6,7 +6,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+from contextlib import asynccontextmanager
 from decimal import Decimal
 from types import SimpleNamespace
 
@@ -54,6 +56,9 @@ class _FakeDb:
     async def __aexit__(self, *a):
         return False
 
+    async def connection(self):
+        return self
+
     async def commit(self):
         pass
 
@@ -67,11 +72,6 @@ class _FakeDb:
         pass
 
 
-class _FakeDbFactory:
-    def __call__(self):
-        return _FakeDb()
-
-
 class _RecordingBilling(BillingService):
     def __init__(
         self,
@@ -80,8 +80,10 @@ class _RecordingBilling(BillingService):
         balance_after=Decimal("0"),
         spend_raises=None,
         spend_rowcount=1,
+        write_concurrency=0,
+        db_factory=_FakeDb,
     ):
-        super().__init__(db_factory=_FakeDbFactory())
+        super().__init__(db_factory=db_factory, write_concurrency=write_concurrency)
         self._freeze_raises = freeze_raises
         self._balance_after = balance_after
         self._spend_raises = spend_raises
@@ -94,13 +96,14 @@ class _RecordingBilling(BillingService):
         self.spend_calls = []
         self.hold_rows = []
         self.closed = []
-        self.ledger_rows = []
+        self.settlement_details = []
         self._hold_status = {}
 
-    async def _freeze(self, db, *, key_id, tenant_id, amount):
-        self.freeze_calls.append((key_id, tenant_id, amount))
+    async def _reserve(self, db, *, key_id, tenant_id, est, **fields):
+        self.freeze_calls.append((key_id, tenant_id, est))
         if self._freeze_raises:
             raise self._freeze_raises
+        self.hold_rows.append(dict(key_id=key_id, tenant_id=tenant_id, est_amount=est, **fields))
 
     async def _freeze_key_budget(self, db, *, key_id, amount):
         self.platform_freeze_calls.append((key_id, amount))
@@ -114,7 +117,10 @@ class _RecordingBilling(BillingService):
             raise self._spend_raises
         return SimpleNamespace(rowcount=self._spend_rowcount)
 
-    async def _settle_balances(self, db, *, tenant_id, key_id, actual, est):
+    async def _settle_tenant(self, db, *, tenant_id, key_id, actual, est, **fields):
+        if not await self._close_hold(db, request_id=fields["request_id"], status="settled"):
+            return None
+        self.settlement_details.append(fields)
         self.settle_calls.append((tenant_id, key_id, actual, est))
         return self._balance_after
 
@@ -122,27 +128,12 @@ class _RecordingBilling(BillingService):
         self.release_calls.append((tenant_id, key_id, est))
         return self._balance_after
 
-    async def _insert_hold(self, db, *, tenant_id, key_id, route_id, request_id, est_amount, expires_at):
-        self.hold_rows.append(
-            {
-                "tenant_id": tenant_id,
-                "key_id": key_id,
-                "route_id": route_id,
-                "request_id": request_id,
-                "est_amount": est_amount,
-                "expires_at": expires_at,
-            }
-        )
-
     async def _close_hold(self, db, *, request_id, status, close_reason=None):
         if request_id in self._hold_status:
             return False
         self._hold_status[request_id] = status
         self.closed.append({"request_id": request_id, "status": status, "close_reason": close_reason})
         return True
-
-    async def _insert_ledger(self, db, **kw):
-        self.ledger_rows.append(kw)
 
 
 class TestHold:
@@ -187,7 +178,7 @@ class TestHold:
         assert row["request_id"] == "r1"
         assert row["tenant_id"] == 5 and row["key_id"] == 1 and row["route_id"] == 7
         assert row["est_amount"] == Decimal("0.1")
-        assert row["expires_at"] is not None  # 预留租约时间，本次不消费
+        assert row["lease"].total_seconds() == b._lease_ttl_seconds
 
     async def test_propagates_insufficient(self):
         b = _RecordingBilling(freeze_raises=InsufficientBalance("insufficient balance"))
@@ -213,7 +204,7 @@ class TestSettle:
         await b.settle(_ctx(), _entry(), Decimal("0.03"), Decimal("0.1"), request_id="r1")
         await b.settle(_ctx(), _entry(), Decimal("0.03"), Decimal("0.1"), request_id="r1")
         await b.release(_ctx(), _entry(), Decimal("0.1"), request_id="r1")
-        assert len(b.settle_calls) == len(b.ledger_rows) == 1
+        assert len(b.settle_calls) == len(b.settlement_details) == 1
         assert b.release_calls == []
 
     async def test_platform_key_records_spend_only(self):
@@ -223,7 +214,7 @@ class TestSettle:
             _ctx(tenant_id=None), _entry(), actual_cost=Decimal("0.1"), est_cost=Decimal("0.1"), request_id="r1"
         )
         assert b.spend_calls == [(1, Decimal("0.1"))]
-        assert b.settle_calls == [] and b.ledger_rows == [] and b.closed == []
+        assert b.settle_calls == [] and b.settlement_details == [] and b.closed == []
         assert b.platform_unfreeze_calls == []  # 占位释放并入 _settle_key_budget 原语，不走独立解冻
 
     @pytest.mark.parametrize("actual", [None, Decimal("0")])
@@ -298,19 +289,14 @@ class TestSettle:
         b = _RecordingBilling(balance_after=Decimal("1.0"))
         await b.settle(_ctx(), _entry(), actual_cost=None, est_cost=Decimal("0.1"), request_id="r1")
         assert b.settle_calls == [(5, 1, Decimal("0"), Decimal("0.1"))]
-        row = b.ledger_rows[0]
-        assert row["txn_type"] == "consume"
-        assert row["amount"] == Decimal("0")
+        assert b.settlement_details[0]["request_id"] == "r1"
 
     async def test_settles_actual_and_closes_hold(self):
         b = _RecordingBilling(balance_after=Decimal("0.5"))
         await b.settle(_ctx(), _entry(), actual_cost=Decimal("0.03"), est_cost=Decimal("0.1"), request_id="r1")
         assert b.settle_calls == [(5, 1, Decimal("0.03"), Decimal("0.1"))]
-        assert len(b.ledger_rows) == 1
-        row = b.ledger_rows[0]
-        assert row["txn_type"] == "consume"
-        assert row["amount"] == Decimal("-0.03")
-        assert row["balance_after"] == Decimal("0.5")
+        assert len(b.settlement_details) == 1
+        row = b.settlement_details[0]
         assert row["request_id"] == "r1"
         assert row["route_name"] == "m1"
         assert row["key_name"] == "k1"
@@ -328,14 +314,14 @@ class TestRelease:
     async def test_skips_zero_est(self):
         b = _RecordingBilling()
         await b.release(_ctx(), _entry(), Decimal("0"), request_id="r1")
-        assert b.release_calls == [] and b.ledger_rows == [] and b.closed == []
+        assert b.release_calls == [] and b.settlement_details == [] and b.closed == []
 
     async def test_platform_key_releases_budget_only(self):
         """平台 Key 解冻只释放 Key 预算占位：不动钱包、不写流水、不关冻结行。"""
         b = _RecordingBilling()
         await b.release(_ctx(tenant_id=None, budget_limit=Decimal("1")), _entry(), Decimal("0.1"), request_id="r1")
         assert b.platform_unfreeze_calls == [(1, Decimal("0.1"))]
-        assert b.release_calls == [] and b.ledger_rows == [] and b.closed == []
+        assert b.release_calls == [] and b.settlement_details == [] and b.closed == []
 
     async def test_platform_key_no_limit_release_skips_db(self):
         """无上限的平台 Key 预扣没冻结过：解冻同样免进 DB（与 hold 的跳过对称）。"""
@@ -348,7 +334,7 @@ class TestRelease:
         b = _RecordingBilling(balance_after=Decimal("1.0"))
         await b.release(_ctx(), _entry(), Decimal("0.1"), request_id="r1")
         assert b.release_calls == [(5, 1, Decimal("0.1"))]
-        assert b.ledger_rows == []  # 无 refund/consume 流水
+        assert b.settlement_details == []  # 无 refund/consume 流水
         assert b.closed == [{"request_id": "r1", "status": "released", "close_reason": "upstream_error"}]
 
 
@@ -379,10 +365,10 @@ class TestHeldReservation:
     async def test_settle_failure_preserves_hold(self):
         b = _RecordingBilling()
 
-        async def boom(db, *, tenant_id, key_id, actual, est):
+        async def boom(db, **kwargs):
             raise RuntimeError("pg down")
 
-        b._settle_balances = boom  # 结算抛错（瞬时 PG 抖动）
+        b._settle_tenant = boom  # 结算抛错（瞬时 PG 抖动）
         held = HeldReservation(b, _ctx(), _entry(), Decimal("0.1"))
         with pytest.raises(RuntimeError):
             await held.settle(Decimal("0.03"))
@@ -401,7 +387,7 @@ class TestHeldReservation:
         assert b.spend_calls == [(1, Decimal("0.03"))]
         assert b.platform_unfreeze_calls == []
         assert b.freeze_calls == [] and b.hold_rows == []
-        assert b.release_calls == [] and b.ledger_rows == [] and b.closed == []
+        assert b.release_calls == [] and b.settlement_details == [] and b.closed == []
 
     async def test_platform_key_close_without_settle_unfreezes(self):
         """流式响应被丢弃未消费：close 兜底释放预算占位（无结算则占位悬空）。"""
@@ -410,3 +396,59 @@ class TestHeldReservation:
         await held.close(request_id="r1")
         assert b.spend_calls == []
         assert b.platform_unfreeze_calls == [(1, Decimal("0.1"))]
+
+
+@pytest.mark.parametrize("tenant", [5, None])
+async def test_close_retries_checkout_without_replaying_payment(tenant):
+    from sqlalchemy.exc import TimeoutError as PoolTimeout
+
+    class BusyPool(_FakeDb):
+        attempts = 0
+
+        async def connection(self):
+            self.attempts += 1
+            if self.attempts == 1:
+                raise PoolTimeout()
+            return self
+
+    db = BusyPool()
+    service = _RecordingBilling(db_factory=lambda: db, write_concurrency=1)
+    held = await service.hold(_ctx(tenant_id=tenant), _entry(), Decimal("1"), request_id="retry")
+    await held.settle(Decimal("0.5"), request_id="retry")
+    assert db.attempts == 2
+    assert len(service.settle_calls) + len(service.spend_calls) == 1
+
+
+async def test_waiting_for_billing_does_not_occupy_a_session():
+    entered, resume = asyncio.Event(), asyncio.Event()
+    opens = 0
+
+    @asynccontextmanager
+    async def session():
+        nonlocal opens
+        opens += 1
+        entered.set()
+        await resume.wait()
+        yield _FakeDb()
+
+    service = _RecordingBilling(db_factory=session, write_concurrency=1)
+
+    async def reserve(name):
+        return await service.hold(_ctx(), _entry(), Decimal("1"), request_id=name)
+
+    async with asyncio.timeout(2):
+        first = asyncio.create_task(reserve("first"))
+        await entered.wait()
+        waiting = asyncio.create_task(reserve("cancelled"))
+        await asyncio.sleep(0)
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+        resume.set()
+        held = await first
+        assert opens == 1
+        # 在途推理不占用写入名额，已取消的等待者也不会阻塞后续预占和结算。
+        second = await reserve("second")
+        await held.settle(Decimal("0.5"), request_id="first")
+        await second.release(request_id="second")
+        assert opens == 4

@@ -262,7 +262,7 @@ def create_proxy_app(cfg: Settings | None = None) -> FastAPI:
                 db_factory=get_db_context, store=body_store, snapshot_enabled=_snapshot_switch
             )
             # 钱包扣费接线（PG 独占记账，短事务）
-            runtime.billing = BillingService(db_factory=get_db_context)
+            runtime.billing = BillingService(db_factory=get_db_context, write_concurrency=cfg.pg_pool_size)
             # 定时任务（config 热更新 / BodyStore 轮转 / 悬空冻结回收）集中登记
             # 在 background.py，任务清单见 register_background_tasks
             register_background_tasks(

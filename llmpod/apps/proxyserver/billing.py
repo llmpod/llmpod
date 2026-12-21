@@ -8,22 +8,25 @@ balance 并释放冻结，release 只释放冻结不写流水。冻结生命周�
 （tenant_id 为空 = 管理端直发）不触钱包：不冻钱包、不扣 balance、不写流水；但
 budget_limit 照样拦截——与租户 Key 走同一条 Key 预算条件冻结原语（budget_frozen
 原子占位挡并发超扣），未设上限（NULL）= 不限、永远放行。真实消费累计进
-api_key.budget_spent 供管理端展示。SQL 原语收敛在私有方法里，测试以子类桩替换。
+api_key.budget_spent 供管理端展示。预扣与结算的 SQL 见 billing_sql。
 """
 
 from __future__ import annotations
 
-import logging
 import asyncio
+import logging
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import func, select, update
+from sqlalchemy.exc import TimeoutError as PoolTimeout
 
+from llmpod.apps.proxyserver import billing_sql
 from llmpod.apps.proxyserver.authn import ApiKeyContext
 from llmpod.apps.proxyserver.snapshot import RouteEntry
 from llmpod.config.settings import settings
-from llmpod.models import ApiKey, BalanceHold, BalanceTransaction, Wallet
+from llmpod.models import ApiKey, BalanceHold, Wallet
 
 log = logging.getLogger("llmpod.proxyserver.billing")
 
@@ -124,15 +127,45 @@ class HeldReservation:
 class BillingService:
     """钱包扣费编排：冻结/结算/解冻 + 负余额告警。SQL 原子原语见私有方法。"""
 
-    def __init__(self, db_factory, lease_ttl_seconds: int | None = None) -> None:
+    def __init__(self, db_factory, lease_ttl_seconds: int | None = None, *, write_concurrency: int = 0) -> None:
         self._db_factory = db_factory
         self._lease_ttl_seconds = (
             lease_ttl_seconds if lease_ttl_seconds is not None else settings.fixed_lease_ttl_seconds
         )
 
-    def _expiry(self) -> datetime:
-        """冻结租约时间：写入 balance_hold.expires_at，hold_reaper 以它判过期（见该模块）。"""
-        return datetime.now(timezone.utc) + timedelta(seconds=self._lease_ttl_seconds)
+        # 预扣和关单各有名额，避免热点 Key 的预扣排队挡住其他租户已交付的结算。
+        # pool_size=1 时关单可借溢出连接；没有溢出时仍由 PG 池限制实际连接数。
+        self._hold_slots = self._close_slots = None
+        if write_concurrency > 0:
+            closing = max(1, write_concurrency // 2)
+            self._hold_slots = asyncio.Semaphore(max(1, write_concurrency - closing))
+            self._close_slots = asyncio.Semaphore(closing)
+
+    @asynccontextmanager
+    async def _write_session(self, *, closing: bool):
+        """预扣可限时拒绝。已交付的结算和解冻排队等待，只重试获取连接。"""
+        slots = self._close_slots if closing else self._hold_slots
+        if slots is not None:
+            if closing:
+                await slots.acquire()
+            else:
+                async with asyncio.timeout(30):
+                    await slots.acquire()
+        try:
+            async with self._db_factory() as db:
+                if closing:
+                    # 明确在第一条 SQL 前取连接。执行或提交后结果未知，不能重放扣款。
+                    while True:
+                        try:
+                            await db.connection()
+                            break
+                        except PoolTimeout:
+                            await db.rollback()
+                            log.warning("billing waiting for a database connection to close a reservation")
+                yield db
+        finally:
+            if slots is not None:
+                slots.release()
 
     async def hold(
         self, ctx: ApiKeyContext, entry: RouteEntry, est_cost: Decimal, *, request_id: str
@@ -152,22 +185,21 @@ class BillingService:
         """
         if ctx.tenant_id is None:
             if ctx.platform_budget_gated and est_cost > 0:
-                async with self._db_factory() as db:
+                async with self._write_session(closing=False) as db:
                     await self._freeze_key_budget(db, key_id=ctx.key_id, amount=est_cost)
                     await db.commit()
             return HeldReservation(self, ctx, entry, est_cost)
         if est_cost <= 0:
             return None
-        async with self._db_factory() as db:
-            await self._freeze(db, key_id=ctx.key_id, tenant_id=ctx.tenant_id, amount=est_cost)
-            await self._insert_hold(
+        async with self._write_session(closing=False) as db:
+            await self._reserve(
                 db,
                 tenant_id=ctx.tenant_id,
                 key_id=ctx.key_id,
                 route_id=entry.route_id,
                 request_id=request_id,
-                est_amount=est_cost,
-                expires_at=self._expiry(),
+                est=est_cost,
+                lease=timedelta(seconds=self._lease_ttl_seconds),
             )
             await db.commit()
         return HeldReservation(self, ctx, entry, est_cost)
@@ -194,26 +226,21 @@ class BillingService:
         if ctx.tenant_id is None:
             await self._settle_platform(ctx, actual=actual, est=est_cost, request_id=request_id)
             return
-        async with self._db_factory() as db:
-            # 先在同一事务里认领冻结单，再扣款；重复/并发结算只有一个能认领。
-            if not await self._close_hold(db, request_id=request_id, status="settled"):
-                return
-            balance_after = await self._settle_balances(
-                db, tenant_id=ctx.tenant_id, key_id=ctx.key_id, actual=actual, est=est_cost
-            )
-            await self._insert_ledger(
+        async with self._write_session(closing=True) as db:
+            balance_after = await self._settle_tenant(
                 db,
-                txn_type="consume",
                 tenant_id=ctx.tenant_id,
                 key_id=ctx.key_id,
                 key_name=ctx.key_name,
                 route_id=entry.route_id,
                 route_name=entry.name,
                 request_id=request_id,
-                amount=-actual,
-                balance_after=balance_after,
+                actual=actual,
+                est=est_cost,
                 meta=meta,
             )
+            if balance_after is None:
+                return
             await db.commit()
         if balance_after < 0:
             log.error(
@@ -240,7 +267,7 @@ class BillingService:
         if not actual and not frozen:
             return
         try:
-            async with self._db_factory() as db:
+            async with self._write_session(closing=True) as db:
                 r = await self._settle_key_budget(
                     db, key_id=ctx.key_id, amount=actual, est=est if frozen else Decimal(0)
                 )
@@ -279,51 +306,23 @@ class BillingService:
         if ctx.tenant_id is None and not ctx.platform_budget_gated:
             return
         if ctx.tenant_id is None:
-            async with self._db_factory() as db:
+            async with self._write_session(closing=True) as db:
                 await self._release_key_budget(db, key_id=ctx.key_id, est=est_cost)
                 await db.commit()
             return
-        async with self._db_factory() as db:
+        async with self._write_session(closing=True) as db:
             if not await self._close_hold(db, request_id=request_id, status="released", close_reason=close_reason):
                 return
             await self._release_balances(db, tenant_id=ctx.tenant_id, key_id=ctx.key_id, est=est_cost)
             await db.commit()
 
-    # —— 原子 SQL 原语（测试以子类桩替换）——
-    # Key 预算级原语（_freeze_key_budget / _settle_key_budget / _release_key_budget）
-    # 是资金闸门的唯一谓词，租户路径的组合原语（_freeze / _settle_balances /
-    # _release_balances）内部复用它们再叠加钱包一级——两级语义永远同源，改谓词只改一处。
-
     async def _freeze_key_budget(self, db, *, key_id: int, amount: Decimal) -> None:
-        """Key 预算条件冻结：NULL 上限放行，spent + frozen + amount 超限拒（零行）。
-        原子 UPDATE 占位挡并发超扣。"""
-        r = await db.execute(
-            update(ApiKey)
-            .where(ApiKey.id == key_id)
-            .where(
-                or_(
-                    ApiKey.budget_limit.is_(None),
-                    ApiKey.budget_spent + ApiKey.budget_frozen + amount <= ApiKey.budget_limit,
-                )
-            )
-            .values(budget_frozen=ApiKey.budget_frozen + amount)
-        )
+        r = await db.execute(billing_sql.FREEZE_KEY, {"key_id": key_id, "est": amount})
         if r.rowcount == 0:
             raise KeyBudgetExceeded("key budget exceeded")
 
     async def _settle_key_budget(self, db, *, key_id: int, amount: Decimal, est: Decimal):
-        """Key 预算结算：budget_spent += amount、budget_frozen 释放 est（夹非负）。
-
-        返回结果带 rowcount（Key 行被删时为 0，调用方据此留对账日志）。
-        """
-        return await db.execute(
-            update(ApiKey)
-            .where(ApiKey.id == key_id)
-            .values(
-                budget_spent=ApiKey.budget_spent + amount,
-                budget_frozen=func.greatest(ApiKey.budget_frozen - est, 0),
-            )
-        )
+        return await db.execute(billing_sql.SETTLE_KEY, {"key_id": key_id, "actual": amount, "est": est})
 
     async def _release_key_budget(self, db, *, key_id: int, est: Decimal) -> None:
         """Key 预算占位释放：budget_frozen -= est（夹非负）。"""
@@ -331,45 +330,64 @@ class BillingService:
             update(ApiKey).where(ApiKey.id == key_id).values(budget_frozen=func.greatest(ApiKey.budget_frozen - est, 0))
         )
 
-    async def _freeze(self, db, *, key_id: int, tenant_id: int, amount: Decimal) -> None:
-        """同事务两级原子冻结：Key 预算条件冻结 + 钱包可用余额条件冻结；任一不足抛异常回滚。
-
-        锁序先 ApiKey 后 Wallet（settle/release 同序），反向加锁会 AB-BA 死锁（40P01）。
-        """
-        await self._freeze_key_budget(db, key_id=key_id, amount=amount)
-        r = await db.execute(
-            update(Wallet)
-            .where(Wallet.tenant_id == tenant_id, Wallet.balance - Wallet.frozen_balance >= amount)
-            .values(frozen_balance=Wallet.frozen_balance + amount)
+    async def _reserve(
+        self, db, *, key_id: int, tenant_id: int, route_id: int, request_id: str, est: Decimal, lease: timedelta
+    ) -> None:
+        result = await db.execute(
+            billing_sql.RESERVE,
+            dict(key_id=key_id, tenant=tenant_id, route=route_id, request=request_id, est=est, lease=lease),
         )
-        if r.rowcount == 0:
+        key_ok, reserved = result.one()
+        if not key_ok:
+            raise KeyBudgetExceeded("key budget exceeded")
+        if not reserved:
+            # 回滚整个事务，包括已成功的 Key 冻结。
             raise InsufficientBalance("insufficient balance")
 
-    async def _settle_balances(self, db, *, tenant_id: int, key_id: int, actual: Decimal, est: Decimal) -> Decimal:
-        """结算：Key 预算 budget_spent += actual、budget_frozen -= est（夹非负）；
-        钱包 balance -= actual、frozen -= est（夹非负）。返回扣后总余额。
-
-        锁序与 ``_freeze`` 一致（先 ApiKey 后 Wallet）——hold 与 settle 并发时若反向加锁
-        会 AB-BA 死锁（40P01）。
-        """
-        key_result = await self._settle_key_budget(db, key_id=key_id, amount=actual, est=est)
-        if key_result.rowcount != 1:
-            raise RuntimeError(f"tenant key row missing during settlement: key={key_id}")
-        r = await db.execute(
-            update(Wallet)
-            .where(Wallet.tenant_id == tenant_id)
-            .values(
-                balance=Wallet.balance - actual,
-                frozen_balance=func.greatest(Wallet.frozen_balance - est, 0),
-            )
-            .returning(Wallet.balance)
+    async def _settle_tenant(
+        self,
+        db,
+        *,
+        tenant_id: int,
+        key_id: int,
+        key_name: str,
+        route_id: int,
+        route_name: str,
+        request_id: str | None,
+        actual: Decimal,
+        est: Decimal,
+        meta: dict | None,
+    ) -> Decimal | None:
+        if request_id is None:
+            raise ValueError("tenant settlement requires request_id")
+        result = await db.execute(
+            billing_sql.SETTLE,
+            dict(
+                tenant=tenant_id,
+                key_id=key_id,
+                key_name=key_name,
+                route=route_id,
+                model=route_name,
+                request=request_id,
+                actual=actual,
+                est=est,
+                details=meta or {},
+            ),
         )
-        return r.scalar_one()
+        claimed, key_ok, balance_after = result.one()
+        if not claimed:
+            await self._check_existing_hold(db, request_id)
+            return None
+        if not key_ok:
+            raise RuntimeError(f"tenant key row missing during settlement: key={key_id}")
+        if balance_after is None:
+            raise RuntimeError(f"wallet or debit missing during settlement: tenant={tenant_id}")
+        return balance_after
 
     async def _release_balances(self, db, *, tenant_id: int, key_id: int, est: Decimal) -> Decimal:
         """解冻：Key 预算 budget_frozen -= est、钱包 frozen -= est（均夹非负）；balance 不动。
 
-        锁序与 ``_freeze`` 一致（先 ApiKey 后 Wallet），避免 hold 与 release 并发时 AB-BA 死锁。
+        锁序与预扣、结算一致（先 ApiKey 后 Wallet），避免 hold 与 release 并发时 AB-BA 死锁。
         """
         await self._release_key_budget(db, key_id=key_id, est=est)
         r = await db.execute(
@@ -379,31 +397,6 @@ class BillingService:
             .returning(Wallet.balance)
         )
         return r.scalar_one()
-
-    async def _insert_hold(
-        self,
-        db,
-        *,
-        tenant_id: int,
-        key_id: int,
-        route_id: int,
-        request_id: str,
-        est_amount: Decimal,
-        expires_at: datetime,
-    ) -> None:
-        """插一条 frozen 冻结行：expires_at 记租约到期，hold_reaper 以它判过期回收。"""
-        db.add(
-            BalanceHold(
-                tenant_id=tenant_id,
-                api_key_id=key_id,
-                route_id=route_id,
-                request_id=request_id,
-                est_amount=est_amount,
-                status="frozen",
-                expires_at=expires_at,
-            )
-        )
-        await db.flush()
 
     async def _close_hold(self, db, *, request_id: str | None, status: str, close_reason: str | None = None) -> bool:
         """原子认领 frozen 冻结行；只有认领成功的事务可扣费或解冻。"""
@@ -416,40 +409,13 @@ class BillingService:
         )
         if result.rowcount == 1:
             return True
+        await self._check_existing_hold(db, request_id)
+        return False
+
+    async def _check_existing_hold(self, db, request_id: str) -> None:
         existing = await db.scalar(select(BalanceHold.status).where(BalanceHold.request_id == request_id))
         if existing is None:
             raise RuntimeError(f"tenant reservation missing: request_id={request_id}")
-        return False
-
-    async def _insert_ledger(
-        self,
-        db,
-        *,
-        txn_type: str,
-        tenant_id: int,
-        key_id: int,
-        key_name: str,
-        route_id: int,
-        route_name: str,
-        request_id: str | None,
-        amount: Decimal,
-        balance_after: Decimal,
-        meta: dict | None,
-    ) -> None:
-        row = BalanceTransaction(
-            tenant_id=tenant_id,
-            api_key_id=key_id,
-            api_key_name=key_name,
-            route_id=route_id,
-            route_name=route_name,
-            request_id=request_id,
-            type=txn_type,
-            amount=amount,
-            balance_after=balance_after,
-            meta=meta or {},
-        )
-        db.add(row)
-        await db.flush()
 
 
 async def reset_frozen_state(db) -> None:
