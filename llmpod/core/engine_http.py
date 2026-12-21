@@ -4,12 +4,90 @@ from __future__ import annotations
 
 import asyncio
 import codecs
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 
 import aiohttp
+import anyio
 import httpx
 from yarl import URL
+
+from llmpod.core.async_cleanup import finish_cleanup
+
+
+async def _httpx_io[T](work: Awaitable[T], *, eager: bool = False) -> T:
+    """Cancel pending I/O without interrupting httpcore's own close scopes."""
+    scope = anyio.CancelScope()
+
+    async def run() -> T:
+        with scope:
+            return await work
+        raise asyncio.CancelledError
+
+    # Only reads may finish synchronously. A cancelled send still needs
+    # a checkpoint to reclaim a response that arrived during cancellation.
+    if eager:
+        task = asyncio.Task(run(), loop=asyncio.get_running_loop(), eager_start=True)
+        if task.done():
+            return task.result()
+    else:
+        task = asyncio.create_task(run())
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        # A protocol error or timeout may have started cleanup even before
+        # this first cancellation. Task.cancel() would bypass httpcore's
+        # AnyIO shield, stranding the connection in the ACTIVE state.
+        scope.cancel()
+
+        async def drain() -> None:
+            try:
+                result = await task
+            except (asyncio.CancelledError, Exception):
+                return
+            if isinstance(result, httpx.Response):
+                await result.aclose()
+
+        await finish_cleanup(drain())
+        raise
+
+
+class _HTTPXStream(httpx.AsyncByteStream):
+    def __init__(self, stream: httpx.AsyncByteStream):
+        self.stream = stream
+
+    async def __aiter__(self):
+        loop = asyncio.get_running_loop()
+        chunks = aiter(self.stream)
+        count = 0
+        while True:
+            try:
+                chunk = await _httpx_io(anext(chunks), eager=loop.get_task_factory() is None)
+            except StopAsyncIteration:
+                return
+            # Give other streams a turn even when a whole burst is already
+            # buffered. A synchronous trace callback can also cancel the reader.
+            count += 1
+            owner = asyncio.current_task()
+            if count >= 16 or (owner and owner.cancelling()):
+                await asyncio.sleep(0)
+                count = 0
+            yield chunk
+
+    async def aclose(self):
+        # HTTPX and httpcore both set their closed flag before actually
+        # returning the connection. A cancelled close cannot be retried.
+        await finish_cleanup(self.stream.aclose())
+
+
+class _HTTPXTransport(httpx.AsyncHTTPTransport):
+    """Protect the pool before HTTPX can auto-close a response at EOF."""
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        response = await _httpx_io(super().handle_async_request(request))
+        assert isinstance(response.stream, httpx.AsyncByteStream)
+        response.stream = _HTTPXStream(response.stream)
+        return response
 
 
 class _LeasedStream(httpx.AsyncByteStream):
@@ -32,8 +110,18 @@ class _LeasedStream(httpx.AsyncByteStream):
             self.release()
 
 
+async def aiter_utf8(source: AsyncIterable[bytes]) -> AsyncIterator[str]:
+    """Decode uncompressed UTF-8 incrementally, including split SSE tokens."""
+    decode = codecs.getincrementaldecoder("utf-8")(errors="replace").decode
+    async for chunk in source:
+        if text := decode(chunk):
+            yield text
+    if tail := decode(b"", final=True):
+        yield tail
+
+
 class EngineBody(httpx.AsyncByteStream):
-    """Uncompressed UTF-8 engine data, also usable as a raw HTTPX stream."""
+    """Raw engine data. Only use aiter_text for uncompressed UTF-8."""
 
     def __init__(self, response: aiohttp.ClientResponse, request: Callable[[], httpx.Request]):
         self.response = response
@@ -56,12 +144,8 @@ class EngineBody(httpx.AsyncByteStream):
         except aiohttp.ClientError as exc:
             raise httpx.RemoteProtocolError("incomplete engine response", request=self.request()) from exc
 
-    async def aiter_text(self) -> AsyncIterator[str]:
-        decode = codecs.getincrementaldecoder("utf-8")(errors="replace").decode
-        async for chunk in self:
-            yield decode(chunk)
-        if tail := decode(b"", final=True):
-            yield tail
+    def aiter_text(self) -> AsyncIterator[str]:
+        return aiter_utf8(self)
 
     async def aclose(self):
         # aiohttp returns fully read connections to the pool automatically.
@@ -79,7 +163,7 @@ class _RequestBody(aiohttp.BytesPayload):
             await super().write_with_length(writer, content_length)
 
 
-class _EngineTransport(httpx.AsyncHTTPTransport):
+class _EngineTransport(_HTTPXTransport):
     """Use aiohttp's native HTTP/1 parser for buffered engine POSTs.
 
     HTTPX still handles TLS, environment proxy mounts, streaming uploads and
@@ -165,10 +249,13 @@ class _EnginePool(httpx.AsyncClient):
     _transport: _EngineTransport
 
     # Passing transport= to AsyncClient suppresses HTTP_PROXY/NO_PROXY.
-    # Replace only the direct transport, leaving proxy selection to HTTPX.
+    # Keep HTTPX's mount selection and protect both kinds of connection pool.
     def _init_transport(self, **kwargs):
         kwargs.pop("transport")
         return _EngineTransport(**kwargs)
+
+    def _init_proxy_transport(self, proxy, **kwargs):
+        return _HTTPXTransport(proxy=proxy, **kwargs)
 
 
 class EngineHTTPClient(_EnginePool):
@@ -271,6 +358,21 @@ class EngineHTTPClient(_EnginePool):
         self._urls[url] = dest = URL(str(parsed), encoded=True)
         return dest
 
+    @asynccontextmanager
+    async def buffered_post(
+        self, dest: URL, headers: list[tuple[str, str]], content: bytes, request: Callable[[], httpx.Request]
+    ) -> AsyncIterator[EngineBody]:
+        """Send a complete body to a direct HTTP engine, keeping the slot until close."""
+        pool, release = await self._lease(self.timeout.pool, request)
+        try:
+            response = await pool._transport.post_buffered(dest, headers, content, self.timeout.as_dict(), request)
+            try:
+                yield EngineBody(response, request)
+            finally:
+                response.release()
+        finally:
+            release()
+
     async def aclose(self):
         await asyncio.gather(super().aclose(), *(child.aclose() for child in self._children.values()))
 
@@ -308,35 +410,25 @@ async def open_json(
         def request():
             return client.build_request("POST", url, content=content, headers=headers)
 
-        pool, release = await client._lease(client.timeout.pool, request)
-        try:
-            response = await pool._transport.post_buffered(
-                dest, [*client.headers.multi_items(), *headers.items()], content, client.timeout.as_dict(), request
-            )
-            try:
-                body = EngineBody(response, request)
-                if (
-                    200 <= response.status < 300
-                    and "Content-Encoding" not in response.headers
-                    and (not stream or "charset" not in response.headers.get("Content-Type", "").lower())
-                ):
-                    yield body
-                else:
-                    # Decode compressed/non-UTF-8 responses on the original stream.
-                    wrapped = httpx.Response(
-                        response.status, headers=response.raw_headers, request=request(), stream=body
-                    )
-                    if not wrapped.is_success:
-                        # A redirect may never end. Streaming callers only
-                        # need buffered error details for 4xx and 5xx.
-                        if not stream or wrapped.is_error:
-                            await wrapped.aread()
-                        wrapped.raise_for_status()
-                    yield wrapped
-            finally:
-                response.release()
-        finally:
-            release()
+        outgoing = [*client.headers.multi_items(), *headers.items()]
+        async with client.buffered_post(dest, outgoing, content, request) as body:
+            native = body.response
+            if (
+                200 <= native.status < 300
+                and "Content-Encoding" not in native.headers
+                and (not stream or "charset" not in native.headers.get("Content-Type", "").lower())
+            ):
+                yield body
+            else:
+                # Decode compressed/non-UTF-8 responses on the original stream.
+                wrapped = httpx.Response(native.status, headers=native.raw_headers, request=request(), stream=body)
+                if not wrapped.is_success:
+                    # A redirect may never end. Streaming callers only
+                    # need buffered error details for 4xx and 5xx.
+                    if not stream or wrapped.is_error:
+                        await wrapped.aread()
+                    wrapped.raise_for_status()
+                yield wrapped
     elif stream:
         async with client.stream("POST", url, content=content, headers=headers) as response:
             if response.is_error:

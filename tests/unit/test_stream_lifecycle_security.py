@@ -88,6 +88,33 @@ async def test_cancel_closes_iterator_before_release(asgi_version):
     assert events == ["settled", "hold-close", "reserve-release"]
 
 
+async def test_repeated_cancel_waits_for_stream_settlement_and_release():
+    closing, resume = asyncio.Event(), asyncio.Event()
+    events = []
+
+    async def body():
+        try:
+            yield b"generated-output"
+        finally:
+            closing.set()
+            await resume.wait()
+            events.append("settled")
+
+    response = handler._StreamCloseGuard(body())
+    _attach_stream_close(response, Hold(events), Reserve(events), object(), "chat", "r1", {"exited": True})
+    task = asyncio.create_task(_run_response(response))
+    try:
+        await asyncio.wait_for(closing.wait(), 1)
+        for _ in range(2):
+            task.cancel()
+            await asyncio.sleep(0)
+        assert not task.done() and not events
+    finally:
+        resume.set()
+        await asyncio.wait_for(task, 1)
+    assert events == ["settled", "hold-close", "reserve-release"]
+
+
 async def test_first_frame_sent_before_reentering_queue_and_background_runs_once():
     events = []
 

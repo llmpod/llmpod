@@ -31,7 +31,7 @@ from llmpod.core.engine_http import EngineHTTPClient
 PASSTHROUGH_HEADERS: tuple[str, ...] = ("anthropic-version", "anthropic-beta")
 
 
-@dataclass
+@dataclass(slots=True)
 class StreamEvent:
     """流式响应中的一个事件：待转发的帧 + 本事件携带的 usage/文本增量。
 

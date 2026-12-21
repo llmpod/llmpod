@@ -239,6 +239,16 @@ def _delta(text):
 
 
 class TestChatWrites:
+    async def test_each_separate_delta_is_written_before_reading_the_next_block(self, monkeypatch):
+        blocks = [_sse_lines(_delta(text)).removesuffix(b"data: [DONE]\n\n") for text in "abcd"]
+        async with _chat_writes(monkeypatch, *blocks, b"data: [DONE]\n\n") as (writes, reads, records):
+            for index, text in enumerate("abcd", 1):
+                chunk = await anext(writes)
+                assert len(reads) == index
+                assert json.loads(chunk[6:])["choices"][0]["delta"]["content"] == text
+            assert [chunk async for chunk in writes] == [b"data: [DONE]\n\n"]
+        assert records[0]["response_payload"]["content"] == "abcd"
+
     async def test_first_token_immediate_and_only_complete_buffered_frames_combined(self, monkeypatch):
         usage = {"prompt_tokens": 2, "completion_tokens": 4, "total_tokens": 6}
         tail = {"choices": [{"delta": {}, "finish_reason": "stop"}], "usage": usage}
@@ -285,6 +295,34 @@ class TestChatWrites:
 
 
 class TestStreamForward:
+    async def test_single_frame_with_partial_next_line_keeps_all_choices_and_usage(self):
+        """纯文本 choice 仍可带终止原因，后续 choice 的工具参数也需计量。"""
+        chunk = {
+            "model": "private",
+            "choices": [
+                {"delta": {"content": "答"}, "finish_reason": "stop"},
+                {"delta": {"content": "案", "tool_calls": [{"function": {"arguments": "{}"}}]}},
+            ],
+            "usage": {"total_tokens": 3},
+        }
+
+        class Fragments(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b"data: " + json.dumps(chunk).encode() + b"\n\nda"
+                yield b"ta: [DONE]\n\n"
+                raise AssertionError("received [DONE] but read another block")
+
+        async with _openai_client(lambda request: httpx.Response(200, stream=Fragments())) as client:
+            result = await OpenAIChatAdapter().forward(client, _target(), alias_name="public", payload={"stream": True})
+            first, last = [event async for event in result.stream]
+        assert not first.more_buffered
+        assert first.text == "答案"
+        assert first.billable_text == "{}"
+        assert first.finish_reason == "stop"
+        assert first.usage == chunk["usage"]
+        assert json.loads(first.wire[6:]) == {**chunk, "model": "public"}
+        assert last.wire == b"data: [DONE]\n\n"
+
     async def test_fragmented_chat_frames_preserve_unicode_and_per_event_metadata(self):
         """同一网络块内的多帧仍单独交付，JSON 文本中的 Unicode 换行符不是 SSE 边界。"""
         content = "答\u2028复\u2029完"

@@ -26,7 +26,7 @@ from llmpod.apps.proxyserver.protocol.base import (
     json_payload,
 )
 from llmpod.apps.proxyserver.snapshot import RouteTarget
-from llmpod.core.engine_http import EngineBody, open_json
+from llmpod.core.engine_http import EngineBody, aiter_utf8, open_json
 from llmpod.core.encoding import lenient_utf8, parse_wire_json
 
 
@@ -65,7 +65,18 @@ async def _chat_data(resp: EngineBody | httpx.Response) -> AsyncIterator[tuple[s
     Chat 每个 data 行独立成帧，CRLF 多出的空行可直接跳过。
     """
     partial: list[str] = []
-    async for block in resp.aiter_text():
+    if (
+        isinstance(resp, httpx.Response)
+        and not resp.is_stream_consumed
+        and "content-encoding" not in resp.headers
+        and resp.encoding == "utf-8"
+    ):
+        # Keep HTTPX's raw stream lifecycle and byte counters, but skip
+        # re-chunking uncompressed SSE once as bytes and again as text.
+        blocks = aiter_utf8(resp.aiter_raw())
+    else:
+        blocks = resp.aiter_text()
+    async for block in blocks:
         lines = block.replace("\r", "\n").split("\n")
         tail = lines.pop()
         if lines and partial:
@@ -74,6 +85,13 @@ async def _chat_data(resp: EngineBody | httpx.Response) -> AsyncIterator[tuple[s
             partial.clear()
         if tail:
             partial.append(tail)
+        # 常见的单帧块 "data: ...\n\n" 无需创建帧列表。半行留给下次读取。
+        if len(lines) == 2 and not lines[1] and lines[0].startswith("data: "):
+            data = lines[0][6:].strip()
+            yield data, False
+            if data == "[DONE]":
+                return
+            continue
         # 只标记已完整收到的下一帧。注释、空行和半行均不应延迟当前帧。
         frames = []
         for raw in lines:
@@ -130,7 +148,7 @@ class OpenAIChatAdapter(OpenAIAdapterBase):
                 if data == "[DONE]":
                     break
                 try:
-                    parsed = from_json(data, cache_strings=False)
+                    parsed = from_json(data, cache_strings="keys")
                 except ValueError:
                     # 兼容转义的孤立代理项，并保留坏帧的 JSONDecodeError 分类。
                     parsed = json.loads(data)
@@ -144,10 +162,12 @@ class OpenAIChatAdapter(OpenAIAdapterBase):
                 finish_reason = None
                 for choice in parsed.get("choices") or ():
                     delta = choice.get("delta") or {}
-                    if content := delta.get("content"):
-                        parts.append(content)
                     if not finish_reason:
                         finish_reason = choice.get("finish_reason") or None
+                    if content := delta.get("content"):
+                        parts.append(content)
+                        if len(delta) == 1:
+                            continue
                     reasoning = delta.get("reasoning_content") or delta.get("reasoning")
                     if reasoning:
                         extra_parts.append(reasoning)

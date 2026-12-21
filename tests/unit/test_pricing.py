@@ -8,6 +8,7 @@ from llmpod.apps.proxyserver.pricing import (
     compute_cost,
     estimate_cost,
     estimate_prompt_tokens,
+    estimate_text_tokens,
     image_request_count,
     metering_columns,
     stt_settle_seconds,
@@ -191,6 +192,25 @@ class TestEstimateCost:
     def test_estimate_prompt_tokens_shared(self):
         """estimate_prompt_tokens 供配额 precheck 复用（与预扣同口径）。"""
         assert estimate_prompt_tokens({"messages": [{"role": "u", "content": "汉" * 100}]}, OPENAI_CHAT) == 100
+
+    def test_text_estimates_match_per_codepoint_count(self):
+        """预扣与流式断连估算都按 Python 码点计数，ASCII 合计后向上取整。"""
+        for text in (
+            "",
+            "abcd",
+            "abcde",
+            "ab中cd文e",
+            "\x7f\x80",
+            "abc\x7f\x80",
+            "e\u0301😀",
+            "\ud800中\udc00",
+            "\ud83d\ude00",
+        ):
+            ascii_chars = sum(ord(ch) < 128 for ch in text)
+            expected = (ascii_chars + 3) // 4 + len(text) - ascii_chars
+            assert estimate_text_tokens(text) == expected
+            payload = {"messages": [{"role": "user", "content": text}]}
+            assert estimate_prompt_tokens(payload, OPENAI_CHAT) == expected
 
     def test_non_string_input_and_prompt_counted_as_empty(self):
         """speech 的 input / 图与转写的 prompt 非字符串（truthy 的 int/list/dict）：

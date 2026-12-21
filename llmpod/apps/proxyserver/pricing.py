@@ -316,7 +316,8 @@ def _text_token_estimate(text: str) -> int:
         return 0
     if text.isascii():
         return math.ceil(len(text) / 4)
-    ascii_chars = sum(1 for ch in text if ord(ch) < 128)
+    # 编码器一次扫描，每个 ASCII 字符留下一个字节，其余码点（含孤立代理项）由长度差计入。
+    ascii_chars = len(text.encode("ascii", errors="ignore"))
     non_ascii = len(text) - ascii_chars
     return math.ceil(ascii_chars / 4) + non_ascii
 
