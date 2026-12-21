@@ -1,7 +1,8 @@
-"""协议层 embeddings / rerank 转发与整形。
+"""协议层 embeddings / rerank / 音频转写转发与整形。
 
 - embeddings：httpx 直通（不实例化官方 SDK），model 回写别名 + 透传；
 - rerank：httpx 直通（无官方 SDK），model 回写别名 + 结果字段透传。
+- 音频转写与翻译：保留逐词时间戳和结算时长。
 """
 
 from __future__ import annotations
@@ -11,7 +12,7 @@ import json
 import httpx
 import pytest
 
-from llmpod.apps.proxyserver.protocol import OpenAIEmbeddingsAdapter, RerankAdapter
+from llmpod.apps.proxyserver.protocol import OpenAIEmbeddingsAdapter, RerankAdapter, TranscriptionsAdapter
 from llmpod.apps.proxyserver.snapshot import RouteTarget
 
 
@@ -31,6 +32,21 @@ def _target(path: str = "/v1/embeddings", api_key: str | None = None) -> RouteTa
 
 def _client(handler) -> httpx.AsyncClient:
     return httpx.AsyncClient(transport=httpx.MockTransport(handler), timeout=10)
+
+
+@pytest.mark.parametrize("face", ["transcriptions", "translations"])
+async def test_large_transcript_preserves_word_timestamps_and_duration(face):
+    words = [{"word": f"词{i}", "start": i / 4, "end": (i + 1) / 4} for i in range(2048)]
+    body = {"text": " ".join(w["word"] for w in words), "words": words, "duration": 512}
+    response = httpx.Response(200, json=body)
+    assert len(response.content) >= 64 * 1024
+    adapter = TranscriptionsAdapter(face_path=f"/audio/{face}", mirror_eligible=face == "transcriptions")
+    async with _client(lambda _: response) as client:
+        result = await adapter.forward(
+            client, _target(f"/v1/audio/{face}"), alias_name="stt", payload={"response_format": "verbose_json"}
+        )
+    assert result.body == body
+    assert result.usage["seconds"] == 512
 
 
 class TestEmbeddings:
@@ -79,6 +95,18 @@ class TestEmbeddings:
 
 
 class TestRerank:
+    async def test_large_results_preserve_scores_documents_and_usage(self):
+        results = [{"index": i, "relevance_score": i / 1024, "document": {"text": f"文档 {i}"}} for i in range(1024)]
+        usage = {"total_tokens": 4096}
+        response = httpx.Response(200, json={"model": "internal", "results": results, "usage": usage})
+        assert len(response.content) >= 64 * 1024
+        async with _client(lambda _: response) as client:
+            result = await RerankAdapter().forward(
+                client, _target("/v1/rerank"), alias_name="rank", payload={"query": "q"}
+            )
+        assert result.body == {"model": "rank", "results": results, "usage": usage}
+        assert result.usage == usage
+
     async def test_passthrough_with_model_rewrite(self):
         seen = {}
 

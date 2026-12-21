@@ -498,25 +498,25 @@ class MetricsScraper:
             self._in_flight_by_target.pop(target, None)
         return ok
 
-    async def _fetch(
-        self,
-        client: httpx.AsyncClient,
-        target: str,
-        *,
-        with_token: bool = True,
-    ) -> str | StatsBatch:
-        """只有 Proxy 协商业务增量，旧版 Proxy 和引擎仍返回 Prometheus 文本。"""
-        headers = None
-        if with_token:
-            # 凭据最小暴露：token 只发给声明需要鉴权的目标（proxyserver /metrics），
-            # 不随请求发往任意节点侧引擎端点（多租户拓扑下 node 侧不可全信）
-            headers = {"Authorization": f"Bearer {self._cfg.metrics_token}", "Accept": STATS_MEDIA_TYPE}
-            if ack := self._last_ack.get(target):
-                headers[STATS_ACK_HEADER] = ack
+    async def _fetch(self, client: httpx.AsyncClient, target: str) -> str | StatsBatch:
+        """只有 Proxy 协商业务增量，旧版 Proxy 仍返回 Prometheus 文本。
+
+        凭据最小暴露：token 只发给声明需要鉴权的目标（proxyserver /metrics），
+        不随请求发往任意节点侧引擎端点（多租户拓扑下 node 侧不可全信）。
+        """
+        headers = {"Authorization": f"Bearer {self._cfg.metrics_token}", "Accept": STATS_MEDIA_TYPE}
+        if ack := self._last_ack.get(target):
+            headers[STATS_ACK_HEADER] = ack
         resp = await client.get(target, headers=headers)
         resp.raise_for_status()
-        if with_token and resp.headers.get("content-type", "").partition(";")[0].strip().lower() == STATS_MEDIA_TYPE:
+        if resp.headers.get("content-type", "").partition(";")[0].strip().lower() == STATS_MEDIA_TYPE:
             return StatsBatch.model_validate_json(resp.content)
+        return resp.text
+
+    async def _fetch_engine_text(self, client: httpx.AsyncClient, target: str) -> str:
+        """引擎 /metrics 抓取：无鉴权头、不协商业务增量，恒返回 Prometheus 文本。"""
+        resp = await client.get(target)
+        resp.raise_for_status()
         return resp.text
 
     # ---- 按需升降档（需求信号 = 路由侧消费即触碰） ----
@@ -567,17 +567,17 @@ class MetricsScraper:
                 log.warning("engine scrape task failed unexpectedly: %r", r)
 
     async def _scrape_engine_one(self, client: httpx.AsyncClient, t: _EngineTarget, now: datetime) -> None:
-        # 引擎 /metrics 无鉴权（vLLM/TGI 默认），with_token=False：凭据不出管理端；
+        # 引擎 /metrics 无鉴权（vLLM/TGI 默认），凭据不出管理端；
         # 健康按实例记（URL 会因端口复用漂移到别的新实例）
         start = time.monotonic()
-        text: str | StatsBatch | None
+        text: str | None
         try:
-            text = await self._fetch(client, t.url, with_token=False)
+            text = await self._fetch_engine_text(client, t.url)
         except Exception as e:
             log.warning("engine metrics scrape failed (target=%s): %r", t.instance_id, e)
             text = None
-        self._record_health(t.instance_id, ok=isinstance(text, str), elapsed_ms=(time.monotonic() - start) * 1000)
-        if not isinstance(text, str):
+        self._record_health(t.instance_id, ok=text is not None, elapsed_ms=(time.monotonic() - start) * 1000)
+        if text is None:
             # 抓取失败 → 快照标 ok=False（保留上次值，面板能区分「旧值」与「从未有」）
             snap = self._engine_snapshots.get(t.instance_id)
             if snap is not None:

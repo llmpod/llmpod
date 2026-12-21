@@ -17,6 +17,7 @@ from llmpod.apps.proxyserver.protocol.base import (
     json_payload,
 )
 from llmpod.apps.proxyserver.snapshot import RouteTarget
+from llmpod.core.encoding import parse_wire_json
 
 
 class RerankAdapter(ProtocolAdapter):
@@ -41,7 +42,7 @@ class RerankAdapter(ProtocolAdapter):
         url = self._url(target, "/rerank")
         resp = await client.post(url, content=json_payload(body), headers=self._auth_headers(target.api_key))
         resp.raise_for_status()
-        result = resp.json()
+        result = parse_wire_json(resp.content, cache_keys=True)
         usage = None
         if isinstance(result, dict):
             result = dict(result)

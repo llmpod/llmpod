@@ -13,11 +13,11 @@ import json
 from pydantic_core import from_json
 
 
-def parse_wire_json(data: bytes | bytearray):
-    """大包直接从字节解析，避免再分配一份完整的 Unicode 文本。"""
+def parse_wire_json(data: bytes | bytearray, *, cache_keys: bool = False):
+    """大包直接从字节解析。仅对大量同构对象组成的响应复用字段名，避免随机键的缓存开销。"""
     if len(data) >= 64 * 1024:
         try:
-            return from_json(data, cache_strings=False)
+            return from_json(data, cache_strings="keys" if cache_keys else False)
         except ValueError:
             # 兼容转义的孤立代理项、其他编码，并保留 JSONDecodeError 分类。
             pass

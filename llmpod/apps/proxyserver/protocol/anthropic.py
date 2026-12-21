@@ -27,7 +27,7 @@ from llmpod.apps.proxyserver.protocol.base import (
 )
 from llmpod.apps.proxyserver.usage_cache import normalize_anthropic_usage
 from llmpod.apps.proxyserver.snapshot import RouteTarget
-from llmpod.core.encoding import lenient_utf8
+from llmpod.core.encoding import lenient_utf8, parse_wire_json
 
 _ANTHROPIC_VERSION = "2023-06-01"
 
@@ -76,7 +76,7 @@ class AnthropicMessagesAdapter(ProtocolAdapter):
 
         resp = await client.post(url, content=json_payload(body), headers=headers)
         resp.raise_for_status()
-        dumped = resp.json()
+        dumped = parse_wire_json(resp.content)
         if isinstance(dumped, dict):
             shaped = {**dumped, "model": alias_name}
             usage = normalize_anthropic_usage(shaped.get("usage"))
@@ -177,7 +177,7 @@ class AnthropicCountTokensAdapter(ProtocolAdapter):
         headers = _anthropic_headers(target.api_key, passthrough_headers)
         resp = await client.post(url, content=json_payload(body), headers=headers)
         resp.raise_for_status()
-        return ForwardResult(body=resp.json(), usage=None)
+        return ForwardResult(body=parse_wire_json(resp.content), usage=None)
 
 
 def get_anthropic_client(api_base: str | None = None, api_key: str | None = None) -> httpx.AsyncClient:

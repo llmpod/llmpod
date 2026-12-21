@@ -18,6 +18,7 @@ import httpx
 
 from llmpod.apps.proxyserver.image_size import MAX_HEADER_BYTES, header_size, normalized_size
 from llmpod.apps.proxyserver.pricing import image_request_count
+from llmpod.core.encoding import parse_wire_json
 from llmpod.apps.proxyserver.protocol.base import (
     ForwardResult,
     ProtocolAdapter,
@@ -238,7 +239,7 @@ class ImagesAdapter(ProtocolAdapter):
         delivery = _ImageDelivery(payload)
         if mime == "application/json" or mime.endswith("+json"):
             try:
-                dumped = resp.json()
+                dumped = parse_wire_json(resp.content)
             except (ValueError, RecursionError) as exc:
                 raise InvalidImageResponse("invalid upstream image JSON") from exc
             if not isinstance(dumped, dict) or dumped.get("error") is not None:

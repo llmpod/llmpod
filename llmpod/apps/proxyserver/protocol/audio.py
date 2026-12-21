@@ -48,7 +48,7 @@ from llmpod.apps.proxyserver.protocol.base import (
 from llmpod.apps.proxyserver.snapshot import RouteTarget
 from llmpod.apps.proxyserver.usage_cache import upstream_metrics
 from llmpod.config.settings import settings
-from llmpod.core.encoding import lenient_utf8
+from llmpod.core.encoding import lenient_utf8, parse_wire_json
 
 
 def _transcription_usage(dumped: Any, *, stream: bool = False) -> dict | None:
@@ -218,7 +218,7 @@ class TranscriptionsAdapter(ProtocolAdapter):
                 raise InvalidTranscriptionResponse("no upstream transcription")
             # 纯文本响应没有上游用量，结算时使用解析出的媒体时长。
             return ForwardResult(raw=resp.content, raw_content_type=content_type)
-        dumped = resp.json()
+        dumped = parse_wire_json(resp.content, cache_keys=True)
         if not is_transcription_result(dumped):
             raise InvalidTranscriptionResponse("upstream transcription failed")
         usage = _transcription_usage(dumped)

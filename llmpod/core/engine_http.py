@@ -292,14 +292,10 @@ class EngineHTTPClient(_EnginePool):
                 raise httpx.PoolTimeout("engine connection pool full", request=request()) from exc
         else:
             await self._slots.acquire()
-        # Larger pools come first. The least occupied pool with a free
-        # connection can be chosen without another await.
+        # Larger pools come first. Holding one admission slot means the least
+        # occupied pool always has a free connection (capacities differ by at
+        # most one after the even split), so the scan never needs a fallback.
         slot = min(range(len(self._busy)), key=self._busy.__getitem__)
-        if self._busy[slot] == self.capacities[slot]:
-            for i, used in enumerate(self._busy):
-                if used < self.capacities[i]:
-                    slot = i
-                    break
         self._busy[slot] += 1
         released = False
 

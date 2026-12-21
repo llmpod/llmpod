@@ -34,7 +34,7 @@ from llmpod.apps.proxyserver.protocol.base import (
     json_payload,
 )
 from llmpod.apps.proxyserver.snapshot import RouteTarget
-from llmpod.core.encoding import lenient_utf8
+from llmpod.core.encoding import lenient_utf8, parse_wire_json
 
 # 终态事件：收到任一即正常收尾（EOF 无终态事件 ⇒ interrupted，由 inference_handler
 # 的流式收尾判定消费）。SGLang 另有 response.done 终态（宽容收下，防单引擎差异误判）。
@@ -139,7 +139,7 @@ class OpenAIResponsesAdapter(ProtocolAdapter):
 
         resp = await client.post(url, content=json_payload(body), headers=headers)
         resp.raise_for_status()
-        dumped = resp.json()
+        dumped = parse_wire_json(resp.content)
         shaped: Any = dumped
         usage: dict | None = None
         finish_reason: str | None = None

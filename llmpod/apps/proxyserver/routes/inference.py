@@ -371,11 +371,9 @@ async def list_models(
         )
         return _stamp_request_id(response, OPENAI_MODELS, request_id)
 
-    # 可见口径与 authz 一致：published 且不被本租户封禁且命中 key 的 allowed_models。
-    # 列表读快照（内存，零 PG 查询）：本端点被客户端 SDK 启动时轮询，扛得住才要紧；
-    # 新发布的名字最长 3s 后出现，与调用路径的回源旁路（即时）不冲突——SDK 列表
-    # 刷新容忍秒级滞后，等不到下一轮的客户端可直接发起调用。封禁集保持点查：
-    # 它不在快照里，且管理端封禁要求下一个请求立即生效（与 authz 同源同口径）。
+    # 发布列表读快照，新模型在下次刷新后可见。租户 Key 每次查库获取封禁集，
+    # 让封禁变更在下一次列表请求中生效。推理鉴权对已加载的租户使用快照，
+    # 仅在快照同时缺少租户状态和封禁集时才回源查询封禁集。
     blocked_ids: set[int] = set()
     if ctx.tenant_id is not None:
         blocked_ids = await active_blocked_route_ids(db, ctx.tenant_id)
