@@ -8,6 +8,7 @@ active 封禁即拒绝、租户冻结拒绝（封禁集/租户状态取配置快
 from __future__ import annotations
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from _fakes import FakeSession
@@ -65,23 +66,37 @@ class TestAuthorize:
         with pytest.raises(AuthorizationError):
             await _authorize(FakeSession(), _ctx(), _entry(status="unpublished"))
 
-    async def test_tenant_key_without_block_passes(self):
+    async def test_known_tenant_block_changes_apply_on_refresh_without_db_queries(self):
         db = FakeSession()
         db.preload(Tenant(id=3, name="t", status="active"))
-        await _authorize(db, _ctx(tenant_id=3), _entry())  # 不抛即通过
+        runtime = SimpleNamespace(snapshot=await build_config_snapshot(db))
+        request_db = Mock(spec=FakeSession, wraps=db)
+        ctx, entry = _ctx(tenant_id=3), _entry()
 
-    async def test_tenant_key_with_active_block_rejected(self):
+        await authorize(runtime, request_db, ctx, entry)
+        block = db.preload(TenantModelBlock(id=1, tenant_id=3, route_id=7, status="active"))
+        runtime.snapshot = await build_config_snapshot(db)
+        with pytest.raises(AuthorizationError, match="blocked for tenant"):
+            await authorize(runtime, request_db, ctx, entry)
+
+        block.status = "disabled"
+        runtime.snapshot = await build_config_snapshot(db)
+        await authorize(runtime, request_db, ctx, entry)
+
+        request_db.execute.assert_not_awaited()
+        request_db.get.assert_not_awaited()
+
+    async def test_new_tenant_block_checked_before_first_snapshot_refresh(self):
         db = FakeSession()
+        runtime = SimpleNamespace(snapshot=await build_config_snapshot(db))
         db.preload(Tenant(id=3, name="t", status="active"))
         db.preload(TenantModelBlock(id=1, tenant_id=3, route_id=7, status="active"))
-        with pytest.raises(AuthorizationError):
-            await _authorize(db, _ctx(tenant_id=3), _entry())
+        with pytest.raises(AuthorizationError, match="blocked for tenant"):
+            await authorize(runtime, db, _ctx(tenant_id=3), _entry())
 
-    async def test_tenant_key_disabled_block_passes(self):
-        db = FakeSession()
-        db.preload(Tenant(id=3, name="t", status="active"))
-        db.preload(TenantModelBlock(id=1, tenant_id=3, route_id=7, status="disabled"))
-        await _authorize(db, _ctx(tenant_id=3), _entry())  # disabled 不封禁，不抛即通过
+    async def test_missing_tenant_rejected(self):
+        with pytest.raises(AuthorizationError, match="tenant disabled"):
+            await _authorize(FakeSession(), _ctx(tenant_id=3), _entry())
 
     async def test_frozen_tenant_rejected(self):
         db = FakeSession()

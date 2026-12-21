@@ -20,7 +20,7 @@ from sqlalchemy.exc import DBAPIError, DataError, IntegrityError
 from _fakes import FakeSession
 
 from llmpod.apps.proxyserver.bodystore import LocalFileBodyStore
-from llmpod.apps.proxyserver.request_logger import RequestLogger, RequestLogRecord
+from llmpod.apps.proxyserver.request_logger import _LOG_BATCH_SIZE, RequestLogger, RequestLogRecord
 from llmpod.models import RequestLog
 from llmpod.models.request_log import PROVIDER_NAME_MAX_CHARS
 
@@ -423,8 +423,9 @@ async def test_concurrent_log_rows_share_bounded_transactions(tmp_path):
         batches.append(pending)
 
     logger = RequestLogger(db_factory=factory, store=LocalFileBodyStore(root=tmp_path))
-    await asyncio.gather(*(logger.log(_record(request_id=str(i))) for i in range(70)))
-    assert sorted(map(len, batches)) == [6, 32, 32]
+    count = 2 * _LOG_BATCH_SIZE + 6
+    await asyncio.gather(*(logger.log(_record(request_id=str(i))) for i in range(count)))
+    assert sorted(map(len, batches)) == [6, _LOG_BATCH_SIZE, _LOG_BATCH_SIZE]
     request_ids = []
     for batch in batches:
         for row in batch:
@@ -433,7 +434,63 @@ async def test_concurrent_log_rows_share_bounded_transactions(tmp_path):
             assert row["total_tokens"] == 5
             assert row["snapshot_disabled"]
             assert row["conv_prefix_hash"]
-    assert sorted(request_ids) == list(range(70))
+    assert sorted(request_ids) == list(range(count))
+
+
+async def test_cancelled_log_writer_hands_off_unsubmitted_rows(tmp_path):
+    attempts = []
+
+    @asynccontextmanager
+    async def factory():
+        async def execute(statement, rows):
+            attempts.append([row["request_id"] for row in rows])
+
+        yield SimpleNamespace(execute=execute)
+
+    logger = RequestLogger(db_factory=factory, store=LocalFileBodyStore(root=tmp_path))
+    writer, *others = [asyncio.create_task(logger.log(_record(request_id=str(i)))) for i in range(4)]
+    await asyncio.sleep(0)  # 所有行已入队，写者还在等聚合窗口。
+    writer.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await writer
+    await asyncio.wait_for(asyncio.gather(*others), timeout=2)
+    assert attempts == [["0", "1", "2", "3"]]
+
+
+@pytest.mark.parametrize("cancel_writer", [False, True])
+async def test_log_batch_waits_for_commit_and_wakes_all_waiters(tmp_path, cancel_writer):
+    committing = asyncio.Event()
+    release = asyncio.Event()
+    attempts = []
+
+    @asynccontextmanager
+    async def factory():
+        async def execute(statement, rows):
+            attempts.append([row["request_id"] for row in rows])
+
+        yield SimpleNamespace(execute=execute)
+        committing.set()
+        await release.wait()
+
+    logger = RequestLogger(db_factory=factory, store=LocalFileBodyStore(root=tmp_path))
+    tasks = [asyncio.create_task(logger.log(_record(request_id=str(i)))) for i in range(8)]
+    await asyncio.wait_for(committing.wait(), timeout=2)
+    cancelled = tasks[0] if cancel_writer else tasks[1]
+    cancelled.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await cancelled
+    if not cancel_writer:
+        assert all(not t.done() for t in tasks if t is not cancelled)
+    release.set()
+    if not cancel_writer:
+        await tasks[0]
+    # 写者结束时同批等待者应一起醒来，避免逐个交接锁。提交中取消也不能重放。
+    await asyncio.sleep(0)
+    finished = all(t.done() for t in tasks)
+    await asyncio.wait_for(asyncio.gather(*(t for t in tasks if t is not cancelled)), timeout=2)
+    assert finished
+    await logger.log(_record(request_id="next"))
+    assert attempts == [[str(i) for i in range(8)], ["next"]]
 
 
 class _DriverError(Exception):

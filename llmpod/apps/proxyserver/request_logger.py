@@ -15,8 +15,9 @@ import logging
 import uuid
 from dataclasses import dataclass, field
 from decimal import Decimal
-from typing import Any, Callable
+from typing import Any, Callable, cast
 
+from sqlalchemy import Table
 from sqlalchemy.exc import DBAPIError, DataError, IntegrityError
 
 from llmpod.apps.proxyserver.bodystore import BodyStore
@@ -41,8 +42,10 @@ log = logging.getLogger("llmpod.proxyserver.logger")
 DEFAULT_MAX_FIELD_BYTES = 32 * 1024
 _MAX_LIST_ITEMS = 100  # 数组最多保留条数（防 token_ids 等大数组撑爆 BodyStore）
 _TRUNCATE_SUFFIX = "…[truncated]"
+# 2,000 条流同时结束时可合并为 8 笔事务，减少日志写入争抢 PG 临时连接。
+_LOG_BATCH_SIZE = 256
 # 计量行无需读回自增主键和创建时间，交给数据库按表定义生成。
-_INSERT_LOGS = RequestLog.__table__.insert().inline()
+_INSERT_LOGS = cast(Table, RequestLog.__table__).insert().inline()
 
 
 def _clip_upstream_name(name: str | None) -> str | None:
@@ -172,7 +175,7 @@ def _is_row_error(exc: Exception) -> bool:
 @dataclass
 class _LogBatch:
     rows: list[dict[str, Any]] = field(default_factory=list)
-    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    writing: asyncio.Event | None = None
 
 
 class RequestLogger:
@@ -203,15 +206,18 @@ class RequestLogger:
             await session.execute(_INSERT_LOGS, rows)
 
     async def _enqueue(self, row: dict[str, Any]) -> None:
-        # Reuse the existing log tasks so shutdown still waits for the commit.
-        # Only the first task in a batch writes. Detach before doing any I/O.
         batch = self._batch
         batch.rows.append(row)
-        if len(batch.rows) == 32:
+        if len(batch.rows) == _LOG_BATCH_SIZE:
             self._batch = _LogBatch()
-        async with batch.lock:
-            if not batch.rows:
-                return
+        # 由现有日志任务写入，停机时仍可等待提交。写者结束一次唤醒整批。
+        # 聚合时写者被取消，等待者可接管。开始写库前移走 rows，提交结果未知时不重放。
+        while batch.writing is not None:
+            await batch.writing.wait()
+        if not batch.rows:
+            return
+        done = batch.writing = asyncio.Event()
+        try:
             if self._batch is batch:
                 await asyncio.sleep(0.010)
                 if self._batch is batch:
@@ -230,6 +236,9 @@ class RequestLogger:
                         await self._insert([item])
                     except Exception:
                         log.exception("request_log insert failed (request_id=%s)", item["request_id"])
+        finally:
+            batch.writing = None
+            done.set()
 
     async def log(self, record: RequestLogRecord, db=None) -> None:
         """落账一次调用；块失败降级、行失败告警，均不抛（fire-and-forget 语义）。
