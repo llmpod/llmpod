@@ -10,6 +10,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from llmpod.apps.proxyserver.metrics import _LATENCY_BUCKETS
@@ -19,6 +20,7 @@ from llmpod.apps.webserver.metrics_scraper import (
     _bucket_floor,
 )
 from llmpod.config.settings import Settings
+from llmpod.core.proxy_stats import STATS_ACK_HEADER, STATS_MEDIA_TYPE, StatsBatch, StatsRow
 
 
 def _cfg(**ovr) -> Settings:
@@ -61,6 +63,226 @@ def _proxy_text(
 
 
 NOW = datetime(2026, 8, 28, 12, 0, 30, tzinfo=timezone.utc)
+
+
+class TestProxyStats:
+    def test_many_keys_fold_to_one_point_per_round_without_losing_counts(self):
+        s = MetricsScraper(_cfg(metrics_scrape_interval_proxy=5))
+        rows = [
+            StatsRow(labels={"api_key_id": str(k), "status": "success"}, requests=1, total_tokens=7)
+            for k in range(1000)
+        ]
+        for i in range(2):
+            now = NOW + timedelta(seconds=5 * i)
+            s._ingest_batch("proxy", StatsBatch(batch_id=str(i), in_flight=0, rows=rows), now)
+            s._close_round(now, ok=True)
+        series = s.hot_series("api_key")
+        assert len(series) == 25
+        assert [(p.requests, p.dur) for p in series["__other__"]] == [(976, 5), (976, 5)]
+        requests = tokens = 0
+        for ring in series.values():
+            for point in ring:
+                requests += point.requests
+                tokens += point.total_tokens
+        assert requests == 2000
+        assert tokens == 14000
+
+    @staticmethod
+    def response(batch: StatsBatch) -> httpx.Response:
+        return httpx.Response(
+            200, content=batch.model_dump_json(), headers={"Content-Type": STATS_MEDIA_TYPE + "; charset=utf-8"}
+        )
+
+    async def test_delta_batches_merge_once_into_rollup_and_hot_series(self):
+        labels = {"tenant_id": "2", "api_key_id": "9", "model_alias": "m1"}
+        latency = [0] * 3 + [1] * 10
+        ttft = [0] + [1] * 12
+        rows = [
+            StatsRow(
+                labels={**labels, "status": "success"},
+                requests=1,
+                prompt_tokens=4,
+                completion_tokens=6,
+                total_tokens=10,
+                cached_tokens=2,
+                stream_requests=1,
+                retry_count=1,
+                latency_count=1,
+                latency_sum_ms=80,
+                latency_buckets=latency,
+            ),
+            StatsRow(labels=labels, ttft_count=1, ttft_sum_ms=20, ttft_buckets=ttft),
+            StatsRow(labels={**labels, "status": "rejected", "reject_reason": "quota"}, requests=3),
+            StatsRow(labels={"status": "error"}, requests=2),
+        ]
+        first = StatsBatch(batch_id="a", in_flight=7, rows=rows)
+        second = StatsBatch(batch_id="b", in_flight=2, rows=rows)
+        responses = iter([first, first, second])
+        seen = []
+
+        def respond(request):
+            seen.append(request.headers)
+            return self.response(next(responses))
+
+        s = MetricsScraper(_cfg())
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            for i in range(3):
+                await s._scrape_proxy_round(client, NOW + timedelta(seconds=i))
+        assert [h.get(STATS_ACK_HEADER) for h in seen] == [None, "a", "a"]
+        assert all(h["accept"] == STATS_MEDIA_TYPE and h["authorization"] == "Bearer tok" for h in seen)
+        points = s.hot_series("__all__")[""]
+        assert [p.requests for p in points] == [6, 0, 6]
+        assert [p.in_flight for p in points] == [7, 7, 2]
+        assert points[0].dur == s.proxy_interval
+        assert (points[0].rejected, points[0].errors, points[0].cached_tokens) == (3, 2, 2)
+        assert s.hot_series("tenant")["2"][0].requests == 4
+        assert s.hot_series("api_key")["9"][0].total_tokens == 10
+        assert [(lat, first) for _, lat, first in s.hot_histograms()] == [(latency, ttft)] * 2
+        assert not s._last
+        assert len(s._buckets) == 4
+        rows_by_status = {}
+        for (target, _, _), acc in s._buckets.items():
+            status = acc.labels.get("status")
+            rows_by_status[status] = s._to_row(target, NOW, acc)
+        ok = rows_by_status["success"]
+        assert (ok.tenant_id, ok.api_key_id, ok.requests, ok.in_flight_peak) == (2, 9, 2, 7)
+        assert (ok.prompt_tokens, ok.completion_tokens, ok.cached_tokens, ok.total_tokens) == (8, 12, 4, 20)
+        assert (ok.retry_count, ok.stream_requests, ok.latency_count, ok.latency_sum_ms) == (2, 2, 2, 160)
+        assert ok.latency_buckets == [v * 2 for v in latency]
+        assert rows_by_status[None].ttft_buckets == [v * 2 for v in ttft]
+        assert rows_by_status[None].ttft_sum_ms == 40
+        assert rows_by_status["rejected"].reject_reason == "quota"
+        assert rows_by_status["rejected"].requests == 6
+
+    def test_backlog_uses_actual_interval_after_startup_or_pending_replay(self):
+        scraper = MetricsScraper(_cfg(metrics_scrape_interval_proxy=5))
+        row = StatsRow(labels={"api_key_id": "1", "status": "success"}, requests=600)
+        for i in range(2):
+            now = NOW + timedelta(seconds=5 * i)
+            batch = StatsBatch(batch_id=str(i), in_flight=0, interval_seconds=600, rows=[row])
+            scraper._ingest_batch("t1", batch, now)
+            scraper._close_round(now, ok=True)
+            point = scraper.hot_series("__all__")[""][-1]
+            assert point.requests / point.dur == 1
+            assert scraper.hot_series("api_key")["1"][-1].dur == 600
+        normal = StatsBatch(batch_id="next", in_flight=0, interval_seconds=5, rows=[row])
+        now = NOW + timedelta(seconds=10)
+        scraper._ingest_batch("t1", normal, now)
+        scraper._close_round(now, ok=True)
+        assert scraper.hot_series("__all__")[""][-1].dur == 5
+
+    def test_replay_refreshes_gauge_and_peak_without_counting_rows_again(self):
+        scraper = MetricsScraper(_cfg())
+        batch = StatsBatch(batch_id="same", in_flight=2, rows=[StatsRow(labels={}, requests=3)])
+        for i, active in enumerate([2, 7, 0]):
+            now = NOW + timedelta(seconds=i)
+            batch.in_flight = active
+            scraper._ingest_batch("t1", batch, now)
+            scraper._close_round(now, ok=True)
+        points = scraper.hot_series("__all__")[""]
+        assert [point.in_flight for point in points] == [2, 7, 0]
+        assert [point.requests for point in points] == [3, 0, 0]
+        assert scraper._bucket_peak["t1"] == 7
+
+    def test_gauge_only_batch_updates_peak_without_empty_rows(self, caplog):
+        s = MetricsScraper(_cfg())
+        first = StatsBatch(batch_id="a", in_flight=3, rows=[StatsRow(labels={}, requests=1)])
+        idle = StatsBatch(batch_id="b", in_flight=9, rows=[], dropped=2)
+        s._ingest_batch("t1", first, NOW)
+        s._ingest_batch("t1", idle, NOW + timedelta(seconds=1))
+        assert "dropped=2" in caplog.text
+        s._ingest_batch("t1", StatsBatch(batch_id="c", in_flight=1, rows=[]), NOW + timedelta(minutes=5))
+        assert not s._buckets
+        _, flushed = s._flush_queue[0]
+        (row,) = flushed.values()
+        assert row.in_flight_peak == 9
+
+    @pytest.mark.parametrize("other_target_active", [False, True])
+    def test_long_stream_preserves_peak_across_a_bucket_without_events(self, other_target_active):
+        scraper = MetricsScraper(_cfg())
+        first = StatsRow(labels={"model_alias": "m"}, ttft_count=1)
+        scraper._ingest_batch("stream", StatsBatch(batch_id="a", in_flight=1, rows=[first]), NOW)
+        middle = NOW + timedelta(minutes=5)
+        scraper._ingest_batch("stream", StatsBatch(batch_id="b", in_flight=3, rows=[]), middle)
+        scraper._ingest_batch("idle", StatsBatch(batch_id="d", in_flight=0, rows=[]), middle)
+        if other_target_active:
+            done = StatsRow(labels={"status": "success"}, requests=1)
+            scraper._ingest_batch("other", StatsBatch(batch_id="e", in_flight=7, rows=[done]), middle)
+
+        later = middle + timedelta(seconds=5)
+        scraper._ingest_batch("stream", StatsBatch(batch_id="c", in_flight=2, rows=[]), later)
+        scraper._ensure_bucket(middle + timedelta(minutes=5))
+        start, buckets = scraper._flush_queue[-1]
+        assert start == _bucket_floor(middle)
+        rows = {}
+        for (target, _, _), acc in buckets.items():
+            rows[target] = scraper._to_row(target, start, acc)
+        assert len(buckets) == len(rows)
+        assert rows["stream"].in_flight_peak == 3
+        assert rows["stream"].requests == rows["stream"].ttft_count == 0
+        assert rows["stream"].model_alias is None
+        assert "idle" not in rows
+        if other_target_active:
+            assert rows["other"].in_flight_peak == 7
+
+    async def test_invalid_batch_not_acknowledged_or_partially_ingested(self):
+        first = StatsBatch(batch_id="a", in_flight=2, rows=[])
+        second = StatsBatch(batch_id="b", in_flight=4, rows=[StatsRow(labels={"status": "success"}, requests=1)])
+        bad = second.model_dump()
+        bad["rows"].append({"labels": {}, "ttft_buckets": [1]})
+        responses = iter(
+            [
+                self.response(first),
+                httpx.Response(200, json=bad, headers={"Content-Type": STATS_MEDIA_TYPE}),
+                self.response(second),
+            ]
+        )
+        acks = []
+
+        def respond(request):
+            acks.append(request.headers.get(STATS_ACK_HEADER))
+            return next(responses)
+
+        s = MetricsScraper(_cfg())
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            await s._scrape_proxy_round(client, NOW)
+            await s._scrape_proxy_round(client, NOW + timedelta(seconds=1))
+            assert not s._buckets and not s._in_flight_by_target
+            assert s.last_round_at == NOW
+            assert s.health()["proxy_targets"][0]["consecutive_failures"] == 1
+            await s._scrape_proxy_round(client, NOW + timedelta(seconds=2))
+        assert acks == [None, "a", "a"]
+        assert s.hot_series("__all__")[""][-1].requests == 1
+        assert s.health()["proxy_targets"][0]["consecutive_failures"] == 0
+
+    async def test_ack_per_proxy_legacy_text_and_no_engine_headers(self):
+        seen = []
+        legacy = iter([5, 7])
+
+        def respond(request):
+            seen.append((request.url.host, request.headers))
+            if request.url.host == "old":
+                return httpx.Response(200, text=_proxy_text(next(legacy)))
+            if request.url.host == "engine":
+                return httpx.Response(200, text=VLLM_TEXT)
+            return self.response(StatsBatch(batch_id="same", in_flight=2, rows=[StatsRow(labels={}, requests=3)]))
+
+        s = MetricsScraper(_cfg(metrics_scrape_targets="http://t1/metrics,http://t2/metrics,http://old/metrics"))
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            await s._scrape_proxy_round(client, NOW)
+            await s._scrape_proxy_round(client, NOW + timedelta(seconds=1))
+            target = _target()
+            target.url = "http://engine/metrics"
+            await s._scrape_engine_one(client, target, NOW)
+        assert [p.requests for p in s.hot_series("__all__")[""]] == [6, 2]
+        for name in ("t1", "t2", "old"):
+            assert [h.get(STATS_ACK_HEADER) for host, h in seen if host == name] == [
+                None,
+                None if name == "old" else "same",
+            ]
+        host, headers = seen[-1]
+        assert host == "engine" and "authorization" not in headers
+        assert headers.get("accept") != STATS_MEDIA_TYPE and STATS_ACK_HEADER not in headers
 
 
 class TestDiff:

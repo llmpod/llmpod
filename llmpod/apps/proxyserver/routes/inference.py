@@ -397,16 +397,26 @@ async def health():
 
 @router.get("/metrics")
 async def metrics(request: Request):
-    """管道指标端点（Prometheus 文本格式；bearer token 门，fail-closed 空 token 即 401）。"""
+    """默认输出低基数 Prometheus 指标。管理端凭专用 Accept 拉取业务增量。"""
     from prometheus_client import generate_latest
 
+    from llmpod.apps.proxyserver import metrics as proxy_metrics
     from llmpod.config.settings import settings
     from llmpod.core.metrics_auth import verify_metrics_token
+    from llmpod.core.proxy_stats import STATS_ACK_HEADER, STATS_MEDIA_TYPE
 
     denied = verify_metrics_token(request, settings.metrics_token)
     if denied is not None:
         return denied
+    headers = {"Cache-Control": "no-store", "Vary": "Accept"}
+    if request.headers.get("accept") == STATS_MEDIA_TYPE:
+        return Response(
+            content=proxy_metrics.stats.export(request.headers.get(STATS_ACK_HEADER)),
+            media_type=STATS_MEDIA_TYPE,
+            headers=headers,
+        )
     return Response(
         content=generate_latest(),
         media_type="text/plain; version=0.0.4; charset=utf-8",
+        headers=headers,
     )

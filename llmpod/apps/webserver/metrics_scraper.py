@@ -3,12 +3,9 @@
 Pull 模式的中央聚合器（webserver 进程内常驻后台任务）：
 
 - 目标来源两路：
-  1. ``LLMPOD_METRICS_SCRAPE_TARGETS``（CSV）：proxyserver 管道指标（多
-     proxyserver 实例=多 URL，各自差分各自行，聚合交给查询层）；
-  2. DB 发现：每轮查运行中的 Instance（READY/RUNNING，spec.port 非空）join
-     Node.ip 生成 ``http://{node_ip}:{port}/metrics``——引擎（vLLM/TGI/SGLang）
-     的 /metrics 与 OpenAI API 同端口，管理端能转发推理就能抓指标，无需 node
-     代采（node 只抓 127.0.0.1 的方案已废弃）；
+  1. ``LLMPOD_METRICS_SCRAPE_TARGETS``（CSV）：各 Proxy 独立确认业务增量批次，
+     旧版仍按 Prometheus 文本做差分，聚合交给查询层；
+  2. DB 发现受管实例，通过 HTTP 抓取引擎的 /metrics。
 - counter 差分：每 (target, sample) 记上次值，增量 = 本次 − 上次；回绕/重启
   （本次 < 上次）→ 增量 = 本次（当作从零开始）；
 - 5min 桶（本地时区网格）：增量累加进当前桶，桶边界翻转时批量 INSERT
@@ -41,6 +38,7 @@ import httpx
 from prometheus_client.parser import text_string_to_metric_families
 
 from llmpod.config.settings import Settings
+from llmpod.core.proxy_stats import LATENCY_BUCKETS, STATS_ACK_HEADER, STATS_MEDIA_TYPE, StatsBatch, StatsRow as _Accum
 from llmpod.core.taskwatch import BackgroundTaskManager
 from llmpod.models import MetricRollup
 from llmpod.utils.time import now_local
@@ -239,27 +237,6 @@ class EngineSnapshot:
     fetched_at: datetime | None = None
 
 
-@dataclass
-class _Accum:
-    """一个 标签组合 在当前桶内的累计值（INSERT 前的内存形态）。"""
-
-    labels: dict
-    requests: int = 0
-    prompt_tokens: int = 0
-    completion_tokens: int = 0
-    total_tokens: int = 0
-    cached_tokens: int = 0
-    retry_count: int = 0
-    stream_requests: int = 0
-    latency_sum_ms: int = 0
-    latency_count: int = 0
-    latency_buckets: list[int] = field(default_factory=lambda: [0] * 13)  # 12 边界+inf
-    ttft_sum_ms: int = 0
-    ttft_count: int = 0
-    ttft_buckets: list[int] = field(default_factory=lambda: [0] * 13)
-    in_flight_peak: int = 0
-
-
 @dataclass(slots=True)
 class _RoundAccum:
     """一个 (维度, key) 在当前 proxy 抓取轮内的增量（热层点的累加形态）。
@@ -282,9 +259,13 @@ class _RoundAccum:
     ttft_sum_ms: int = 0
     ttft_count: int = 0
 
+    # 同轮的多个目标并行采集，取覆盖时间的最大值，不能累加。
+    interval_seconds: float = 0.0
+
     def add(
         self,
         *,
+        interval_seconds: float = 0.0,
         requests: int = 0,
         errors: int = 0,
         rejected: int = 0,
@@ -298,6 +279,8 @@ class _RoundAccum:
         ttft_count: int = 0,
     ) -> None:
         """把若干增量字段累进（0 值跳过——_ingest_proxy 按事件类型只带增量字段）。"""
+        if interval_seconds > self.interval_seconds:
+            self.interval_seconds = interval_seconds
         if requests:
             self.requests += requests
         if errors:
@@ -409,6 +392,8 @@ class MetricsScraper:
         # (target, sample_name, labelkey) -> (上次值, 上次见到的 monotonic 时间)。
         # counter 差分基线；修剪按闲置时长判（见 _prune_diff_baselines）
         self._last: dict[tuple, tuple[float, float]] = {}
+        # 每个 Proxy 只保留最近已入桶的批次 ID，下次抓取时确认。
+        self._last_ack: dict[str, str] = {}
         # (target, family, labelkey) -> _Accum
         self._buckets: dict[tuple, _Accum] = {}
         self._bucket_start: datetime | None = None
@@ -433,9 +418,7 @@ class MetricsScraper:
         # 当前轮增量：dim -> key -> _RoundAccum（每轮重建）
         self._round: dict[str, dict[str, _RoundAccum]] = {}
         # 全局直方图逐轮增量（分位数滑动窗插值用）：轮内累加、轮末冻结进环形
-        from llmpod.apps.proxyserver.metrics import _LATENCY_BUCKETS
-
-        self._hist_len = len(_LATENCY_BUCKETS) + 1
+        self._hist_len = len(LATENCY_BUCKETS) + 1
         self._hist_round: tuple[list[int], list[int]] = ([0] * self._hist_len, [0] * self._hist_len)
         # 环深下限 = 保留时长满覆盖所需点数：窄间隔（如 1s）时 2h 需 7200 点，
         # 上限 4000 会截成 66min——环比窗就残缺了；下限 600 只防超宽间隔白占
@@ -447,6 +430,7 @@ class MetricsScraper:
         # 在途 gauge 按 target 记最新值（多 proxyserver 实例求和为全网关在途）；
         # 抓取失败的轮次清掉该 target 项——下线实例的残值不能永久计入总量
         self._in_flight_by_target: dict[str, int] = {}
+        self._bucket_peak: dict[str, int] = {}
         # ---- 按需升降档 ----
         self._last_demand: float | None = None  # monotonic；None = 从未被消费
         self._engine_tier: int | None = None
@@ -493,25 +477,26 @@ class MetricsScraper:
         并发与引擎轮同因：单 target 2s 超时，串行会在 target 数 ≳3（多副本
         网关）时吃满抓取间隔，热层点距与 age_ms 随最慢 target 漂移。
         """
-        # return_exceptions 兜意外路径（_fetch 已自吞常见错误）；入桶仍按
-        # target 顺序补齐，差分结果与串行完全一致
-        texts = await asyncio.gather(
-            *(self._fetch(client, target) for target in self._targets),
-            return_exceptions=True,
-        )
-        targets_ok = 0
-        for target, text in zip(self._targets, texts):
-            if isinstance(text, BaseException):
-                log.warning("proxy scrape task failed unexpectedly: %r", text)
-                text = None
-            if text is None:
-                # 抓不到就不知道该 target 的在途值——清掉而非沿用残值
-                # （下线/重启的 proxyserver 实例会把最后读数永久计入全网关在途）
-                self._in_flight_by_target.pop(target, None)
-                continue
-            targets_ok += 1
-            self._ingest(target, text, now)
-        self._close_round(now, ok=targets_ok > 0)
+        scrapes = [self._scrape_proxy_one(client, target, now) for target in self._targets]
+        results = await asyncio.gather(*scrapes)
+        self._close_round(now, ok=any(results))
+
+    async def _scrape_proxy_one(self, client: httpx.AsyncClient, target: str, now: datetime) -> bool:
+        started = time.monotonic()
+        try:
+            payload = await self._fetch(client, target)
+            if isinstance(payload, StatsBatch):
+                self._ingest_batch(target, payload, now)
+                ok = True
+            else:
+                ok = self._ingest(target, payload, now)
+        except Exception as e:
+            log.warning("proxy metrics scrape failed (target=%s): %r", target, e)
+            ok = False
+        self._record_health(target, ok=ok, elapsed_ms=(time.monotonic() - started) * 1000)
+        if not ok:
+            self._in_flight_by_target.pop(target, None)
+        return ok
 
     async def _fetch(
         self,
@@ -519,29 +504,20 @@ class MetricsScraper:
         target: str,
         *,
         with_token: bool = True,
-        health_key: str | None = None,
-    ) -> str | None:
-        """抓单 target；``health_key`` 是健康记账的键（默认 target URL）。
-
-        引擎 target 传 instance_id——引擎 URL 由 ip:port 拼出、端口分配总给
-        最小空闲端口，实例重启常拿回同一 URL，按 URL 记会让新实例继承死掉
-        实例的失败计数（scrape-health 误报「一直在失败」）。
-        """
+    ) -> str | StatsBatch:
+        """只有 Proxy 协商业务增量，旧版 Proxy 和引擎仍返回 Prometheus 文本。"""
         headers = None
         if with_token:
             # 凭据最小暴露：token 只发给声明需要鉴权的目标（proxyserver /metrics），
             # 不随请求发往任意节点侧引擎端点（多租户拓扑下 node 侧不可全信）
-            headers = {"Authorization": f"Bearer {self._cfg.metrics_token}"}
-        started = time.monotonic()
-        try:
-            resp = await client.get(target, headers=headers)
-            resp.raise_for_status()
-            self._record_health(health_key or target, ok=True, elapsed_ms=(time.monotonic() - started) * 1000)
-            return resp.text
-        except Exception as e:
-            self._record_health(health_key or target, ok=False, elapsed_ms=(time.monotonic() - started) * 1000)
-            log.warning("metrics scrape failed (target=%s): %r", target, e)
-            return None
+            headers = {"Authorization": f"Bearer {self._cfg.metrics_token}", "Accept": STATS_MEDIA_TYPE}
+            if ack := self._last_ack.get(target):
+                headers[STATS_ACK_HEADER] = ack
+        resp = await client.get(target, headers=headers)
+        resp.raise_for_status()
+        if with_token and resp.headers.get("content-type", "").partition(";")[0].strip().lower() == STATS_MEDIA_TYPE:
+            return StatsBatch.model_validate_json(resp.content)
+        return resp.text
 
     # ---- 按需升降档（需求信号 = 路由侧消费即触碰） ----
 
@@ -581,7 +557,7 @@ class MetricsScraper:
         if not self._engine_targets:
             return
         # return_exceptions：单 target 的意外异常不炸掉其余引擎抓取与本轮落库
-        # （_fetch/_ingest_engine_text 自吞常见错误，这里兜底层外的意外路径）
+        # （单引擎内部已处理常见错误，这里兜底层外的意外路径）
         results = await asyncio.gather(
             *(self._scrape_engine_one(client, t, now) for t in self._engine_targets.values()),
             return_exceptions=True,
@@ -593,8 +569,15 @@ class MetricsScraper:
     async def _scrape_engine_one(self, client: httpx.AsyncClient, t: _EngineTarget, now: datetime) -> None:
         # 引擎 /metrics 无鉴权（vLLM/TGI 默认），with_token=False：凭据不出管理端；
         # 健康按实例记（URL 会因端口复用漂移到别的新实例）
-        text = await self._fetch(client, t.url, with_token=False, health_key=t.instance_id)
-        if text is None:
+        start = time.monotonic()
+        text: str | StatsBatch | None
+        try:
+            text = await self._fetch(client, t.url, with_token=False)
+        except Exception as e:
+            log.warning("engine metrics scrape failed (target=%s): %r", t.instance_id, e)
+            text = None
+        self._record_health(t.instance_id, ok=isinstance(text, str), elapsed_ms=(time.monotonic() - start) * 1000)
+        if not isinstance(text, str):
             # 抓取失败 → 快照标 ok=False（保留上次值，面板能区分「旧值」与「从未有」）
             snap = self._engine_snapshots.get(t.instance_id)
             if snap is not None:
@@ -660,13 +643,68 @@ class MetricsScraper:
         # 健康记账只留「现存 proxy URL ∪ 现存引擎实例」——下线实例的失败
         # 计数不清会让历史故障永远挂在 scrape-health 上
         keep_health = set(self._targets) | set(out)
-        for key in [k for k in self._target_health if k not in keep_health]:
-            del self._target_health[key]
+        for health_key in [k for k in self._target_health if k not in keep_health]:
+            del self._target_health[health_key]
         return out
 
     # ---- 解析与差分 ----
 
-    def _ingest(self, target: str, text: str, now: datetime) -> None:
+    def _ingest_batch(self, target: str, batch: StatsBatch, now: datetime) -> None:
+        """增量已在 Proxy 聚合。重传只刷新在途水位，整批入桶后再允许下轮确认。"""
+        self._ensure_bucket(now)
+        self._in_flight_by_target[target] = batch.in_flight
+        # 只有在途请求、没有新首帧或结束事件时也要采到峰值。桶翻转再统一
+        # 补齐较早的行，避开每次抓取都遍历此前 5 分钟的全部标签。
+        peak = max(self._bucket_peak.get(target, 0), batch.in_flight)
+        self._bucket_peak[target] = peak
+        if self._last_ack.get(target) == batch.batch_id:
+            return
+        if batch.dropped:
+            log.warning("proxy stats overflow (target=%s batch=%s dropped=%d)", target, batch.batch_id, batch.dropped)
+        for row in batch.rows:
+            if not self._row_has_data(row):
+                continue
+            acc = self._accum(target, "stats", row.labels)
+            acc.requests += row.requests
+            acc.prompt_tokens += row.prompt_tokens
+            acc.completion_tokens += row.completion_tokens
+            acc.total_tokens += row.total_tokens
+            acc.cached_tokens += row.cached_tokens
+            acc.stream_requests += row.stream_requests
+            acc.retry_count += row.retry_count
+            acc.latency_count += row.latency_count
+            acc.latency_sum_ms += row.latency_sum_ms
+            acc.ttft_count += row.ttft_count
+            acc.ttft_sum_ms += row.ttft_sum_ms
+            acc.in_flight_peak = max(acc.in_flight_peak, row.in_flight_peak, peak)
+            # 两组桶已是本批的累积频数，热层与 PG 逐桶加同一份增量。
+            for buckets, delta, hot in (
+                (acc.latency_buckets, row.latency_buckets, self._hist_round[0]),
+                (acc.ttft_buckets, row.ttft_buckets, self._hist_round[1]),
+            ):
+                for i, count in enumerate(delta):
+                    if count:
+                        buckets[i] += count
+                        hot[i] += count
+            status = row.labels.get("status")
+            self._round_add(
+                row.labels,
+                interval_seconds=batch.interval_seconds,
+                requests=row.requests,
+                errors=row.requests if status == "error" else 0,
+                rejected=row.requests if status == "rejected" else 0,
+                prompt_tokens=row.prompt_tokens,
+                completion_tokens=row.completion_tokens,
+                total_tokens=row.total_tokens,
+                cached_tokens=row.cached_tokens,
+                latency_count=row.latency_count,
+                latency_sum_ms=row.latency_sum_ms,
+                ttft_count=row.ttft_count,
+                ttft_sum_ms=row.ttft_sum_ms,
+            )
+        self._last_ack[target] = batch.batch_id
+
+    def _ingest(self, target: str, text: str, now: datetime) -> bool:
         """解析文本 → counter 差分 / gauge 快照 → 攒进当前桶。
 
         解析逐 family 隔离：单段畸形样本只丢该段（log 后继续），不让一个
@@ -677,13 +715,16 @@ class MetricsScraper:
             families = list(text_string_to_metric_families(text))
         except Exception as e:
             log.warning("metrics parse failed (target=%s): %r", target, e)
-            return
+            return False
+        ok = True
         for family in families:
             try:
                 for sample in family.samples:
                     self._ingest_sample(target, family.name, sample, now)
             except Exception as e:
                 log.warning("metrics sample ingest failed (target=%s family=%s): %r", target, family.name, e)
+                ok = False
+        return ok
 
     def _ingest_sample(self, target: str, family: str, sample, now: datetime) -> None:
         sname, labels, value = sample.name, dict(sample.labels), sample.value
@@ -915,25 +956,23 @@ class MetricsScraper:
         return value - last if value >= last else value
 
     def _bucket_index(self, le: str | None, hist: str) -> int | None:
-        """`le` 标签 → 桶序号（与打点端 _LATENCY_BUCKETS 顺序对应）。"""
-        from llmpod.apps.proxyserver.metrics import _LATENCY_BUCKETS
-
+        """`le` 标签 → 桶序号（与打点端 LATENCY_BUCKETS 顺序对应）。"""
         if le is None:
             return None
         if le in ("+Inf", "inf", "Inf"):
-            return len(_LATENCY_BUCKETS)
+            return len(LATENCY_BUCKETS)
         try:
             bound = float(le)
         except ValueError:
             return None
-        for i, b in enumerate(_LATENCY_BUCKETS):
+        for i, b in enumerate(LATENCY_BUCKETS):
             if b == bound:
                 return i
         return None
 
     # ---- 热层（逐轮聚合 → 环形缓冲） ----
 
-    def _round_add(self, labels: dict, **kwargs: int) -> None:
+    def _round_add(self, labels: dict, *, interval_seconds: float = 0.0, **kwargs: int) -> None:
         """把一个 proxy 增量按维度记进当前轮聚合。
 
         维度集 = 全网关总量（__all__）+ 模型/部署/租户/API Key 四个标签维度；
@@ -952,7 +991,7 @@ class MetricsScraper:
         all_acc = all_d.get("")
         if all_acc is None:
             all_acc = all_d[""] = _RoundAccum()
-        all_acc.add(**kwargs)
+        all_acc.add(interval_seconds=interval_seconds, **kwargs)
         for dim, label in _HOT_DIM_LABELS:
             key = labels.get(label) or ""
             if not key:
@@ -963,7 +1002,7 @@ class MetricsScraper:
             acc = d.get(key)
             if acc is None:
                 acc = d[key] = _RoundAccum()
-            acc.add(**kwargs)
+            acc.add(interval_seconds=interval_seconds, **kwargs)
 
     def _close_round(self, now: datetime, *, ok: bool) -> None:
         """收口一轮：冻结增量为热层点、直方图入环、重建下一轮聚合。
@@ -981,26 +1020,14 @@ class MetricsScraper:
         # 判断都依赖 __all__ 连续；构成维度只在有增量时出现 key
         self._round.setdefault("__all__", {}).setdefault("", _RoundAccum())
         in_flight = sum(self._in_flight_by_target.values()) if self._in_flight_by_target else 0
-        # 新 key 首点的覆盖时长 = 本轮长度（增量在本轮内累积，速率分母不该按
-        # 整窗或 0 算）；进程启动首轮没有时间基准，且首见样本增量为 0，dur=0
-        # 无害
-        round_dur = (now - self._last_round_at).total_seconds() if self._last_round_at else 0.0
+        # 首轮和恢复采集后的批次可能覆盖多个抓取周期。用网关上报时长兜住
+        # 积压增量，保留稀疏 key 自上次有流量以来的静默跨度。
+        round_dur = (now - self._last_round_at).total_seconds() if self._last_round_at else float(self._proxy_interval)
         for dim, keys in self._round.items():
             dim_rings = self._hot.setdefault(dim, {})
-            for key, acc in keys.items():
+            for key, acc in self._fold_hot_keys(keys, dim_rings, now).items():
                 ring = dim_rings.get(key)
                 if ring is None:
-                    # key 上界折叠收口在此统一执行（__other__ 不占席位）：满员时
-                    # 新 key 顶替静默超阈值的在座 key——先到先得且永不淘汰会让
-                    # 后来者永远压在 __other__ 里，真正吃流量的 key 进不了
-                    # top-5；无人可替才并入 __other__，总量不丢、内存有界
-                    seated = len(dim_rings) - (_HOT_OTHER_KEY in dim_rings)
-                    if key != _HOT_OTHER_KEY and seated >= _HOT_MAX_KEYS:
-                        victim = self._evict_hot_victim(dim_rings, now)
-                        if victim is not None:
-                            del dim_rings[victim]
-                        else:
-                            key = _HOT_OTHER_KEY
                     # __all__ 要喂环比（上一窗口），满 2h 深；构成维度只有当前
                     # 窗口读，按 1h 环深——半数内存换不来任何读者
                     maxlen = self._ring_maxlen if dim == "__all__" else self._dim_ring_maxlen
@@ -1009,7 +1036,7 @@ class MetricsScraper:
                 ring.append(
                     _HotPoint(
                         ts=now,
-                        dur=dur,
+                        dur=max(dur, acc.interval_seconds),
                         requests=acc.requests,
                         errors=acc.errors,
                         rejected=acc.rejected,
@@ -1030,25 +1057,54 @@ class MetricsScraper:
         self._round.clear()
         self._hist_round = ([0] * self._hist_len, [0] * self._hist_len)
 
-    def _evict_hot_victim(self, dim_rings: dict, now: datetime) -> str | None:
-        """席位满员时找可被顶替的在座 key：最久没点的真 key，且静默需超阈值。
-
-        全员都在活跃期（静默 < 阈值）时返回 None——此时换座会让序列每轮反复
-        清零，折进 __other__ 稳定得多；被顶替 key 的静默跨度它自己带走（期间
-        本就无流量），重新活跃时按新 key 再入座。
-        """
+    @staticmethod
+    def _fold_hot_keys(
+        keys: dict[str, _RoundAccum], rings: dict[str, deque[_HotPoint]], now: datetime
+    ) -> dict[str, _RoundAccum]:
+        """只让静默的旧序列腾位。超出上限的本轮增量先合计，再给「其他」写一个点。"""
+        seated = len(rings) - (_HOT_OTHER_KEY in rings)
+        if seated + len(keys) <= _HOT_MAX_KEYS:
+            return keys
         cutoff = now - timedelta(seconds=_HOT_EVICT_IDLE)
-        victim: str | None = None
-        victim_ts: datetime | None = None
-        for k, ring in dim_rings.items():
-            if k == _HOT_OTHER_KEY or not ring:
+        idle = sorted(
+            (ring[-1].ts, key)
+            for key, ring in rings.items()
+            if key != _HOT_OTHER_KEY and key not in keys and ring and ring[-1].ts < cutoff
+        )
+        victims = iter(idle)
+        kept: dict[str, _RoundAccum] = {}
+        other = keys.get(_HOT_OTHER_KEY)
+        for key, acc in keys.items():
+            if key == _HOT_OTHER_KEY:
                 continue
-            ts = ring[-1].ts
-            if ts >= cutoff:
-                continue
-            if victim is None or ts < victim_ts:
-                victim, victim_ts = k, ts
-        return victim
+            if key in rings:
+                kept[key] = acc
+            elif seated < _HOT_MAX_KEYS:
+                seated += 1
+                kept[key] = acc
+            elif victim := next(victims, None):
+                del rings[victim[1]]
+                kept[key] = acc
+            elif other is None:
+                other = acc
+            else:
+                other.add(
+                    interval_seconds=acc.interval_seconds,
+                    requests=acc.requests,
+                    errors=acc.errors,
+                    rejected=acc.rejected,
+                    prompt_tokens=acc.prompt_tokens,
+                    completion_tokens=acc.completion_tokens,
+                    total_tokens=acc.total_tokens,
+                    cached_tokens=acc.cached_tokens,
+                    latency_sum_ms=acc.latency_sum_ms,
+                    latency_count=acc.latency_count,
+                    ttft_sum_ms=acc.ttft_sum_ms,
+                    ttft_count=acc.ttft_count,
+                )
+        if other is not None:
+            kept[_HOT_OTHER_KEY] = other
+        return kept
 
     # ---- 实时面板读取口 ----
 
@@ -1149,11 +1205,21 @@ class MetricsScraper:
             # 桶翻转：旧桶转待落队列（跨多桶 PG 故障不丢桶——间隔≥300s 或落库
             # 持续失败时可能积压多桶，flush 逐个清）。proxy 桶与引擎桶同网格
             # 翻转、各自独立入队（两张表、互不阻塞重试）。
+            targets_with_rows = set()
+            for (target, _, _), acc in self._buckets.items():
+                acc.in_flight_peak = max(acc.in_flight_peak, self._bucket_peak.get(target, 0))
+                targets_with_rows.add(target)
+            # 长流可能跨过整个桶而没有首帧或结束事件。只为缺行的目标补全局峰值，
+            # 不虚构模型、租户或请求数，完全空闲的目标仍不落行。
+            for target, peak in self._bucket_peak.items():
+                if peak > 0 and target not in targets_with_rows:
+                    self._accum(target, "stats", {}).in_flight_peak = peak
             if self._buckets:
                 self._flush_queue.append((self._bucket_start, dict(self._buckets)))
             if self._engine_buckets:
                 self._engine_flush_queue.append((self._bucket_start, dict(self._engine_buckets)))
             self._bucket_start = floor
+            self._bucket_peak.clear()
             self._buckets = {}
             self._engine_buckets = {}
 

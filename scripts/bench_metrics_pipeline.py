@@ -1,7 +1,6 @@
 """指标链路本地基准：ingest 吞吐 / 热层内存 / realtime 聚合 / 引擎大文本解析。
 
-不带任何服务跑（无 PG / 无 HTTP），直接构造 Prometheus 文本喂 scraper 的
-ingest 路径。用于回答两类问题：
+不带任何服务跑（无 PG / 无 HTTP），覆盖 Proxy 增量批次和旧版 Prometheus 文本。
 
 - 抓取成本随 label 组合数的扩展曲线（决定 proxy 快档 5s 在多大规模下安全）；
 - 热层内存上界（key 上界 × 环形深度的最坏形态）与 realtime 单请求聚合耗时。
@@ -15,11 +14,14 @@ import time
 from collections import deque
 from datetime import datetime, timedelta, timezone
 
+from prometheus_client import generate_latest
 from prometheus_client.parser import text_string_to_metric_families
 from tracemalloc import get_traced_memory, start as tm_start, stop as tm_stop
 
+from llmpod.apps.proxyserver import metrics
 from llmpod.apps.webserver.metrics_scraper import MetricsScraper, _HotPoint
-from llmpod.config.settings import Settings
+from llmpod.config.settings import Settings, settings
+from llmpod.core.proxy_stats import StatsBatch
 from llmpod.services.dashboard_realtime_service import (
     fold_composition,
     key_slot_requests,
@@ -75,8 +77,44 @@ def cfg():
     )
 
 
+def bench_delta():
+    print("== A. Proxy 增量统计，最后一轮只复用一个 Key ==")
+    now = datetime(2026, 9, 14, 12, 0, 0, tzinfo=TZ)
+    scraper = MetricsScraper(cfg())
+    ack = None
+    token = settings.metrics_token
+    settings.metrics_token = "local-benchmark"
+    try:
+        for size in (1, 1000, 10000, 1):
+            for key in range(size):
+                labels = {"tenant_id": key, "api_key_id": key, "model_alias": "m", "operation": "chat"}
+                metrics.record_ttft(labels, 80)
+                metrics.record_outcome(
+                    labels, status="success", usage={"total_tokens": 100}, latency_ms=400, stream=True
+                )
+            t0 = time.perf_counter()
+            text = generate_latest()
+            t1 = time.perf_counter()
+            data = metrics.stats.export(ack)
+            t2 = time.perf_counter()
+            batch = StatsBatch.model_validate_json(data)
+            scraper._ingest_batch("http://t1/metrics", batch, now)
+            scraper._close_round(now, ok=True)
+            t3 = time.perf_counter()
+            assert not batch.dropped and scraper.hot_series("__all__")[""][-1].requests == size
+            ack = batch.batch_id
+            now += timedelta(seconds=5)
+            print(
+                f"  {size:>5} 个 Key | Prometheus {len(text):>5} B / {(t1 - t0) * 1000:5.2f} ms"
+                f" | 业务增量 {len(data) / 1024:>7.1f} KiB / {(t2 - t1) * 1000:5.2f} ms"
+                f" | 解析及聚合 {(t3 - t2) * 1000:6.2f} ms"
+            )
+    finally:
+        settings.metrics_token = token
+
+
 def bench_ingest():
-    print("== A. proxy 每轮 ingest 成本（parse+diff+攒桶+热层收口）==")
+    print("== A. 旧版 Proxy 文本 ingest 成本（parse+diff+攒桶+热层收口）==")
     for n_combos in (50, 200, 500):
         combos = make_combos(models=n_combos // 5, tenants=5)
         s = MetricsScraper(cfg())
@@ -224,6 +262,7 @@ def bench_engine_parse():
     )
 
 
+bench_delta()
 bench_ingest()
 bench_memory()
 bench_realtime_read()

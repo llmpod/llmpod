@@ -579,6 +579,38 @@ class TestForwarding:
         # 打过几发请求后至少有 requests_total 指标族（前序用例已产生请求）
         assert "llmpod_proxy_requests" in resp.text or "llmpod_proxy_" in resp.text
 
+    async def test_stats_export_is_authenticated_and_independent_of_prometheus(self, client, monkeypatch):
+        from llmpod.apps.proxyserver import metrics
+        from llmpod.config.settings import settings
+        from llmpod.core.proxy_stats import STATS_ACK_HEADER, STATS_MEDIA_TYPE, StatsBatch
+
+        c, *_ = client
+        monkeypatch.setattr(settings, "metrics_token", "devtok")
+        monkeypatch.setattr(metrics, "stats", metrics.StatsBuffer())
+        auth = {"Authorization": "Bearer devtok"}
+        headers = {**auth, "Accept": STATS_MEDIA_TYPE}
+        async with AsyncClient(transport=httpx.MockTransport(_fake_upstream_ok())) as engine:
+            monkeypatch.setattr(app_mod, "get_openai_client", lambda *a, **k: engine)
+            resp = await c.post("/v1/chat/completions", json={"model": "m1", "messages": []}, headers=AUTH)
+            assert resp.status_code == 200
+        response = await c.get("/metrics", headers=headers)
+        assert response.headers["content-type"] == STATS_MEDIA_TYPE
+        batch = StatsBatch.model_validate_json(response.content)
+        assert len(batch.rows) == 1
+        row = batch.rows[0]
+        assert row.labels["api_key_id"] == "1" and row.labels["model_alias"] == "m1"
+        assert (row.requests, row.total_tokens, row.latency_count, row.latency_buckets[-1]) == (1, 5, 1, 1)
+
+        ack = {STATS_ACK_HEADER: batch.batch_id}
+        denied = await c.get("/metrics", headers={"Accept": STATS_MEDIA_TYPE, **ack})
+        assert denied.status_code == 401
+        public = await c.get("/metrics", headers={**auth, **ack})
+        assert "text/plain" in public.headers["content-type"]
+        assert "api_key_id=" not in public.text and "tenant_id=" not in public.text
+        assert (await c.get("/metrics", headers=headers)).content == response.content
+        empty = await c.get("/metrics", headers={**headers, **ack})
+        assert StatsBatch.model_validate_json(empty.content).rows == []
+
     async def test_no_available_endpoint_503(self, client, monkeypatch, tmp_path):
         c, db, redis, app = client
         # 删掉唯一端点 → published 别名无 targets

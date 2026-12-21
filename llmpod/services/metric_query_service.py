@@ -13,15 +13,14 @@ from datetime import datetime, timedelta
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from llmpod.apps.proxyserver.metrics import _LATENCY_BUCKETS
 from llmpod.config.constants import NodeStatus
 from llmpod.core.exceptions import LLMPodValidationError
+from llmpod.core.proxy_stats import LATENCY_BUCKETS
 from llmpod.models import MetricRollup, Node, RequestLog, Tenant
 from llmpod.utils.time import now_local
 
-# 桶边界唯一定义处 = proxyserver 打点端 _LATENCY_BUCKETS（12 边界 + inf）；
-# 分位数插值/桶合并都按它对位，新增边界只改打点端一处
-LATENCY_BUCKET_BOUNDS = _LATENCY_BUCKETS
+# 分位数插值、业务汇总与 Proxy 打点共用同一组边界。
+LATENCY_BUCKET_BOUNDS = LATENCY_BUCKETS
 
 # 上游表示「生成撞到输出上限」的结束原因：openai 用 length、anthropic 用
 # max_tokens、responses 的 incomplete_details.reason 用 max_output_tokens。
