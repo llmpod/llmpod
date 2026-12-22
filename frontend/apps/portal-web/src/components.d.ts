@@ -12,6 +12,8 @@ export {}
 /* prettier-ignore */
 declare module 'vue' {
   export interface GlobalComponents {
+    LmLottie: typeof import('@repo/naive-ui')['LmLottie']
+    NIcon: typeof import('naive-ui')['NIcon']
     RouterLink: typeof import('vue-router')['RouterLink']
     RouterView: typeof import('vue-router')['RouterView']
   }
@@ -19,6 +21,8 @@ declare module 'vue' {
 
 // For TSX support
 declare global {
+  const LmLottie: typeof import('@repo/naive-ui')['LmLottie']
+  const NIcon: typeof import('naive-ui')['NIcon']
   const RouterLink: typeof import('vue-router')['RouterLink']
   const RouterView: typeof import('vue-router')['RouterView']
 }

@@ -39,15 +39,22 @@ function handleSubmit() {
     <div
       class="bg-fill-1 rounded-[1.2rem] min-h-[52rem] w-[88rem] max-w-92vw relative flex overflow-hidden shadow-2xl"
     >
-      <!-- 左侧品牌插画:直接渲染轻量矢量图 + 纯 CSS 微光氛围,零 lottie-web 运行时开销;窄屏(<lg)隐藏 -->
-      <div class="login-hero w-[48rem] relative shrink-0 max-lg:hidden overflow-hidden">
-        <img
-          src="/images/login-bg-left.svg"
-          alt="LLMPod"
-          decoding="async"
-          class="h-full w-full object-cover"
-        />
-        <span class="login-hero__sheen" aria-hidden="true" />
+      <!-- 左侧品牌区:原 login-bg-left.svg 插画的动态化版本(Lottie,几何/配色与原图一致);
+           窄屏(<lg)隐藏避免挤压表单;加载期间/失败时回落原静态图(fallback 插槽),就绪后淡入覆盖 -->
+      <div class="w-[48rem] relative shrink-0 max-lg:hidden overflow-hidden">
+        <LmLottie
+          src="/animations/login-dashboard.json"
+          width="100%"
+          height="100%"
+          fit="slice"
+        >
+          <img
+            src="/images/login-bg-left.svg"
+            alt="LLMPod"
+            decoding="async"
+            class="h-full w-full object-cover"
+          />
+        </LmLottie>
       </div>
 
       <!-- 右侧极轻原生语义化登录表单:与主应用消费同一套 --c-*/--n-* 设计 token -->
@@ -222,31 +229,6 @@ function handleSubmit() {
 </template>
 
 <style scoped>
-.login-hero__sheen {
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-  background: linear-gradient(
-    115deg,
-    transparent 35%,
-    rgba(255, 255, 255, 0.08) 50%,
-    transparent 65%
-  );
-  transform: translateX(-100%);
-  animation: login-hero-sheen 7s ease-in-out infinite;
-}
-
-@keyframes login-hero-sheen {
-  0%,
-  25% {
-    transform: translateX(-100%);
-  }
-  75%,
-  100% {
-    transform: translateX(100%);
-  }
-}
-
 .login-alert {
   display: flex;
   align-items: flex-start;
@@ -471,13 +453,6 @@ function handleSubmit() {
 @keyframes login-spin {
   to {
     transform: rotate(360deg);
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .login-hero__sheen {
-    animation: none;
-    display: none;
   }
 }
 </style>

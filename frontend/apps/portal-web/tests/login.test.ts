@@ -18,8 +18,17 @@ import { goToPlatform, message } from '@repo/hooks'
 import LoginView from '@/views/login/index.vue'
 import { useController } from '@/views/login/useController'
 
+const LmLottieStub = {
+  name: 'LmLottie',
+  props: ['src', 'width', 'height', 'fit', 'loop', 'autoplay', 'trigger'],
+  template: '<div data-testid="lm-lottie" :data-src="src" :data-fit="fit"><slot /></div>',
+}
+
 function mountLoginView() {
-  return mount(LoginView, { attachTo: document.body })
+  return mount(LoginView, {
+    attachTo: document.body,
+    global: { stubs: { LmLottie: LmLottieStub } },
+  })
 }
 
 async function fillCredentials(
@@ -219,6 +228,17 @@ describe('portal login 自动填充与语义化控件', () => {
 
     const submitBtn = wrapper.find('button[type="submit"]')
     expect(submitBtn.attributes('form')).toBe('portal-login-form')
+    wrapper.unmount()
+  })
+
+  it('左侧品牌区启用 LmLottie 并保留静态矢量图回落插槽', () => {
+    const wrapper = mountLoginView()
+
+    const lottie = wrapper.find('[data-testid="lm-lottie"]')
+    expect(lottie.exists()).toBe(true)
+    expect(lottie.attributes('data-src')).toBe('/animations/login-dashboard.json')
+    expect(lottie.attributes('data-fit')).toBe('slice')
+    expect(lottie.find('img[src="/images/login-bg-left.svg"]').exists()).toBe(true)
     wrapper.unmount()
   })
 })

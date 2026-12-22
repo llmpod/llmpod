@@ -261,6 +261,10 @@ for (const app of ['tenant-web', 'admin-web']) {
   if (existsSync(iconsDir)) {
     await cp(iconsDir, resolve(distRoot, 'icons'), { recursive: true })
   }
+  const animationsDir = resolve(root, 'apps', app, 'public/animations')
+  if (existsSync(animationsDir)) {
+    await cp(animationsDir, resolve(distRoot, 'animations'), { recursive: true })
+  }
   const logoSrc = resolve(root, 'apps', app, 'public/logo.ico')
   const sub = app.replace('-web', '')
   if (existsSync(logoSrc)) {
