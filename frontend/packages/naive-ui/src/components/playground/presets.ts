@@ -216,6 +216,35 @@ export const PLAYGROUND_VOICE_DESIGN_PRESETS: PlaygroundVoiceDesignPreset[] = [
 export const PLAYGROUND_EMBEDDING_EXAMPLE =
   '今天天气怎么样\n帮我写一段产品介绍\n如何学习向量检索'
 
+/** 向量调试多场景冒烟预设。 */
+export interface PlaygroundEmbeddingPreset {
+  title: string
+  input: string
+}
+
+export const PLAYGROUND_EMBEDDING_PRESETS: PlaygroundEmbeddingPreset[] = [
+  {
+    title: '语义相似对照',
+    input: [
+      '如何学习向量检索与语义搜索',
+      '向量数据库与 Embedding 入门实践指南',
+      '今天下午海风很舒服，适合去江边散步',
+    ].join('\n'),
+  },
+  {
+    title: '中英跨语言',
+    input: [
+      '企业级大模型推理网关支持弹性扩缩容与多模型路由',
+      'Enterprise LLM inference gateway with elastic autoscaling and routing',
+      '周末露营需要准备哪些轻量化装备',
+    ].join('\n'),
+  },
+  {
+    title: '批量短句',
+    input: PLAYGROUND_EMBEDDING_EXAMPLE,
+  },
+]
+
 /** 重排调试默认示例查询与候选文档。 */
 export const PLAYGROUND_RERANK_EXAMPLE = {
   query: '如何学习向量检索',
@@ -226,4 +255,39 @@ export const PLAYGROUND_RERANK_EXAMPLE = {
     '机器学习入门需要掌握线性代数和概率论基础。',
   ].join('\n'),
 } as const
+
+/** 重排调试多场景冒烟预设。 */
+export interface PlaygroundRerankPreset {
+  title: string
+  query: string
+  documents: string
+}
+
+export const PLAYGROUND_RERANK_PRESETS: PlaygroundRerankPreset[] = [
+  {
+    title: '技术文档检索',
+    query: PLAYGROUND_RERANK_EXAMPLE.query,
+    documents: PLAYGROUND_RERANK_EXAMPLE.documents,
+  },
+  {
+    title: '含噪声干扰',
+    query: '大模型推理网关如何做租户限流与配额控制',
+    documents: [
+      '前端开发常用 Vitest 进行单元测试与组件行为校验。',
+      '对象存储适合存放静态图片、音频和离线备份文件。',
+      '模型上线前建议通过压力测试评估首字延迟 TTFT 与吞吐上限。',
+      'API 网关可基于租户 API Key 配置 RPM/TPM 速率限制与月度 Token 配额，超限时返回 429 错误。',
+    ].join('\n'),
+  },
+  {
+    title: '中英跨语言',
+    query: 'How does KV cache speed up LLM decoding?',
+    documents: [
+      '注意力机制中的 KV Cache 通过缓存历史 Token 的键值矩阵，避免自回归解码阶段重复计算，大幅降低延迟。',
+      'A relational database stores structured data in tables with primary keys.',
+      'Continuous batching improves GPU utilization by dynamically scheduling incoming requests.',
+      'Caching key and value tensors across decoding steps cuts redundant attention FLOPs linearly.',
+    ].join('\n'),
+  },
+]
 

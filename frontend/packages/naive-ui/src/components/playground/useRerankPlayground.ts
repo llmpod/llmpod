@@ -106,6 +106,23 @@ export function useRerankPlayground(options: UseRerankPlaygroundOptions = {}) {
     rawJsonText.value = JSON.stringify(formPayload.value, null, 2)
   }
 
+  function formatRawJson(): boolean {
+    if (!rawJsonText.value.trim()) {
+      rawJsonText.value = JSON.stringify(formPayload.value, null, 2)
+      rawJsonDirty.value = false
+      return true
+    }
+    const parsed = parseRawJsonPayload(rawJsonText.value)
+    if (!parsed.ok) {
+      options.onError?.(`JSON 格式无效：${parsed.error}`)
+      return false
+    }
+    if (parsed.payload) {
+      rawJsonText.value = JSON.stringify(parsed.payload, null, 2)
+    }
+    return true
+  }
+
   // ===== 运行状态与最新结果 =====
   const running = ref(false)
   const elapsedMs = ref(0)
@@ -279,6 +296,7 @@ export function useRerankPlayground(options: UseRerankPlaygroundOptions = {}) {
     toggleRawJson,
     updateRawJson,
     refillRawJsonFromForm,
+    formatRawJson,
     running,
     elapsedMs,
     latestRun,

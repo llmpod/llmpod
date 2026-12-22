@@ -8,18 +8,22 @@ import {
   CodeSlashOutline,
   CopyOutline,
   FlaskOutline,
+  HelpCircleOutline,
+  InformationCircleOutline,
   RefreshOutline,
   StopCircleOutline,
   TrashBinOutline,
   TrashOutline,
 } from '@vicons/ionicons5'
-import { NButton, NIcon, NInput, NInputNumber, NScrollbar, NTooltip } from 'naive-ui'
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { type InputInst, NButton, NIcon, NInput, NInputNumber, NScrollbar, NTooltip } from 'naive-ui'
+import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { copyToClipboard } from '../../utils/clipboard'
 import LmSelect from '../form/LmSelect.vue'
+import { PLAYGROUND_RERANK_PRESETS, type PlaygroundRerankPreset } from './presets'
 import { buildRerankCodeSnapshot } from './shared/code-snippets'
 import JsonInspectorDrawer from './shared/JsonInspectorDrawer.vue'
 import { MODEL_HEALTH_META, renderModelOptionLabel } from './shared/model-option'
+import { computeRankDelta, resolveRerankScoreScale } from './shared/vector-math'
 import type {
   PlaygroundCodeSnapshot,
   PlaygroundErrorDetail,
@@ -65,6 +69,7 @@ const {
   toggleRawJson,
   updateRawJson,
   refillRawJsonFromForm,
+  formatRawJson,
   running,
   elapsedMs,
   latestRun,
@@ -112,10 +117,28 @@ const currentModelWarning = computed(() => {
 })
 
 const RETURN_DOCS_OPTIONS: { label: string; value: PlaygroundRerankReturnDocs }[] = [
-  { label: '不传（默认）', value: 'default' },
+  { label: '默认', value: 'default' },
   { label: 'true', value: 'true' },
   { label: 'false', value: 'false' },
 ]
+
+const topNPlaceholder = computed(() =>
+  documentLines.value.length > 0
+    ? `留空返回全部（共 ${documentLines.value.length} 篇）`
+    : '留空不传',
+)
+
+const topNExceedsDocs = computed(
+  () =>
+    params.topN !== null &&
+    documentLines.value.length > 0 &&
+    params.topN > documentLines.value.length,
+)
+
+function applyPreset(preset: PlaygroundRerankPreset) {
+  query.value = preset.query
+  documentsText.value = preset.documents
+}
 
 // ===== 发送校验 =====
 const effectiveQuery = computed(() => {
@@ -186,11 +209,33 @@ function handleActionClick() {
   else flashSendTip()
 }
 
+const docsInputRef = ref<InputInst | null>(null)
+
 function handleInputKeydown(event: KeyboardEvent) {
   if (!hasModels.value) return
   if ((event.ctrlKey || event.metaKey) && event.key === 'Enter' && !event.isComposing) {
     event.preventDefault()
     if (!running.value) handleActionClick()
+  }
+}
+
+function handleQueryKeydown(event: KeyboardEvent) {
+  if (!hasModels.value) return
+  if ((event.ctrlKey || event.metaKey) && event.key === 'Enter' && !event.isComposing) {
+    event.preventDefault()
+    if (!running.value) handleActionClick()
+    return
+  }
+  if (
+    event.key === 'Enter' &&
+    !event.shiftKey &&
+    !event.ctrlKey &&
+    !event.metaKey &&
+    !event.altKey &&
+    !event.isComposing
+  ) {
+    event.preventDefault()
+    docsInputRef.value?.focus()
   }
 }
 
@@ -204,23 +249,90 @@ function handleRefillRawJson() {
   message.success('已用当前表单重填原始 JSON')
 }
 
-// ===== 分数条宽度归一化 =====
-const maxRelevanceScore = computed(() => {
-  const results = latestRun.value?.results ?? []
-  if (results.length === 0) return 1
-  return Math.max(...results.map((item) => item.relevanceScore), 0.0001)
-})
+function handleRestoreFormMode() {
+  refillRawJsonFromForm()
+  message.success('已切回表单模式')
+}
+
+function handleFormatRawJson() {
+  if (formatRawJson()) {
+    message.success('已格式化 JSON')
+  }
+}
+
+// ===== 分数尺度、排名变化、长文档折叠与未入选文档 =====
+const scoreScale = computed(() =>
+  resolveRerankScoreScale((latestRun.value?.results ?? []).map((item) => item.relevanceScore)),
+)
 
 function scoreBarPercent(score: number): number {
-  if (!Number.isFinite(score) || score <= 0) return 4
-  const ratio = score / maxRelevanceScore.value
-  return Math.max(4, Math.min(100, Math.round(ratio * 100)))
+  return scoreScale.value.toPercent(score)
+}
+
+function scoreBarTierClass(score: number): string {
+  return `lm-rerank-row__bar-fill--${scoreScale.value.level(score)}`
+}
+
+function formatRankDelta(originIndex: number, rankIdx: number): {
+  label: string
+  tone: 'up' | 'down' | 'same'
+  title: string
+} {
+  const delta = computeRankDelta(originIndex, rankIdx)
+  if (delta > 0) {
+    return {
+      label: `↑${delta}`,
+      tone: 'up',
+      title: `较原始输入顺序上升 ${delta} 位`,
+    }
+  }
+  if (delta < 0) {
+    return {
+      label: `↓${Math.abs(delta)}`,
+      tone: 'down',
+      title: `较原始输入顺序下降 ${Math.abs(delta)} 位`,
+    }
+  }
+  return {
+    label: '—',
+    tone: 'same',
+    title: '排名与原始输入顺序一致',
+  }
 }
 
 function resolveResultDocText(item: PlaygroundRerankItem): string {
   if (item.documentText !== undefined) return item.documentText
   return latestRun.value?.sentDocuments[item.index] ?? ''
 }
+
+const LONG_DOC_CHAR_LIMIT = 220
+const expandedDocs = reactive<Record<number, boolean>>({})
+const filteredOpen = ref(false)
+
+watch(latestRun, () => {
+  for (const key of Object.keys(expandedDocs)) {
+    delete expandedDocs[Number(key)]
+  }
+  filteredOpen.value = false
+})
+
+function isLongDoc(text: string): boolean {
+  return text.length > LONG_DOC_CHAR_LIMIT || text.split('\n').length > 3
+}
+
+function toggleDocExpand(index: number) {
+  expandedDocs[index] = !expandedDocs[index]
+}
+
+const filteredDocuments = computed(() => {
+  const run = latestRun.value
+  if (!run || run.status !== 'done') return []
+  if (run.sentDocuments.length <= run.results.length) return []
+  const returned = new Set(run.results.map((item) => item.index))
+  return run.sentDocuments
+    .map((text, index) => ({ index, text }))
+    .filter((doc) => !returned.has(doc.index))
+})
 
 function errorTagsOf(detail: PlaygroundErrorDetail | null | undefined): string[] {
   if (!detail) return []
@@ -311,27 +423,58 @@ defineExpose({ getCodeSnapshot })
           </div>
         </div>
 
-        <!-- top_n -->
+        <!-- 返回条数 (top_n) -->
         <div class="lm-playground__field">
-          <span class="lm-playground__label">top_n</span>
+          <div class="lm-playground__label-row">
+            <span class="lm-playground__label">返回条数 (top_n)</span>
+            <n-tooltip placement="top" :style="{ maxWidth: '26rem' }">
+              <template #trigger>
+                <n-icon :component="HelpCircleOutline" class="lm-rerank-studio__help-icon" />
+              </template>
+              限制返回相关性最高的前 N 条结果；留空不传则返回全部候选文档。
+            </n-tooltip>
+          </div>
           <n-input-number
             v-model:value="params.topN"
             :min="1"
             :precision="0"
             :show-button="false"
             clearable
-            placeholder="留空不传"
+            :placeholder="topNPlaceholder"
             class="lm-rerank-studio__number"
           />
+          <div v-if="topNExceedsDocs" class="lm-rerank-studio__field-hint">
+            大于当前候选数（{{ documentLines.length }} 篇），将返回全部文档
+          </div>
         </div>
 
-        <!-- 返回文档 -->
+        <!-- 返回文档（分段按钮） -->
         <div class="lm-playground__field">
-          <span class="lm-playground__label">返回文档</span>
-          <LmSelect
-            v-model:value="params.returnDocuments"
-            :options="RETURN_DOCS_OPTIONS"
-          />
+          <div class="lm-playground__label-row">
+            <span class="lm-playground__label">返回文档</span>
+            <n-tooltip placement="top" :style="{ maxWidth: '26rem' }">
+              <template #trigger>
+                <n-icon :component="HelpCircleOutline" class="lm-rerank-studio__help-icon" />
+              </template>
+              对应 return_documents 字段；设为 false 时服务端不回传原文，前端会自动对齐展示本地输入的文档内容。
+            </n-tooltip>
+          </div>
+          <div class="lm-rerank-studio__mini-seg" role="radiogroup" aria-label="返回文档">
+            <button
+              v-for="opt in RETURN_DOCS_OPTIONS"
+              :key="opt.value"
+              type="button"
+              role="radio"
+              :aria-checked="params.returnDocuments === opt.value"
+              class="lm-rerank-studio__mini-btn"
+              :class="{
+                'lm-rerank-studio__mini-btn--active': params.returnDocuments === opt.value,
+              }"
+              @click="params.returnDocuments = opt.value"
+            >
+              {{ opt.label }}
+            </button>
+          </div>
         </div>
 
         <!-- 高级参数折叠区 -->
@@ -364,9 +507,19 @@ defineExpose({ getCodeSnapshot })
             <div class="lm-playground__field lm-rerank-studio__raw-field">
               <div class="lm-playground__label-row">
                 <span class="lm-playground__label">原始请求 JSON</span>
-                <n-button quaternary size="tiny" @click="handleRefillRawJson">
-                  用当前表单重填
-                </n-button>
+                <div class="lm-rerank-studio__raw-ops">
+                  <n-button quaternary size="tiny" @click="handleFormatRawJson">
+                    格式化
+                  </n-button>
+                  <n-button
+                    quaternary
+                    size="tiny"
+                    title="用当前表单重填原始 JSON"
+                    @click="handleRefillRawJson"
+                  >
+                    重填
+                  </n-button>
+                </div>
               </div>
               <n-input
                 :value="rawJsonText"
@@ -376,6 +529,7 @@ defineExpose({ getCodeSnapshot })
                 placeholder='{"model": "...", "query": "...", "documents": [...]}'
                 class="lm-rerank-studio__raw-json"
                 @update:value="updateRawJson"
+                @keydown="handleInputKeydown"
               />
               <div v-if="rawJsonError" class="lm-rerank-studio__raw-error">
                 JSON 解析失败：{{ rawJsonError }}
@@ -404,21 +558,44 @@ defineExpose({ getCodeSnapshot })
         </div>
         <div class="lm-rerank-studio__header-actions">
           <n-button
-            v-if="latestRun && !running"
+            v-if="running && latestRun"
             quaternary
             size="small"
-            @click="clearResult"
+            type="error"
+            @click="stop"
           >
             <template #icon>
-              <n-icon :component="TrashBinOutline" />
+              <n-icon :component="StopCircleOutline" />
             </template>
-            清空结果
+            停止
           </n-button>
+          <template v-else-if="latestRun?.status === 'done'">
+            <n-button
+              size="small"
+              secondary
+              class="lm-rerank-studio__json-btn"
+              @click="openJsonInspector"
+            >
+              <template #icon>
+                <n-icon :component="CodeSlashOutline" />
+              </template>
+              查看原始响应 JSON
+            </n-button>
+            <n-button quaternary size="small" @click="clearResult">
+              <template #icon>
+                <n-icon :component="TrashBinOutline" />
+              </template>
+              清空
+            </n-button>
+          </template>
         </div>
       </header>
 
-      <!-- 运行中状态 -->
-      <div v-if="running" class="lm-rerank-studio__empty-wrap">
+      <!-- 已有结果时重跑：顶部细进度条，不闪屏销毁旧结果 -->
+      <div v-if="running && latestRun" class="lm-rerank-studio__reloading-bar" aria-hidden="true" />
+
+      <!-- 首次运行中（尚无旧结果） -->
+      <div v-if="running && !latestRun" class="lm-rerank-studio__empty-wrap">
         <div class="lm-rerank-studio__loading-card">
           <span class="lm-rerank-studio__spinner" />
           <div class="lm-rerank-studio__loading-title">正在重排候选文档...</div>
@@ -460,7 +637,6 @@ defineExpose({ getCodeSnapshot })
                 </g>
                 <rect x="26" y="18" width="68" height="58" rx="10" class="lm-hero-svg__card" />
                 <rect x="32" y="24" width="56" height="38" rx="6" class="lm-hero-svg__viewport" />
-                <!-- 降序相关性排序条 -->
                 <circle cx="40" cy="33" r="3" class="lm-hero-svg__accent" />
                 <rect x="46" y="31" width="35" height="4" rx="2" class="lm-hero-svg__accent" />
                 <circle cx="40" cy="43" r="2.6" class="lm-hero-svg__shape-mid" />
@@ -488,7 +664,7 @@ defineExpose({ getCodeSnapshot })
               {{ hasModels ? '调试台已就绪，输入查询与候选文档开始重排' : '暂无已发布的重排模型' }}
             </h3>
             <p v-if="hasModels" class="lm-rerank-studio__hero-desc">
-              输入查询与候选文档（一行一条），按相关性得分降序展示排名。
+              按相关性分数降序展示排名、位次升降变化与真实分数占比；点击下方场景预设即可快速验证。
             </p>
             <div v-if="!hasModels && $slots['mode-empty']" class="lm-rerank-studio__hero-cta">
               <slot name="mode-empty" />
@@ -498,7 +674,11 @@ defineExpose({ getCodeSnapshot })
       </div>
 
       <!-- 错误态卡片 -->
-      <div v-else-if="latestRun.status === 'error'" class="lm-rerank-studio__empty-wrap">
+      <div
+        v-else-if="latestRun.status === 'error'"
+        class="lm-rerank-studio__empty-wrap"
+        :class="{ 'lm-rerank-studio__stream--reloading': running }"
+      >
         <div class="lm-rerank-studio__error-card">
           <div class="lm-rerank-studio__error-emblem">
             <n-icon :component="AlertCircleOutline" />
@@ -519,7 +699,7 @@ defineExpose({ getCodeSnapshot })
               size="small"
               type="primary"
               secondary
-              :disabled="!hasModels || sendDisabledReason !== null"
+              :disabled="!hasModels || running || sendDisabledReason !== null"
               @click="handleActionClick"
             >
               <template #icon>
@@ -537,7 +717,7 @@ defineExpose({ getCodeSnapshot })
               <template #icon>
                 <n-icon :component="TrashOutline" />
               </template>
-              移除
+              清空
             </n-button>
           </div>
         </div>
@@ -545,52 +725,75 @@ defineExpose({ getCodeSnapshot })
 
       <!-- 成功结果区 -->
       <n-scrollbar v-else class="lm-rerank-studio__scroll">
-        <div class="lm-rerank-studio__stream">
-          <div class="lm-rerank-studio__result-head">
-            <div class="lm-rerank-studio__result-meta">
-              <span class="lm-rerank-studio__meta-pill lm-rerank-studio__meta-pill--ok">
+        <div
+          class="lm-rerank-studio__stream"
+          :class="{ 'lm-rerank-studio__stream--reloading': running }"
+        >
+          <!-- 单行清爽元信息摘要条 -->
+          <div class="lm-rerank-studio__summary">
+            <div class="lm-rerank-studio__summary-items">
+              <span class="lm-rerank-studio__status-ok">
+                <i class="lm-rerank-studio__status-dot" />
                 成功
               </span>
-              <span class="lm-rerank-studio__meta-pill">
-                model: {{ latestRun.model }}
+              <span class="lm-rerank-studio__summary-sep" aria-hidden="true">·</span>
+              <span class="lm-rerank-studio__summary-kv">
+                <span class="lm-rerank-studio__summary-k">model</span>
+                <span class="lm-rerank-studio__summary-v">{{ latestRun.model }}</span>
               </span>
-              <span class="lm-rerank-studio__meta-pill">
-                耗时 {{ latestRun.elapsedMs }} ms
+              <span class="lm-rerank-studio__summary-sep" aria-hidden="true">·</span>
+              <span class="lm-rerank-studio__summary-kv">
+                <span class="lm-rerank-studio__summary-k">耗时</span>
+                <span class="lm-rerank-studio__summary-v">{{ latestRun.elapsedMs }} ms</span>
               </span>
-              <span
-                class="lm-rerank-studio__meta-pill lm-rerank-studio__meta-pill--query"
-                :title="latestRun.query"
-              >
-                query: {{ latestRun.query }}
-              </span>
-              <span
-                v-if="latestRun.usage?.promptTokens !== undefined"
-                class="lm-rerank-studio__meta-pill"
-              >
-                prompt_tokens: {{ latestRun.usage.promptTokens }}
-              </span>
-              <span
-                v-if="latestRun.usage?.totalTokens !== undefined"
-                class="lm-rerank-studio__meta-pill"
-              >
-                total_tokens: {{ latestRun.usage.totalTokens }}
-              </span>
-              <button
-                v-if="latestRun.requestId"
-                type="button"
-                class="lm-rerank-studio__meta-pill lm-rerank-studio__meta-pill--copy"
-                title="点击复制 Request ID"
-                @click="handleCopyText(latestRun.requestId, 'Request ID')"
-              >
-                <span>requestId: {{ latestRun.requestId }}</span>
-                <n-icon :size="12" :component="CopyOutline" />
-              </button>
-            </div>
-            <n-button size="small" secondary class="lm-rerank-studio__json-btn" @click="openJsonInspector">
-              <template #icon>
-                <n-icon :component="CodeSlashOutline" />
+              <template v-if="latestRun.usage?.promptTokens !== undefined">
+                <span class="lm-rerank-studio__summary-sep" aria-hidden="true">·</span>
+                <span class="lm-rerank-studio__summary-kv">
+                  <span class="lm-rerank-studio__summary-k">prompt_tokens</span>
+                  <span class="lm-rerank-studio__summary-v">{{ latestRun.usage.promptTokens }}</span>
+                </span>
               </template>
-              查看原始响应 JSON
+              <template v-if="latestRun.usage?.totalTokens !== undefined">
+                <span class="lm-rerank-studio__summary-sep" aria-hidden="true">·</span>
+                <span class="lm-rerank-studio__summary-kv">
+                  <span class="lm-rerank-studio__summary-k">total_tokens</span>
+                  <span class="lm-rerank-studio__summary-v">{{ latestRun.usage.totalTokens }}</span>
+                </span>
+              </template>
+              <span
+                v-if="scoreScale.mode === 'logit'"
+                class="lm-rerank-studio__scale-tag"
+                title="检测到超出 [0, 1] 区间的原始 Logit 分数，进度条自动按组内 min-max 相对比例映射"
+              >
+                Logit 相对占比
+              </span>
+            </div>
+            <button
+              v-if="latestRun.requestId"
+              type="button"
+              class="lm-rerank-studio__req-id"
+              title="点击复制 Request ID"
+              @click="handleCopyText(latestRun.requestId, 'Request ID')"
+            >
+              <span>{{ latestRun.requestId }}</span>
+              <n-icon :size="12" :component="CopyOutline" />
+            </button>
+          </div>
+
+          <!-- 独立 Query 上下文条（完整展示不截断） -->
+          <div v-if="latestRun.query" class="lm-rerank-studio__query-banner">
+            <span class="lm-rerank-studio__query-tag">Query</span>
+            <span class="lm-rerank-studio__query-text">{{ latestRun.query }}</span>
+            <n-button
+              quaternary
+              size="tiny"
+              title="复制查询文本"
+              aria-label="复制查询文本"
+              @click="handleCopyText(latestRun.query, 'Query')"
+            >
+              <template #icon>
+                <n-icon :component="CopyOutline" />
+              </template>
             </n-button>
           </div>
 
@@ -603,55 +806,167 @@ defineExpose({ getCodeSnapshot })
               v-for="(item, rankIdx) in latestRun.results"
               :key="`${rankIdx}-${item.index}`"
               class="lm-rerank-row"
-              :class="{ 'lm-rerank-row--top': rankIdx === 0 }"
+              :class="{
+                'lm-rerank-row--top': rankIdx === 0,
+                'lm-rerank-row--top-weak':
+                  rankIdx === 0 && scoreScale.level(item.relevanceScore) === 'low',
+              }"
             >
               <span class="lm-rerank-row__no">{{ rankIdx + 1 }}</span>
               <div class="lm-rerank-row__main">
-                <div class="lm-rerank-row__text">{{ resolveResultDocText(item) || '—' }}</div>
+                <div class="lm-rerank-row__head">
+                  <div
+                    class="lm-rerank-row__text"
+                    :class="{
+                      'lm-rerank-row__text--clamped':
+                        isLongDoc(resolveResultDocText(item)) && !expandedDocs[item.index],
+                    }"
+                  >
+                    {{ resolveResultDocText(item) || '—' }}
+                  </div>
+                  <n-button
+                    v-if="resolveResultDocText(item)"
+                    quaternary
+                    size="tiny"
+                    class="lm-rerank-row__copy"
+                    title="复制文档内容"
+                    aria-label="复制文档内容"
+                    @click="handleCopyText(resolveResultDocText(item), `#${rankIdx + 1} 文档`)"
+                  >
+                    <template #icon>
+                      <n-icon :component="CopyOutline" />
+                    </template>
+                  </n-button>
+                </div>
+
+                <button
+                  v-if="isLongDoc(resolveResultDocText(item))"
+                  type="button"
+                  class="lm-rerank-row__more"
+                  @click="toggleDocExpand(item.index)"
+                >
+                  {{ expandedDocs[item.index] ? '收起' : '展开全文' }}
+                </button>
+
                 <div class="lm-rerank-row__meta">
                   <span class="lm-rerank-row__origin">原 #{{ item.index }}</span>
+                  <span
+                    class="lm-rerank-row__delta"
+                    :class="`lm-rerank-row__delta--${formatRankDelta(item.index, rankIdx).tone}`"
+                    :title="formatRankDelta(item.index, rankIdx).title"
+                  >
+                    {{ formatRankDelta(item.index, rankIdx).label }}
+                  </span>
                   <div class="lm-rerank-row__bar-track">
                     <div
                       class="lm-rerank-row__bar-fill"
+                      :class="scoreBarTierClass(item.relevanceScore)"
                       :style="{ width: `${scoreBarPercent(item.relevanceScore)}%` }"
                     />
                   </div>
-                  <span class="lm-rerank-row__score">
+                  <span
+                    class="lm-rerank-row__score"
+                    :class="`lm-rerank-row__score--${scoreScale.level(item.relevanceScore)}`"
+                  >
                     {{ item.relevanceScore.toFixed(4) }}
                   </span>
                 </div>
               </div>
             </article>
           </div>
+
+          <!-- top_n 截断提示与未入选文档折叠查看 -->
+          <section v-if="filteredDocuments.length > 0" class="lm-rerank-studio__filtered">
+            <div class="lm-rerank-studio__filtered-head">
+              <span class="lm-rerank-studio__filtered-summary">
+                已展示 Top {{ latestRun.results.length }}（共提交 {{ latestRun.sentDocuments.length }} 篇，{{ filteredDocuments.length }} 篇未入选）
+              </span>
+              <button
+                type="button"
+                class="lm-rerank-studio__filtered-toggle"
+                @click="filteredOpen = !filteredOpen"
+              >
+                {{ filteredOpen ? '收起未入选' : '查看未入选' }}
+              </button>
+            </div>
+            <div v-if="filteredOpen" class="lm-rerank-studio__filtered-list">
+              <div
+                v-for="doc in filteredDocuments"
+                :key="doc.index"
+                class="lm-rerank-studio__filtered-item"
+              >
+                <span class="lm-rerank-studio__filtered-idx">原 #{{ doc.index }}</span>
+                <span class="lm-rerank-studio__filtered-text">{{ doc.text }}</span>
+              </div>
+            </div>
+          </section>
         </div>
       </n-scrollbar>
 
-      <!-- 底部通栏输入区：上方 query 单行 + 下方候选文档多行 -->
+      <!-- 底部通栏输入区：上方 Query + 下方 Docs -->
       <footer class="lm-rerank-studio__composer">
         <div class="lm-rerank-studio__composer-inner">
+          <!-- 单行轻量冒烟场景预设 Chips -->
+          <div v-if="hasModels" class="lm-rerank-studio__smoke-bar">
+            <span class="lm-rerank-studio__smoke-label">快速场景</span>
+            <div class="lm-rerank-studio__smoke-chips">
+              <button
+                v-for="preset in PLAYGROUND_RERANK_PRESETS"
+                :key="preset.title"
+                type="button"
+                class="lm-rerank-studio__smoke-chip"
+                :class="{
+                  'lm-rerank-studio__smoke-chip--active':
+                    query.trim() === preset.query && documentsText.trim() === preset.documents,
+                }"
+                @click="applyPreset(preset)"
+              >
+                {{ preset.title }}
+              </button>
+            </div>
+          </div>
+
           <n-tooltip :disabled="hasModels" placement="top">
             <template #trigger>
               <div
                 class="lm-rerank-studio__composer-box"
                 :class="{ 'lm-rerank-studio__composer-box--disabled': !hasModels }"
               >
-                <n-input
-                  v-model:value="query"
-                  :disabled="!hasModels"
-                  class="lm-rerank-studio__input lm-rerank-studio__query-input"
-                  :placeholder="hasModels ? '输入查询（query）...' : NO_MODEL_TIP"
-                  @keydown="handleInputKeydown"
-                />
+                <!-- 原始请求 JSON 覆盖态显式提示条 -->
+                <div v-if="isRawJsonOverride" class="lm-rerank-studio__override-banner">
+                  <div class="lm-rerank-studio__override-text">
+                    <n-icon :component="InformationCircleOutline" />
+                    <span>当前按左侧「原始请求 JSON」覆盖发送，表单与下方输入暂不生效</span>
+                  </div>
+                  <n-button text size="tiny" type="primary" @click="handleRestoreFormMode">
+                    切回表单模式
+                  </n-button>
+                </div>
+
+                <div class="lm-rerank-studio__input-row">
+                  <span class="lm-rerank-studio__field-tag">Query</span>
+                  <n-input
+                    v-model:value="query"
+                    :disabled="!hasModels"
+                    class="lm-rerank-studio__input lm-rerank-studio__query-input"
+                    :placeholder="hasModels ? '输入查询语句，按 Enter 跳转至候选文档...' : NO_MODEL_TIP"
+                    @keydown="handleQueryKeydown"
+                  />
+                </div>
                 <div class="lm-rerank-studio__input-divider" />
-                <n-input
-                  v-model:value="documentsText"
-                  type="textarea"
-                  :disabled="!hasModels"
-                  class="lm-rerank-studio__input lm-rerank-studio__docs-input"
-                  :autosize="{ minRows: 2, maxRows: 5 }"
-                  :placeholder="hasModels ? '输入候选文档，一行一条...' : NO_MODEL_TIP"
-                  @keydown="handleInputKeydown"
-                />
+                <div class="lm-rerank-studio__input-row lm-rerank-studio__input-row--docs">
+                  <span class="lm-rerank-studio__field-tag lm-rerank-studio__field-tag--docs">Docs</span>
+                  <n-input
+                    ref="docsInputRef"
+                    v-model:value="documentsText"
+                    type="textarea"
+                    :disabled="!hasModels"
+                    class="lm-rerank-studio__input lm-rerank-studio__docs-input"
+                    :autosize="{ minRows: 2, maxRows: 5 }"
+                    :placeholder="hasModels ? '输入候选文档，一行一条...' : NO_MODEL_TIP"
+                    @keydown="handleInputKeydown"
+                  />
+                </div>
                 <div class="lm-rerank-studio__composer-bar">
                   <div class="lm-rerank-studio__composer-left">
                     <span class="lm-rerank-studio__count-pill">
@@ -766,7 +1081,7 @@ defineExpose({ getCodeSnapshot })
   display: flex;
   flex-direction: column;
   gap: 0.6rem;
-  margin-bottom: 1.3rem;
+  margin-bottom: 1.4rem;
 }
 .lm-playground__label-row {
   display: flex;
@@ -783,6 +1098,47 @@ defineExpose({ getCodeSnapshot })
   margin-left: 0.4rem;
   color: rgb(var(--n-error-color));
   content: "*";
+}
+.lm-rerank-studio__help-icon {
+  font-size: 1.4rem;
+  color: var(--c-tertiary);
+  cursor: help;
+  transition: color 0.15s ease;
+}
+.lm-rerank-studio__help-icon:hover {
+  color: var(--c-secondary);
+}
+.lm-rerank-studio__field-hint {
+  font-size: 1.15rem;
+  line-height: 1.45;
+  color: var(--c-secondary);
+}
+.lm-rerank-studio__mini-seg {
+  display: flex;
+  gap: 0.3rem;
+  padding: 0.3rem;
+  background: var(--c-fill-4);
+  border-radius: 0.6rem;
+}
+.lm-rerank-studio__mini-btn {
+  flex: 1;
+  padding: 0.45rem 0.6rem;
+  font-size: 1.25rem;
+  font-weight: 500;
+  color: var(--c-secondary);
+  cursor: pointer;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 0.5rem;
+  transition: color 0.15s ease, background-color 0.15s ease, border-color 0.15s ease;
+}
+.lm-rerank-studio__mini-btn:hover:not(.lm-rerank-studio__mini-btn--active) {
+  color: var(--c-strong);
+}
+.lm-rerank-studio__mini-btn--active {
+  color: var(--c-primary-text);
+  background: var(--c-fill-1);
+  border-color: var(--c-primary-edge);
 }
 .lm-rerank-studio__number {
   width: 100%;
@@ -827,17 +1183,22 @@ defineExpose({ getCodeSnapshot })
   justify-content: space-between;
   gap: 0.6rem;
   width: 100%;
-  padding: 0;
+  padding: 0.2rem 0;
   font-size: 1.2rem;
   font-weight: 500;
   color: var(--c-secondary);
   cursor: pointer;
   background: transparent;
   border: none;
+  border-radius: 0.4rem;
   transition: color 0.15s ease;
 }
 .lm-rerank-studio__collapse-trigger:hover {
   color: var(--c-default);
+}
+.lm-rerank-studio__collapse-trigger:focus-visible {
+  outline: 0.2rem solid rgba(var(--n-primary-color), 0.35);
+  outline-offset: 0.2rem;
 }
 .lm-rerank-studio__collapse-title {
   display: inline-flex;
@@ -869,6 +1230,11 @@ defineExpose({ getCodeSnapshot })
 .lm-rerank-studio__raw-field {
   margin-bottom: 0;
 }
+.lm-rerank-studio__raw-ops {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.2rem;
+}
 .lm-rerank-studio__raw-json :deep(textarea) {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 1.15rem;
@@ -882,6 +1248,7 @@ defineExpose({ getCodeSnapshot })
 }
 
 .lm-rerank-studio__stage {
+  position: relative;
   display: flex;
   flex: 1;
   flex-direction: column;
@@ -906,6 +1273,12 @@ defineExpose({ getCodeSnapshot })
   align-items: center;
   gap: 0.8rem;
   min-width: 0;
+}
+.lm-rerank-studio__header-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  flex-shrink: 0;
 }
 .lm-rerank-studio__header-title {
   font-size: 1.35rem;
@@ -941,6 +1314,29 @@ defineExpose({ getCodeSnapshot })
   border-radius: 50%;
   animation: lm-rr-pulse 1.5s infinite ease-in-out;
 }
+.lm-rerank-studio__reloading-bar {
+  position: relative;
+  flex-shrink: 0;
+  height: 0.2rem;
+  overflow: hidden;
+  background: rgba(var(--n-primary-color), 0.14);
+}
+.lm-rerank-studio__reloading-bar::after {
+  content: "";
+  position: absolute;
+  inset-block: 0;
+  left: -35%;
+  width: 35%;
+  background: rgb(var(--n-primary-color));
+  border-radius: 99rem;
+  animation: lm-rr-slide 1.1s infinite ease-in-out;
+}
+.lm-rerank-studio__stream--reloading {
+  opacity: 0.55;
+  pointer-events: none;
+  transition: opacity 0.18s ease;
+}
+
 .lm-rerank-studio__empty-wrap {
   flex: 1;
   min-height: 0;
@@ -1087,60 +1483,116 @@ defineExpose({ getCodeSnapshot })
 .lm-rerank-studio__stream {
   width: 100%;
   max-width: 96rem;
-  padding: 1.8rem 2.4rem;
+  padding: 1.6rem 2.4rem 2rem;
   margin: 0 auto;
   display: flex;
   flex-direction: column;
-  gap: 1.4rem;
-}
-.lm-rerank-studio__result-head {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
   gap: 1.2rem;
 }
-.lm-rerank-studio__result-meta {
-  flex: 1;
-  min-width: 0;
+.lm-rerank-studio__summary {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 0.6rem;
+  justify-content: space-between;
+  gap: 0.8rem 1.2rem;
+  padding: 0.75rem 1.2rem;
+  font-size: 1.2rem;
+  background: var(--c-fill-2);
+  border: 1px solid var(--c-line);
+  border-radius: 0.7rem;
 }
-.lm-rerank-studio__json-btn {
-  flex-shrink: 0;
+.lm-rerank-studio__summary-items {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.7rem;
+  min-width: 0;
 }
-.lm-rerank-studio__meta-pill {
+.lm-rerank-studio__status-ok {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-weight: 600;
+  color: var(--c-success-text);
+}
+.lm-rerank-studio__status-dot {
+  width: 0.65rem;
+  height: 0.65rem;
+  background: rgb(var(--n-success-color));
+  border-radius: 50%;
+}
+.lm-rerank-studio__summary-sep {
+  color: var(--c-tertiary);
+}
+.lm-rerank-studio__summary-kv {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 0.35rem;
+  font-variant-numeric: tabular-nums;
+}
+.lm-rerank-studio__summary-k {
+  color: var(--c-secondary);
+}
+.lm-rerank-studio__summary-v {
+  font-weight: 500;
+  color: var(--c-strong);
+}
+.lm-rerank-studio__scale-tag {
+  padding: 0.1rem 0.55rem;
+  font-size: 1.1rem;
+  font-weight: 500;
+  color: var(--c-warning-text);
+  background: rgba(var(--n-warning-color), 0.1);
+  border-radius: 0.4rem;
+}
+.lm-rerank-studio__req-id {
   display: inline-flex;
   align-items: center;
   gap: 0.4rem;
-  padding: 0.2rem 0.85rem;
-  font-size: 1.15rem;
-  font-variant-numeric: tabular-nums;
-  color: var(--c-default);
-  background: var(--c-fill-4);
-  border: 1px solid var(--c-line);
-  border-radius: 99rem;
-}
-.lm-rerank-studio__meta-pill--ok {
-  font-weight: 500;
-  color: var(--c-success-text);
-  background: rgba(var(--n-success-color), 0.1);
-  border-color: transparent;
-}
-.lm-rerank-studio__meta-pill--query {
-  max-width: 28rem;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.lm-rerank-studio__meta-pill--copy {
+  padding: 0.15rem 0.65rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 1.1rem;
+  color: var(--c-secondary);
   cursor: pointer;
-  transition: border-color 0.15s ease, color 0.15s ease;
+  background: var(--c-fill-1);
+  border: 1px solid var(--c-line);
+  border-radius: 0.45rem;
+  transition: color 0.15s ease, border-color 0.15s ease;
 }
-.lm-rerank-studio__meta-pill--copy:hover {
+.lm-rerank-studio__req-id:hover {
   color: var(--c-primary-text);
   border-color: var(--c-primary-edge);
+}
+
+.lm-rerank-studio__query-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.8rem;
+  padding: 0.9rem 1.2rem;
+  background: var(--c-fill-1);
+  border: 1px solid var(--c-line-strong);
+  border-radius: 0.7rem;
+}
+.lm-rerank-studio__query-tag {
+  flex-shrink: 0;
+  padding: 0.15rem 0.6rem;
+  margin-top: 0.1rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 1.1rem;
+  font-weight: 600;
+  color: var(--c-primary-text);
+  background: var(--c-primary-tint);
+  border: 1px solid var(--c-primary-edge);
+  border-radius: 0.4rem;
+}
+.lm-rerank-studio__query-text {
+  flex: 1;
+  min-width: 0;
+  font-size: 1.3rem;
+  font-weight: 500;
+  line-height: 1.55;
+  color: var(--c-strong);
+  word-break: break-word;
 }
 .lm-rerank-studio__empty-result {
   padding: 2rem;
@@ -1174,6 +1626,10 @@ defineExpose({ getCodeSnapshot })
   border-color: var(--c-primary-edge);
   background: var(--c-primary-tint);
 }
+.lm-rerank-row--top-weak {
+  background: var(--c-fill-2);
+  border-color: var(--c-line-strong);
+}
 .lm-rerank-row__no {
   display: flex;
   flex-shrink: 0;
@@ -1190,37 +1646,92 @@ defineExpose({ getCodeSnapshot })
   border: 1px solid var(--c-primary-edge);
   border-radius: 0.6rem;
 }
-.lm-rerank-row--top .lm-rerank-row__no {
+.lm-rerank-row--top:not(.lm-rerank-row--top-weak) .lm-rerank-row__no {
   color: var(--c-inverse);
   background: rgb(var(--n-primary-color));
   border-color: rgb(var(--n-primary-color));
-}
-:global(html.dark) .lm-rerank-row--top .lm-rerank-row__no {
-  color: var(--c-strong);
 }
 .lm-rerank-row__main {
   flex: 1;
   min-width: 0;
   display: flex;
   flex-direction: column;
+  gap: 0.7rem;
+}
+.lm-rerank-row__head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
   gap: 0.8rem;
 }
 .lm-rerank-row__text {
+  flex: 1;
+  min-width: 0;
   font-size: 1.3rem;
   line-height: 1.6;
   color: var(--c-strong);
   word-break: break-word;
 }
+.lm-rerank-row__text--clamped {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.lm-rerank-row__copy {
+  flex-shrink: 0;
+  opacity: 0.6;
+  transition: opacity 0.15s ease;
+}
+.lm-rerank-row:hover .lm-rerank-row__copy,
+.lm-rerank-row__copy:focus-visible {
+  opacity: 1;
+}
+.lm-rerank-row__more {
+  align-self: flex-start;
+  padding: 0;
+  font-size: 1.15rem;
+  color: var(--c-primary-text);
+  cursor: pointer;
+  background: transparent;
+  border: none;
+}
+.lm-rerank-row__more:hover {
+  text-decoration: underline;
+}
 .lm-rerank-row__meta {
   display: flex;
   align-items: center;
-  gap: 1rem;
+  gap: 0.8rem;
 }
 .lm-rerank-row__origin {
   flex-shrink: 0;
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 1.15rem;
   color: var(--c-secondary);
+}
+.lm-rerank-row__delta {
+  flex-shrink: 0;
+  min-width: 2.6rem;
+  padding: 0.05rem 0.45rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 1.1rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  border-radius: 0.4rem;
+}
+.lm-rerank-row__delta--up {
+  color: var(--c-success-text);
+  background: rgba(var(--n-success-color), 0.1);
+}
+.lm-rerank-row__delta--down {
+  color: var(--c-secondary);
+  background: var(--c-fill-4);
+}
+.lm-rerank-row__delta--same {
+  color: var(--c-tertiary);
+  background: transparent;
 }
 .lm-rerank-row__bar-track {
   flex: 1;
@@ -1231,9 +1742,17 @@ defineExpose({ getCodeSnapshot })
 }
 .lm-rerank-row__bar-fill {
   height: 100%;
-  background: rgb(var(--n-primary-color));
   border-radius: 99rem;
   transition: width 0.25s ease;
+}
+.lm-rerank-row__bar-fill--high {
+  background: rgb(var(--n-primary-color));
+}
+.lm-rerank-row__bar-fill--mid {
+  background: rgba(var(--n-primary-color), 0.65);
+}
+.lm-rerank-row__bar-fill--low {
+  background: var(--c-tertiary);
 }
 .lm-rerank-row__score {
   flex-shrink: 0;
@@ -1245,6 +1764,67 @@ defineExpose({ getCodeSnapshot })
   font-variant-numeric: tabular-nums;
   color: var(--c-default);
 }
+.lm-rerank-row__score--high {
+  color: var(--c-primary-text);
+}
+.lm-rerank-row__score--low {
+  color: var(--c-secondary);
+}
+
+/* top_n 截断未入选区 */
+.lm-rerank-studio__filtered {
+  display: flex;
+  flex-direction: column;
+  gap: 0.8rem;
+  padding: 0.9rem 1.2rem;
+  background: var(--c-fill-2);
+  border: 1px dashed var(--c-line-strong);
+  border-radius: 0.7rem;
+}
+.lm-rerank-studio__filtered-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.8rem;
+}
+.lm-rerank-studio__filtered-summary {
+  font-size: 1.2rem;
+  color: var(--c-secondary);
+}
+.lm-rerank-studio__filtered-toggle {
+  padding: 0;
+  font-size: 1.2rem;
+  color: var(--c-primary-text);
+  cursor: pointer;
+  background: transparent;
+  border: none;
+}
+.lm-rerank-studio__filtered-toggle:hover {
+  text-decoration: underline;
+}
+.lm-rerank-studio__filtered-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+.lm-rerank-studio__filtered-item {
+  display: flex;
+  align-items: baseline;
+  gap: 0.7rem;
+  font-size: 1.2rem;
+  line-height: 1.5;
+  color: var(--c-secondary);
+}
+.lm-rerank-studio__filtered-idx {
+  flex-shrink: 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 1.1rem;
+  color: var(--c-tertiary);
+}
+.lm-rerank-studio__filtered-text {
+  min-width: 0;
+  word-break: break-word;
+}
 
 .lm-rerank-studio__composer {
   flex-shrink: 0;
@@ -1255,6 +1835,48 @@ defineExpose({ getCodeSnapshot })
   width: 100%;
   max-width: 96rem;
   margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 0.8rem;
+}
+.lm-rerank-studio__smoke-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem;
+}
+.lm-rerank-studio__smoke-label {
+  font-size: 1.15rem;
+  font-weight: 500;
+  color: var(--c-secondary);
+  white-space: nowrap;
+}
+.lm-rerank-studio__smoke-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem;
+}
+.lm-rerank-studio__smoke-chip {
+  padding: 0.25rem 0.9rem;
+  font-size: 1.2rem;
+  line-height: 1.45;
+  color: var(--c-default);
+  cursor: pointer;
+  background: var(--c-fill-4);
+  border: 1px solid var(--c-line-strong);
+  border-radius: 0.5rem;
+  transition: color 0.15s ease, border-color 0.15s ease, background-color 0.15s ease;
+}
+.lm-rerank-studio__smoke-chip:hover:not(.lm-rerank-studio__smoke-chip--active) {
+  color: var(--c-strong);
+  border-color: var(--c-primary-edge);
+}
+.lm-rerank-studio__smoke-chip--active {
+  color: var(--c-primary-text);
+  background: var(--c-primary-tint);
+  border-color: var(--c-primary-edge);
+  font-weight: 500;
 }
 .lm-rerank-studio__composer-box {
   width: 100%;
@@ -1279,7 +1901,53 @@ defineExpose({ getCodeSnapshot })
   border-color: var(--c-line-strong);
   cursor: not-allowed;
 }
+.lm-rerank-studio__override-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  padding: 0.5rem 0.8rem;
+  margin-bottom: 0.2rem;
+  font-size: 1.15rem;
+  color: var(--c-warning-text);
+  background: rgba(var(--n-warning-color), 0.08);
+  border-radius: 0.5rem;
+}
+.lm-rerank-studio__override-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+.lm-rerank-studio__input-row {
+  display: flex;
+  align-items: center;
+  gap: 0.8rem;
+}
+.lm-rerank-studio__input-row--docs {
+  align-items: flex-start;
+}
+.lm-rerank-studio__field-tag {
+  flex-shrink: 0;
+  width: 4.4rem;
+  padding: 0.15rem 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 1.1rem;
+  font-weight: 600;
+  text-align: center;
+  color: var(--c-primary-text);
+  background: var(--c-primary-tint);
+  border-radius: 0.4rem;
+  user-select: none;
+}
+.lm-rerank-studio__field-tag--docs {
+  margin-top: 0.3rem;
+  color: var(--c-secondary);
+  background: var(--c-fill-4);
+}
 .lm-rerank-studio__input {
+  flex: 1;
+  min-width: 0;
   --n-color: transparent;
   --n-color-focus: transparent;
   --n-color-disabled: transparent;
@@ -1400,9 +2068,6 @@ defineExpose({ getCodeSnapshot })
 }
 
 @media (max-width: 767px) {
-  .lm-rerank-studio__result-head {
-    flex-wrap: wrap;
-  }
   .lm-playground__panel {
     position: fixed;
     inset-block: 0;
@@ -1436,5 +2101,20 @@ defineExpose({ getCodeSnapshot })
     opacity: 0.4;
     transform: scale(1.3);
   }
+}
+@keyframes lm-rr-slide {
+  0% {
+    left: -35%;
+  }
+  100% {
+    left: 100%;
+  }
+}
+</style>
+
+<style>
+/* 暗色模式下实心主色第 1 名序号徽标文字保持高对比亮白，避免 --c-inverse 反转成深底字 */
+html.dark .lm-rerank-row--top:not(.lm-rerank-row--top-weak) .lm-rerank-row__no {
+  color: var(--c-strong);
 }
 </style>

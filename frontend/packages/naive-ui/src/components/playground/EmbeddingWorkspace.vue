@@ -8,6 +8,8 @@ import {
   CodeSlashOutline,
   CopyOutline,
   FlaskOutline,
+  HelpCircleOutline,
+  InformationCircleOutline,
   RefreshOutline,
   StopCircleOutline,
   TrashBinOutline,
@@ -17,9 +19,11 @@ import { NButton, NIcon, NInput, NInputNumber, NScrollbar, NTooltip } from 'naiv
 import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { copyToClipboard } from '../../utils/clipboard'
 import LmSelect from '../form/LmSelect.vue'
+import { PLAYGROUND_EMBEDDING_PRESETS, type PlaygroundEmbeddingPreset } from './presets'
 import { buildEmbeddingCodeSnapshot } from './shared/code-snippets'
 import JsonInspectorDrawer from './shared/JsonInspectorDrawer.vue'
 import { MODEL_HEALTH_META, renderModelOptionLabel } from './shared/model-option'
+import { computeCosineSimilarity, computeL2Norm } from './shared/vector-math'
 import type {
   PlaygroundCodeSnapshot,
   PlaygroundEmbeddingEncodingFormat,
@@ -64,6 +68,7 @@ const {
   toggleRawJson,
   updateRawJson,
   refillRawJsonFromForm,
+  formatRawJson,
   running,
   elapsedMs,
   latestRun,
@@ -111,10 +116,20 @@ const currentModelWarning = computed(() => {
 })
 
 const ENCODING_FORMAT_OPTIONS: { label: string; value: PlaygroundEmbeddingEncodingFormat }[] = [
-  { label: '不传（默认）', value: 'default' },
+  { label: '默认', value: 'default' },
   { label: 'float', value: 'float' },
   { label: 'base64', value: 'base64' },
 ]
+
+const DIMENSION_QUICK_OPTIONS = [256, 512, 1024] as const
+
+function toggleQuickDimension(dim: number) {
+  params.dimensions = params.dimensions === dim ? null : dim
+}
+
+function applyPreset(preset: PlaygroundEmbeddingPreset) {
+  inputText.value = preset.input
+}
 
 // ===== 发送校验 =====
 const effectiveHasInput = computed(() => {
@@ -197,14 +212,27 @@ function handleRefillRawJson() {
   message.success('已用当前表单重填原始 JSON')
 }
 
+function handleRestoreFormMode() {
+  refillRawJsonFromForm()
+  message.success('已切回表单模式')
+}
+
+function handleFormatRawJson() {
+  if (formatRawJson()) {
+    message.success('已格式化 JSON')
+  }
+}
+
 // ===== 向量展开 / 收起状态 =====
 const expandedCards = reactive<Record<number, boolean>>({})
 
-watch(latestRun, () => {
-  for (const key of Object.keys(expandedCards)) {
-    delete expandedCards[Number(key)]
-  }
-})
+const PREVIEW_DIM_COUNT = 8
+const RAW_BASE64_PREVIEW_LEN = 120
+
+function canExpandItem(item: PlaygroundEmbeddingItem): boolean {
+  if (item.values === null) return (item.rawBase64?.length ?? 0) > RAW_BASE64_PREVIEW_LEN
+  return item.values.length > PREVIEW_DIM_COUNT
+}
 
 function isCardExpanded(index: number): boolean {
   return Boolean(expandedCards[index])
@@ -214,8 +242,99 @@ function toggleCardExpand(index: number) {
   expandedCards[index] = !expandedCards[index]
 }
 
-const PREVIEW_DIM_COUNT = 8
-const RAW_BASE64_PREVIEW_LEN = 120
+const expandableItems = computed(() =>
+  (latestRun.value?.items ?? []).filter((item) => canExpandItem(item)),
+)
+
+const allExpanded = computed(
+  () =>
+    expandableItems.value.length > 0 &&
+    expandableItems.value.every((item) => Boolean(expandedCards[item.index])),
+)
+
+function toggleExpandAll() {
+  const next = !allExpanded.value
+  for (const item of expandableItems.value) {
+    expandedCards[item.index] = next
+  }
+}
+
+// ===== 余弦相似度对比与 L2 范数 =====
+const MAX_MATRIX_ITEMS = 8
+const baselineIndex = ref<number>(0)
+const matrixOpen = ref(true)
+
+const validVectorItems = computed(() =>
+  (latestRun.value?.items ?? []).filter(
+    (item): item is PlaygroundEmbeddingItem & { values: number[] } =>
+      item.values !== null && item.values.length > 0,
+  ),
+)
+
+const canCompareSimilarity = computed(() => validVectorItems.value.length >= 2)
+const showMatrixPanel = computed(
+  () => validVectorItems.value.length >= 2 && validVectorItems.value.length <= MAX_MATRIX_ITEMS,
+)
+
+const baselineItem = computed(
+  () =>
+    validVectorItems.value.find((item) => item.index === baselineIndex.value) ??
+    validVectorItems.value[0] ??
+    null,
+)
+
+const similarityMatrix = computed(() => {
+  const items = validVectorItems.value
+  if (items.length < 2 || items.length > MAX_MATRIX_ITEMS) return []
+  return items.map((row) =>
+    items.map((col) =>
+      row.index === col.index ? 1 : computeCosineSimilarity(row.values, col.values),
+    ),
+  )
+})
+
+const l2NormMap = computed(() => {
+  const map = new Map<number, number>()
+  for (const item of validVectorItems.value) {
+    map.set(item.index, computeL2Norm(item.values))
+  }
+  return map
+})
+
+watch(latestRun, (run) => {
+  for (const key of Object.keys(expandedCards)) {
+    delete expandedCards[Number(key)]
+  }
+  const firstValid = run?.items.find((item) => item.values !== null && item.values.length > 0)
+  baselineIndex.value = firstValid ? firstValid.index : 0
+  matrixOpen.value = (run?.items.length ?? 0) <= MAX_MATRIX_ITEMS
+})
+
+function selectBaseline(index: number) {
+  baselineIndex.value = index
+}
+
+function similarityToBaseline(item: PlaygroundEmbeddingItem): number | null {
+  if (!baselineItem.value || item.values === null) return null
+  if (item.index === baselineItem.value.index) return 1
+  return computeCosineSimilarity(baselineItem.value.values, item.values)
+}
+
+function simLevelClass(sim: number | null): string {
+  if (sim === null) return ''
+  if (sim >= 0.75) return 'lm-embedding-card__sim-badge--high'
+  if (sim >= 0.45) return 'lm-embedding-card__sim-badge--mid'
+  return 'lm-embedding-card__sim-badge--low'
+}
+
+function matrixCellStyle(sim: number | null, isDiag: boolean): Record<string, string> {
+  if (isDiag || sim === null) return {}
+  const clamped = Math.max(0, Math.min(1, sim))
+  const alpha = (0.04 + clamped * 0.24).toFixed(3)
+  return {
+    background: `rgba(var(--n-primary-color), ${alpha})`,
+  }
+}
 
 function formatVectorPreview(item: PlaygroundEmbeddingItem): string {
   if (item.values === null) {
@@ -234,11 +353,6 @@ function formatVectorPreview(item: PlaygroundEmbeddingItem): string {
 function formatVectorFull(item: PlaygroundEmbeddingItem): string {
   if (item.values === null) return item.rawBase64 ?? ''
   return item.values.map((val) => val.toFixed(6)).join(', ')
-}
-
-function canExpandItem(item: PlaygroundEmbeddingItem): boolean {
-  if (item.values === null) return (item.rawBase64?.length ?? 0) > RAW_BASE64_PREVIEW_LEN
-  return item.values.length > PREVIEW_DIM_COUNT
 }
 
 function errorTagsOf(detail: PlaygroundErrorDetail | null | undefined): string[] {
@@ -264,6 +378,17 @@ async function handleCopyText(text: string, label: string) {
 async function handleCopyVector(item: PlaygroundEmbeddingItem) {
   const payload = item.values !== null ? JSON.stringify(item.values) : (item.rawBase64 ?? '')
   await handleCopyText(payload, `#${item.index} 向量`)
+}
+
+async function handleCopyAllVectors() {
+  const items = latestRun.value?.items ?? []
+  if (items.length === 0) return
+  const payload = items.map((item) => ({
+    index: item.index,
+    input: latestRun.value?.sentInputs[item.index] ?? '',
+    embedding: item.values !== null ? item.values : (item.rawBase64 ?? ''),
+  }))
+  await handleCopyText(JSON.stringify(payload), `全部 ${items.length} 条向量`)
 }
 
 // ===== 原始 JSON 响应检视抽屉 =====
@@ -335,27 +460,65 @@ defineExpose({ getCodeSnapshot })
           </div>
         </div>
 
-        <!-- 编码格式 -->
+        <!-- 编码格式（分段按钮） -->
         <div class="lm-playground__field">
-          <span class="lm-playground__label">编码格式</span>
-          <LmSelect
-            v-model:value="params.encodingFormat"
-            :options="ENCODING_FORMAT_OPTIONS"
-          />
+          <div class="lm-playground__label-row">
+            <span class="lm-playground__label">编码格式</span>
+            <n-tooltip placement="top" :style="{ maxWidth: '26rem' }">
+              <template #trigger>
+                <n-icon :component="HelpCircleOutline" class="lm-embedding-studio__help-icon" />
+              </template>
+              float 返回浮点数数组；base64 传输更紧凑，前端会自动按小端 float32 解码展示；「默认」不传该字段。
+            </n-tooltip>
+          </div>
+          <div class="lm-embedding-studio__mini-seg" role="radiogroup" aria-label="编码格式">
+            <button
+              v-for="opt in ENCODING_FORMAT_OPTIONS"
+              :key="opt.value"
+              type="button"
+              role="radio"
+              :aria-checked="params.encodingFormat === opt.value"
+              class="lm-embedding-studio__mini-btn"
+              :class="{ 'lm-embedding-studio__mini-btn--active': params.encodingFormat === opt.value }"
+              @click="params.encodingFormat = opt.value"
+            >
+              {{ opt.label }}
+            </button>
+          </div>
         </div>
 
-        <!-- 向量维度 -->
+        <!-- 向量维度 + 常用维度快捷值 -->
         <div class="lm-playground__field">
-          <span class="lm-playground__label">向量维度</span>
+          <div class="lm-playground__label-row">
+            <span class="lm-playground__label">向量维度</span>
+            <n-tooltip placement="top" :style="{ maxWidth: '26rem' }">
+              <template #trigger>
+                <n-icon :component="HelpCircleOutline" class="lm-embedding-studio__help-icon" />
+              </template>
+              指定输出向量维度（需模型支持 Matryoshka / 可变维度）；留空则使用模型默认维度。
+            </n-tooltip>
+          </div>
           <n-input-number
             v-model:value="params.dimensions"
             :min="1"
             :precision="0"
             :show-button="false"
             clearable
-            placeholder="留空不传"
+            placeholder="留空不传（默认维度）"
             class="lm-embedding-studio__number"
           />
+          <div class="lm-embedding-studio__quick-dims">
+            <button
+              v-for="dim in DIMENSION_QUICK_OPTIONS"
+              :key="dim"
+              type="button"
+              class="lm-embedding-studio__dim-chip"
+              :class="{ 'lm-embedding-studio__dim-chip--active': params.dimensions === dim }"
+              @click="toggleQuickDimension(dim)"
+            >
+              {{ dim }}
+            </button>
+          </div>
         </div>
 
         <!-- 高级参数折叠区 -->
@@ -388,9 +551,19 @@ defineExpose({ getCodeSnapshot })
             <div class="lm-playground__field lm-embedding-studio__raw-field">
               <div class="lm-playground__label-row">
                 <span class="lm-playground__label">原始请求 JSON</span>
-                <n-button quaternary size="tiny" @click="handleRefillRawJson">
-                  用当前表单重填
-                </n-button>
+                <div class="lm-embedding-studio__raw-ops">
+                  <n-button quaternary size="tiny" @click="handleFormatRawJson">
+                    格式化
+                  </n-button>
+                  <n-button
+                    quaternary
+                    size="tiny"
+                    title="用当前表单重填原始 JSON"
+                    @click="handleRefillRawJson"
+                  >
+                    重填
+                  </n-button>
+                </div>
               </div>
               <n-input
                 :value="rawJsonText"
@@ -400,6 +573,7 @@ defineExpose({ getCodeSnapshot })
                 placeholder='{"model": "...", "input": [...]}'
                 class="lm-embedding-studio__raw-json"
                 @update:value="updateRawJson"
+                @keydown="handleInputKeydown"
               />
               <div v-if="rawJsonError" class="lm-embedding-studio__raw-error">
                 JSON 解析失败：{{ rawJsonError }}
@@ -428,21 +602,55 @@ defineExpose({ getCodeSnapshot })
         </div>
         <div class="lm-embedding-studio__header-actions">
           <n-button
-            v-if="latestRun && !running"
+            v-if="running && latestRun"
             quaternary
             size="small"
-            @click="clearResult"
+            type="error"
+            @click="stop"
           >
             <template #icon>
-              <n-icon :component="TrashBinOutline" />
+              <n-icon :component="StopCircleOutline" />
             </template>
-            清空结果
+            停止
           </n-button>
+          <template v-else-if="latestRun?.status === 'done'">
+            <n-button
+              v-if="latestRun.items.length > 0"
+              quaternary
+              size="small"
+              @click="handleCopyAllVectors"
+            >
+              <template #icon>
+                <n-icon :component="CopyOutline" />
+              </template>
+              复制全部
+            </n-button>
+            <n-button
+              size="small"
+              secondary
+              class="lm-embedding-studio__json-btn"
+              @click="openJsonInspector"
+            >
+              <template #icon>
+                <n-icon :component="CodeSlashOutline" />
+              </template>
+              查看原始响应 JSON
+            </n-button>
+            <n-button quaternary size="small" @click="clearResult">
+              <template #icon>
+                <n-icon :component="TrashBinOutline" />
+              </template>
+              清空
+            </n-button>
+          </template>
         </div>
       </header>
 
-      <!-- 运行中状态 -->
-      <div v-if="running" class="lm-embedding-studio__empty-wrap">
+      <!-- 已有结果时重跑：顶部轻量细进度条，不销毁旧结果 -->
+      <div v-if="running && latestRun" class="lm-embedding-studio__reloading-bar" aria-hidden="true" />
+
+      <!-- 首次运行中（尚无旧结果） -->
+      <div v-if="running && !latestRun" class="lm-embedding-studio__empty-wrap">
         <div class="lm-embedding-studio__loading-card">
           <span class="lm-embedding-studio__spinner" />
           <div class="lm-embedding-studio__loading-title">正在生成向量...</div>
@@ -484,7 +692,6 @@ defineExpose({ getCodeSnapshot })
                 </g>
                 <rect x="26" y="18" width="68" height="58" rx="10" class="lm-hero-svg__card" />
                 <rect x="32" y="24" width="56" height="38" rx="6" class="lm-hero-svg__viewport" />
-                <!-- 向量坐标轴与特征散点 -->
                 <path
                   d="M 41 55 L 41 31 M 41 55 L 80 55"
                   class="lm-hero-svg__stroke-soft"
@@ -523,7 +730,7 @@ defineExpose({ getCodeSnapshot })
               {{ hasModels ? '调试台已就绪，输入文本开始生成向量' : '暂无已发布的向量模型' }}
             </h3>
             <p v-if="hasModels" class="lm-embedding-studio__hero-desc">
-              输入文本，一行一条；1 条发送字符串，多条自动打包为数组。
+              一行一条文本，输入多条时自动计算两两余弦相似度矩阵与 L2 范数；点击下方场景预设即可快速测试。
             </p>
             <div v-if="!hasModels && $slots['mode-empty']" class="lm-embedding-studio__hero-cta">
               <slot name="mode-empty" />
@@ -533,7 +740,11 @@ defineExpose({ getCodeSnapshot })
       </div>
 
       <!-- 错误态卡片 -->
-      <div v-else-if="latestRun.status === 'error'" class="lm-embedding-studio__empty-wrap">
+      <div
+        v-else-if="latestRun.status === 'error'"
+        class="lm-embedding-studio__empty-wrap"
+        :class="{ 'lm-embedding-studio__stream--reloading': running }"
+      >
         <div class="lm-embedding-studio__error-card">
           <div class="lm-embedding-studio__error-emblem">
             <n-icon :component="AlertCircleOutline" />
@@ -554,7 +765,7 @@ defineExpose({ getCodeSnapshot })
               size="small"
               type="primary"
               secondary
-              :disabled="!hasModels || sendDisabledReason !== null"
+              :disabled="!hasModels || running || sendDisabledReason !== null"
               @click="handleActionClick"
             >
               <template #icon>
@@ -572,7 +783,7 @@ defineExpose({ getCodeSnapshot })
               <template #icon>
                 <n-icon :component="TrashOutline" />
               </template>
-              移除
+              清空
             </n-button>
           </div>
         </div>
@@ -580,124 +791,300 @@ defineExpose({ getCodeSnapshot })
 
       <!-- 成功结果区 -->
       <n-scrollbar v-else class="lm-embedding-studio__scroll">
-        <div class="lm-embedding-studio__stream">
-          <div class="lm-embedding-studio__result-head">
-            <div class="lm-embedding-studio__result-meta">
-              <span class="lm-embedding-studio__meta-pill lm-embedding-studio__meta-pill--ok">
+        <div
+          class="lm-embedding-studio__stream"
+          :class="{ 'lm-embedding-studio__stream--reloading': running }"
+        >
+          <!-- 单行清爽元信息摘要条 -->
+          <div class="lm-embedding-studio__summary">
+            <div class="lm-embedding-studio__summary-items">
+              <span class="lm-embedding-studio__status-ok">
+                <i class="lm-embedding-studio__status-dot" />
                 成功
               </span>
-              <span class="lm-embedding-studio__meta-pill">
-                model: {{ latestRun.model }}
+              <span class="lm-embedding-studio__summary-sep" aria-hidden="true">·</span>
+              <span class="lm-embedding-studio__summary-kv">
+                <span class="lm-embedding-studio__summary-k">model</span>
+                <span class="lm-embedding-studio__summary-v">{{ latestRun.model }}</span>
               </span>
-              <span class="lm-embedding-studio__meta-pill">
-                耗时 {{ latestRun.elapsedMs }} ms
+              <span class="lm-embedding-studio__summary-sep" aria-hidden="true">·</span>
+              <span class="lm-embedding-studio__summary-kv">
+                <span class="lm-embedding-studio__summary-k">耗时</span>
+                <span class="lm-embedding-studio__summary-v">{{ latestRun.elapsedMs }} ms</span>
               </span>
-              <span
-                v-if="latestRun.usage?.promptTokens !== undefined"
-                class="lm-embedding-studio__meta-pill"
-              >
-                prompt_tokens: {{ latestRun.usage.promptTokens }}
-              </span>
-              <span
-                v-if="latestRun.usage?.totalTokens !== undefined"
-                class="lm-embedding-studio__meta-pill"
-              >
-                total_tokens: {{ latestRun.usage.totalTokens }}
-              </span>
+              <template v-if="latestRun.usage?.promptTokens !== undefined">
+                <span class="lm-embedding-studio__summary-sep" aria-hidden="true">·</span>
+                <span class="lm-embedding-studio__summary-kv">
+                  <span class="lm-embedding-studio__summary-k">prompt_tokens</span>
+                  <span class="lm-embedding-studio__summary-v">{{ latestRun.usage.promptTokens }}</span>
+                </span>
+              </template>
+              <template v-if="latestRun.usage?.totalTokens !== undefined">
+                <span class="lm-embedding-studio__summary-sep" aria-hidden="true">·</span>
+                <span class="lm-embedding-studio__summary-kv">
+                  <span class="lm-embedding-studio__summary-k">total_tokens</span>
+                  <span class="lm-embedding-studio__summary-v">{{ latestRun.usage.totalTokens }}</span>
+                </span>
+              </template>
+            </div>
+            <button
+              v-if="latestRun.requestId"
+              type="button"
+              class="lm-embedding-studio__req-id"
+              title="点击复制 Request ID"
+              @click="handleCopyText(latestRun.requestId, 'Request ID')"
+            >
+              <span>{{ latestRun.requestId }}</span>
+              <n-icon :size="12" :component="CopyOutline" />
+            </button>
+          </div>
+
+          <!-- 两两余弦相似度矩阵（2~8 条有效向量时自动呈现） -->
+          <section v-if="showMatrixPanel" class="lm-embedding-sim">
+            <div class="lm-embedding-sim__head">
+              <div class="lm-embedding-sim__title-wrap">
+                <span class="lm-embedding-sim__title">余弦相似度矩阵</span>
+                <span class="lm-embedding-sim__hint">
+                  点击行号切换基准向量（当前基准 #{{ baselineItem?.index ?? 0 }}）
+                </span>
+              </div>
               <button
-                v-if="latestRun.requestId"
                 type="button"
-                class="lm-embedding-studio__meta-pill lm-embedding-studio__meta-pill--copy"
-                title="点击复制 Request ID"
-                @click="handleCopyText(latestRun.requestId, 'Request ID')"
+                class="lm-embedding-sim__toggle"
+                @click="matrixOpen = !matrixOpen"
               >
-                <span>requestId: {{ latestRun.requestId }}</span>
-                <n-icon :size="12" :component="CopyOutline" />
+                {{ matrixOpen ? '收起' : '展开' }}
               </button>
             </div>
-            <n-button size="small" secondary class="lm-embedding-studio__json-btn" @click="openJsonInspector">
-              <template #icon>
-                <n-icon :component="CodeSlashOutline" />
-              </template>
-              查看原始响应 JSON
-            </n-button>
-          </div>
+            <div v-if="matrixOpen" class="lm-embedding-sim__table-wrap">
+              <table class="lm-embedding-sim__table">
+                <thead>
+                  <tr>
+                    <th class="lm-embedding-sim__corner">基准</th>
+                    <th
+                      v-for="col in validVectorItems"
+                      :key="`col-${col.index}`"
+                      class="lm-embedding-sim__col-head"
+                      :title="latestRun.sentInputs[col.index] ?? ''"
+                    >
+                      #{{ col.index }}
+                    </th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr
+                    v-for="(row, rowIdx) in validVectorItems"
+                    :key="`row-${row.index}`"
+                    :class="{ 'lm-embedding-sim__row--base': row.index === baselineItem?.index }"
+                  >
+                    <th class="lm-embedding-sim__row-head">
+                      <button
+                        type="button"
+                        class="lm-embedding-sim__base-btn"
+                        :class="{
+                          'lm-embedding-sim__base-btn--active': row.index === baselineItem?.index,
+                        }"
+                        :title="`设为基准：${latestRun.sentInputs[row.index] ?? `#${row.index}`}`"
+                        @click="selectBaseline(row.index)"
+                      >
+                        #{{ row.index }}
+                      </button>
+                    </th>
+                    <td
+                      v-for="(col, colIdx) in validVectorItems"
+                      :key="`cell-${row.index}-${col.index}`"
+                      class="lm-embedding-sim__cell"
+                      :class="{ 'lm-embedding-sim__cell--diag': row.index === col.index }"
+                      :style="
+                        matrixCellStyle(
+                          similarityMatrix[rowIdx]?.[colIdx] ?? null,
+                          row.index === col.index,
+                        )
+                      "
+                      :title="`#${row.index} vs #${col.index}: ${
+                        similarityMatrix[rowIdx]?.[colIdx]?.toFixed(4) ?? '—'
+                      }`"
+                    >
+                      {{
+                        similarityMatrix[rowIdx]?.[colIdx] !== null &&
+                        similarityMatrix[rowIdx]?.[colIdx] !== undefined
+                          ? similarityMatrix[rowIdx][colIdx]!.toFixed(4)
+                          : '—'
+                      }}
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
 
           <div v-if="latestRun.items.length === 0" class="lm-embedding-studio__empty-result">
             模型未返回向量数据
           </div>
 
-          <div v-else class="lm-embedding-studio__vec-list">
-            <article
-              v-for="item in latestRun.items"
-              :key="item.index"
-              class="lm-embedding-card"
-            >
-              <div class="lm-embedding-card__head">
-                <span class="lm-embedding-card__index">#{{ item.index }}</span>
-                <span
-                  class="lm-embedding-card__text"
-                  :title="latestRun.sentInputs[item.index] ?? ''"
-                >
-                  {{ latestRun.sentInputs[item.index] ?? '—' }}
-                </span>
-                <span
-                  v-if="item.decodeFailed"
-                  class="lm-embedding-card__warn-tag"
-                >
-                  base64 解码失败 · 原始串
-                </span>
-                <span v-else class="lm-embedding-card__dim">
-                  {{ item.values?.length ?? 0 }} 维
-                </span>
-                <n-button
-                  quaternary
-                  size="tiny"
-                  title="复制向量"
-                  aria-label="复制向量"
-                  @click="handleCopyVector(item)"
-                >
-                  <template #icon>
-                    <n-icon :component="CopyOutline" />
-                  </template>
-                </n-button>
-              </div>
-
-              <div
-                class="lm-embedding-card__values"
-                :class="{ 'lm-embedding-card__values--expanded': isCardExpanded(item.index) }"
-              >
-                {{ isCardExpanded(item.index) ? formatVectorFull(item) : formatVectorPreview(item) }}
-              </div>
-
+          <template v-else>
+            <div v-if="expandableItems.length >= 2" class="lm-embedding-studio__list-bar">
+              <span class="lm-embedding-studio__list-label">向量明细</span>
               <button
-                v-if="canExpandItem(item)"
                 type="button"
-                class="lm-embedding-card__more"
-                @click="toggleCardExpand(item.index)"
+                class="lm-embedding-studio__expand-all"
+                @click="toggleExpandAll"
               >
-                {{
-                  isCardExpanded(item.index)
-                    ? '收起'
-                    : item.values !== null
-                      ? `展开全部 ${item.values.length} 个数值`
-                      : `展开全部 (${item.rawBase64?.length ?? 0} 字符)`
-                }}
+                {{ allExpanded ? '全部收起' : '全部展开' }}
               </button>
-            </article>
-          </div>
+            </div>
+
+            <div class="lm-embedding-studio__vec-list">
+              <article
+                v-for="item in latestRun.items"
+                :key="item.index"
+                class="lm-embedding-card"
+                :class="{
+                  'lm-embedding-card--base':
+                    canCompareSimilarity && item.index === baselineItem?.index,
+                }"
+              >
+                <div class="lm-embedding-card__head">
+                  <button
+                    v-if="canCompareSimilarity && item.values !== null"
+                    type="button"
+                    class="lm-embedding-card__index lm-embedding-card__index--clickable"
+                    :class="{ 'lm-embedding-card__index--base': item.index === baselineItem?.index }"
+                    :title="
+                      item.index === baselineItem?.index
+                        ? '当前相似度基准向量'
+                        : '点击设为相似度对比基准'
+                    "
+                    @click="selectBaseline(item.index)"
+                  >
+                    #{{ item.index }}
+                  </button>
+                  <span v-else class="lm-embedding-card__index">#{{ item.index }}</span>
+
+                  <span
+                    class="lm-embedding-card__text"
+                    :title="latestRun.sentInputs[item.index] ?? ''"
+                  >
+                    {{ latestRun.sentInputs[item.index] ?? '—' }}
+                  </span>
+
+                  <div class="lm-embedding-card__metrics">
+                    <template v-if="canCompareSimilarity && item.values !== null">
+                      <span
+                        v-if="item.index === baselineItem?.index"
+                        class="lm-embedding-card__sim-badge lm-embedding-card__sim-badge--base"
+                      >
+                        基准
+                      </span>
+                      <span
+                        v-else-if="similarityToBaseline(item) !== null"
+                        class="lm-embedding-card__sim-badge"
+                        :class="simLevelClass(similarityToBaseline(item))"
+                        :title="`与基准 #${baselineItem?.index} 的余弦相似度`"
+                      >
+                        vs #{{ baselineItem?.index }} · {{ similarityToBaseline(item)!.toFixed(4) }}
+                      </span>
+                    </template>
+
+                    <span
+                      v-if="item.decodeFailed"
+                      class="lm-embedding-card__warn-tag"
+                    >
+                      base64 解码失败 · 原始串
+                    </span>
+                    <template v-else>
+                      <span class="lm-embedding-card__dim">
+                        {{ item.values?.length ?? 0 }} 维
+                      </span>
+                      <span
+                        v-if="l2NormMap.has(item.index)"
+                        class="lm-embedding-card__norm"
+                        title="向量 L2 范数（接近 1.000 表示已单位归一化）"
+                      >
+                        ‖v‖ {{ l2NormMap.get(item.index)!.toFixed(3) }}
+                      </span>
+                    </template>
+
+                    <n-button
+                      quaternary
+                      size="tiny"
+                      title="复制向量"
+                      aria-label="复制向量"
+                      @click="handleCopyVector(item)"
+                    >
+                      <template #icon>
+                        <n-icon :component="CopyOutline" />
+                      </template>
+                    </n-button>
+                  </div>
+                </div>
+
+                <div
+                  class="lm-embedding-card__values"
+                  :class="{ 'lm-embedding-card__values--expanded': isCardExpanded(item.index) }"
+                >
+                  {{ isCardExpanded(item.index) ? formatVectorFull(item) : formatVectorPreview(item) }}
+                </div>
+
+                <button
+                  v-if="canExpandItem(item)"
+                  type="button"
+                  class="lm-embedding-card__more"
+                  @click="toggleCardExpand(item.index)"
+                >
+                  {{
+                    isCardExpanded(item.index)
+                      ? '收起'
+                      : item.values !== null
+                        ? `展开全部 ${item.values.length} 个数值`
+                        : `展开全部 (${item.rawBase64?.length ?? 0} 字符)`
+                  }}
+                </button>
+              </article>
+            </div>
+          </template>
         </div>
       </n-scrollbar>
 
       <!-- 底部通栏输入区 -->
       <footer class="lm-embedding-studio__composer">
         <div class="lm-embedding-studio__composer-inner">
+          <!-- 单行轻量冒烟场景预设 Chips（与图像工坊统一） -->
+          <div v-if="hasModels" class="lm-embedding-studio__smoke-bar">
+            <span class="lm-embedding-studio__smoke-label">快速场景</span>
+            <div class="lm-embedding-studio__smoke-chips">
+              <button
+                v-for="preset in PLAYGROUND_EMBEDDING_PRESETS"
+                :key="preset.title"
+                type="button"
+                class="lm-embedding-studio__smoke-chip"
+                :class="{
+                  'lm-embedding-studio__smoke-chip--active': inputText.trim() === preset.input,
+                }"
+                @click="applyPreset(preset)"
+              >
+                {{ preset.title }}
+              </button>
+            </div>
+          </div>
+
           <n-tooltip :disabled="hasModels" placement="top">
             <template #trigger>
               <div
                 class="lm-embedding-studio__composer-box"
                 :class="{ 'lm-embedding-studio__composer-box--disabled': !hasModels }"
               >
+                <!-- 原始请求 JSON 覆盖态显式提示条 -->
+                <div v-if="isRawJsonOverride" class="lm-embedding-studio__override-banner">
+                  <div class="lm-embedding-studio__override-text">
+                    <n-icon :component="InformationCircleOutline" />
+                    <span>当前按左侧「原始请求 JSON」覆盖发送，表单与下方文本暂不生效</span>
+                  </div>
+                  <n-button text size="tiny" type="primary" @click="handleRestoreFormMode">
+                    切回表单模式
+                  </n-button>
+                </div>
+
                 <n-input
                   v-model:value="inputText"
                   type="textarea"
@@ -821,7 +1208,7 @@ defineExpose({ getCodeSnapshot })
   display: flex;
   flex-direction: column;
   gap: 0.6rem;
-  margin-bottom: 1.3rem;
+  margin-bottom: 1.4rem;
 }
 .lm-playground__label-row {
   display: flex;
@@ -839,8 +1226,71 @@ defineExpose({ getCodeSnapshot })
   color: rgb(var(--n-error-color));
   content: "*";
 }
+.lm-embedding-studio__help-icon {
+  font-size: 1.4rem;
+  color: var(--c-tertiary);
+  cursor: help;
+  transition: color 0.15s ease;
+}
+.lm-embedding-studio__help-icon:hover {
+  color: var(--c-secondary);
+}
+.lm-embedding-studio__mini-seg {
+  display: flex;
+  gap: 0.3rem;
+  padding: 0.3rem;
+  background: var(--c-fill-4);
+  border-radius: 0.6rem;
+}
+.lm-embedding-studio__mini-btn {
+  flex: 1;
+  padding: 0.45rem 0.6rem;
+  font-size: 1.25rem;
+  font-weight: 500;
+  color: var(--c-secondary);
+  cursor: pointer;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 0.5rem;
+  transition: color 0.15s ease, background-color 0.15s ease, border-color 0.15s ease;
+}
+.lm-embedding-studio__mini-btn:hover:not(.lm-embedding-studio__mini-btn--active) {
+  color: var(--c-strong);
+}
+.lm-embedding-studio__mini-btn--active {
+  color: var(--c-primary-text);
+  background: var(--c-fill-1);
+  border-color: var(--c-primary-edge);
+}
 .lm-embedding-studio__number {
   width: 100%;
+}
+.lm-embedding-studio__quick-dims {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+.lm-embedding-studio__dim-chip {
+  padding: 0.15rem 0.75rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 1.15rem;
+  font-variant-numeric: tabular-nums;
+  color: var(--c-secondary);
+  cursor: pointer;
+  background: var(--c-fill-4);
+  border: 1px solid var(--c-line);
+  border-radius: 0.45rem;
+  transition: color 0.15s ease, border-color 0.15s ease, background-color 0.15s ease;
+}
+.lm-embedding-studio__dim-chip:hover:not(.lm-embedding-studio__dim-chip--active) {
+  color: var(--c-strong);
+  border-color: var(--c-primary-edge);
+}
+.lm-embedding-studio__dim-chip--active {
+  color: var(--c-primary-text);
+  background: var(--c-primary-tint);
+  border-color: var(--c-primary-edge);
+  font-weight: 500;
 }
 .lm-embedding-studio__health-warn {
   display: flex;
@@ -882,17 +1332,22 @@ defineExpose({ getCodeSnapshot })
   justify-content: space-between;
   gap: 0.6rem;
   width: 100%;
-  padding: 0;
+  padding: 0.2rem 0;
   font-size: 1.2rem;
   font-weight: 500;
   color: var(--c-secondary);
   cursor: pointer;
   background: transparent;
   border: none;
+  border-radius: 0.4rem;
   transition: color 0.15s ease;
 }
 .lm-embedding-studio__collapse-trigger:hover {
   color: var(--c-default);
+}
+.lm-embedding-studio__collapse-trigger:focus-visible {
+  outline: 0.2rem solid rgba(var(--n-primary-color), 0.35);
+  outline-offset: 0.2rem;
 }
 .lm-embedding-studio__collapse-title {
   display: inline-flex;
@@ -924,6 +1379,11 @@ defineExpose({ getCodeSnapshot })
 .lm-embedding-studio__raw-field {
   margin-bottom: 0;
 }
+.lm-embedding-studio__raw-ops {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.2rem;
+}
 .lm-embedding-studio__raw-json :deep(textarea) {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 1.15rem;
@@ -937,6 +1397,7 @@ defineExpose({ getCodeSnapshot })
 }
 
 .lm-embedding-studio__stage {
+  position: relative;
   display: flex;
   flex: 1;
   flex-direction: column;
@@ -961,6 +1422,12 @@ defineExpose({ getCodeSnapshot })
   align-items: center;
   gap: 0.8rem;
   min-width: 0;
+}
+.lm-embedding-studio__header-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  flex-shrink: 0;
 }
 .lm-embedding-studio__header-title {
   font-size: 1.35rem;
@@ -996,6 +1463,29 @@ defineExpose({ getCodeSnapshot })
   border-radius: 50%;
   animation: lm-emb-pulse 1.5s infinite ease-in-out;
 }
+.lm-embedding-studio__reloading-bar {
+  position: relative;
+  flex-shrink: 0;
+  height: 0.2rem;
+  overflow: hidden;
+  background: rgba(var(--n-primary-color), 0.14);
+}
+.lm-embedding-studio__reloading-bar::after {
+  content: "";
+  position: absolute;
+  inset-block: 0;
+  left: -35%;
+  width: 35%;
+  background: rgb(var(--n-primary-color));
+  border-radius: 99rem;
+  animation: lm-emb-slide 1.1s infinite ease-in-out;
+}
+.lm-embedding-studio__stream--reloading {
+  opacity: 0.55;
+  pointer-events: none;
+  transition: opacity 0.18s ease;
+}
+
 .lm-embedding-studio__empty-wrap {
   flex: 1;
   min-height: 0;
@@ -1142,55 +1632,182 @@ defineExpose({ getCodeSnapshot })
 .lm-embedding-studio__stream {
   width: 100%;
   max-width: 96rem;
-  padding: 1.8rem 2.4rem;
+  padding: 1.6rem 2.4rem 2rem;
   margin: 0 auto;
   display: flex;
   flex-direction: column;
   gap: 1.4rem;
 }
-.lm-embedding-studio__result-head {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 1.2rem;
-}
-.lm-embedding-studio__result-meta {
-  flex: 1;
-  min-width: 0;
+.lm-embedding-studio__summary {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 0.6rem;
+  justify-content: space-between;
+  gap: 0.8rem 1.2rem;
+  padding: 0.75rem 1.2rem;
+  font-size: 1.2rem;
+  background: var(--c-fill-2);
+  border: 1px solid var(--c-line);
+  border-radius: 0.7rem;
 }
-.lm-embedding-studio__json-btn {
-  flex-shrink: 0;
+.lm-embedding-studio__summary-items {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.7rem;
+  min-width: 0;
 }
-.lm-embedding-studio__meta-pill {
+.lm-embedding-studio__status-ok {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-weight: 600;
+  color: var(--c-success-text);
+}
+.lm-embedding-studio__status-dot {
+  width: 0.65rem;
+  height: 0.65rem;
+  background: rgb(var(--n-success-color));
+  border-radius: 50%;
+}
+.lm-embedding-studio__summary-sep {
+  color: var(--c-tertiary);
+}
+.lm-embedding-studio__summary-kv {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 0.35rem;
+  font-variant-numeric: tabular-nums;
+}
+.lm-embedding-studio__summary-k {
+  color: var(--c-secondary);
+}
+.lm-embedding-studio__summary-v {
+  font-weight: 500;
+  color: var(--c-strong);
+}
+.lm-embedding-studio__req-id {
   display: inline-flex;
   align-items: center;
   gap: 0.4rem;
-  padding: 0.2rem 0.85rem;
-  font-size: 1.15rem;
-  font-variant-numeric: tabular-nums;
-  color: var(--c-default);
-  background: var(--c-fill-4);
-  border: 1px solid var(--c-line);
-  border-radius: 99rem;
-}
-.lm-embedding-studio__meta-pill--ok {
-  font-weight: 500;
-  color: var(--c-success-text);
-  background: rgba(var(--n-success-color), 0.1);
-  border-color: transparent;
-}
-.lm-embedding-studio__meta-pill--copy {
+  padding: 0.15rem 0.65rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 1.1rem;
+  color: var(--c-secondary);
   cursor: pointer;
-  transition: border-color 0.15s ease, color 0.15s ease;
+  background: var(--c-fill-1);
+  border: 1px solid var(--c-line);
+  border-radius: 0.45rem;
+  transition: color 0.15s ease, border-color 0.15s ease;
 }
-.lm-embedding-studio__meta-pill--copy:hover {
+.lm-embedding-studio__req-id:hover {
   color: var(--c-primary-text);
   border-color: var(--c-primary-edge);
 }
+
+/* 余弦相似度矩阵卡片 */
+.lm-embedding-sim {
+  display: flex;
+  flex-direction: column;
+  gap: 0.8rem;
+  padding: 1.2rem 1.4rem;
+  background: var(--c-fill-2);
+  border: 1px solid var(--c-line);
+  border-radius: 0.8rem;
+}
+.lm-embedding-sim__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+}
+.lm-embedding-sim__title-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.3rem 0.8rem;
+}
+.lm-embedding-sim__title {
+  font-size: 1.25rem;
+  font-weight: 600;
+  color: var(--c-strong);
+}
+.lm-embedding-sim__hint {
+  font-size: 1.15rem;
+  color: var(--c-secondary);
+}
+.lm-embedding-sim__toggle {
+  padding: 0;
+  font-size: 1.15rem;
+  color: var(--c-primary-text);
+  cursor: pointer;
+  background: transparent;
+  border: none;
+}
+.lm-embedding-sim__toggle:hover {
+  text-decoration: underline;
+}
+.lm-embedding-sim__table-wrap {
+  overflow-x: auto;
+}
+.lm-embedding-sim__table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0.35rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 1.15rem;
+  font-variant-numeric: tabular-nums;
+}
+.lm-embedding-sim__corner,
+.lm-embedding-sim__col-head {
+  padding: 0.35rem 0.6rem;
+  font-weight: 500;
+  color: var(--c-secondary);
+  text-align: center;
+  white-space: nowrap;
+}
+.lm-embedding-sim__row-head {
+  padding: 0;
+  text-align: center;
+  white-space: nowrap;
+}
+.lm-embedding-sim__base-btn {
+  padding: 0.25rem 0.6rem;
+  font-family: inherit;
+  font-size: 1.15rem;
+  font-weight: 600;
+  color: var(--c-secondary);
+  cursor: pointer;
+  background: var(--c-fill-1);
+  border: 1px solid var(--c-line);
+  border-radius: 0.45rem;
+  transition: color 0.15s ease, border-color 0.15s ease, background-color 0.15s ease;
+}
+.lm-embedding-sim__base-btn:hover {
+  color: var(--c-primary-text);
+  border-color: var(--c-primary-edge);
+}
+.lm-embedding-sim__base-btn--active {
+  color: var(--c-primary-text);
+  background: var(--c-primary-tint);
+  border-color: var(--c-primary-edge);
+}
+.lm-embedding-sim__cell {
+  padding: 0.45rem 0.6rem;
+  font-weight: 500;
+  color: var(--c-strong);
+  text-align: center;
+  border-radius: 0.45rem;
+  white-space: nowrap;
+}
+.lm-embedding-sim__cell--diag {
+  color: var(--c-tertiary);
+  background: var(--c-fill-4);
+}
+.lm-embedding-sim__row--base .lm-embedding-sim__cell:not(.lm-embedding-sim__cell--diag) {
+  box-shadow: inset 0 0 0 1px var(--c-primary-edge);
+}
+
 .lm-embedding-studio__empty-result {
   padding: 2rem;
   font-size: 1.3rem;
@@ -1200,16 +1817,38 @@ defineExpose({ getCodeSnapshot })
   border: 1px solid var(--c-line-strong);
   border-radius: 0.8rem;
 }
+.lm-embedding-studio__list-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.8rem;
+}
+.lm-embedding-studio__list-label {
+  font-size: 1.2rem;
+  font-weight: 500;
+  color: var(--c-secondary);
+}
+.lm-embedding-studio__expand-all {
+  padding: 0;
+  font-size: 1.2rem;
+  color: var(--c-primary-text);
+  cursor: pointer;
+  background: transparent;
+  border: none;
+}
+.lm-embedding-studio__expand-all:hover {
+  text-decoration: underline;
+}
 .lm-embedding-studio__vec-list {
   display: flex;
   flex-direction: column;
-  gap: 1.2rem;
+  gap: 1rem;
 }
 .lm-embedding-card {
   display: flex;
   flex-direction: column;
   gap: 0.8rem;
-  padding: 1.4rem 1.6rem;
+  padding: 1.3rem 1.5rem;
   background: var(--c-fill-1);
   border: 1px solid var(--c-line-strong);
   border-radius: 0.8rem;
@@ -1218,9 +1857,12 @@ defineExpose({ getCodeSnapshot })
 .lm-embedding-card:hover {
   border-color: var(--c-primary-edge);
 }
+.lm-embedding-card--base {
+  border-color: var(--c-primary-edge);
+}
 .lm-embedding-card__head {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 0.8rem;
   min-width: 0;
 }
@@ -1235,17 +1877,64 @@ defineExpose({ getCodeSnapshot })
   border: 1px solid var(--c-primary-edge);
   border-radius: 0.45rem;
 }
+.lm-embedding-card__index--clickable {
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+.lm-embedding-card__index--clickable:hover {
+  background: rgba(var(--n-primary-color), 0.16);
+}
+.lm-embedding-card__index--base {
+  color: var(--c-inverse);
+  background: rgb(var(--n-primary-color));
+  border-color: rgb(var(--n-primary-color));
+}
 .lm-embedding-card__text {
   flex: 1;
   min-width: 0;
   font-size: 1.3rem;
   font-weight: 500;
+  line-height: 1.5;
   color: var(--c-strong);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  word-break: break-word;
 }
-.lm-embedding-card__dim {
+.lm-embedding-card__metrics {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 0.6rem;
+}
+.lm-embedding-card__sim-badge {
+  padding: 0.1rem 0.6rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 1.1rem;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  border-radius: 0.4rem;
+}
+.lm-embedding-card__sim-badge--base {
+  color: var(--c-primary-text);
+  background: var(--c-primary-tint);
+  border: 1px solid var(--c-primary-edge);
+}
+.lm-embedding-card__sim-badge--high {
+  color: var(--c-success-text);
+  background: rgba(var(--n-success-color), 0.1);
+}
+.lm-embedding-card__sim-badge--mid {
+  color: var(--c-primary-text);
+  background: var(--c-primary-tint);
+}
+.lm-embedding-card__sim-badge--low {
+  color: var(--c-secondary);
+  background: var(--c-fill-4);
+}
+.lm-embedding-card__dim,
+.lm-embedding-card__norm {
   flex-shrink: 0;
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 1.15rem;
@@ -1265,19 +1954,16 @@ defineExpose({ getCodeSnapshot })
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 1.15rem;
   line-height: 1.65;
+  font-variant-numeric: tabular-nums;
   color: var(--c-default);
   background: var(--c-fill-2);
   border: 1px solid var(--c-line);
   border-radius: 0.6rem;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 .lm-embedding-card__values--expanded {
   max-height: 22rem;
   overflow-y: auto;
-  white-space: normal;
-  overflow-wrap: anywhere;
 }
 .lm-embedding-card__more {
   align-self: flex-start;
@@ -1301,6 +1987,48 @@ defineExpose({ getCodeSnapshot })
   width: 100%;
   max-width: 96rem;
   margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 0.8rem;
+}
+.lm-embedding-studio__smoke-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem;
+}
+.lm-embedding-studio__smoke-label {
+  font-size: 1.15rem;
+  font-weight: 500;
+  color: var(--c-secondary);
+  white-space: nowrap;
+}
+.lm-embedding-studio__smoke-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem;
+}
+.lm-embedding-studio__smoke-chip {
+  padding: 0.25rem 0.9rem;
+  font-size: 1.2rem;
+  line-height: 1.45;
+  color: var(--c-default);
+  cursor: pointer;
+  background: var(--c-fill-4);
+  border: 1px solid var(--c-line-strong);
+  border-radius: 0.5rem;
+  transition: color 0.15s ease, border-color 0.15s ease, background-color 0.15s ease;
+}
+.lm-embedding-studio__smoke-chip:hover:not(.lm-embedding-studio__smoke-chip--active) {
+  color: var(--c-strong);
+  border-color: var(--c-primary-edge);
+}
+.lm-embedding-studio__smoke-chip--active {
+  color: var(--c-primary-text);
+  background: var(--c-primary-tint);
+  border-color: var(--c-primary-edge);
+  font-weight: 500;
 }
 .lm-embedding-studio__composer-box {
   width: 100%;
@@ -1324,6 +2052,24 @@ defineExpose({ getCodeSnapshot })
   background: var(--c-fill-2);
   border-color: var(--c-line-strong);
   cursor: not-allowed;
+}
+.lm-embedding-studio__override-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  padding: 0.5rem 0.8rem;
+  margin-bottom: 0.2rem;
+  font-size: 1.15rem;
+  color: var(--c-warning-text);
+  background: rgba(var(--n-warning-color), 0.08);
+  border-radius: 0.5rem;
+}
+.lm-embedding-studio__override-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
 }
 .lm-embedding-studio__input {
   --n-color: transparent;
@@ -1449,8 +2195,12 @@ defineExpose({ getCodeSnapshot })
 }
 
 @media (max-width: 767px) {
-  .lm-embedding-studio__result-head {
+  .lm-embedding-card__head {
     flex-wrap: wrap;
+  }
+  .lm-embedding-card__metrics {
+    width: 100%;
+    justify-content: flex-end;
   }
   .lm-playground__panel {
     position: fixed;
@@ -1485,5 +2235,20 @@ defineExpose({ getCodeSnapshot })
     opacity: 0.4;
     transform: scale(1.3);
   }
+}
+@keyframes lm-emb-slide {
+  0% {
+    left: -35%;
+  }
+  100% {
+    left: 100%;
+  }
+}
+</style>
+
+<style>
+/* 暗色模式下实心主色基准徽标文字保持高对比亮白，避免 --c-inverse 反转成深底字 */
+html.dark .lm-embedding-card__index--base {
+  color: var(--c-strong);
 }
 </style>

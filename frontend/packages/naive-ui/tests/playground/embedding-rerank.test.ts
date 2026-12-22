@@ -17,6 +17,12 @@ import {
   type PlaygroundEmbeddingSender,
   type PlaygroundRerankSender,
 } from '../../src'
+import {
+  computeCosineSimilarity,
+  computeL2Norm,
+  computeRankDelta,
+  resolveRerankScoreScale,
+} from '../../src/components/playground/shared/vector-math'
 import { mountWithProvider } from '../helpers/mount'
 
 /** 将浮点数组编码为小端序 IEEE 754 float32 的 base64 字符串。 */
@@ -552,5 +558,143 @@ describe('LmPlayground 向量调试 / 重排调试集成渲染', () => {
     expect(drawerText).toContain('POST /v1/rerank')
     expect(drawerText).toContain('向量检索')
     expect(drawerText).toContain('LLMPOD_API_KEY')
+  })
+
+  it('vector-math 工具函数: 余弦相似度、L2 范数、绝对/Logit 分数尺度与排名位次差', () => {
+    expect(computeL2Norm([3, 4])).toBeCloseTo(5, 6)
+    expect(computeCosineSimilarity([1, 0], [1, 0])).toBeCloseTo(1, 6)
+    expect(computeCosineSimilarity([1, 0], [0, 1])).toBeCloseTo(0, 6)
+    expect(computeCosineSimilarity([1, 0], [-1, 0])).toBeCloseTo(-1, 6)
+    expect(computeCosineSimilarity([1, 0], [1, 0, 0])).toBeNull()
+    expect(computeCosineSimilarity([0, 0], [1, 0])).toBeNull()
+
+    // 概率区间 [0, 1] 使用绝对映射，极低高分不会虚高成 100%
+    const lowScale = resolveRerankScoreScale([0.08, 0.02])
+    expect(lowScale.mode).toBe('absolute')
+    expect(lowScale.toPercent(0.08)).toBe(8)
+    expect(lowScale.level(0.08)).toBe('low')
+
+    // 含负分 / >1 原始 logit 时自动切为 min-max 相对占比
+    const logitScale = resolveRerankScoreScale([2.5, -1.5, -3.5])
+    expect(logitScale.mode).toBe('logit')
+    expect(logitScale.toPercent(2.5)).toBe(100)
+    expect(logitScale.toPercent(-3.5)).toBe(6)
+
+    expect(computeRankDelta(3, 0)).toBe(3)
+    expect(computeRankDelta(0, 2)).toBe(-2)
+    expect(computeRankDelta(1, 1)).toBe(0)
+  })
+
+  it('向量调试优化 UX: 多条有效向量渲染余弦相似度矩阵/L2 范数，JSON 覆盖在输入区显式提醒并可一键切回', async () => {
+    const embeddingSender = vi.fn<PlaygroundEmbeddingSender>(async ({ payload }) => ({
+      model: String(payload.model),
+      items: [
+        { index: 0, values: [1, 0, 0, 0], decodeFailed: false },
+        { index: 1, values: [0.8, 0.6, 0, 0], decodeFailed: false },
+        { index: 2, values: [0, 0, 1, 0], decodeFailed: false },
+      ],
+      requestId: 'req-sim-1',
+      rawResponse: { model: payload.model, data: [] },
+    }))
+
+    const wrapper = trackWrapper(
+      mountWithProvider(() =>
+        h(LmPlayground, {
+          mode: 'embedding',
+          models: [{ label: 'bge-m3', value: 'bge-m3', mode: 'embedding' }],
+          sender: vi.fn(async () => {}),
+          embeddingSender,
+        }),
+      ),
+    )
+    await flushTicks()
+
+    // 点击分段按钮切换 base64 与快捷维度 256
+    const segBtns = wrapper.findAll('.lm-embedding-studio__mini-btn')
+    await segBtns[2].trigger('click')
+    const dimChips = wrapper.findAll('.lm-embedding-studio__dim-chip')
+    await dimChips[0].trigger('click')
+
+    // 点击场景预设并发送
+    await wrapper.find('.lm-embedding-studio__smoke-chip').trigger('click')
+    await wrapper.find('.lm-embedding-studio__send-btn').trigger('click')
+    await flushPromises()
+    await flushTicks()
+
+    expect(embeddingSender.mock.calls[0][0].payload).toMatchObject({
+      model: 'bge-m3',
+      encoding_format: 'base64',
+      dimensions: 256,
+    })
+
+    // 渲染余弦相似度矩阵 + 基准对比 + L2 范数
+    expect(wrapper.find('.lm-embedding-sim').exists()).toBe(true)
+    expect(wrapper.find('.lm-embedding-sim__table').text()).toContain('0.8000')
+    expect(wrapper.find('.lm-embedding-card__norm').text()).toContain('‖v‖ 1.000')
+
+    // 切换基准向量到 #1
+    const baseBtns = wrapper.findAll('.lm-embedding-sim__base-btn')
+    await baseBtns[1].trigger('click')
+    await nextTick()
+    expect(wrapper.find('.lm-embedding-sim__hint').text()).toContain('当前基准 #1')
+
+    // 编辑原始 JSON 后底部出现覆盖提醒条，点击「切回表单模式」清除覆盖
+    await wrapper.find('.lm-embedding-studio__collapse-trigger').trigger('click')
+    await nextTick()
+    await wrapper
+      .find('.lm-embedding-studio__raw-json textarea')
+      .setValue('{"model":"bge-m3","input":"override"}')
+    await nextTick()
+    expect(wrapper.find('.lm-embedding-studio__override-banner').exists()).toBe(true)
+    await wrapper.find('.lm-embedding-studio__override-banner button').trigger('click')
+    await nextTick()
+    expect(wrapper.find('.lm-embedding-studio__override-banner').exists()).toBe(false)
+  })
+
+  it('重排调试优化 UX: 位次升降标识、独立 Query 展示、top_n 未入选折叠与 Logit 相对占比提示', async () => {
+    const rerankSender = vi.fn<PlaygroundRerankSender>(async ({ payload }) => ({
+      model: String(payload.model),
+      results: [
+        { index: 2, relevanceScore: 1.85 },
+        { index: 0, relevanceScore: -0.45 },
+      ],
+      requestId: 'req-rr-opt',
+      rawResponse: { model: payload.model, results: [] },
+    }))
+
+    const wrapper = trackWrapper(
+      mountWithProvider(() =>
+        h(LmPlayground, {
+          mode: 'rerank',
+          models: [{ label: 'bge-reranker-v2-m3', value: 'bge-reranker-v2-m3', mode: 'rerank' }],
+          sender: vi.fn(async () => {}),
+          rerankSender,
+        }),
+      ),
+    )
+    await flushTicks()
+
+    await wrapper.find('.lm-rerank-studio__query-input input').setValue('KV cache 原理')
+    await wrapper
+      .find('.lm-rerank-studio__docs-input textarea')
+      .setValue('文档零\n文档一（被 top_n 过滤）\n文档二（最相关）')
+    await wrapper.find('.lm-rerank-studio__send-btn').trigger('click')
+    await flushPromises()
+    await flushTicks()
+
+    // 独立 Query 上下文条 + Logit 尺度提示
+    expect(wrapper.find('.lm-rerank-studio__query-banner').text()).toContain('KV cache 原理')
+    expect(wrapper.find('.lm-rerank-studio__scale-tag').text()).toContain('Logit 相对占比')
+
+    // 位次变化：原 #2 -> 第 1 名 (↑2)，原 #0 -> 第 2 名 (↓1)
+    const rows = wrapper.findAll('.lm-rerank-row')
+    expect(rows[0].find('.lm-rerank-row__delta').text()).toBe('↑2')
+    expect(rows[1].find('.lm-rerank-row__delta').text()).toBe('↓1')
+
+    // top_n 截断未入选区折叠 -> 展开看到 原 #1
+    expect(wrapper.find('.lm-rerank-studio__filtered').text()).toContain('1 篇未入选')
+    await wrapper.find('.lm-rerank-studio__filtered-toggle').trigger('click')
+    await nextTick()
+    expect(wrapper.find('.lm-rerank-studio__filtered-list').text()).toContain('文档一（被 top_n 过滤）')
   })
 })
