@@ -207,3 +207,23 @@ export const PLAYGROUND_VOICE_DESIGN_PRESETS: PlaygroundVoiceDesignPreset[] = [
       'Welcome to the LLMPod Audio Studio. With unified voice design and realtime streaming, every application can speak with its own signature voice.',
   },
 ]
+
+// ============================================================
+// 向量调试 / 重排调试示例数据
+// ============================================================
+
+/** 向量调试默认示例文本(一行一条)。 */
+export const PLAYGROUND_EMBEDDING_EXAMPLE =
+  '今天天气怎么样\n帮我写一段产品介绍\n如何学习向量检索'
+
+/** 重排调试默认示例查询与候选文档。 */
+export const PLAYGROUND_RERANK_EXAMPLE = {
+  query: '如何学习向量检索',
+  documents: [
+    '向量检索是通过将文本转化为向量，在向量数据库中查找最相似结果的技术。',
+    '今天天气晴朗，适合出门散步。',
+    '学习向量检索可以先理解 Embedding 原理，再实践相似度计算与召回排序。',
+    '机器学习入门需要掌握线性代数和概率论基础。',
+  ].join('\n'),
+} as const
+

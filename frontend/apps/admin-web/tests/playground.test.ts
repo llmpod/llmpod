@@ -20,6 +20,8 @@ vi.mock('@repo/naive-ui', async (importOriginal) => {
       synthesize: vi.fn(),
       cloneVoice: vi.fn(),
     })),
+    createEmbeddingSender: vi.fn(() => vi.fn()),
+    createRerankSender: vi.fn(() => vi.fn()),
     createVideoSender: vi.fn(() => vi.fn()),
   }
 })
@@ -35,7 +37,13 @@ vi.mock('@/store/auth', () => {
   return { useAuthStore: () => auth, __auth: auth }
 })
 
-import { createAudioSender, createChatSender, createImageSender } from '@repo/naive-ui'
+import {
+  createAudioSender,
+  createChatSender,
+  createEmbeddingSender,
+  createImageSender,
+  createRerankSender,
+} from '@repo/naive-ui'
 import { message } from '@repo/hooks'
 import { listEndpoints } from '@/api/endpoint'
 import { listPublishes } from '@/api/publish'
@@ -104,17 +112,22 @@ function senderOptions() {
 }
 
 describe('playground useController', () => {
-  it('onMounted 拉取模型列表:已发布 ∩ 可对话调试类别,取路由名', async () => {
+  it('onMounted 拉取模型列表:已发布 ∩ 可在线调试类别,取路由名', async () => {
     const { controller, wrapper } = mountController()
     await flushPromises()
 
-    expect(controller.models.value.map((item) => item.value)).toEqual(['deepseek-v3', 'qwen-vl'])
+    expect(controller.models.value.map((item) => item.value)).toEqual([
+      'deepseek-v3',
+      'qwen-vl',
+      'bge-m3',
+    ])
     // 模型元数据透传:切换模型时自动填充思考强度
     expect(controller.models.value[0]).toMatchObject({
       label: 'deepseek-v3',
       reasoning: true,
     })
     expect(controller.models.value[1]).toMatchObject({ reasoning: false })
+    expect(controller.models.value[2]).toMatchObject({ mode: 'embedding', modelType: 'embedding' })
     expect(message.error).not.toHaveBeenCalled()
     wrapper.unmount()
   })
@@ -149,7 +162,7 @@ describe('playground useController', () => {
     wrapper.unmount()
   })
 
-  it('多模态扩展:同时纳入已发布的图像与语音(stt/tts)模型,隐藏视频并按 ?tab= 同步工坊', async () => {
+  it('多模态扩展:同时纳入已发布的图像、语音(stt/tts)、向量与重排模型,隐藏视频并按 ?tab= 同步工坊', async () => {
     routerState.query = { tab: 'audio' }
     vi.mocked(listPublishes).mockResolvedValue([
       ...publishFixtures,
@@ -166,6 +179,10 @@ describe('playground useController', () => {
         bindings: [],
       },
       {
+        route: { name: 'bge-reranker-v2-m3', status: 'published', model_type: 'rerank', tags: [] },
+        bindings: [],
+      },
+      {
         route: { name: 'wan2.2', status: 'published', model_type: 'video', tags: [] },
         bindings: [],
       },
@@ -178,15 +195,25 @@ describe('playground useController', () => {
     expect(controller.models.value.map((m) => `${m.value}:${m.mode}`)).toEqual([
       'deepseek-v3:chat',
       'qwen-vl:chat',
+      'bge-m3:embedding',
       'flux-pro:image',
       'whisper-v3:audio',
       'qwen3-tts:audio',
+      'bge-reranker-v2-m3:rerank',
     ])
     expect(createImageSender).toHaveBeenCalledTimes(1)
     expect(createAudioSender).toHaveBeenCalledTimes(1)
+    expect(createEmbeddingSender).toHaveBeenCalledTimes(1)
+    expect(createRerankSender).toHaveBeenCalledTimes(1)
     expect(createAudioSender).toHaveBeenCalledWith(
       expect.objectContaining({ sharedPlatformKey: true }),
     )
+
+    controller.activeMode.value = 'embedding'
+    expect(routerState.replace).toHaveBeenCalledWith({ query: { tab: 'embedding' } })
+
+    controller.activeMode.value = 'rerank'
+    expect(routerState.replace).toHaveBeenCalledWith({ query: { tab: 'rerank' } })
 
     controller.activeMode.value = 'image'
     expect(routerState.replace).toHaveBeenCalledWith({ query: { tab: 'image' } })
@@ -201,7 +228,7 @@ describe('playground useController', () => {
     const hidden = mountController()
     await flushPromises()
     expect(hidden.controller.activeMode.value).toBe('chat')
-    expect(searchTabs.map((t) => t.tab)).toEqual(['image', 'audio'])
+    expect(searchTabs.map((t) => t.tab)).toEqual(['image', 'audio', 'embedding', 'rerank'])
     const audioTab = searchTabs.find((t) => t.tab === 'audio')
     const imageTab = searchTabs.find((t) => t.tab === 'image')
     expect(audioTab?.keywords).toEqual(

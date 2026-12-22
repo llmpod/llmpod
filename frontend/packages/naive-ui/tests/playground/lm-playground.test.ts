@@ -284,18 +284,18 @@ describe('LmPlayground 窄屏(≤767px)参数面板抽屉', () => {
 })
 
 describe('LmPlayground 多模态工坊切换与路由自动定位', () => {
-  it('resolvePlaygroundMode:精确映射 llm/multimodal/image/stt/tts,隐藏 video 并排除 embedding/rerank', () => {
+  it('resolvePlaygroundMode:精确映射 llm/multimodal/image/stt/tts/embedding/rerank,隐藏 video', () => {
     expect(resolvePlaygroundMode('llm')).toBe('chat')
     expect(resolvePlaygroundMode('multimodal')).toBe('chat')
     expect(resolvePlaygroundMode('image')).toBe('image')
     expect(resolvePlaygroundMode('stt')).toBe('audio')
     expect(resolvePlaygroundMode('tts')).toBe('audio')
+    expect(resolvePlaygroundMode('embedding')).toBe('embedding')
+    expect(resolvePlaygroundMode('rerank')).toBe('rerank')
     expect(resolvePlaygroundMode('video')).toBeNull()
-    expect(resolvePlaygroundMode('embedding')).toBeNull()
-    expect(resolvePlaygroundMode('rerank')).toBeNull()
   })
 
-  it('默认顶栏仅展示文本对话/图像生成/语音调试(隐藏视频生成),图像页默认开放图生图/编辑入口', async () => {
+  it('默认顶栏展示文本对话/图像生成/语音调试/向量调试/重排调试(隐藏视频生成),图像页默认开放图生图/编辑入口', async () => {
     const { wrapper } = mountPlayground({
       models: [
         { label: 'deepseek-r1', value: 'deepseek-r1', mode: 'chat' },
@@ -307,7 +307,7 @@ describe('LmPlayground 多模态工坊切换与路由自动定位', () => {
 
     // 顶栏不含「视频生成」页签
     const tabNames = wrapper.findAll('.n-tabs-tab').map((el) => el.attributes('data-name'))
-    expect(tabNames).toEqual(['chat', 'image', 'audio'])
+    expect(tabNames).toEqual(['chat', 'image', 'audio', 'embedding', 'rerank'])
 
     await composerTextarea(wrapper).setValue('保留这段草稿')
 

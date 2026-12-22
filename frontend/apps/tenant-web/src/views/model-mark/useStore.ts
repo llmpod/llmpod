@@ -191,6 +191,26 @@ export function modelApiEndpoints(
       },
     ]
   }
+  if (modelType === 'embedding') {
+    return [
+      {
+        key: 'embeddings',
+        label: 'OpenAI',
+        path: 'POST /v1/embeddings',
+        protocol: 'openai',
+      },
+    ]
+  }
+  if (modelType === 'rerank') {
+    return [
+      {
+        key: 'rerank',
+        label: 'OpenAI',
+        path: 'POST /v1/rerank',
+        protocol: 'openai',
+      },
+    ]
+  }
   return [
     { key: 'openai', label: 'OpenAI', path: 'POST /v1/chat/completions', protocol: 'openai' },
     {

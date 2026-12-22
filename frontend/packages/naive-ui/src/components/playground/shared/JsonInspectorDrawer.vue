@@ -10,12 +10,14 @@ interface Props {
   show: boolean
   title?: string
   subtitle?: string
+  hint?: string
   payload: Record<string, unknown> | null | undefined
 }
 
 const props = withDefaults(defineProps<Props>(), {
   title: '完整 JSON 响应',
   subtitle: '',
+  hint: '超长 base64 图像字段已自动脱敏摘要',
 })
 
 const emit = defineEmits<{
@@ -89,7 +91,7 @@ onBeforeUnmount(() => clearTimeout(copyTimer))
 
       <template #footer>
         <div class="lm-json-drawer__footer">
-          <span class="lm-json-drawer__hint">超长 base64 图像字段已自动脱敏摘要</span>
+          <span class="lm-json-drawer__hint">{{ hint }}</span>
           <n-button type="primary" size="small" @click="handleCopy">
             <template #icon>
               <n-icon :component="copied ? CheckmarkOutline : CopyOutline" />

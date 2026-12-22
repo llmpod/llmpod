@@ -1,14 +1,30 @@
 export { default as LmPlayground } from './LmPlayground.vue'
 export { AudioGatewayError, createAudioSender } from './audio-sender'
 export { createChatSender, toOpenAIBaseURL } from './chat-sender'
+export {
+  buildEmbeddingPayload,
+  createEmbeddingSender,
+  decodeBase64Float32,
+  parseEmbeddingInputLines,
+  sanitizeEmbeddingRawResponse,
+} from './embedding-sender'
 export { createImageSender } from './image-sender'
+export {
+  buildRerankPayload,
+  createRerankSender,
+  parseRerankDocumentLines,
+} from './rerank-sender'
 export { createVideoSender } from './video-sender'
 export {
   buildAudioCodeSnapshot,
   buildChatCodeSnapshot,
+  buildEmbeddingCodeSnapshot,
   buildImageCodeSnapshot,
+  buildRerankCodeSnapshot,
   buildVideoCodeSnapshot,
 } from './shared/code-snippets'
+export { parseRawJsonPayload } from './shared/raw-json'
+export type { RawJsonParseResult } from './shared/raw-json'
 export {
   canRedoMask,
   canUndoMask,
@@ -66,8 +82,10 @@ export type {
 export { splitReasoning } from './parse-reasoning'
 export {
   PLAYGROUND_AUDIO_LANGUAGES,
+  PLAYGROUND_EMBEDDING_EXAMPLE,
   PLAYGROUND_IMAGE_PRESETS,
   PLAYGROUND_PRESETS,
+  PLAYGROUND_RERANK_EXAMPLE,
   PLAYGROUND_TTS_PRESETS,
   PLAYGROUND_VIDEO_PRESETS,
   PLAYGROUND_VOICE_DESIGN_PRESETS,
@@ -136,9 +154,19 @@ export {
   resolveInitialAudioSubMode,
   useAudioPlayground,
 } from './useAudioPlayground'
+export {
+  PLAYGROUND_DEFAULT_EMBEDDING_PARAMS,
+  useEmbeddingPlayground,
+} from './useEmbeddingPlayground'
+export {
+  PLAYGROUND_DEFAULT_RERANK_PARAMS,
+  useRerankPlayground,
+} from './useRerankPlayground'
 export type { CreateAudioSenderOptions } from './audio-sender'
 export type { CreateChatSenderOptions } from './chat-sender'
+export type { CreateEmbeddingSenderOptions } from './embedding-sender'
 export type { CreateImageSenderOptions } from './image-sender'
+export type { CreateRerankSenderOptions } from './rerank-sender'
 export type { CreateVideoSenderOptions } from './video-sender'
 export type { SplitReasoningResult } from './parse-reasoning'
 export type {
@@ -172,6 +200,14 @@ export type {
   PlaygroundCodeLanguage,
   PlaygroundCodeSnapshot,
   PlaygroundCodeVariant,
+  PlaygroundEmbeddingEncodingFormat,
+  PlaygroundEmbeddingItem,
+  PlaygroundEmbeddingParams,
+  PlaygroundEmbeddingRequest,
+  PlaygroundEmbeddingResult,
+  PlaygroundEmbeddingRunState,
+  PlaygroundEmbeddingSender,
+  PlaygroundEmbeddingUsage,
   PlaygroundErrorDetail,
   PlaygroundGeneratedImage,
   PlaygroundImageBatch,
@@ -187,6 +223,14 @@ export type {
   PlaygroundModelOption,
   PlaygroundParams,
   PlaygroundReasoningEffort,
+  PlaygroundRerankItem,
+  PlaygroundRerankParams,
+  PlaygroundRerankRequest,
+  PlaygroundRerankResult,
+  PlaygroundRerankReturnDocs,
+  PlaygroundRerankRunState,
+  PlaygroundRerankSender,
+  PlaygroundRerankUsage,
   PlaygroundTtsParams,
   PlaygroundTtsRecord,
   PlaygroundTtsRequest,
@@ -215,11 +259,13 @@ export {
   PLAYGROUND_AUDIO_MODEL_TYPES,
   PLAYGROUND_AUDIO_SUB_MODES,
   PLAYGROUND_CHAT_MODEL_TYPES,
+  PLAYGROUND_EMBEDDING_MODEL_TYPES,
   PLAYGROUND_IMAGE_ASPECT_RATIOS,
   PLAYGROUND_IMAGE_MODEL_TYPES,
   PLAYGROUND_MODEL_TYPES,
   PLAYGROUND_MODES,
   PLAYGROUND_REASONING_EFFORT_OPTIONS,
+  PLAYGROUND_RERANK_MODEL_TYPES,
   PLAYGROUND_VIDEO_ASPECT_RATIOS,
   PLAYGROUND_VIDEO_CAMERA_OPTIONS,
   PLAYGROUND_VIDEO_MODEL_TYPES,

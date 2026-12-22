@@ -7,6 +7,8 @@ const {
   sender,
   imageSender,
   audioSender,
+  embeddingSender,
+  rerankSender,
   videoSender,
   codeBaseUrl,
   goModelRelease,
@@ -22,6 +24,8 @@ const {
       :sender="sender"
       :image-sender="imageSender"
       :audio-sender="audioSender"
+      :embedding-sender="embeddingSender"
+      :rerank-sender="rerankSender"
       :video-sender="videoSender"
       :code-base-url="codeBaseUrl"
       :initial-model="initialModel"
@@ -34,6 +38,16 @@ const {
         </n-button>
       </template>
       <template #audio-empty>
+        <n-button size="small" type="primary" @click="goModelRelease">
+          前往发布中心
+        </n-button>
+      </template>
+      <template #embedding-empty>
+        <n-button size="small" type="primary" @click="goModelRelease">
+          前往发布中心
+        </n-button>
+      </template>
+      <template #rerank-empty>
         <n-button size="small" type="primary" @click="goModelRelease">
           前往发布中心
         </n-button>

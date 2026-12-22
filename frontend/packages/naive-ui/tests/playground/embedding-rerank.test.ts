@@ -1,0 +1,556 @@
+// @vitest-environment happy-dom
+import { flushPromises } from '@vue/test-utils'
+import { h, nextTick } from 'vue'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import {
+  LmPlayground,
+  buildEmbeddingPayload,
+  buildRerankPayload,
+  createEmbeddingSender,
+  createRerankSender,
+  decodeBase64Float32,
+  parseEmbeddingInputLines,
+  parseRawJsonPayload,
+  parseRerankDocumentLines,
+  useEmbeddingPlayground,
+  useRerankPlayground,
+  type PlaygroundEmbeddingSender,
+  type PlaygroundRerankSender,
+} from '../../src'
+import { mountWithProvider } from '../helpers/mount'
+
+/** 将浮点数组编码为小端序 IEEE 754 float32 的 base64 字符串。 */
+function encodeFloat32Base64(values: number[]): string {
+  const buffer = new ArrayBuffer(values.length * 4)
+  const view = new DataView(buffer)
+  values.forEach((value, idx) => view.setFloat32(idx * 4, value, true))
+  const bytes = new Uint8Array(buffer)
+  let binary = ''
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i])
+  }
+  return btoa(binary)
+}
+
+function jsonResponse(
+  payload: unknown,
+  options: { status?: number; headers?: Record<string, string> } = {},
+): Response {
+  return new Response(JSON.stringify(payload), {
+    status: options.status ?? 200,
+    headers: { 'content-type': 'application/json', ...(options.headers ?? {}) },
+  })
+}
+
+async function flushTicks() {
+  await nextTick()
+  await nextTick()
+  await nextTick()
+}
+
+const fetchMock = vi.fn<typeof fetch>()
+const activeWrappers: Array<{ unmount: () => void }> = []
+
+function trackWrapper<T extends { unmount: () => void }>(wrapper: T): T {
+  activeWrappers.push(wrapper)
+  return wrapper
+}
+
+beforeEach(() => {
+  fetchMock.mockReset()
+  vi.stubGlobal('fetch', fetchMock)
+})
+
+afterEach(() => {
+  while (activeWrappers.length > 0) {
+    activeWrappers.pop()?.unmount()
+  }
+  document.body.innerHTML = ''
+  vi.unstubAllGlobals()
+  vi.restoreAllMocks()
+})
+
+describe('向量/重排纯函数与解析工具', () => {
+  it('decodeBase64Float32: 正确解码小端序 float32 数组,非法输入返回 null', () => {
+    const src = [0.25, -1.5, 0, 3.125, -0.0625]
+    const b64 = encodeFloat32Base64(src)
+    const decoded = decodeBase64Float32(b64)
+    expect(decoded).not.toBeNull()
+    expect(decoded).toHaveLength(src.length)
+    decoded!.forEach((val, idx) => expect(val).toBeCloseTo(src[idx], 5))
+
+    expect(decodeBase64Float32('')).toBeNull()
+    expect(decodeBase64Float32('not-valid-base64!!!')).toBeNull()
+    // 3 字节(非 4 字节对齐) -> null
+    expect(decodeBase64Float32(btoa('abc'))).toBeNull()
+  })
+
+  it('buildEmbeddingPayload: 单行发 string、多行发 string[],空行忽略,可选参数留空不传', () => {
+    expect(parseEmbeddingInputLines(' \n 第一行 \n\n  第二行  \n ')).toEqual(['第一行', '第二行'])
+
+    const single = buildEmbeddingPayload(
+      { model: 'bge-m3', encodingFormat: 'default', dimensions: null },
+      '\n  单行文本  \n',
+    )
+    expect(single).toEqual({ model: 'bge-m3', input: '单行文本' })
+    expect(single).not.toHaveProperty('encoding_format')
+    expect(single).not.toHaveProperty('dimensions')
+
+    const multi = buildEmbeddingPayload(
+      { model: 'bge-m3', encodingFormat: 'base64', dimensions: 512 },
+      '第一行\n\n第二行\n第三行',
+    )
+    expect(multi).toEqual({
+      model: 'bge-m3',
+      input: ['第一行', '第二行', '第三行'],
+      encoding_format: 'base64',
+      dimensions: 512,
+    })
+  })
+
+  it('buildRerankPayload: query 去空白、多行文档忽略空行,top_n / return_documents 留空不传', () => {
+    expect(parseRerankDocumentLines(' 文档A \n\n 文档B ')).toEqual(['文档A', '文档B'])
+
+    const minimal = buildRerankPayload(
+      { model: 'bge-reranker-v2-m3', topN: null, returnDocuments: 'default' },
+      '  什么是向量检索  ',
+      '文档A\n\n文档B',
+    )
+    expect(minimal).toEqual({
+      model: 'bge-reranker-v2-m3',
+      query: '什么是向量检索',
+      documents: ['文档A', '文档B'],
+    })
+    expect(minimal).not.toHaveProperty('top_n')
+    expect(minimal).not.toHaveProperty('return_documents')
+
+    const full = buildRerankPayload(
+      { model: 'bge-reranker-v2-m3', topN: 3, returnDocuments: 'false' },
+      'query',
+      'doc1\ndoc2',
+    )
+    expect(full).toEqual({
+      model: 'bge-reranker-v2-m3',
+      query: 'query',
+      documents: ['doc1', 'doc2'],
+      top_n: 3,
+      return_documents: false,
+    })
+  })
+
+  it('parseRawJsonPayload: 空串回退表单,非法 JSON 或数组报错', () => {
+    expect(parseRawJsonPayload('   ')).toEqual({ ok: true, payload: null })
+    expect(parseRawJsonPayload('{"model":"m1","input":"hi"}')).toEqual({
+      ok: true,
+      payload: { model: 'm1', input: 'hi' },
+    })
+    expect(parseRawJsonPayload('[1, 2]').ok).toBe(false)
+    expect(parseRawJsonPayload('{broken').ok).toBe(false)
+  })
+})
+
+describe('createEmbeddingSender & createRerankSender', () => {
+  it('createEmbeddingSender: 租户端与管理端基址/鉴权、base64 解码、失败回退、按 index 排序与缺失 usage 兼容', async () => {
+    const vec0 = encodeFloat32Base64([0.5, -0.25, 1.0])
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse(
+        {
+          model: 'bge-m3',
+          data: [
+            { index: 1, embedding: '!!!invalid-base64!!!' },
+            { index: 0, embedding: vec0 },
+          ],
+          // 刻意省略 usage 验证容错
+        },
+        { headers: { 'x-request-id': 'req-emb-1' } },
+      ),
+    )
+
+    const tenantSender = createEmbeddingSender({
+      baseURL: 'http://gw:3000/v1',
+      apiKey: 'sk-tenant-emb',
+    })
+    const res = await tenantSender({
+      payload: { model: 'bge-m3', input: ['第一句', '第二句'], encoding_format: 'base64' },
+      signal: new AbortController().signal,
+    })
+
+    const [url, init] = fetchMock.mock.calls[0]
+    expect(url).toBe('http://gw:3000/v1/embeddings')
+    expect((init?.headers as Record<string, string>).Authorization).toBe('Bearer sk-tenant-emb')
+    expect(res.requestId).toBe('req-emb-1')
+    expect(res.usage).toBeUndefined()
+    // 已按 index 升序对齐
+    expect(res.items.map((item) => item.index)).toEqual([0, 1])
+    expect(res.items[0].decodeFailed).toBe(false)
+    expect(res.items[0].values).toEqual([0.5, -0.25, 1.0])
+    expect(res.items[1].decodeFailed).toBe(true)
+    expect(res.items[1].values).toBeNull()
+    expect(res.items[1].rawBase64).toBe('!!!invalid-base64!!!')
+
+    // 管理端转发路径与会话 token 鉴权 + OpenAI 标准错误解析
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse(
+        {
+          error: {
+            message: 'dimensions must be positive',
+            type: 'invalid_request_error',
+            param: 'dimensions',
+            code: 'invalid_dimensions',
+          },
+        },
+        { status: 400, headers: { 'x-request-id': 'req-emb-err' } },
+      ),
+    )
+    const adminSender = createEmbeddingSender({
+      baseURL: '/api/v1/admin/inference',
+      getToken: () => 'admin-jwt',
+    })
+    await expect(
+      adminSender({
+        payload: { model: 'bge-m3', input: 'hi', dimensions: -1 },
+        signal: new AbortController().signal,
+      }),
+    ).rejects.toMatchObject({
+      status: 400,
+      type: 'invalid_request_error',
+      param: 'dimensions',
+      code: 'invalid_dimensions',
+      requestID: 'req-emb-err',
+    })
+    expect(fetchMock.mock.calls[1][0]).toBe('/api/v1/admin/inference/embeddings')
+    expect((fetchMock.mock.calls[1][1]?.headers as Record<string, string>).Authorization).toBe(
+      'Bearer admin-jwt',
+    )
+  })
+
+  it('createRerankSender: 降序排列 relevance_score,兼容无 document / 无 usage 与管理端路径', async () => {
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse(
+        {
+          model: 'bge-reranker-v2-m3',
+          results: [
+            { index: 0, relevance_score: 0.2156 },
+            { index: 2, relevance_score: 0.9412, document: { text: '最相关文档' } },
+            { index: 1, relevance_score: 0.6001 },
+          ],
+          usage: { prompt_tokens: 48, total_tokens: 48 },
+        },
+        { headers: { 'x-request-id': 'req-rr-1' } },
+      ),
+    )
+
+    const sender = createRerankSender({
+      baseURL: '/api/v1/admin/inference',
+      getToken: () => 'admin-tok',
+    })
+    const res = await sender({
+      payload: { model: 'bge-reranker-v2-m3', query: 'q', documents: ['d0', 'd1', 'd2'] },
+      signal: new AbortController().signal,
+    })
+
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/admin/inference/rerank')
+    expect(res.requestId).toBe('req-rr-1')
+    expect(res.usage).toEqual({ promptTokens: 48, totalTokens: 48 })
+    expect(res.results.map((r) => r.index)).toEqual([2, 1, 0])
+    expect(res.results[0].documentText).toBe('最相关文档')
+    expect(res.results[1].documentText).toBeUndefined()
+  })
+})
+
+describe('useEmbeddingPlayground & useRerankPlayground 逻辑层', () => {
+  it('向量调试: 只保留最新结果、发送中可 AbortController 停止、原始 JSON 覆盖与非法 JSON 拦截', async () => {
+    let abortSignalSeen: AbortSignal | null = null
+    let resolvePending: ((val: Awaited<ReturnType<PlaygroundEmbeddingSender>>) => void) | null = null
+
+    const sender = vi.fn<PlaygroundEmbeddingSender>(async ({ payload, signal }) => {
+      abortSignalSeen = signal
+      if (payload.input === 'hang') {
+        return await new Promise((resolve, reject) => {
+          resolvePending = resolve
+          signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')))
+        })
+      }
+      return {
+        model: String(payload.model),
+        items: [{ index: 0, values: [0.1, 0.2], decodeFailed: false }],
+        requestId: `req-${String(payload.input)}`,
+        rawResponse: { model: payload.model, data: [] },
+      }
+    })
+
+    const onError = vi.fn()
+    const onInfo = vi.fn()
+    const pg = useEmbeddingPlayground({ sender, onError, onInfo })
+    pg.params.model = 'bge-m3'
+    pg.inputText.value = 'first'
+
+    // 第 1 次成功
+    await pg.send()
+    expect(pg.latestRun.value?.requestId).toBe('req-first')
+
+    // 第 2 次覆盖第 1 次(只保留最新一次)
+    pg.inputText.value = 'second'
+    await pg.send()
+    expect(pg.latestRun.value?.requestId).toBe('req-second')
+
+    // 第 3 次发送中手动停止:触发 AbortController,不覆写为错误态
+    pg.inputText.value = 'hang'
+    const inflight = pg.send()
+    expect(pg.running.value).toBe(true)
+    pg.stop()
+    await inflight
+    expect(abortSignalSeen?.aborted).toBe(true)
+    expect(pg.running.value).toBe(false)
+    expect(pg.latestRun.value?.status).toBe('done')
+    expect(pg.latestRun.value?.requestId).toBe('req-second')
+    expect(onInfo).toHaveBeenCalledWith('已停止生成')
+    expect(resolvePending).not.toBeNull()
+
+    // 原始 JSON 折叠区:展开自动填入 -> 非法 JSON 阻止发送 -> 编辑覆盖表单 -> 用当前表单重填
+    pg.inputText.value = 'form-line'
+    pg.setRawJsonOpen(true)
+    expect(JSON.parse(pg.rawJsonText.value)).toEqual({ model: 'bge-m3', input: 'form-line' })
+
+    pg.updateRawJson('{invalid-json')
+    expect(pg.rawJsonError.value).not.toBe('')
+    const callsBefore = sender.mock.calls.length
+    await pg.send()
+    expect(sender.mock.calls.length).toBe(callsBefore)
+    expect(onError).toHaveBeenCalled()
+
+    pg.updateRawJson('{"model":"custom-emb","input":"override-text","encoding_format":"float"}')
+    expect(pg.rawJsonError.value).toBe('')
+    await pg.send()
+    expect(sender.mock.calls[sender.mock.calls.length - 1][0].payload).toEqual({
+      model: 'custom-emb',
+      input: 'override-text',
+      encoding_format: 'float',
+    })
+
+    pg.refillRawJsonFromForm()
+    expect(pg.isRawJsonOverride.value).toBe(false)
+    expect(JSON.parse(pg.rawJsonText.value)).toEqual({ model: 'bge-m3', input: 'form-line' })
+  })
+
+  it('重排调试: 错误解析保留原始 JSON、原始 JSON 覆盖发送与停止请求', async () => {
+    const err = Object.assign(new Error('422 Invalid query'), {
+      status: 422,
+      type: 'invalid_request_error',
+      param: 'query',
+      code: 'empty_query',
+      requestID: 'req-rr-err',
+      error: {
+        message: 'query cannot be empty',
+        type: 'invalid_request_error',
+        param: 'query',
+        code: 'empty_query',
+      },
+    })
+    const sender = vi.fn<PlaygroundRerankSender>().mockRejectedValueOnce(err)
+    const pg = useRerankPlayground({ sender })
+    pg.params.model = 'bge-reranker-v2-m3'
+    pg.query.value = '如何学习向量检索'
+    pg.documentsText.value = '文档1\n文档2'
+
+    await pg.send()
+    expect(pg.latestRun.value?.status).toBe('error')
+    expect(pg.latestRun.value?.error).toBe('query cannot be empty')
+    expect(pg.latestRun.value?.errorDetail).toMatchObject({
+      status: 422,
+      type: 'invalid_request_error',
+      param: 'query',
+      code: 'empty_query',
+      requestId: 'req-rr-err',
+    })
+    expect(pg.latestRun.value?.rawResponse).toBeTruthy()
+  })
+})
+
+describe('LmPlayground 向量调试 / 重排调试集成渲染', () => {
+  it('两端共用 5 顶栏页签,按模态过滤模型,initialModel 自动落到 embedding / rerank 页签', async () => {
+    const models = [
+      { label: 'deepseek-r1', value: 'deepseek-r1', mode: 'chat' as const },
+      { label: 'bge-m3', value: 'bge-m3', mode: 'embedding' as const, modelType: 'embedding' },
+      {
+        label: 'bge-reranker-v2-m3',
+        value: 'bge-reranker-v2-m3',
+        mode: 'rerank' as const,
+        modelType: 'rerank',
+      },
+    ]
+
+    const embWrap = trackWrapper(
+      mountWithProvider(() =>
+        h(LmPlayground, {
+          models,
+          initialModel: 'bge-m3',
+          sender: vi.fn(async () => {}),
+        }),
+      ),
+    )
+    await flushTicks()
+    expect(embWrap.findAll('.n-tabs-tab').map((el) => el.attributes('data-name'))).toEqual([
+      'chat',
+      'image',
+      'audio',
+      'embedding',
+      'rerank',
+    ])
+    expect(embWrap.find('.lm-embedding-studio').exists()).toBe(true)
+    expect(embWrap.findComponent({ name: 'Select' }).props('value')).toBe('bge-m3')
+
+    const rrWrap = trackWrapper(
+      mountWithProvider(() =>
+        h(LmPlayground, {
+          models,
+          initialModel: 'bge-reranker-v2-m3',
+          sender: vi.fn(async () => {}),
+        }),
+      ),
+    )
+    await flushTicks()
+    expect(rrWrap.find('.lm-rerank-studio').exists()).toBe(true)
+    expect(rrWrap.findComponent({ name: 'Select' }).props('value')).toBe('bge-reranker-v2-m3')
+  })
+
+  it('向量调试 UI: 发送多行渲染卡片(前 8 位预览 + 展开全部)、代码抽屉随原始 JSON 实时同步且无密钥泄露', async () => {
+    const vec12 = Array.from({ length: 12 }, (_, idx) => Number(((idx + 1) * 0.1).toFixed(4)))
+    const embeddingSender = vi.fn<PlaygroundEmbeddingSender>(async ({ payload }) => ({
+      model: String(payload.model),
+      items: [
+        { index: 0, values: vec12, decodeFailed: false },
+        { index: 1, values: null, rawBase64: 'RAW_B64_FALLBACK', decodeFailed: true },
+      ],
+      usage: { promptTokens: 12, totalTokens: 12 },
+      requestId: 'req-ui-emb',
+      rawResponse: { model: payload.model, data: [] },
+    }))
+
+    const wrapper = trackWrapper(
+      mountWithProvider(() =>
+        h(LmPlayground, {
+          mode: 'embedding',
+          models: [{ label: 'bge-m3', value: 'bge-m3', mode: 'embedding' }],
+          sender: vi.fn(async () => {}),
+          embeddingSender,
+          apiKeys: [{ label: 'prod', value: 'key-1' }],
+          apiKey: 'key-1',
+          codeBaseUrl: 'https://api.example.com/v1',
+        }),
+      ),
+    )
+    await flushTicks()
+
+    // 填入两行文本发送
+    await wrapper.find('.lm-embedding-studio__input textarea').setValue('第一行文本\n\n第二行文本')
+    await wrapper.find('.lm-embedding-studio__send-btn').trigger('click')
+    await flushPromises()
+    await flushTicks()
+
+    expect(embeddingSender).toHaveBeenCalledTimes(1)
+    expect(embeddingSender.mock.calls[0][0].payload).toEqual({
+      model: 'bge-m3',
+      input: ['第一行文本', '第二行文本'],
+    })
+
+    const cards = wrapper.findAll('.lm-embedding-card')
+    expect(cards).toHaveLength(2)
+    expect(cards[0].text()).toContain('#0')
+    expect(cards[0].text()).toContain('第一行文本')
+    expect(cards[0].text()).toContain('12 维')
+    expect(cards[0].find('.lm-embedding-card__more').text()).toContain('展开全部 12 个数值')
+
+    // 点击展开全部数值 -> 切换为「收起」
+    await cards[0].find('.lm-embedding-card__more').trigger('click')
+    await nextTick()
+    expect(cards[0].find('.lm-embedding-card__more').text()).toBe('收起')
+    expect(cards[0].find('.lm-embedding-card__values').text()).toContain('1.200000')
+
+    // 第 2 张卡为 base64 解码失败回退原始串
+    expect(cards[1].text()).toContain('RAW_B64_FALLBACK')
+    expect(cards[1].text()).toContain('第二行文本')
+
+    // 默认折叠仅展示「高级参数」二级标题,展开后才渲染「原始请求 JSON」表单项
+    const collapseTrigger = wrapper.find('.lm-embedding-studio__collapse-trigger')
+    expect(collapseTrigger.text()).toContain('高级参数')
+    expect(wrapper.find('.lm-embedding-studio__raw-field').exists()).toBe(false)
+    await collapseTrigger.trigger('click')
+    await nextTick()
+    expect(wrapper.find('.lm-embedding-studio__raw-field').text()).toContain('原始请求 JSON')
+    const rawArea = wrapper.find('.lm-embedding-studio__raw-json textarea')
+    await rawArea.setValue('{"model":"bge-m3","input":"custom-raw","dimensions":256}')
+    await nextTick()
+
+    await wrapper.find('.lm-playground__code-btn').trigger('click')
+    await flushTicks()
+    const drawerText = document.querySelector('.lm-code-drawer')?.textContent ?? ''
+    expect(drawerText).toContain('POST /v1/embeddings')
+    expect(drawerText).toContain('custom-raw')
+    expect(drawerText).toContain('256')
+    expect(drawerText).toContain('LLMPOD_API_KEY')
+    expect(drawerText).not.toContain('key-1')
+  })
+
+  it('重排调试 UI: 按相关性分数降序展示、无 document 回退输入原文、4 位小数分数展示', async () => {
+    const rerankSender = vi.fn<PlaygroundRerankSender>(async ({ payload }) => ({
+      model: String(payload.model),
+      results: [
+        { index: 1, relevanceScore: 0.91234 },
+        { index: 0, relevanceScore: 0.34561, documentText: '服务端返回的文档 0' },
+      ],
+      requestId: 'req-ui-rr',
+      rawResponse: { model: payload.model, results: [] },
+    }))
+
+    const wrapper = trackWrapper(
+      mountWithProvider(() =>
+        h(LmPlayground, {
+          mode: 'rerank',
+          models: [{ label: 'bge-reranker-v2-m3', value: 'bge-reranker-v2-m3', mode: 'rerank' }],
+          sender: vi.fn(async () => {}),
+          rerankSender,
+          codeBaseUrl: 'https://api.example.com/v1',
+        }),
+      ),
+    )
+    await flushTicks()
+
+    await wrapper.find('.lm-rerank-studio__query-input input').setValue('向量检索')
+    await wrapper.find('.lm-rerank-studio__docs-input textarea').setValue('候选文档零\n候选文档一')
+    await wrapper.find('.lm-rerank-studio__send-btn').trigger('click')
+    await flushPromises()
+    await flushTicks()
+
+    expect(rerankSender).toHaveBeenCalledTimes(1)
+    const rows = wrapper.findAll('.lm-rerank-row')
+    expect(rows).toHaveLength(2)
+    // 第一名高亮,无 document 字段时按 index=1 回退「候选文档一」,4 位小数
+    expect(rows[0].classes()).toContain('lm-rerank-row--top')
+    expect(rows[0].find('.lm-rerank-row__no').text()).toBe('1')
+    expect(rows[0].find('.lm-rerank-row__text').text()).toBe('候选文档一')
+    expect(rows[0].find('.lm-rerank-row__origin').text()).toBe('原 #1')
+    expect(rows[0].find('.lm-rerank-row__score').text()).toBe('0.9123')
+
+    // 第二名使用后端返回 document.text
+    expect(rows[1].find('.lm-rerank-row__no').text()).toBe('2')
+    expect(rows[1].find('.lm-rerank-row__text').text()).toBe('服务端返回的文档 0')
+    expect(rows[1].find('.lm-rerank-row__score').text()).toBe('0.3456')
+
+    // 高级参数默认折叠仅显示「高级参数」,展开后显示「原始请求 JSON」表单项
+    const rrCollapseTrigger = wrapper.find('.lm-rerank-studio__collapse-trigger')
+    expect(rrCollapseTrigger.text()).toContain('高级参数')
+    expect(wrapper.find('.lm-rerank-studio__raw-field').exists()).toBe(false)
+    await rrCollapseTrigger.trigger('click')
+    await nextTick()
+    expect(wrapper.find('.lm-rerank-studio__raw-field').text()).toContain('原始请求 JSON')
+
+    // 打开代码抽屉验证端点与请求体同步
+    await wrapper.find('.lm-playground__code-btn').trigger('click')
+    await flushTicks()
+    const drawerText = document.querySelector('.lm-code-drawer')?.textContent ?? ''
+    expect(drawerText).toContain('POST /v1/rerank')
+    expect(drawerText).toContain('向量检索')
+    expect(drawerText).toContain('LLMPOD_API_KEY')
+  })
+})

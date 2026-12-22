@@ -2,7 +2,9 @@ import {
   PLAYGROUND_MODES,
   createAudioSender,
   createChatSender,
+  createEmbeddingSender,
   createImageSender,
+  createRerankSender,
   createVideoSender,
   resolvePlaygroundMode,
   type PlaygroundMode,
@@ -103,6 +105,8 @@ export function useController() {
   const imageSender = createImageSender(clientOptions)
   // 管理端经 BFF 转发:共享平台 Key,支持按模型查询音色与删除音色
   const audioSender = createAudioSender({ ...clientOptions, sharedPlatformKey: true })
+  const embeddingSender = createEmbeddingSender(clientOptions)
+  const rerankSender = createRerankSender(clientOptions)
   const videoSender = createVideoSender(clientOptions)
   const codeBaseUrl = computed(() => inferenceBaseURL())
 
@@ -148,6 +152,8 @@ export function useController() {
     sender,
     imageSender,
     audioSender,
+    embeddingSender,
+    rerankSender,
     videoSender,
     codeBaseUrl,
     goModelRelease,

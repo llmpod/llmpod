@@ -2,7 +2,9 @@ import {
   PLAYGROUND_MODES,
   createAudioSender,
   createChatSender,
+  createEmbeddingSender,
   createImageSender,
+  createRerankSender,
   createVideoSender,
   resolvePlaygroundMode,
   toOpenAIBaseURL,
@@ -55,11 +57,13 @@ export function useController() {
     apiKey: () => (apiKey.value ? keyPlaintexts.get(apiKey.value) : undefined),
   }
 
-  // 直连数据面:文本对话 / 图像生成 / 语音调试共享同一动态端点与 API Key 解析器
+  // 直连数据面:文本对话 / 图像生成 / 语音调试 / 向量调试 / 重排调试共享同一动态端点与 API Key 解析器
   const sender = createChatSender(clientOptions)
   const imageSender = createImageSender(clientOptions)
   // 租户端直连数据面网关(默认 sharedPlatformKey: false)
   const audioSender = createAudioSender(clientOptions)
+  const embeddingSender = createEmbeddingSender(clientOptions)
+  const rerankSender = createRerankSender(clientOptions)
   const videoSender = createVideoSender(clientOptions)
 
   const codeBaseUrl = computed(() => proxyBaseURL.value || 'https://your-gateway/v1')
@@ -145,6 +149,8 @@ export function useController() {
     sender,
     imageSender,
     audioSender,
+    embeddingSender,
+    rerankSender,
     videoSender,
     codeBaseUrl,
     openCreateApiKey,

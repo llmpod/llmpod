@@ -6,7 +6,9 @@ import { computed, reactive, ref, watch } from 'vue'
 import LmSelect from '../form/LmSelect.vue'
 import AudioWorkspace from './AudioWorkspace.vue'
 import ChatWorkspace from './ChatWorkspace.vue'
+import EmbeddingWorkspace from './EmbeddingWorkspace.vue'
 import ImageWorkspace from './ImageWorkspace.vue'
+import RerankWorkspace from './RerankWorkspace.vue'
 import CodePreviewModal from './shared/CodePreviewModal.vue'
 import VideoWorkspace from './VideoWorkspace.vue'
 import {
@@ -15,9 +17,11 @@ import {
   type PlaygroundAudioSender,
   type PlaygroundChatSender,
   type PlaygroundCodeSnapshot,
+  type PlaygroundEmbeddingSender,
   type PlaygroundImageSender,
   type PlaygroundMode,
   type PlaygroundModelOption,
+  type PlaygroundRerankSender,
   type PlaygroundVideoSender,
 } from './types'
 
@@ -31,7 +35,7 @@ interface Props {
   initialModel?: string | null
   /** 当前激活工坊(可选受控 v-model:mode;缺省内部维护,默认 'chat')。 */
   mode?: PlaygroundMode
-  /** 顶栏开放的调试模态列表;默认 ['chat', 'image', 'audio'](视频生成暂隐藏)。 */
+  /** 顶栏开放的调试模态列表;默认 ['chat', 'image', 'audio', 'embedding', 'rerank'](视频生成暂隐藏)。 */
   modes?: readonly PlaygroundMode[]
   /** 文本对话发送器(createChatSender)。 */
   sender: PlaygroundChatSender
@@ -41,6 +45,10 @@ interface Props {
   enableImageEdit?: boolean
   /** 语音调试发送器(createAudioSender)。 */
   audioSender?: PlaygroundAudioSender
+  /** 向量调试发送器(createEmbeddingSender)。 */
+  embeddingSender?: PlaygroundEmbeddingSender
+  /** 重排调试发送器(createRerankSender)。 */
+  rerankSender?: PlaygroundRerankSender
   /** 视频生成发送器(createVideoSender)。 */
   videoSender?: PlaygroundVideoSender
   /** 顶部额度说明文案,例如 `剩余免费额度:45,000 / 100,000 Tokens`。 */
@@ -66,6 +74,8 @@ const props = withDefaults(defineProps<Props>(), {
   imageSender: undefined,
   enableImageEdit: true,
   audioSender: undefined,
+  embeddingSender: undefined,
+  rerankSender: undefined,
   videoSender: undefined,
   quotaText: '',
   apiKeys: () => [],
@@ -85,6 +95,8 @@ const MODE_LABELS: Record<PlaygroundMode, string> = {
   chat: '文本对话',
   image: '图像生成',
   audio: '语音调试',
+  embedding: '向量调试',
+  rerank: '重排调试',
   video: '视频生成',
 }
 
@@ -147,12 +159,16 @@ const chatModels = computed(() =>
 )
 const imageModels = computed(() => props.models.filter((item) => item.mode === 'image'))
 const audioModels = computed(() => props.models.filter((item) => item.mode === 'audio'))
+const embeddingModels = computed(() => props.models.filter((item) => item.mode === 'embedding'))
+const rerankModels = computed(() => props.models.filter((item) => item.mode === 'rerank'))
 const videoModels = computed(() => props.models.filter((item) => item.mode === 'video'))
 
 // 各工坊后台运行任务数(用于页签脉冲角标提示)
 const runningCounts = reactive<Partial<Record<PlaygroundMode, number>>>({
   image: 0,
   audio: 0,
+  embedding: 0,
+  rerank: 0,
   video: 0,
 })
 
@@ -203,6 +219,8 @@ watch(isMobile, (mobile) => {
 const chatRef = ref<InstanceType<typeof ChatWorkspace> | null>(null)
 const imageRef = ref<InstanceType<typeof ImageWorkspace> | null>(null)
 const audioRef = ref<InstanceType<typeof AudioWorkspace> | null>(null)
+const embeddingRef = ref<InstanceType<typeof EmbeddingWorkspace> | null>(null)
+const rerankRef = ref<InstanceType<typeof RerankWorkspace> | null>(null)
 const videoRef = ref<InstanceType<typeof VideoWorkspace> | null>(null)
 
 const codeModalShow = ref(false)
@@ -223,7 +241,11 @@ const codeSnapshot = computed<PlaygroundCodeSnapshot>(() => {
         ? imageRef.value
         : activeMode.value === 'audio'
           ? audioRef.value
-          : videoRef.value
+          : activeMode.value === 'embedding'
+            ? embeddingRef.value
+            : activeMode.value === 'rerank'
+              ? rerankRef.value
+              : videoRef.value
   return activeInstance ? activeInstance.getCodeSnapshot() : EMPTY_CODE_SNAPSHOT
 })
 
@@ -383,6 +405,40 @@ function toggleCodePreview() {
               <slot name="audio-empty" />
             </template>
           </AudioWorkspace>
+          <EmbeddingWorkspace
+            v-else-if="activeMode === 'embedding'"
+            ref="embeddingRef"
+            key="embedding"
+            :models="embeddingModels"
+            :initial-model="initialModel"
+            :sender="embeddingSender"
+            :api-key-missing-reason="apiKeyMissingReason"
+            :panel-open="isMobile && panelOpen"
+            :code-base-url="codeBaseUrl"
+            @api-key-invalid="apiKeyErrorVisible = true"
+            @running-change="(count) => (runningCounts.embedding = count)"
+          >
+            <template v-if="$slots['embedding-empty']" #mode-empty>
+              <slot name="embedding-empty" />
+            </template>
+          </EmbeddingWorkspace>
+          <RerankWorkspace
+            v-else-if="activeMode === 'rerank'"
+            ref="rerankRef"
+            key="rerank"
+            :models="rerankModels"
+            :initial-model="initialModel"
+            :sender="rerankSender"
+            :api-key-missing-reason="apiKeyMissingReason"
+            :panel-open="isMobile && panelOpen"
+            :code-base-url="codeBaseUrl"
+            @api-key-invalid="apiKeyErrorVisible = true"
+            @running-change="(count) => (runningCounts.rerank = count)"
+          >
+            <template v-if="$slots['rerank-empty']" #mode-empty>
+              <slot name="rerank-empty" />
+            </template>
+          </RerankWorkspace>
           <VideoWorkspace
             v-else-if="activeMode === 'video'"
             ref="videoRef"

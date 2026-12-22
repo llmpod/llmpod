@@ -9,7 +9,9 @@ import {
   PLAYGROUND_VOICE_DESIGN_PRESETS,
   buildAudioCodeSnapshot,
   buildChatCodeSnapshot,
+  buildEmbeddingCodeSnapshot,
   buildImageCodeSnapshot,
+  buildRerankCodeSnapshot,
   buildVideoCodeSnapshot,
   buildTtsRequestPayload,
   tokenizeCode,
@@ -628,6 +630,65 @@ describe('playground 多语言代码生成 (code-snippets)', () => {
     expect(JSON.parse(emptyNameByKey.json.code)).toMatchObject({ name: 'clone-voice' })
     expect(emptyNameByKey.curl.code).toContain('-F "name=clone-voice"')
     expect(emptyNameByKey.fetch.code).toContain("form.append('name', \"clone-voice\")")
+  })
+
+  it('向量调试工坊: 生成 cURL / Python SDK / JSON / Node.js / Fetch,支持原始 JSON 扩展字段与密钥占位符', () => {
+    const snap = buildEmbeddingCodeSnapshot(
+      {
+        model: 'bge-m3',
+        input: ['第一句', '第二句'],
+        encoding_format: 'base64',
+        dimensions: 512,
+        custom_flag: true,
+      },
+      'https://api.example.com/v1/',
+      { isRawOverride: true },
+    )
+    expect(snap.mode).toBe('embedding')
+    expect(snap.endpoint).toBe('POST /v1/embeddings')
+    expect(snap.variants.map((v) => v.key)).toEqual(['curl', 'python', 'json', 'nodejs', 'fetch'])
+    const byKey = Object.fromEntries(snap.variants.map((v) => [v.key, v]))
+    expect(byKey.curl.code).toContain('POST "https://api.example.com/v1/embeddings"')
+    expect(byKey.curl.code).toContain('$LLMPOD_API_KEY')
+    expect(byKey.python.code).toContain('client.embeddings.create(')
+    expect(byKey.python.code).toContain('extra_body=')
+    expect(byKey.python.code).toContain('"custom_flag": True')
+    expect(JSON.parse(byKey.json.code)).toEqual({
+      model: 'bge-m3',
+      input: ['第一句', '第二句'],
+      encoding_format: 'base64',
+      dimensions: 512,
+      custom_flag: true,
+    })
+    expect(byKey.nodejs.code).toContain('client.embeddings.create')
+    expect(byKey.fetch.code).toContain("fetch('https://api.example.com/v1/embeddings'")
+  })
+
+  it('重排调试工坊: 生成 cURL / Python / JSON / Fetch,密钥使用占位符且同步请求体', () => {
+    const snap = buildRerankCodeSnapshot(
+      {
+        model: 'bge-reranker-v2-m3',
+        query: '如何学习向量检索',
+        documents: ['文档一', '文档二'],
+        top_n: 2,
+        return_documents: true,
+      },
+      'https://api.example.com/v1',
+    )
+    expect(snap.mode).toBe('rerank')
+    expect(snap.endpoint).toBe('POST /v1/rerank')
+    expect(snap.variants.map((v) => v.key)).toEqual(['curl', 'python', 'json', 'fetch'])
+    const byKey = Object.fromEntries(snap.variants.map((v) => [v.key, v]))
+    expect(byKey.curl.code).toContain('POST "https://api.example.com/v1/rerank"')
+    expect(byKey.curl.code).toContain('$LLMPOD_API_KEY')
+    expect(byKey.python.code).toContain('requests.post(')
+    expect(byKey.python.code).toContain('"return_documents": True')
+    expect(JSON.parse(byKey.json.code)).toMatchObject({
+      model: 'bge-reranker-v2-m3',
+      top_n: 2,
+      return_documents: true,
+    })
+    expect(byKey.fetch.code).toContain("fetch('https://api.example.com/v1/rerank'")
   })
 })
 

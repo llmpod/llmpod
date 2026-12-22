@@ -28,4 +28,14 @@ export const searchTabs: SubTab[] = [
       '参考音频',
     ],
   },
+  {
+    label: '向量调试',
+    tab: 'embedding',
+    keywords: ['embedding', 'embeddings', '向量', '向量调试', '嵌入', '文本向量'],
+  },
+  {
+    label: '重排调试',
+    tab: 'rerank',
+    keywords: ['rerank', 'reranker', '重排', '重排调试', '相关性排序', '文档重排'],
+  },
 ]

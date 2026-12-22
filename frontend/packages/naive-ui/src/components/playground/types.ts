@@ -37,11 +37,17 @@ export type ChatCompletionMessageParam =
   | { role: 'user'; content: string | ChatCompletionContentPart[] }
   | { role: 'assistant'; content: string | null }
 
-/** 调试工作台模态:文本对话 / 图像生成 / 语音调试(视频生成暂隐藏,保留类型以兼容历史调用方)。 */
-export type PlaygroundMode = 'chat' | 'image' | 'audio' | 'video'
+/** 调试工作台模态:文本对话 / 图像生成 / 语音调试 / 向量调试 / 重排调试(视频生成暂隐藏,保留类型以兼容历史调用方)。 */
+export type PlaygroundMode = 'chat' | 'image' | 'audio' | 'embedding' | 'rerank' | 'video'
 
 /** 当前开放的调试模态(按顶栏展示顺序;视频生成暂时隐藏)。 */
-export const PLAYGROUND_MODES: readonly PlaygroundMode[] = ['chat', 'image', 'audio']
+export const PLAYGROUND_MODES: readonly PlaygroundMode[] = [
+  'chat',
+  'image',
+  'audio',
+  'embedding',
+  'rerank',
+]
 
 /** OpenAI 标准错误详情(响应体 { error: { message, type, param, code } } + HTTP 状态码)。 */
 export interface PlaygroundErrorDetail {
@@ -143,6 +149,12 @@ export const PLAYGROUND_IMAGE_MODEL_TYPES: readonly string[] = ['image']
 /** playground 支持语音调试的模型类别(语音识别 / 语音合成 / 通用语音)。 */
 export const PLAYGROUND_AUDIO_MODEL_TYPES: readonly string[] = ['stt', 'tts', 'audio']
 
+/** playground 支持向量调试的模型类别。 */
+export const PLAYGROUND_EMBEDDING_MODEL_TYPES: readonly string[] = ['embedding']
+
+/** playground 支持重排调试的模型类别。 */
+export const PLAYGROUND_RERANK_MODEL_TYPES: readonly string[] = ['rerank']
+
 /** playground 支持视频生成调试的模型类别(当前工坊暂隐藏)。 */
 export const PLAYGROUND_VIDEO_MODEL_TYPES: readonly string[] = ['video']
 
@@ -151,6 +163,8 @@ export const PLAYGROUND_MODEL_TYPES: readonly string[] = [
   ...PLAYGROUND_CHAT_MODEL_TYPES,
   ...PLAYGROUND_IMAGE_MODEL_TYPES,
   ...PLAYGROUND_AUDIO_MODEL_TYPES,
+  ...PLAYGROUND_EMBEDDING_MODEL_TYPES,
+  ...PLAYGROUND_RERANK_MODEL_TYPES,
 ]
 
 /** 根据后端 model_type 解析对应的调试工坊模态;不支持或暂隐藏的类别返回 null。 */
@@ -158,6 +172,8 @@ export function resolvePlaygroundMode(modelType: string): PlaygroundMode | null 
   if (PLAYGROUND_CHAT_MODEL_TYPES.includes(modelType)) return 'chat'
   if (PLAYGROUND_IMAGE_MODEL_TYPES.includes(modelType)) return 'image'
   if (PLAYGROUND_AUDIO_MODEL_TYPES.includes(modelType)) return 'audio'
+  if (PLAYGROUND_EMBEDDING_MODEL_TYPES.includes(modelType)) return 'embedding'
+  if (PLAYGROUND_RERANK_MODEL_TYPES.includes(modelType)) return 'rerank'
   return null
 }
 
@@ -812,4 +828,133 @@ export interface PlaygroundCodeSnapshot {
   code: string
   /** 多语言/多协议调用方式列表。 */
   variants: PlaygroundCodeVariant[]
+}
+
+// ============================================================
+// 向量调试工坊类型 (POST /v1/embeddings)
+// ============================================================
+
+/** 编码格式选项:'default' 表示不传 encoding_format(走模型默认)。 */
+export type PlaygroundEmbeddingEncodingFormat = 'default' | 'float' | 'base64'
+
+/** 向量调试参数。 */
+export interface PlaygroundEmbeddingParams {
+  model: string
+  encodingFormat: PlaygroundEmbeddingEncodingFormat
+  /** 向量维度;null 表示留空不传。 */
+  dimensions: number | null
+}
+
+/** 向量调试发送器请求载荷。 */
+export interface PlaygroundEmbeddingRequest {
+  payload: Record<string, unknown>
+  signal: AbortSignal
+}
+
+/** 单条向量响应项(已解码或回退原始 base64 字符串)。 */
+export interface PlaygroundEmbeddingItem {
+  index: number
+  /** 解码成功或原生 float 响应的数值数组;base64 解码失败时为 null。 */
+  values: number[] | null
+  /** 原始 base64 字符串(仅响应返回字符串时存在)。 */
+  rawBase64?: string
+  /** base64 解码失败标记(true 时展示 rawBase64 原始串)。 */
+  decodeFailed: boolean
+}
+
+/** 向量 / 重排接口 Token 用量(服务端可能省略)。 */
+export interface PlaygroundEmbeddingUsage {
+  promptTokens?: number
+  totalTokens?: number
+}
+
+/** 向量调试发送器返回结果。 */
+export interface PlaygroundEmbeddingResult {
+  model: string
+  items: PlaygroundEmbeddingItem[]
+  usage?: PlaygroundEmbeddingUsage
+  requestId?: string
+  rawResponse?: Record<string, unknown>
+}
+
+/** 向量调试发送器契约。 */
+export type PlaygroundEmbeddingSender = (
+  request: PlaygroundEmbeddingRequest,
+) => Promise<PlaygroundEmbeddingResult>
+
+/** 向量调试最近一次运行结果(只保留最新一次)。 */
+export interface PlaygroundEmbeddingRunState {
+  status: 'done' | 'error'
+  model: string
+  elapsedMs: number
+  /** 本次发送的输入文本列表(按 index 对齐展示原文)。 */
+  sentInputs: string[]
+  items: PlaygroundEmbeddingItem[]
+  usage?: PlaygroundEmbeddingUsage
+  requestId?: string
+  rawResponse?: Record<string, unknown> | null
+  error: string
+  errorDetail?: PlaygroundErrorDetail | null
+}
+
+// ============================================================
+// 重排调试工坊类型 (POST /v1/rerank)
+// ============================================================
+
+/** 返回文档选项:'default' 表示不传 return_documents(走模型默认)。 */
+export type PlaygroundRerankReturnDocs = 'default' | 'true' | 'false'
+
+/** 重排调试参数。 */
+export interface PlaygroundRerankParams {
+  model: string
+  /** 返回前 N 条结果;null 表示留空不传。 */
+  topN: number | null
+  returnDocuments: PlaygroundRerankReturnDocs
+}
+
+/** 重排调试发送器请求载荷。 */
+export interface PlaygroundRerankRequest {
+  payload: Record<string, unknown>
+  signal: AbortSignal
+}
+
+/** 单条重排结果项(已按 relevanceScore 降序排列)。 */
+export interface PlaygroundRerankItem {
+  index: number
+  relevanceScore: number
+  /** 服务端返回的文档文本(未返回时前端按 index 回退输入原文)。 */
+  documentText?: string
+}
+
+/** 重排接口 Token 用量(服务端可能省略)。 */
+export type PlaygroundRerankUsage = PlaygroundEmbeddingUsage
+
+/** 重排调试发送器返回结果。 */
+export interface PlaygroundRerankResult {
+  model: string
+  results: PlaygroundRerankItem[]
+  usage?: PlaygroundRerankUsage
+  requestId?: string
+  rawResponse?: Record<string, unknown>
+}
+
+/** 重排调试发送器契约。 */
+export type PlaygroundRerankSender = (
+  request: PlaygroundRerankRequest,
+) => Promise<PlaygroundRerankResult>
+
+/** 重排调试最近一次运行结果(只保留最新一次)。 */
+export interface PlaygroundRerankRunState {
+  status: 'done' | 'error'
+  model: string
+  elapsedMs: number
+  query: string
+  /** 本次发送的候选文档列表(无 document 字段时按 index 取原文)。 */
+  sentDocuments: string[]
+  results: PlaygroundRerankItem[]
+  usage?: PlaygroundRerankUsage
+  requestId?: string
+  rawResponse?: Record<string, unknown> | null
+  error: string
+  errorDetail?: PlaygroundErrorDetail | null
 }

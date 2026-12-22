@@ -1,5 +1,6 @@
 import {
   PLAYGROUND_IMAGE_PRESETS,
+  PLAYGROUND_RERANK_EXAMPLE,
   PLAYGROUND_TTS_PRESETS,
   PLAYGROUND_VIDEO_PRESETS,
   PLAYGROUND_VOICE_DESIGN_PRESETS,
@@ -1076,5 +1077,185 @@ export function buildAudioCodeSnapshot(
       { key: 'fetch', label: 'Fetch HTTP', lang: 'js', endpoint, code: fetchCode },
     ]
     return { mode: 'audio', endpoint, code: variants[0].code, variants }
+  }
+}
+
+/** 生成向量调试工坊的多语言调用代码(cURL / Python SDK / JSON Payload / Node.js SDK / Fetch HTTP)。 */
+export function buildEmbeddingCodeSnapshot(
+  rawPayload: Record<string, unknown>,
+  baseUrl?: string,
+  options: { isRawOverride?: boolean } = {},
+): PlaygroundCodeSnapshot {
+  const base = normalizeBaseUrl(baseUrl)
+  const endpoint = 'POST /v1/embeddings'
+
+  const payload: Record<string, unknown> = { ...rawPayload }
+  if (!options.isRawOverride) {
+    if (typeof payload.model !== 'string' || !payload.model.trim()) {
+      payload.model = 'your-embedding-model'
+    }
+    const emptyInput =
+      payload.input === undefined ||
+      payload.input === '' ||
+      (Array.isArray(payload.input) && payload.input.length === 0)
+    if (emptyInput) {
+      payload.input = '今天天气怎么样'
+    }
+  }
+
+  const jsonBody = prettyJson(payload)
+  const curlCode = [
+    `curl -X POST "${base}/embeddings" \\`,
+    `  -H "Content-Type: application/json" \\`,
+    `  -H "Authorization: Bearer $LLMPOD_API_KEY" \\`,
+    `  -d '${escapeBashSingleQuote(jsonBody)}'`,
+  ].join('\n')
+
+  const pythonCoreKeys = ['model', 'input', 'encoding_format', 'dimensions', 'user']
+  const pythonCoreEntries = pythonCoreKeys.filter((key) => payload[key] !== undefined)
+  const pythonExtraEntries = Object.entries(payload).filter(
+    ([key, value]) => !pythonCoreKeys.includes(key) && value !== undefined,
+  )
+  const pythonExtraLiteral =
+    pythonExtraEntries.length > 0
+      ? toPythonLiteral(Object.fromEntries(pythonExtraEntries), 1)
+      : ''
+
+  const pythonCode = [
+    `import os`,
+    `from openai import OpenAI`,
+    ``,
+    `client = OpenAI(`,
+    `    base_url="${base}",`,
+    `    api_key=os.environ["LLMPOD_API_KEY"],`,
+    `)`,
+    ``,
+    `response = client.embeddings.create(`,
+    ...pythonCoreEntries.map((key) => `    ${key}=${toPythonLiteral(payload[key], 1)},`),
+    ...(pythonExtraEntries.length > 0 ? [`    extra_body=${pythonExtraLiteral},`] : []),
+    `)`,
+    ``,
+    `print(len(response.data[0].embedding))`,
+  ].join('\n')
+
+  const nodeCode = [
+    `import OpenAI from 'openai'`,
+    ``,
+    `const client = new OpenAI({`,
+    `  baseURL: '${base}',`,
+    `  apiKey: process.env.LLMPOD_API_KEY,`,
+    `})`,
+    ``,
+    `const response = await client.embeddings.create(${jsonBody})`,
+    ``,
+    `console.log(response.data[0]?.embedding)`,
+  ].join('\n')
+
+  const fetchCode = [
+    `const res = await fetch('${base}/embeddings', {`,
+    `  method: 'POST',`,
+    `  headers: {`,
+    `    'Content-Type': 'application/json',`,
+    `    Authorization: \`Bearer \${process.env.LLMPOD_API_KEY}\`,`,
+    `  },`,
+    `  body: JSON.stringify(${jsonBody.replace(/\n/g, '\n  ')}),`,
+    `})`,
+    ``,
+    `const data = await res.json()`,
+    `console.log(data.data)`,
+  ].join('\n')
+
+  const variants: PlaygroundCodeVariant[] = [
+    { key: 'curl', label: 'cURL', lang: 'bash', endpoint, code: curlCode },
+    { key: 'python', label: 'Python SDK', lang: 'python', endpoint, code: pythonCode },
+    { key: 'json', label: 'JSON Payload', lang: 'json', endpoint, code: jsonBody },
+    { key: 'nodejs', label: 'Node.js SDK', lang: 'js', endpoint, code: nodeCode },
+    { key: 'fetch', label: 'Fetch HTTP', lang: 'js', endpoint, code: fetchCode },
+  ]
+
+  return {
+    mode: 'embedding',
+    endpoint,
+    code: variants[0].code,
+    variants,
+  }
+}
+
+/** 生成重排调试工坊的多语言调用代码(cURL / Python / JSON Payload / JavaScript Fetch)。 */
+export function buildRerankCodeSnapshot(
+  rawPayload: Record<string, unknown>,
+  baseUrl?: string,
+  options: { isRawOverride?: boolean } = {},
+): PlaygroundCodeSnapshot {
+  const base = normalizeBaseUrl(baseUrl)
+  const endpoint = 'POST /v1/rerank'
+
+  const payload: Record<string, unknown> = { ...rawPayload }
+  if (!options.isRawOverride) {
+    if (typeof payload.model !== 'string' || !payload.model.trim()) {
+      payload.model = 'your-rerank-model'
+    }
+    if (typeof payload.query !== 'string' || !payload.query.trim()) {
+      payload.query = PLAYGROUND_RERANK_EXAMPLE.query
+    }
+    if (!Array.isArray(payload.documents) || payload.documents.length === 0) {
+      payload.documents = PLAYGROUND_RERANK_EXAMPLE.documents.split('\n')
+    }
+  }
+
+  const jsonBody = prettyJson(payload)
+  const curlCode = [
+    `curl -X POST "${base}/rerank" \\`,
+    `  -H "Content-Type: application/json" \\`,
+    `  -H "Authorization: Bearer $LLMPOD_API_KEY" \\`,
+    `  -d '${escapeBashSingleQuote(jsonBody)}'`,
+  ].join('\n')
+
+  const pythonCode = [
+    `import os`,
+    `import requests`,
+    ``,
+    `payload = ${toPythonLiteral(payload)}`,
+    ``,
+    `res = requests.post(`,
+    `    "${base}/rerank",`,
+    `    headers={`,
+    `        "Content-Type": "application/json",`,
+    `        "Authorization": f"Bearer {os.environ['LLMPOD_API_KEY']}",`,
+    `    },`,
+    `    json=payload,`,
+    `    timeout=60,`,
+    `)`,
+    `res.raise_for_status()`,
+    `for item in res.json()["results"]:`,
+    `    print(item["index"], item["relevance_score"])`,
+  ].join('\n')
+
+  const fetchCode = [
+    `const res = await fetch('${base}/rerank', {`,
+    `  method: 'POST',`,
+    `  headers: {`,
+    `    'Content-Type': 'application/json',`,
+    `    Authorization: \`Bearer \${process.env.LLMPOD_API_KEY}\`,`,
+    `  },`,
+    `  body: JSON.stringify(${jsonBody.replace(/\n/g, '\n  ')}),`,
+    `})`,
+    ``,
+    `const data = await res.json()`,
+    `console.log(data.results)`,
+  ].join('\n')
+
+  const variants: PlaygroundCodeVariant[] = [
+    { key: 'curl', label: 'cURL', lang: 'bash', endpoint, code: curlCode },
+    { key: 'python', label: 'Python', lang: 'python', endpoint, code: pythonCode },
+    { key: 'json', label: 'JSON Payload', lang: 'json', endpoint, code: jsonBody },
+    { key: 'fetch', label: 'JavaScript (Fetch)', lang: 'js', endpoint, code: fetchCode },
+  ]
+
+  return {
+    mode: 'rerank',
+    endpoint,
+    code: variants[0].code,
+    variants,
   }
 }

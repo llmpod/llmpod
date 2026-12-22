@@ -210,6 +210,12 @@ describe('model-mark useStore', () => {
       'POST /v1/audio/transcriptions',
       'POST /v1/audio/translations',
     ])
+    expect(
+      modelApiEndpoints(makeRoute({ model_type: 'embedding' })).map((item) => item.path),
+    ).toEqual(['POST /v1/embeddings'])
+    expect(
+      modelApiEndpoints(makeRoute({ model_type: 'rerank' })).map((item) => item.path),
+    ).toEqual(['POST /v1/rerank'])
   })
 })
 
@@ -257,13 +263,23 @@ describe('model-mark useController', () => {
     wrapper.unmount()
   })
 
-  it('goPlayground 跳转带模型名', async () => {
+  it('goPlayground 跳转带模型名,embedding / rerank 携带对应 tab', async () => {
     const { controller, wrapper } = mountController()
     await nextTick()
     controller.goPlayground(makeRoute({ name: 'deepseek-v3' }))
     expect(routerMock.push).toHaveBeenCalledWith({
       name: 'playground',
       query: { model: 'deepseek-v3' },
+    })
+    controller.goPlayground(makeRoute({ name: 'bge-m3', model_type: 'embedding' }))
+    expect(routerMock.push).toHaveBeenCalledWith({
+      name: 'playground',
+      query: { model: 'bge-m3', tab: 'embedding' },
+    })
+    controller.goPlayground(makeRoute({ name: 'bge-reranker-v2-m3', model_type: 'rerank' }))
+    expect(routerMock.push).toHaveBeenCalledWith({
+      name: 'playground',
+      query: { model: 'bge-reranker-v2-m3', tab: 'rerank' },
     })
     wrapper.unmount()
   })

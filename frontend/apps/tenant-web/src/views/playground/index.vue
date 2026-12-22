@@ -9,6 +9,8 @@ const {
   sender,
   imageSender,
   audioSender,
+  embeddingSender,
+  rerankSender,
   videoSender,
   codeBaseUrl,
   openCreateApiKey,
@@ -29,6 +31,8 @@ const {
       :sender="sender"
       :image-sender="imageSender"
       :audio-sender="audioSender"
+      :embedding-sender="embeddingSender"
+      :rerank-sender="rerankSender"
       :video-sender="videoSender"
       :code-base-url="codeBaseUrl"
       draft-key="llmpod:tenant:playground:chat-draft"
@@ -45,6 +49,16 @@ const {
         </n-button>
       </template>
       <template #audio-empty>
+        <n-button size="small" type="primary" @click="goModelMarket">
+          前往模型市场
+        </n-button>
+      </template>
+      <template #embedding-empty>
+        <n-button size="small" type="primary" @click="goModelMarket">
+          前往模型市场
+        </n-button>
+      </template>
+      <template #rerank-empty>
         <n-button size="small" type="primary" @click="goModelMarket">
           前往模型市场
         </n-button>
