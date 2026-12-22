@@ -384,6 +384,48 @@ class TestRequestIdHeader:
         # 通配符来源下不回显凭据头（浏览器规范要求，同时本项目也无 Cookie 会话）
         assert resp.headers.get("access-control-allow-credentials") != "true"
 
+    async def test_cross_origin_exposes_request_id_header(self, client, monkeypatch):
+        """租户端在线调试由浏览器跨源直连网关：CORS 必须暴露 x-request-id，
+        结果区才能读到请求追踪号（未暴露时浏览器端 headers.get 返回 null）。
+        成功与拒绝路径都要暴露，且原有 X-Audio-Truncated 暴露不受影响。"""
+        c, *_ = client
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "object": "list",
+                    "model": "internal-m1",
+                    "data": [{"object": "embedding", "index": 0, "embedding": [0.1]}],
+                    "usage": {"prompt_tokens": 2, "total_tokens": 2},
+                },
+            )
+
+        fake_client = httpx.AsyncClient(transport=httpx.MockTransport(handler), timeout=10)
+        monkeypatch.setattr(app_mod, "get_openai_client", lambda *a, **k: fake_client)
+
+        origin = "http://192.168.1.10:8080"
+        resp = await c.post(
+            "/v1/embeddings",
+            json={"model": "m1", "input": ["x"]},
+            headers={**AUTH, "Origin": origin},
+        )
+        assert resp.status_code == 200
+        assert resp.headers["x-request-id"]
+        exposed = {h.strip().lower() for h in resp.headers["access-control-expose-headers"].split(",")}
+        assert "x-request-id" in exposed
+        assert "x-audio-truncated" in exposed
+
+        rejected = await c.post(
+            "/v1/embeddings",
+            json={"model": "m1", "input": ["x"]},
+            headers={"Authorization": "Bearer sk-nope", "Origin": origin},
+        )
+        assert rejected.status_code == 401
+        assert rejected.headers["x-request-id"]
+        exposed_rejected = {h.strip().lower() for h in rejected.headers["access-control-expose-headers"].split(",")}
+        assert "x-request-id" in exposed_rejected
+
     async def test_body_over_cap_413_before_auth(self, client, monkeypatch):
         """请求体超上限在读 body 阶段即拒（413），先于鉴权——匿名大 body 不再
         被全量缓冲。Content-Length 路径与 chunked 路径都要拦。"""
