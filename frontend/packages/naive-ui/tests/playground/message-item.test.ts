@@ -2,7 +2,7 @@
 import { mount } from '@vue/test-utils'
 import { h, reactive } from 'vue'
 import { describe, expect, it, vi } from 'vitest'
-import MessageItem from '../../src/components/playground/MessageItem.vue'
+import MessageItem from '../../src/components/playground/chat/MessageItem.vue'
 import {
   normalizeCodeLang,
   parseMarkdownBlocks,

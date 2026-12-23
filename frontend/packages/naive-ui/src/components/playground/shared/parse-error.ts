@@ -1,4 +1,4 @@
-import type { PlaygroundErrorDetail } from './types'
+import type { PlaygroundErrorDetail } from '../types'
 
 /** OpenAI SDK APIError 的鸭子类型形状(标准错误体字段已由 SDK 提升到顶层)。 */
 interface ApiErrorLike {
@@ -14,6 +14,8 @@ interface ApiErrorLike {
   headers?: Headers | Record<string, string> | null
   /** OpenAI 标准错误体的内层对象(SDK APIError 与 chat-sender 的 GatewayError 均挂载)。 */
   error?: unknown
+  /** 服务端返回的完整原始错误 JSON 对象(优先用于原始响应检视)。 */
+  rawBody?: unknown
   /** 网络错误(SDK APIConnectionError)的底层原因,如 Failed to fetch。 */
   cause?: unknown
 }
@@ -80,7 +82,8 @@ export function parsePlaygroundError(error: unknown): PlaygroundErrorInfo {
   const type = toText(api.type) ?? toText(body?.type)
   const code = toText(api.code) ?? toText(body?.code)
   const param = toText(api.param) ?? toText(body?.param)
-  const requestId = extractRequestId(api, body)
+  const rawBody = isRecord(api.rawBody) ? api.rawBody : undefined
+  const requestId = extractRequestId(api, body ?? rawBody)
   const stack = toText(api.stack)
 
   const hasStructuredApiDetail =
@@ -88,10 +91,12 @@ export function parsePlaygroundError(error: unknown): PlaygroundErrorInfo {
     type !== undefined ||
     code !== undefined ||
     param !== undefined ||
-    requestId !== undefined
+    requestId !== undefined ||
+    rawBody !== undefined
 
   const raw: Record<string, unknown> | undefined =
-    body || hasStructuredApiDetail
+    rawBody ??
+    (body || hasStructuredApiDetail
       ? {
           ...(status !== undefined ? { status } : {}),
           ...(requestId ? { request_id: requestId } : {}),
@@ -102,7 +107,7 @@ export function parsePlaygroundError(error: unknown): PlaygroundErrorInfo {
             ...(param ? { param } : {}),
           },
         }
-      : undefined
+      : undefined)
 
   return {
     message,

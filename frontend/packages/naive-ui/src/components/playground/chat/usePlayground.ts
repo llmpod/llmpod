@@ -1,5 +1,5 @@
 import { getCurrentScope, onScopeDispose, reactive, ref, watch } from 'vue'
-import { parsePlaygroundError } from './parse-error'
+import { parsePlaygroundError } from '../shared/parse-error'
 import { createReasoningSplitter } from './parse-reasoning'
 import type {
   ChatCompletionContentPart,
@@ -12,7 +12,7 @@ import type {
   PlaygroundMessage,
   PlaygroundModelOption,
   PlaygroundParams,
-} from './types'
+} from '../types'
 
 export interface UsePlaygroundOptions {
   sender: PlaygroundChatSender

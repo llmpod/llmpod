@@ -1,55 +1,57 @@
-import { computed, getCurrentScope, onScopeDispose, reactive, ref, watch } from 'vue'
-import { parsePlaygroundError } from './parse-error'
-import { PLAYGROUND_RERANK_EXAMPLE } from './presets'
-import { buildRerankPayload, parseRerankDocumentLines } from './rerank-sender'
-import { parseRawJsonPayload } from './shared/raw-json'
+import { computed, getCurrentScope, markRaw, onScopeDispose, reactive, ref, watch } from 'vue'
+import { buildEmbeddingPayload, parseEmbeddingInputLines } from './embedding-sender'
+import { parsePlaygroundError } from '../shared/parse-error'
+import { PLAYGROUND_EMBEDDING_EXAMPLE } from '../presets'
+import { parseRawJsonPayload } from '../shared/raw-json'
 import type {
-  PlaygroundRerankParams,
-  PlaygroundRerankReturnDocs,
-  PlaygroundRerankRunState,
-  PlaygroundRerankSender,
-} from './types'
+  PlaygroundEmbeddingEncodingFormat,
+  PlaygroundEmbeddingParams,
+  PlaygroundEmbeddingRunState,
+  PlaygroundEmbeddingSender,
+} from '../types'
 
-export interface UseRerankPlaygroundOptions {
-  sender?: PlaygroundRerankSender
+export interface UseEmbeddingPlaygroundOptions {
+  sender?: PlaygroundEmbeddingSender
   onError?: (message: string) => void
   onInfo?: (message: string) => void
 }
 
-/** 重排调试参数默认值(重置用,不含 model)。 */
-export const PLAYGROUND_DEFAULT_RERANK_PARAMS: {
-  topN: number | null
-  returnDocuments: PlaygroundRerankReturnDocs
+/** 向量调试参数默认值(重置用,不含 model)。 */
+export const PLAYGROUND_DEFAULT_EMBEDDING_PARAMS: {
+  encodingFormat: PlaygroundEmbeddingEncodingFormat
+  dimensions: number | null
 } = {
-  topN: null,
-  returnDocuments: 'default',
+  encodingFormat: 'default',
+  dimensions: null,
 }
 
-/** 从实际请求体中还原用于回退展示原文的候选文档列表。 */
-function extractSentDocuments(payload: Record<string, unknown>): string[] {
-  const rawDocs = payload.documents
-  if (!Array.isArray(rawDocs)) return []
-  return rawDocs.map((item) => (typeof item === 'string' ? item : String(item)))
+/** 从实际请求体中还原用于按 index 对齐展示的原文列表。 */
+function extractSentInputs(payload: Record<string, unknown>): string[] {
+  const rawInput = payload.input
+  if (typeof rawInput === 'string') {
+    return rawInput.trim() ? [rawInput] : []
+  }
+  if (Array.isArray(rawInput)) {
+    return rawInput.map((item) => (typeof item === 'string' ? item : String(item)))
+  }
+  return []
 }
 
 /**
- * 重排调试工坊状态管理:
+ * 向量调试工坊状态管理:
  * - 只保留最新一次结果;
  * - 发送中可通过 AbortController 停止;
  * - 支持「高级：原始请求 JSON」折叠区覆盖表单参数与校验拦截。
  */
-export function useRerankPlayground(options: UseRerankPlaygroundOptions = {}) {
-  const params = reactive<PlaygroundRerankParams>({
+export function useEmbeddingPlayground(options: UseEmbeddingPlaygroundOptions = {}) {
+  const params = reactive<PlaygroundEmbeddingParams>({
     model: '',
-    ...PLAYGROUND_DEFAULT_RERANK_PARAMS,
+    ...PLAYGROUND_DEFAULT_EMBEDDING_PARAMS,
   })
 
-  const query = ref('')
-  const documentsText = ref('')
-  const documentLines = computed(() => parseRerankDocumentLines(documentsText.value))
-  const formPayload = computed(() =>
-    buildRerankPayload(params, query.value, documentsText.value),
-  )
+  const inputText = ref('')
+  const inputLines = computed(() => parseEmbeddingInputLines(inputText.value))
+  const formPayload = computed(() => buildEmbeddingPayload(params, inputText.value))
 
   // ===== 高级:原始请求 JSON =====
   const rawJsonOpen = ref(false)
@@ -79,6 +81,7 @@ export function useRerankPlayground(options: UseRerankPlaygroundOptions = {}) {
       : formPayload.value,
   )
 
+  // 折叠区展开且用户未手动编辑时,跟随表单实时同步展示最新请求体
   watch(formPayload, (nextPayload) => {
     if (rawJsonOpen.value && !rawJsonDirty.value) {
       rawJsonText.value = JSON.stringify(nextPayload, null, 2)
@@ -126,7 +129,7 @@ export function useRerankPlayground(options: UseRerankPlaygroundOptions = {}) {
   // ===== 运行状态与最新结果 =====
   const running = ref(false)
   const elapsedMs = ref(0)
-  const latestRun = ref<PlaygroundRerankRunState | null>(null)
+  const latestRun = ref<PlaygroundEmbeddingRunState | null>(null)
 
   let activeController: AbortController | null = null
   let elapsedTimer: ReturnType<typeof setInterval> | null = null
@@ -145,7 +148,7 @@ export function useRerankPlayground(options: UseRerankPlaygroundOptions = {}) {
     clearElapsedTimer()
     running.value = false
     controller.abort()
-    options.onInfo?.('已停止重排')
+    options.onInfo?.('已停止生成')
   }
 
   async function send(): Promise<void> {
@@ -154,7 +157,7 @@ export function useRerankPlayground(options: UseRerankPlaygroundOptions = {}) {
       return
     }
     if (!options.sender) {
-      options.onError?.('重排调试服务未初始化')
+      options.onError?.('向量调试服务未初始化')
       return
     }
     if (!rawJsonParsed.value.ok) {
@@ -163,17 +166,9 @@ export function useRerankPlayground(options: UseRerankPlaygroundOptions = {}) {
     }
 
     const payload = effectivePayload.value
-    const effectiveQuery = typeof payload.query === 'string' ? payload.query.trim() : ''
-    const sentDocuments = extractSentDocuments(payload)
-
-    if (!effectiveQuery) {
-      options.onError?.(isRawJsonOverride.value ? '原始 JSON 缺少 query' : '请输入查询（query）')
-      return
-    }
-    if (sentDocuments.length === 0) {
-      options.onError?.(
-        isRawJsonOverride.value ? '原始 JSON 缺少 documents' : '请输入至少一条候选文档',
-      )
+    const sentInputs = extractSentInputs(payload)
+    if (sentInputs.length === 0) {
+      options.onError?.(isRawJsonOverride.value ? '原始 JSON 缺少有效的 input' : '请输入文本')
       return
     }
 
@@ -211,12 +206,11 @@ export function useRerankPlayground(options: UseRerankPlaygroundOptions = {}) {
         status: 'done',
         model: result.model || modelName,
         elapsedMs: finalElapsedMs,
-        query: effectiveQuery,
-        sentDocuments,
-        results: result.results,
+        sentInputs,
+        items: result.items,
         usage: result.usage,
         requestId: result.requestId,
-        rawResponse: result.rawResponse ?? null,
+        rawResponse: result.rawResponse ? markRaw(result.rawResponse) : null,
         error: '',
         errorDetail: null,
       }
@@ -226,15 +220,15 @@ export function useRerankPlayground(options: UseRerankPlaygroundOptions = {}) {
       const finalElapsedMs = Math.max(1, Math.round(now - startedAt))
       elapsedMs.value = finalElapsedMs
       const parsed = parsePlaygroundError(error)
+      const rawError = parsed.detail?.raw ?? { error: { message: parsed.message } }
       latestRun.value = {
         status: 'error',
         model: modelName,
         elapsedMs: finalElapsedMs,
-        query: effectiveQuery,
-        sentDocuments,
-        results: [],
+        sentInputs,
+        items: [],
         requestId: parsed.detail?.requestId,
-        rawResponse: parsed.detail?.raw ?? { error: { message: parsed.message } },
+        rawResponse: markRaw(rawError),
         error: parsed.message,
         errorDetail: parsed.detail,
       }
@@ -248,8 +242,8 @@ export function useRerankPlayground(options: UseRerankPlaygroundOptions = {}) {
   }
 
   function resetParams() {
-    params.topN = PLAYGROUND_DEFAULT_RERANK_PARAMS.topN
-    params.returnDocuments = PLAYGROUND_DEFAULT_RERANK_PARAMS.returnDocuments
+    params.encodingFormat = PLAYGROUND_DEFAULT_EMBEDDING_PARAMS.encodingFormat
+    params.dimensions = PLAYGROUND_DEFAULT_EMBEDDING_PARAMS.dimensions
     rawJsonDirty.value = false
     if (rawJsonOpen.value || rawJsonText.value) {
       rawJsonText.value = JSON.stringify(formPayload.value, null, 2)
@@ -257,13 +251,11 @@ export function useRerankPlayground(options: UseRerankPlaygroundOptions = {}) {
   }
 
   function fillExample() {
-    query.value = PLAYGROUND_RERANK_EXAMPLE.query
-    documentsText.value = PLAYGROUND_RERANK_EXAMPLE.documents
+    inputText.value = PLAYGROUND_EMBEDDING_EXAMPLE
   }
 
   function clearInput() {
-    query.value = ''
-    documentsText.value = ''
+    inputText.value = ''
   }
 
   function clearResult() {
@@ -282,9 +274,8 @@ export function useRerankPlayground(options: UseRerankPlaygroundOptions = {}) {
 
   return {
     params,
-    query,
-    documentsText,
-    documentLines,
+    inputText,
+    inputLines,
     formPayload,
     effectivePayload,
     rawJsonOpen,

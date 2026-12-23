@@ -1,20 +1,20 @@
 export { default as LmPlayground } from './LmPlayground.vue'
-export { AudioGatewayError, createAudioSender } from './audio-sender'
-export { createChatSender, toOpenAIBaseURL } from './chat-sender'
+export { AudioGatewayError, createAudioSender } from './audio/audio-sender'
+export { createChatSender, toOpenAIBaseURL } from './chat/chat-sender'
 export {
   buildEmbeddingPayload,
   createEmbeddingSender,
   decodeBase64Float32,
   parseEmbeddingInputLines,
   sanitizeEmbeddingRawResponse,
-} from './embedding-sender'
-export { createImageSender } from './image-sender'
+} from './embedding/embedding-sender'
+export { createImageSender } from './image/image-sender'
 export {
   buildRerankPayload,
   createRerankSender,
   parseRerankDocumentLines,
-} from './rerank-sender'
-export { createVideoSender } from './video-sender'
+} from './rerank/rerank-sender'
+export { createVideoSender } from './video/video-sender'
 export {
   buildAudioCodeSnapshot,
   buildChatCodeSnapshot,
@@ -57,7 +57,7 @@ export {
   stepBrushSize,
   stepMaskZoom,
   undoMaskHistory,
-} from './shared/image-mask-editor'
+} from './image/image-mask-editor'
 export type {
   MaskDrawMode,
   MaskHistoryState,
@@ -66,20 +66,20 @@ export type {
   MaskRect,
   MaskTool,
   MaskToolOption,
-} from './shared/image-mask-editor'
+} from './image/image-mask-editor'
 export { tokenizeCode, tokenizeCodeLines } from './shared/highlight-code'
 export type { CodeToken, CodeTokenKind } from './shared/highlight-code'
 export {
   completeUnclosedFence,
   normalizeCodeLang,
   parseMarkdownBlocks,
-} from './markdown-blocks'
+} from './chat/markdown-blocks'
 export type {
   MarkdownBlock,
   MarkdownCodeBlock,
   MarkdownHtmlBlock,
-} from './markdown-blocks'
-export { splitReasoning } from './parse-reasoning'
+} from './chat/markdown-blocks'
+export { splitReasoning } from './chat/parse-reasoning'
 export {
   PLAYGROUND_AUDIO_LANGUAGES,
   PLAYGROUND_EMBEDDING_EXAMPLE,
@@ -104,7 +104,7 @@ export {
   TTS_SAMPLE_RATE_OPTIONS,
   TTS_STREAM_FORMATS,
   validateRefAudioUrl,
-} from './shared/tts-payload'
+} from './audio/tts-payload'
 export {
   createTtsStreamPlayer,
   createWavHeader,
@@ -121,7 +121,7 @@ export type {
   TtsStreamPlayer,
   TtsStreamPlayState,
 } from './audio/tts-stream'
-export { applyModelDefaults, PLAYGROUND_DEFAULT_SAMPLING, usePlayground } from './usePlayground'
+export { applyModelDefaults, PLAYGROUND_DEFAULT_SAMPLING, usePlayground } from './chat/usePlayground'
 export {
   computeCustomRatioBox,
   extractClipboardImageFiles,
@@ -136,13 +136,13 @@ export {
   resolveCustomSizeFromInput,
   resolveImageSizeByRatio,
   useImagePlayground,
-} from './useImagePlayground'
+} from './image/useImagePlayground'
 export {
   PLAYGROUND_DEFAULT_VIDEO_PARAMS,
   resolveVideoAspectRatioOptions,
   resolveVideoSize,
   useVideoPlayground,
-} from './useVideoPlayground'
+} from './video/useVideoPlayground'
 export {
   filterAudioModelsBySubMode,
   formatAudioTimestamp,
@@ -153,22 +153,22 @@ export {
   PLAYGROUND_DEFAULT_VOICE_CLONE_PARAMS,
   resolveInitialAudioSubMode,
   useAudioPlayground,
-} from './useAudioPlayground'
+} from './audio/useAudioPlayground'
 export {
   PLAYGROUND_DEFAULT_EMBEDDING_PARAMS,
   useEmbeddingPlayground,
-} from './useEmbeddingPlayground'
+} from './embedding/useEmbeddingPlayground'
 export {
   PLAYGROUND_DEFAULT_RERANK_PARAMS,
   useRerankPlayground,
-} from './useRerankPlayground'
-export type { CreateAudioSenderOptions } from './audio-sender'
-export type { CreateChatSenderOptions } from './chat-sender'
-export type { CreateEmbeddingSenderOptions } from './embedding-sender'
-export type { CreateImageSenderOptions } from './image-sender'
-export type { CreateRerankSenderOptions } from './rerank-sender'
-export type { CreateVideoSenderOptions } from './video-sender'
-export type { SplitReasoningResult } from './parse-reasoning'
+} from './rerank/useRerankPlayground'
+export type { CreateAudioSenderOptions } from './audio/audio-sender'
+export type { CreateChatSenderOptions } from './chat/chat-sender'
+export type { CreateEmbeddingSenderOptions } from './embedding/embedding-sender'
+export type { CreateImageSenderOptions } from './image/image-sender'
+export type { CreateRerankSenderOptions } from './rerank/rerank-sender'
+export type { CreateVideoSenderOptions } from './video/video-sender'
+export type { SplitReasoningResult } from './chat/parse-reasoning'
 export type {
   PlaygroundImagePreset,
   PlaygroundPreset,

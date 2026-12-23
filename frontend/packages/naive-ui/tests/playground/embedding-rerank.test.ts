@@ -23,6 +23,16 @@ import {
   computeRankDelta,
   resolveRerankScoreScale,
 } from '../../src/components/playground/shared/vector-math'
+import {
+  buildDisplayJsonRows,
+  computeJsonGutterDigits,
+  computeVirtualLineWindow,
+  detectFoldableRegions,
+  formatJsonByteSize,
+  serializeJsonPayload,
+  splitLeadingIndent,
+  tokenizeJsonLine,
+} from '../../src/components/playground/shared/json-inspector'
 import { mountWithProvider } from '../helpers/mount'
 
 /** 将浮点数组编码为小端序 IEEE 754 float32 的 base64 字符串。 */
@@ -477,12 +487,21 @@ describe('LmPlayground 向量调试 / 重排调试集成渲染', () => {
     expect(cards[1].text()).toContain('RAW_B64_FALLBACK')
     expect(cards[1].text()).toContain('第二行文本')
 
-    // 默认折叠仅展示「高级参数」二级标题,展开后才渲染「原始请求 JSON」表单项
+    // 默认折叠仅展示「高级参数」且箭头朝右,展开后切换为「收起」且箭头朝下,并渲染「原始请求 JSON」表单项
     const collapseTrigger = wrapper.find('.lm-embedding-studio__collapse-trigger')
-    expect(collapseTrigger.text()).toContain('高级参数')
+    expect(collapseTrigger.text()).toBe('高级参数')
+    expect(collapseTrigger.attributes('aria-expanded')).toBe('false')
+    expect(collapseTrigger.find('.lm-embedding-studio__collapse-arrow').classes()).toContain(
+      'lm-embedding-studio__collapse-arrow--collapsed',
+    )
     expect(wrapper.find('.lm-embedding-studio__raw-field').exists()).toBe(false)
     await collapseTrigger.trigger('click')
     await nextTick()
+    expect(collapseTrigger.text()).toBe('收起')
+    expect(collapseTrigger.attributes('aria-expanded')).toBe('true')
+    expect(collapseTrigger.find('.lm-embedding-studio__collapse-arrow').classes()).not.toContain(
+      'lm-embedding-studio__collapse-arrow--collapsed',
+    )
     expect(wrapper.find('.lm-embedding-studio__raw-field').text()).toContain('原始请求 JSON')
     const rawArea = wrapper.find('.lm-embedding-studio__raw-json textarea')
     await rawArea.setValue('{"model":"bge-m3","input":"custom-raw","dimensions":256}')
@@ -543,12 +562,21 @@ describe('LmPlayground 向量调试 / 重排调试集成渲染', () => {
     expect(rows[1].find('.lm-rerank-row__text').text()).toBe('服务端返回的文档 0')
     expect(rows[1].find('.lm-rerank-row__score').text()).toBe('0.3456')
 
-    // 高级参数默认折叠仅显示「高级参数」,展开后显示「原始请求 JSON」表单项
+    // 高级参数默认折叠仅显示「高级参数」且箭头朝右,展开后切换为「收起」且箭头朝下,并显示「原始请求 JSON」表单项
     const rrCollapseTrigger = wrapper.find('.lm-rerank-studio__collapse-trigger')
-    expect(rrCollapseTrigger.text()).toContain('高级参数')
+    expect(rrCollapseTrigger.text()).toBe('高级参数')
+    expect(rrCollapseTrigger.attributes('aria-expanded')).toBe('false')
+    expect(rrCollapseTrigger.find('.lm-rerank-studio__collapse-arrow').classes()).toContain(
+      'lm-rerank-studio__collapse-arrow--collapsed',
+    )
     expect(wrapper.find('.lm-rerank-studio__raw-field').exists()).toBe(false)
     await rrCollapseTrigger.trigger('click')
     await nextTick()
+    expect(rrCollapseTrigger.text()).toBe('收起')
+    expect(rrCollapseTrigger.attributes('aria-expanded')).toBe('true')
+    expect(rrCollapseTrigger.find('.lm-rerank-studio__collapse-arrow').classes()).not.toContain(
+      'lm-rerank-studio__collapse-arrow--collapsed',
+    )
     expect(wrapper.find('.lm-rerank-studio__raw-field').text()).toContain('原始请求 JSON')
 
     // 打开代码抽屉验证端点与请求体同步
@@ -696,5 +724,332 @@ describe('LmPlayground 向量调试 / 重排调试集成渲染', () => {
     await wrapper.find('.lm-rerank-studio__filtered-toggle').trigger('click')
     await nextTick()
     expect(wrapper.find('.lm-rerank-studio__filtered-list').text()).toContain('文档一（被 top_n 过滤）')
+  })
+})
+
+describe('原始响应完整 JSON 保留、检视抽屉性能与一键复制', () => {
+  it('createEmbeddingSender / createRerankSender 完整保留原始响应与非标准错误 JSON,不截断不注入额外字段', async () => {
+    const longFloatVec = Array.from({ length: 64 }, (_, idx) => Number(((idx - 32) * 0.0125).toFixed(4)))
+    const longBase64 = encodeFloat32Base64(longFloatVec)
+    expect(longBase64.length).toBeGreaterThan(120)
+
+    const rawEmbeddingBody = {
+      object: 'list',
+      model: 'bge-m3',
+      data: [
+        { object: 'embedding', index: 0, embedding: longFloatVec },
+        { object: 'embedding', index: 1, embedding: longBase64 },
+      ],
+      usage: { prompt_tokens: 18, total_tokens: 18 },
+    }
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse(rawEmbeddingBody, { headers: { 'x-request-id': 'req-emb-full' } }),
+    )
+
+    const embSender = createEmbeddingSender({
+      baseURL: 'http://gw:3000/v1',
+      apiKey: 'sk-emb-full',
+    })
+    const embRes = await embSender({
+      payload: { model: 'bge-m3', input: ['a', 'b'] },
+      signal: new AbortController().signal,
+    })
+
+    // 100% 原样保留完整向量数组与完整 base64,不注入响应体原本没有的 request_id
+    expect(embRes.requestId).toBe('req-emb-full')
+    expect(embRes.rawResponse).toEqual(rawEmbeddingBody)
+    expect(embRes.rawResponse).not.toHaveProperty('request_id')
+    expect(
+      ((embRes.rawResponse?.data as Array<{ embedding: unknown }>)[0].embedding as number[]).length,
+    ).toBe(64)
+    expect((embRes.rawResponse?.data as Array<{ embedding: unknown }>)[1].embedding).toBe(longBase64)
+
+    // Rerank 同样原样保留完整响应体
+    const rawRerankBody = {
+      id: 'rr-full-1',
+      model: 'bge-reranker-v2-m3',
+      results: [{ index: 0, relevance_score: 0.9234, document: { text: '完整文档内容' } }],
+      usage: { prompt_tokens: 20, total_tokens: 20 },
+    }
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse(rawRerankBody, { headers: { 'x-request-id': 'req-rr-header-only' } }),
+    )
+    const rrSender = createRerankSender({
+      baseURL: 'http://gw:3000/v1',
+      apiKey: 'sk-rr-full',
+    })
+    const rrRes = await rrSender({
+      payload: { model: 'bge-reranker-v2-m3', query: 'q', documents: ['完整文档内容'] },
+      signal: new AbortController().signal,
+    })
+    expect(rrRes.requestId).toBe('req-rr-header-only')
+    expect(rrRes.rawResponse).toEqual(rawRerankBody)
+    expect(rrRes.rawResponse).not.toHaveProperty('request_id')
+
+    // 非标准 JSON 错误响应(如 422 detail 数组)完整保留到 latestRun.rawResponse
+    const raw422Error = {
+      detail: [{ loc: ['body', 'input'], msg: 'Field required', type: 'missing' }],
+      trace_id: 'trace-422-full',
+    }
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse(raw422Error, { status: 422, headers: { 'x-request-id': 'req-err-422' } }),
+    )
+    const embPg = useEmbeddingPlayground({ sender: embSender })
+    embPg.params.model = 'bge-m3'
+    embPg.inputText.value = 'test'
+    await embPg.send()
+    expect(embPg.latestRun.value?.status).toBe('error')
+    expect(embPg.latestRun.value?.rawResponse).toEqual(raw422Error)
+  })
+
+  it('json-inspector 纯函数: 序列化、UTF-8 体积、行号位数、虚拟窗口与 O(n) 负数/超长行分词', () => {
+    expect(serializeJsonPayload({ a: 1 }, 'pretty')).toBe('{\n  "a": 1\n}')
+    expect(serializeJsonPayload({ a: 1 }, 'compact')).toBe('{"a":1}')
+    expect(serializeJsonPayload(null)).toBe('{}')
+
+    expect(formatJsonByteSize('abc')).toBe('3 B')
+    expect(formatJsonByteSize('中文')).toBe('6 B')
+    expect(formatJsonByteSize('x'.repeat(2048))).toBe('2.0 KB')
+
+    expect(computeJsonGutterDigits(9)).toBe(2)
+    expect(computeJsonGutterDigits(1000)).toBe(4)
+    expect(computeJsonGutterDigits(25000)).toBe(5)
+
+    const win = computeVirtualLineWindow({
+      totalLines: 10000,
+      scrollTop: 2100,
+      viewportHeight: 420,
+      lineHeightPx: 21,
+      overscan: 10,
+    })
+    expect(win).toEqual({
+      startIndex: 90,
+      endIndex: 130,
+      offsetTopPx: 1890,
+      totalHeightPx: 210000,
+    })
+
+    // 负浮点数与科学计数法整体作为 number token
+    const negTokens = tokenizeJsonLine('    -0.045612,')
+    expect(negTokens.find((token) => token.kind === 'number')?.text).toBe('-0.045612')
+    const sciTokens = tokenizeJsonLine('    -1.25e-5,')
+    expect(sciTokens.find((token) => token.kind === 'number')?.text).toBe('-1.25e-5')
+
+    // 超长单键值对(>8000 字符 base64)走快路径保留 key/string 高亮且仅有极少 token
+    const hugeBase64Line = `      "embedding": "${'A'.repeat(9000)}",`
+    const hugeKeyTokens = tokenizeJsonLine(hugeBase64Line)
+    expect(hugeKeyTokens.length).toBeLessThanOrEqual(5)
+    expect(hugeKeyTokens.some((token) => token.kind === 'attr' && token.text === '"embedding"')).toBe(true)
+    expect(hugeKeyTokens.some((token) => token.kind === 'string' && token.text.length === 9002)).toBe(true)
+
+    // 超长压缩单行降级为单 plain token 避免海量 DOM
+    const hugeCompactLine = `[${Array.from({ length: 2000 }, () => '0.1234').join(',')}]`
+    expect(tokenizeJsonLine(hugeCompactLine)).toEqual([{ kind: 'plain', text: hugeCompactLine }])
+
+    // 折叠检测: 仅折叠纯标量长数组与超长单行字符串,保留 data/results 对象数组骨架展开
+    const samplePayload = {
+      model: 'bge-m3',
+      data: [
+        { index: 0, embedding: Array.from({ length: 32 }, (_, idx) => Number((idx * 0.01).toFixed(4))) },
+        { index: 1, embedding: 'B'.repeat(400) },
+      ],
+      usage: { prompt_tokens: 10 },
+    }
+    const sampleLines = serializeJsonPayload(samplePayload, 'pretty').split('\n')
+    const regions = detectFoldableRegions(sampleLines)
+    expect(regions).toHaveLength(2)
+    expect(regions[0].kind).toBe('array')
+    expect(regions[0].summary).toContain('32')
+    expect(regions[1].kind).toBe('string')
+    expect(regions[1].summary).toContain('400')
+
+    const collapsedRows = buildDisplayJsonRows(
+      sampleLines,
+      regions,
+      new Set(regions.map((item) => item.id)),
+    )
+    expect(collapsedRows.length).toBeLessThan(20)
+    expect(collapsedRows.some((row) => row.body.includes('"usage"'))).toBe(true)
+    expect(splitLeadingIndent('    "model": "bge-m3"')).toEqual({
+      indent: '    ',
+      body: '"model": "bge-m3"',
+    })
+  })
+
+  it('向量调试抽屉: 512 维完整 JSON 默认折叠长数组保留骨架,展开全部启用虚拟滚动,任意态均 100% 完整复制', async () => {
+    const originalClipboardDescriptor = Object.getOwnPropertyDescriptor(navigator, 'clipboard')
+    const writeText = vi.fn(async () => {})
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    })
+
+    const vec512 = Array.from({ length: 512 }, (_, idx) => Number(((idx - 256) * 0.001).toFixed(4)))
+    const fullRawResponse = {
+      object: 'list',
+      model: 'bge-m3',
+      data: [{ object: 'embedding', index: 0, embedding: vec512 }],
+      usage: { prompt_tokens: 8, total_tokens: 8 },
+    }
+    const embeddingSender = vi.fn<PlaygroundEmbeddingSender>(async () => ({
+      model: 'bge-m3',
+      items: [{ index: 0, values: vec512, decodeFailed: false }],
+      usage: { promptTokens: 8, totalTokens: 8 },
+      requestId: 'req-emb-drawer',
+      rawResponse: fullRawResponse,
+    }))
+
+    try {
+      const wrapper = trackWrapper(
+        mountWithProvider(() =>
+          h(LmPlayground, {
+            mode: 'embedding',
+            models: [{ label: 'bge-m3', value: 'bge-m3', mode: 'embedding' }],
+            sender: vi.fn(async () => {}),
+            embeddingSender,
+          }),
+        ),
+      )
+      await flushTicks()
+
+      await wrapper.find('.lm-embedding-studio__input textarea').setValue('完整向量测试')
+      await wrapper.find('.lm-embedding-studio__send-btn').trigger('click')
+      await flushPromises()
+      await flushTicks()
+
+      await wrapper.find('.lm-embedding-studio__json-btn').trigger('click')
+      await flushTicks()
+
+      const drawer = document.querySelector<HTMLElement>('.lm-json-drawer')
+      expect(drawer).not.toBeNull()
+      // 默认折叠 512 维纯数字数组,第一屏清爽展示完整骨架(含 usage)与折叠徽章,无旧截断误导文案
+      expect(drawer!.textContent).not.toContain('已自动摘要截断')
+      expect(drawer!.textContent).toContain('共 512 项')
+      expect(drawer!.textContent).toContain('"usage"')
+      expect(drawer!.querySelector('.lm-json-drawer__fold-pill')).not.toBeNull()
+
+      // 折叠态下点击代码区右上角悬浮复制按钮 -> 依然复制 100% 完整 512 维美化 JSON
+      const floatCopyBtn = drawer!.querySelector<HTMLButtonElement>('.lm-json-drawer__copy-btn')
+      expect(floatCopyBtn).not.toBeNull()
+      floatCopyBtn!.click()
+      await flushTicks()
+      expect(writeText).toHaveBeenCalledTimes(1)
+      const copiedPretty = writeText.mock.calls[0][0]
+      expect(copiedPretty).toBe(JSON.stringify(fullRawResponse, null, 2))
+      expect(JSON.parse(copiedPretty).data[0].embedding).toHaveLength(512)
+      expect(floatCopyBtn!.classList.contains('lm-json-drawer__copy-btn--copied')).toBe(true)
+
+      // 点击工具栏图标按钮「展开全部」 -> 展开 520+ 行并自动切换定高虚拟滚动
+      const expandAllBtn = drawer!.querySelector<HTMLButtonElement>('.lm-json-drawer__expand-all-btn')
+      expect(expandAllBtn?.getAttribute('aria-label')).toBe('展开全部')
+      expect(expandAllBtn?.textContent?.trim()).toBe('')
+      expandAllBtn!.click()
+      await flushTicks()
+      expect(expandAllBtn?.getAttribute('aria-label')).toBe('收起长字段')
+      expect(drawer!.querySelector('.lm-json-drawer__virtual-spacer')).not.toBeNull()
+      const mountedLines = drawer!.querySelectorAll('.lm-json-drawer__line')
+      expect(mountedLines.length).toBeGreaterThan(0)
+      expect(mountedLines.length).toBeLessThan(200)
+
+      // 切换为「压缩」模式 -> 变为 1 行并完整复制压缩 JSON
+      const segButtons = Array.from(
+        drawer!.querySelectorAll<HTMLButtonElement>('.lm-json-drawer__seg-btn'),
+      )
+      const compactBtn = segButtons.find((btn) => btn.textContent?.trim() === '压缩')
+      expect(compactBtn).toBeTruthy()
+      compactBtn!.click()
+      await flushTicks()
+      expect(drawer!.querySelector('.lm-json-drawer__virtual-spacer')).toBeNull()
+      expect(drawer!.querySelectorAll('.lm-json-drawer__line')).toHaveLength(1)
+
+      const footerCopyBtn = drawer!.querySelector<HTMLButtonElement>('.lm-json-drawer__footer-copy')
+      expect(footerCopyBtn).not.toBeNull()
+      footerCopyBtn!.click()
+      await flushTicks()
+      expect(writeText).toHaveBeenCalledTimes(2)
+      expect(writeText.mock.calls[1][0]).toBe(JSON.stringify(fullRawResponse))
+    } finally {
+      if (originalClipboardDescriptor) {
+        Object.defineProperty(navigator, 'clipboard', originalClipboardDescriptor)
+      } else {
+        delete (navigator as unknown as Record<string, unknown>).clipboard
+      }
+    }
+  })
+
+  it('重排调试抽屉: 展示完整原始响应 JSON、默认自动换行可切换并支持一键复制', async () => {
+    const originalClipboardDescriptor = Object.getOwnPropertyDescriptor(navigator, 'clipboard')
+    const writeText = vi.fn(async () => {})
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    })
+
+    const longDoc = '这是一段非常长的重排候选文档内容，用于验证重排原始响应 JSON 检视抽屉完整展示与自动换行能力。'.repeat(4)
+    const fullRawResponse = {
+      id: 'rr-drawer-1',
+      model: 'bge-reranker-v2-m3',
+      results: [
+        { index: 0, relevance_score: 0.9876, document: { text: longDoc } },
+      ],
+      usage: { prompt_tokens: 66, total_tokens: 66 },
+    }
+    const rerankSender = vi.fn<PlaygroundRerankSender>(async () => ({
+      model: 'bge-reranker-v2-m3',
+      results: [{ index: 0, relevanceScore: 0.9876, documentText: longDoc }],
+      usage: { promptTokens: 66, totalTokens: 66 },
+      requestId: 'req-rr-drawer',
+      rawResponse: fullRawResponse,
+    }))
+
+    try {
+      const wrapper = trackWrapper(
+        mountWithProvider(() =>
+          h(LmPlayground, {
+            mode: 'rerank',
+            models: [{ label: 'bge-reranker-v2-m3', value: 'bge-reranker-v2-m3', mode: 'rerank' }],
+            sender: vi.fn(async () => {}),
+            rerankSender,
+          }),
+        ),
+      )
+      await flushTicks()
+
+      await wrapper.find('.lm-rerank-studio__query-input input').setValue('自动换行测试')
+      await wrapper.find('.lm-rerank-studio__docs-input textarea').setValue(longDoc)
+      await wrapper.find('.lm-rerank-studio__send-btn').trigger('click')
+      await flushPromises()
+      await flushTicks()
+
+      await wrapper.find('.lm-rerank-studio__json-btn').trigger('click')
+      await flushTicks()
+
+      const drawer = document.querySelector<HTMLElement>('.lm-json-drawer')
+      expect(drawer).not.toBeNull()
+      expect(drawer!.textContent).toContain('rr-drawer-1')
+      expect(drawer!.textContent).toContain(longDoc)
+      // 默认开启自动换行,点击按钮可关闭
+      const pre = drawer!.querySelector<HTMLElement>('.lm-json-drawer__pre')
+      const wrapBtn = drawer!.querySelector<HTMLButtonElement>('.lm-json-drawer__wrap-btn')
+      expect(pre?.classList.contains('lm-json-drawer__pre--wrap')).toBe(true)
+      expect(wrapBtn?.getAttribute('aria-pressed')).toBe('true')
+      wrapBtn!.click()
+      await flushTicks()
+      expect(pre?.classList.contains('lm-json-drawer__pre--wrap')).toBe(false)
+      expect(wrapBtn?.getAttribute('aria-pressed')).toBe('false')
+
+      // 底部主按钮一键复制完整 JSON
+      const footerCopyBtn = drawer!.querySelector<HTMLButtonElement>('.lm-json-drawer__footer-copy')
+      footerCopyBtn!.click()
+      await flushTicks()
+      expect(writeText).toHaveBeenCalledWith(JSON.stringify(fullRawResponse, null, 2))
+      expect(footerCopyBtn!.textContent).toContain('已复制')
+    } finally {
+      if (originalClipboardDescriptor) {
+        Object.defineProperty(navigator, 'clipboard', originalClipboardDescriptor)
+      } else {
+        delete (navigator as unknown as Record<string, unknown>).clipboard
+      }
+    }
   })
 })

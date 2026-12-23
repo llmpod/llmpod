@@ -5,7 +5,7 @@ import {
   AlertCircleOutline,
   ArrowUndoOutline,
   ChevronBackOutline,
-  ChevronForwardOutline,
+  ChevronDown,
   InformationCircleOutline,
   OptionsOutline,
   PlayOutline,
@@ -518,41 +518,39 @@ export function useController() {
             controlSlots: { suffix: renderUnitSuffix('轮') },
           }),
 
-          // Coding Agent 高级设置折叠区
+          // Coding Agent 高级设置折叠区（对齐注册节点「高级配置/收起」入口：仅图标+文字热区，不占整行）
           FormCustom(
             () =>
-              h(
-                'button',
-                {
-                  type: 'button',
-                  class:
-                    'bench-advanced-toggle mt-[.4rem] mb-[1.1rem] inline-flex w-full cursor-pointer items-center justify-between gap-[.5rem] rounded-[.5rem] border-0 border-t border-line bg-transparent pt-[1.2rem] text-xs font-medium text-default transition-colors hover:text-strong',
-                  'aria-expanded': String(advancedOpen.value),
-                  onClick: () => {
-                    advancedOpen.value = !advancedOpen.value
+              h('div', { class: 'my-[.6rem] flex items-center gap-[.6rem]' }, [
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    class:
+                      'bench-advanced-toggle inline-flex cursor-pointer select-none items-center gap-[.4rem] rounded-[.4rem] border-0 bg-transparent p-0 text-base font-normal text-secondary transition-colors hover:text-primary',
+                    'aria-expanded': String(advancedOpen.value),
+                    onClick: () => {
+                      advancedOpen.value = !advancedOpen.value
+                    },
                   },
-                },
-                [
-                  h('span', { class: 'inline-flex items-center gap-[.5rem]' }, [
+                  [
+                    // 收起时箭头朝右(点击展开),展开后朝下(点击收起)
                     h(
                       NIcon,
                       {
-                        size: 14,
-                        class: ['transition-transform duration-200', { 'rotate-90': advancedOpen.value }],
+                        class: advancedOpen.value
+                          ? 'transition-transform'
+                          : 'transition-transform -rotate-90',
                       },
-                      {
-                        default: () => h(ChevronForwardOutline),
-                      },
+                      { default: () => h(ChevronDown) },
                     ),
-                    h('span', '高级设置'),
-                  ]),
-                  h(
-                    'span',
-                    { class: 'text-xs font-normal text-secondary' },
-                    advancedOpen.value ? '收起' : '缓存 / 工具 / 思考',
-                  ),
-                ],
-              ),
+                    advancedOpen.value ? '收起' : '高级设置',
+                  ],
+                ),
+                !advancedOpen.value
+                  ? h('span', { class: 'text-base text-tertiary' }, '缓存 / 工具 / 思考')
+                  : null,
+              ]),
             { visible: isAgent },
           ),
           FormSelect('前缀缓存模式', 'prefixMode', PREFIX_MODE_OPTIONS, {

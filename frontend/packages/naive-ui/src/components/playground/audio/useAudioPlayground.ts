@@ -1,16 +1,16 @@
 import { computed, getCurrentScope, onScopeDispose, reactive, ref, shallowRef } from 'vue'
-import { parsePlaygroundError } from './parse-error'
+import { parsePlaygroundError } from '../shared/parse-error'
 import {
   createTtsStreamPlayer,
   StreamingAudioChunkParser,
   type TtsStreamPlayer,
-} from './audio/tts-stream'
-import { safeRevokeObjectUrl } from './shared/media-utils'
+} from './tts-stream'
+import { safeRevokeObjectUrl } from '../shared/media-utils'
 import {
   resolveEffectiveTtsFormat,
   resolveEffectiveTtsSpeed,
   validateRefAudioUrl,
-} from './shared/tts-payload'
+} from './tts-payload'
 import {
   PLAYGROUND_AUDIO_SUB_MODES,
   type PlaygroundAsrParams,
@@ -28,7 +28,7 @@ import {
   type PlaygroundUploadedVoice,
   type PlaygroundVoiceCloneParams,
   type PlaygroundVoiceCloneRecord,
-} from './types'
+} from '../types'
 
 /** 语音识别默认参数。 */
 export const PLAYGROUND_DEFAULT_ASR_PARAMS: Omit<PlaygroundAsrParams, 'model'> = {

@@ -3,6 +3,7 @@ import { message, useConfirm } from '@repo/hooks'
 import {
   AlertCircleOutline,
   ArrowUndoOutline,
+  ChevronDown,
   ChevronDownOutline,
   ChevronUpOutline,
   CloseOutline,
@@ -22,11 +23,11 @@ import {
 } from '@vicons/ionicons5'
 import { NButton, NIcon, NInput, NModal, NScrollbar, NSlider, NSwitch, NTooltip } from 'naive-ui'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import { copyToClipboard } from '../../utils/clipboard'
-import LmSelect from '../form/LmSelect.vue'
-import AudioEmptyHero from './audio/AudioEmptyHero.vue'
-import AudioPlayerBar from './audio/AudioPlayerBar.vue'
-import AudioUploadSlot from './audio/AudioUploadSlot.vue'
+import { copyToClipboard } from '../../../utils/clipboard'
+import LmSelect from '../../form/LmSelect.vue'
+import AudioEmptyHero from './AudioEmptyHero.vue'
+import AudioPlayerBar from './AudioPlayerBar.vue'
+import AudioUploadSlot from './AudioUploadSlot.vue'
 import {
   AUDIO_TRUNCATED_WARNING,
   parseOptionalMaxNewTokens,
@@ -35,17 +36,17 @@ import {
   TTS_SAMPLE_RATE_OPTIONS,
   TTS_STREAM_FORMATS,
   validateRefAudioUrl,
-} from './shared/tts-payload'
+} from './tts-payload'
 import {
   PLAYGROUND_AUDIO_LANGUAGES,
   PLAYGROUND_TTS_PRESETS,
   PLAYGROUND_VOICE_DESIGN_PRESETS,
   PLAYGROUND_VOICE_DESIGN_TRAITS,
-} from './presets'
-import { buildAudioCodeSnapshot } from './shared/code-snippets'
-import JsonInspectorDrawer from './shared/JsonInspectorDrawer.vue'
-import { triggerMediaDownload } from './shared/media-utils'
-import { MODEL_HEALTH_META, renderModelOptionLabel } from './shared/model-option'
+} from '../presets'
+import { buildAudioCodeSnapshot } from '../shared/code-snippets'
+import JsonInspectorDrawer from '../shared/JsonInspectorDrawer.vue'
+import { triggerMediaDownload } from '../shared/media-utils'
+import { MODEL_HEALTH_META, renderModelOptionLabel } from '../shared/model-option'
 import {
   type PlaygroundAsrRecord,
   type PlaygroundAsrResponseFormat,
@@ -62,7 +63,7 @@ import {
   type PlaygroundTtsSynthesisMode,
   type PlaygroundTtsRecord,
   type PlaygroundVoiceCloneRecord,
-} from './types'
+} from '../types'
 import {
   filterAudioModelsBySubMode,
   formatAudioTimestamp,
@@ -1049,8 +1050,12 @@ defineExpose({ getCodeSnapshot })
                   :aria-expanded="traitsExpanded"
                   @click="traitsExpanded = !traitsExpanded"
                 >
-                  <span>快捷声线标签（{{ totalTraitCount }}）</span>
-                  <n-icon :component="traitsExpanded ? ChevronUpOutline : ChevronDownOutline" />
+                  <n-icon
+                    :component="ChevronDown"
+                    class="lm-audio-studio__collapse-arrow"
+                    :class="{ 'lm-audio-studio__collapse-arrow--collapsed': !traitsExpanded }"
+                  />
+                  <span>{{ traitsExpanded ? '收起' : `快捷声线标签（${totalTraitCount}）` }}</span>
                 </button>
 
                 <div v-if="traitsExpanded" class="lm-audio-studio__collapse-body">
@@ -1357,8 +1362,12 @@ defineExpose({ getCodeSnapshot })
                 :aria-expanded="advancedExpanded"
                 @click="advancedExpanded = !advancedExpanded"
               >
-                <span>高级设置</span>
-                <n-icon :component="advancedExpanded ? ChevronUpOutline : ChevronDownOutline" />
+                <n-icon
+                  :component="ChevronDown"
+                  class="lm-audio-studio__collapse-arrow"
+                  :class="{ 'lm-audio-studio__collapse-arrow--collapsed': !advancedExpanded }"
+                />
+                <span>{{ advancedExpanded ? '收起' : '高级设置' }}</span>
               </button>
               <div v-if="advancedExpanded" class="lm-audio-studio__collapse-body">
                 <div class="lm-playground__field">
@@ -3237,28 +3246,40 @@ defineExpose({ getCodeSnapshot })
   border-color: var(--c-line-strong);
 }
 
-/* 音色设计折叠声线标签 */
+/* 折叠区（快捷声线标签 / 高级设置，对齐注册节点下拉样式） */
 .lm-audio-studio__collapse-block {
-  padding-top: 1rem;
-  margin-top: 0.2rem;
-  border-top: 1px solid var(--c-line);
+  margin: 0.6rem 0;
 }
 .lm-audio-studio__collapse-trigger {
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  justify-content: space-between;
-  width: 100%;
-  padding: 0.3rem 0;
+  gap: 0.4rem;
+  padding: 0;
+  font-family: inherit;
   font-size: 1.2rem;
-  font-weight: 500;
+  font-weight: 400;
+  line-height: 1.2;
   color: var(--c-secondary);
   cursor: pointer;
+  user-select: none;
   background: transparent;
   border: none;
-  transition: color 0.15s ease;
+  border-radius: 0.4rem;
+  transition: color 0.15s cubic-bezier(0.4, 0, 0.2, 1);
 }
 .lm-audio-studio__collapse-trigger:hover {
-  color: var(--c-strong);
+  color: var(--c-primary-text);
+}
+.lm-audio-studio__collapse-trigger:focus-visible {
+  outline: 0.2rem solid rgba(var(--n-primary-color), 0.35);
+  outline-offset: 0.2rem;
+}
+.lm-audio-studio__collapse-arrow {
+  flex-shrink: 0;
+  transition: transform 0.15s cubic-bezier(0.4, 0, 0.2, 1);
+}
+.lm-audio-studio__collapse-arrow--collapsed {
+  transform: rotate(-90deg);
 }
 .lm-audio-studio__collapse-body {
   padding-top: 1rem;

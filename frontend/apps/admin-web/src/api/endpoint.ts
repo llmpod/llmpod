@@ -1,8 +1,5 @@
 import { request } from './request'
 
-// 图像探测默认 120 秒，批量登记还可能查询模型清单。仅传端点 ID 时由后端决定探测类型。
-const PROBE_TIMEOUT_MS = 150_000
-
 /** 端点协议：openai | anthropic（一协议一条端点记录） */
 export type EndpointProtocol = 'openai' | 'anthropic'
 
@@ -62,9 +59,7 @@ export const ENDPOINT_OPERATION_OPTIONS: Record<EndpointProtocol, EndpointOperat
 }
 
 /** 按协议取标准操作选项；未知协议回退 OpenAI 标准操作 */
-export function getEndpointOperationOptions(
-  protocol: string | null | undefined,
-): EndpointOperationOption[] {
+export function getEndpointOperationOptions(protocol: string | null | undefined): EndpointOperationOption[] {
   const key: EndpointProtocol = protocol === 'anthropic' ? 'anthropic' : 'openai'
   return [...ENDPOINT_OPERATION_OPTIONS[key]]
 }
@@ -182,7 +177,7 @@ export function listEndpoints(signal?: AbortSignal): Promise<EndpointData[]> {
 
 /** 登记来源端点（POST /api/v1/admin/endpoints；收模型数组，按请求序返回） */
 export function createEndpoints(data: CreateEndpointsPayload): Promise<EndpointData[]> {
-  return request({ url: '/admin/endpoints', method: 'POST', data, timeout: PROBE_TIMEOUT_MS })
+  return request({ url: '/admin/endpoints', method: 'POST', data })
 }
 
 /**
@@ -238,7 +233,7 @@ export interface EndpointProbeResult {
  * 真错误只有 422（入参不足/地址无法解析/本地部署端点不适用）与 404（端点不存在）。
  */
 export function testEndpoint(data: TestEndpointPayload): Promise<EndpointProbeResult> {
-  return request({ url: '/admin/endpoints/test', method: 'POST', data, timeout: PROBE_TIMEOUT_MS })
+  return request({ url: '/admin/endpoints/test', method: 'POST', data })
 }
 
 /** 调整端点（POST /api/v1/admin/endpoints/{endpoint_id}/update，不传的字段不改） */
@@ -246,12 +241,7 @@ export function updateEndpoint(
   endpointId: number,
   data: UpdateEndpointPayload,
 ): Promise<EndpointData> {
-  return request({
-    url: `/admin/endpoints/${endpointId}/update`,
-    method: 'POST',
-    data,
-    timeout: PROBE_TIMEOUT_MS,
-  })
+  return request({ url: `/admin/endpoints/${endpointId}/update`, method: 'POST', data })
 }
 
 /** 删除端点（POST /api/v1/admin/endpoints/{endpoint_id}/delete） */

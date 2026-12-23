@@ -32,17 +32,17 @@ import {
   NTooltip,
 } from 'naive-ui'
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
-import { copyToClipboard } from '../../utils/clipboard'
-import LmSelect from '../form/LmSelect.vue'
-import { PLAYGROUND_IMAGE_PRESETS } from './presets'
-import AspectRatioPicker from './shared/AspectRatioPicker.vue'
-import { buildImageCodeSnapshot } from './shared/code-snippets'
-import ImageMaskEditorModal, { type MaskApplyPayload } from './shared/ImageMaskEditorModal.vue'
-import ImageViewerOverlay from './shared/ImageViewerOverlay.vue'
-import JsonInspectorDrawer from './shared/JsonInspectorDrawer.vue'
-import MediaUploadSlot from './shared/MediaUploadSlot.vue'
-import { triggerMediaDownload } from './shared/media-utils'
-import { MODEL_HEALTH_META, renderModelOptionLabel } from './shared/model-option'
+import { copyToClipboard } from '../../../utils/clipboard'
+import LmSelect from '../../form/LmSelect.vue'
+import { PLAYGROUND_IMAGE_PRESETS } from '../presets'
+import AspectRatioPicker from '../shared/AspectRatioPicker.vue'
+import { buildImageCodeSnapshot } from '../shared/code-snippets'
+import ImageMaskEditorModal, { type MaskApplyPayload } from './ImageMaskEditorModal.vue'
+import ImageViewerOverlay from './ImageViewerOverlay.vue'
+import JsonInspectorDrawer from '../shared/JsonInspectorDrawer.vue'
+import MediaUploadSlot from '../shared/MediaUploadSlot.vue'
+import { triggerMediaDownload } from '../shared/media-utils'
+import { MODEL_HEALTH_META, renderModelOptionLabel } from '../shared/model-option'
 import {
   PLAYGROUND_IMAGE_ASPECT_RATIOS,
   type AspectRatioOption,
@@ -53,7 +53,7 @@ import {
   type PlaygroundImageSender,
   type PlaygroundImageSubMode,
   type PlaygroundModelOption,
-} from './types'
+} from '../types'
 import {
   computeCustomRatioBox,
   extractClipboardImageFiles,

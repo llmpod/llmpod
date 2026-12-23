@@ -3,7 +3,7 @@ import { message } from '@repo/hooks'
 import { CheckmarkOutline, CopyOutline } from '@vicons/ionicons5'
 import { NIcon } from 'naive-ui'
 import { onBeforeUnmount, ref, shallowRef, watch } from 'vue'
-import { copyToClipboard } from '../../utils/clipboard'
+import { copyToClipboard } from '../../../utils/clipboard'
 import { parseMarkdownBlocks, type MarkdownBlock } from './markdown-blocks'
 
 const props = withDefaults(

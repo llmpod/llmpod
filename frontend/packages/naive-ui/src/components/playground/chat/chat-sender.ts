@@ -4,7 +4,7 @@ import type {
   PlaygroundChatUsage,
   PlaygroundMessage,
   PlaygroundParams,
-} from './types'
+} from '../types'
 
 export interface CreateChatSenderOptions {
   /**

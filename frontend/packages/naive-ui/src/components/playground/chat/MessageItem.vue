@@ -13,9 +13,9 @@ import {
 import { message as lmMessage } from '@repo/hooks'
 import { NButton, NIcon, NImage, NInput } from 'naive-ui'
 import { computed, onBeforeUnmount, ref } from 'vue'
-import { copyToClipboard } from '../../utils/clipboard'
-import LmLogo from '../layout/LmLogo.vue'
-import type { PlaygroundChatMessage } from './types'
+import { copyToClipboard } from '../../../utils/clipboard'
+import LmLogo from '../../layout/LmLogo.vue'
+import type { PlaygroundChatMessage } from '../types'
 import MarkdownView from './MarkdownView.vue'
 import ThinkBlock from './ThinkBlock.vue'
 

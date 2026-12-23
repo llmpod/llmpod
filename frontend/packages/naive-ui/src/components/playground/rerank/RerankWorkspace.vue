@@ -3,8 +3,7 @@ import { message } from '@repo/hooks'
 import {
   AlertCircleOutline,
   ArrowUndoOutline,
-  ChevronDownOutline,
-  ChevronUpOutline,
+  ChevronDown,
   CodeSlashOutline,
   CopyOutline,
   FlaskOutline,
@@ -16,14 +15,14 @@ import {
   TrashOutline,
 } from '@vicons/ionicons5'
 import { type InputInst, NButton, NIcon, NInput, NInputNumber, NScrollbar, NTooltip } from 'naive-ui'
-import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
-import { copyToClipboard } from '../../utils/clipboard'
-import LmSelect from '../form/LmSelect.vue'
-import { PLAYGROUND_RERANK_PRESETS, type PlaygroundRerankPreset } from './presets'
-import { buildRerankCodeSnapshot } from './shared/code-snippets'
-import JsonInspectorDrawer from './shared/JsonInspectorDrawer.vue'
-import { MODEL_HEALTH_META, renderModelOptionLabel } from './shared/model-option'
-import { computeRankDelta, resolveRerankScoreScale } from './shared/vector-math'
+import { computed, onBeforeUnmount, reactive, ref, shallowRef, watch } from 'vue'
+import { copyToClipboard } from '../../../utils/clipboard'
+import LmSelect from '../../form/LmSelect.vue'
+import { PLAYGROUND_RERANK_PRESETS, type PlaygroundRerankPreset } from '../presets'
+import { buildRerankCodeSnapshot } from '../shared/code-snippets'
+import JsonInspectorDrawer from '../shared/JsonInspectorDrawer.vue'
+import { MODEL_HEALTH_META, renderModelOptionLabel } from '../shared/model-option'
+import { computeRankDelta, resolveRerankScoreScale } from '../shared/vector-math'
 import type {
   PlaygroundCodeSnapshot,
   PlaygroundErrorDetail,
@@ -31,7 +30,7 @@ import type {
   PlaygroundRerankItem,
   PlaygroundRerankReturnDocs,
   PlaygroundRerankSender,
-} from './types'
+} from '../types'
 import { useRerankPlayground } from './useRerankPlayground'
 
 interface Props {
@@ -358,13 +357,16 @@ async function handleCopyText(text: string, label: string) {
 const jsonDrawerVisible = ref(false)
 const jsonDrawerTitle = ref('原始响应 JSON')
 const jsonDrawerSubtitle = ref('')
-const jsonDrawerPayload = ref<Record<string, unknown> | null>(null)
+const jsonDrawerHint = ref('完整原始响应 JSON（未截断）')
+const jsonDrawerPayload = shallowRef<Record<string, unknown> | null>(null)
 
 function openJsonInspector() {
   const run = latestRun.value
   if (!run) return
   jsonDrawerTitle.value = run.status === 'error' ? '失败错误 JSON 详情' : '原始响应 JSON'
   jsonDrawerSubtitle.value = run.requestId || run.model || 'POST /v1/rerank'
+  jsonDrawerHint.value =
+    run.status === 'error' ? '完整错误响应 JSON' : '完整原始响应 JSON（未截断）'
   jsonDrawerPayload.value = run.rawResponse ?? {
     model: run.model,
     status: run.status,
@@ -479,29 +481,33 @@ defineExpose({ getCodeSnapshot })
 
         <!-- 高级参数折叠区 -->
         <div class="lm-rerank-studio__collapse-block">
-          <button
-            type="button"
-            class="lm-rerank-studio__collapse-trigger"
-            :aria-expanded="rawJsonOpen"
-            @click="toggleRawJson"
-          >
-            <span class="lm-rerank-studio__collapse-title">
-              <span>高级参数</span>
-              <span
-                v-if="rawJsonError"
-                class="lm-rerank-studio__collapse-badge lm-rerank-studio__collapse-badge--error"
-              >
-                格式无效
-              </span>
-              <span
-                v-else-if="isRawJsonOverride"
-                class="lm-rerank-studio__collapse-badge lm-rerank-studio__collapse-badge--active"
-              >
-                已覆盖
-              </span>
+          <div class="lm-rerank-studio__collapse-head">
+            <button
+              type="button"
+              class="lm-rerank-studio__collapse-trigger"
+              :aria-expanded="rawJsonOpen"
+              @click="toggleRawJson"
+            >
+              <n-icon
+                :component="ChevronDown"
+                class="lm-rerank-studio__collapse-arrow"
+                :class="{ 'lm-rerank-studio__collapse-arrow--collapsed': !rawJsonOpen }"
+              />
+              <span>{{ rawJsonOpen ? '收起' : '高级参数' }}</span>
+            </button>
+            <span
+              v-if="rawJsonError"
+              class="lm-rerank-studio__collapse-badge lm-rerank-studio__collapse-badge--error"
+            >
+              格式无效
             </span>
-            <n-icon :component="rawJsonOpen ? ChevronUpOutline : ChevronDownOutline" />
-          </button>
+            <span
+              v-else-if="isRawJsonOverride"
+              class="lm-rerank-studio__collapse-badge lm-rerank-studio__collapse-badge--active"
+            >
+              已覆盖
+            </span>
+          </div>
 
           <div v-if="rawJsonOpen" class="lm-rerank-studio__collapse-body">
             <div class="lm-playground__field lm-rerank-studio__raw-field">
@@ -1031,7 +1037,7 @@ defineExpose({ getCodeSnapshot })
       v-model:show="jsonDrawerVisible"
       :title="jsonDrawerTitle"
       :subtitle="jsonDrawerSubtitle"
-      hint="完整原始响应 JSON 快照"
+      :hint="jsonDrawerHint"
       :payload="jsonDrawerPayload"
     />
   </div>
@@ -1173,37 +1179,43 @@ defineExpose({ getCodeSnapshot })
   border-radius: 0.4rem;
 }
 .lm-rerank-studio__collapse-block {
-  margin-top: 0.2rem;
-  padding-top: 1.2rem;
-  border-top: 1px solid var(--c-line);
+  margin: 0.6rem 0;
 }
-.lm-rerank-studio__collapse-trigger {
+.lm-rerank-studio__collapse-head {
   display: flex;
   align-items: center;
-  justify-content: space-between;
   gap: 0.6rem;
-  width: 100%;
-  padding: 0.2rem 0;
+}
+.lm-rerank-studio__collapse-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0;
+  font-family: inherit;
   font-size: 1.2rem;
-  font-weight: 500;
+  font-weight: 400;
+  line-height: 1.2;
   color: var(--c-secondary);
   cursor: pointer;
+  user-select: none;
   background: transparent;
   border: none;
   border-radius: 0.4rem;
-  transition: color 0.15s ease;
+  transition: color 0.15s cubic-bezier(0.4, 0, 0.2, 1);
 }
 .lm-rerank-studio__collapse-trigger:hover {
-  color: var(--c-default);
+  color: var(--c-primary-text);
 }
 .lm-rerank-studio__collapse-trigger:focus-visible {
   outline: 0.2rem solid rgba(var(--n-primary-color), 0.35);
   outline-offset: 0.2rem;
 }
-.lm-rerank-studio__collapse-title {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.6rem;
+.lm-rerank-studio__collapse-arrow {
+  flex-shrink: 0;
+  transition: transform 0.15s cubic-bezier(0.4, 0, 0.2, 1);
+}
+.lm-rerank-studio__collapse-arrow--collapsed {
+  transform: rotate(-90deg);
 }
 .lm-rerank-studio__collapse-badge {
   padding: 0.05rem 0.55rem;

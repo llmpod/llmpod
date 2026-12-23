@@ -12,7 +12,7 @@ import {
   normalizeImageViewerIndex,
   stepImageViewerScale,
   toggleDoubleClickScale,
-} from '../../src/components/playground/shared/image-viewer'
+} from '../../src/components/playground/image/image-viewer'
 import { mountWithProvider } from '../helpers/mount'
 
 /** 等 Vue 与 naive popover/teleport 完成若干轮渲染。 */

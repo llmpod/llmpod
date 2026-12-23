@@ -1,14 +1,14 @@
 import { computed, getCurrentScope, onScopeDispose, reactive, ref } from 'vue'
-import { parsePlaygroundError } from './parse-error'
-import { cloneMaskOperation, type MaskOperation } from './shared/image-mask-editor'
-import { safeRevokeObjectUrl, urlToBlob } from './shared/media-utils'
+import { parsePlaygroundError } from '../shared/parse-error'
+import { cloneMaskOperation, type MaskOperation } from './image-mask-editor'
+import { safeRevokeObjectUrl, urlToBlob } from '../shared/media-utils'
 import {
   PLAYGROUND_IMAGE_ASPECT_RATIOS,
   type PlaygroundGeneratedImage,
   type PlaygroundImageBatch,
   type PlaygroundImageParams,
   type PlaygroundImageSender,
-} from './types'
+} from '../types'
 
 export interface UseImagePlaygroundOptions {
   sender?: PlaygroundImageSender

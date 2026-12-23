@@ -10,7 +10,7 @@ import {
   inferAudioMimeFromName,
   normalizeVoiceUploadName,
   resolveEffectiveTtsFormat,
-} from './tts-payload'
+} from '../audio/tts-payload'
 import type {
   PlaygroundAudioCodeContext,
   PlaygroundCodeSnapshot,

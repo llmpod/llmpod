@@ -20,17 +20,17 @@ import {
   NTooltip,
 } from 'naive-ui'
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
-import LmSelect from '../form/LmSelect.vue'
+import LmSelect from '../../form/LmSelect.vue'
 import MessageItem from './MessageItem.vue'
-import { PLAYGROUND_PRESETS } from './presets'
-import { buildChatCodeSnapshot } from './shared/code-snippets'
-import { renderModelOptionLabel } from './shared/model-option'
-import { PLAYGROUND_REASONING_EFFORT_OPTIONS } from './types'
+import { PLAYGROUND_PRESETS } from '../presets'
+import { buildChatCodeSnapshot } from '../shared/code-snippets'
+import { renderModelOptionLabel } from '../shared/model-option'
+import { PLAYGROUND_REASONING_EFFORT_OPTIONS } from '../types'
 import type {
   PlaygroundChatSender,
   PlaygroundCodeSnapshot,
   PlaygroundModelOption,
-} from './types'
+} from '../types'
 import { applyModelDefaults, PLAYGROUND_DEFAULT_SAMPLING, usePlayground } from './usePlayground'
 
 interface Props {

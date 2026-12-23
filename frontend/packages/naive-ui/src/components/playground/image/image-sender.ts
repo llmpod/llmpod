@@ -6,8 +6,8 @@ import {
   urlToBlob,
   type OpenAIGatewayErrorBody,
   type PlaygroundClientOptions,
-} from './shared/media-utils'
-import type { PlaygroundGeneratedImage, PlaygroundImageResponseMeta, PlaygroundImageSender } from './types'
+} from '../shared/media-utils'
+import type { PlaygroundGeneratedImage, PlaygroundImageResponseMeta, PlaygroundImageSender } from '../types'
 
 export type CreateImageSenderOptions = PlaygroundClientOptions
 

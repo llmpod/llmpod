@@ -1,7 +1,7 @@
 import DOMPurify from 'dompurify'
 import { Marked, type Token, type Tokens, type TokensList } from 'marked'
-import { tokenizeCodeLines, type CodeToken } from './shared/highlight-code'
-import type { PlaygroundCodeLanguage } from './types'
+import { tokenizeCodeLines, type CodeToken } from '../shared/highlight-code'
+import type { PlaygroundCodeLanguage } from '../types'
 
 // 组件库内共享单一只读实例,避免每条消息重复构造词法/语法规则表,也不污染全局 marked 配置
 const sharedMarked = new Marked({ gfm: true, breaks: true })

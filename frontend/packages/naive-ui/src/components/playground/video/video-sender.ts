@@ -4,8 +4,8 @@ import {
   fetchOpenAIJson,
   toMultipartFormData,
   type PlaygroundClientOptions,
-} from './shared/media-utils'
-import type { PlaygroundVideoSender } from './types'
+} from '../shared/media-utils'
+import type { PlaygroundVideoSender } from '../types'
 
 export interface CreateVideoSenderOptions extends PlaygroundClientOptions {
   /** 轮询任务状态的间隔毫秒数,默认 2500ms。 */

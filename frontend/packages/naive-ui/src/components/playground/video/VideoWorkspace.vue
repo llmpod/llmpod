@@ -26,15 +26,15 @@ import {
 } from '@vicons/ionicons5'
 import { NButton, NIcon, NInput, NScrollbar, NSlider, NSwitch, NTooltip } from 'naive-ui'
 import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
-import { copyToClipboard } from '../../utils/clipboard'
-import LmSelect from '../form/LmSelect.vue'
-import { PLAYGROUND_VIDEO_PRESETS } from './presets'
-import AspectRatioPicker from './shared/AspectRatioPicker.vue'
-import { buildVideoCodeSnapshot } from './shared/code-snippets'
-import JsonInspectorDrawer from './shared/JsonInspectorDrawer.vue'
-import MediaUploadSlot from './shared/MediaUploadSlot.vue'
-import { triggerMediaDownload } from './shared/media-utils'
-import { MODEL_HEALTH_META, renderModelOptionLabel } from './shared/model-option'
+import { copyToClipboard } from '../../../utils/clipboard'
+import LmSelect from '../../form/LmSelect.vue'
+import { PLAYGROUND_VIDEO_PRESETS } from '../presets'
+import AspectRatioPicker from '../shared/AspectRatioPicker.vue'
+import { buildVideoCodeSnapshot } from '../shared/code-snippets'
+import JsonInspectorDrawer from '../shared/JsonInspectorDrawer.vue'
+import MediaUploadSlot from '../shared/MediaUploadSlot.vue'
+import { triggerMediaDownload } from '../shared/media-utils'
+import { MODEL_HEALTH_META, renderModelOptionLabel } from '../shared/model-option'
 import {
   PLAYGROUND_VIDEO_CAMERA_OPTIONS,
   type PlaygroundCodeSnapshot,
@@ -43,7 +43,7 @@ import {
   type PlaygroundVideoSender,
   type PlaygroundVideoSubMode,
   type PlaygroundVideoTask,
-} from './types'
+} from '../types'
 import { resolveVideoAspectRatioOptions, useVideoPlayground } from './useVideoPlayground'
 
 interface Props {

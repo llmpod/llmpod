@@ -1519,9 +1519,24 @@ describe('benchmark useController 交互编排、2 秒增量轮询与错误处�
     await nextTick()
     assertNoMinMax(4)
 
-    // agent(展开高级设置且开启工具): 上下文、最大输出 + 总会话数/并发会话数/轮数/工具次数/工具返回长度 = 7
+    // agent: 高级设置默认折叠(「高级设置」+ 箭头朝右 + 弱提示),点击展开后切换为「收起」且箭头朝下
     controller.formModel.mode = 'agent'
-    controller.advancedOpen.value = true
+    await nextTick()
+    const advancedToggle = wrapper.find('.bench-advanced-toggle')
+    expect(advancedToggle.text()).toBe('高级设置')
+    expect(advancedToggle.attributes('aria-expanded')).toBe('false')
+    expect(advancedToggle.find('.n-icon').classes()).toContain('-rotate-90')
+    expect(wrapper.text()).toContain('缓存 / 工具 / 思考')
+
+    await advancedToggle.trigger('click')
+    await nextTick()
+    expect(controller.advancedOpen.value).toBe(true)
+    expect(advancedToggle.text()).toBe('收起')
+    expect(advancedToggle.attributes('aria-expanded')).toBe('true')
+    expect(advancedToggle.find('.n-icon').classes()).not.toContain('-rotate-90')
+    expect(wrapper.text()).not.toContain('缓存 / 工具 / 思考')
+
+    // agent(展开高级设置且开启工具): 上下文、最大输出 + 总会话数/并发会话数/轮数/工具次数/工具返回长度 = 7
     controller.formModel.tools = true
     await nextTick()
     assertNoMinMax(7)

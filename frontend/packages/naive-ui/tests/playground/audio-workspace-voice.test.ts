@@ -22,7 +22,7 @@ vi.mock('@repo/hooks', async (importOriginal) => {
   }
 })
 
-import AudioWorkspace from '../../src/components/playground/AudioWorkspace.vue'
+import AudioWorkspace from '../../src/components/playground/audio/AudioWorkspace.vue'
 import type { PlaygroundAudioSender } from '../../src'
 
 function createAudioSender(overrides: Partial<PlaygroundAudioSender> = {}): PlaygroundAudioSender {

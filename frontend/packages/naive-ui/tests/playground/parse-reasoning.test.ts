@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { splitReasoning } from '../../src'
-import { createReasoningSplitter } from '../../src/components/playground/parse-reasoning'
+import { createReasoningSplitter } from '../../src/components/playground/chat/parse-reasoning'
 
 describe('splitReasoning', () => {
   it('无标签:原文全部为可见正文', () => {

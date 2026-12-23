@@ -8,7 +8,7 @@ import {
   toMultipartFormData,
   type OpenAIGatewayErrorBody,
   type PlaygroundClientOptions,
-} from './shared/media-utils'
+} from '../shared/media-utils'
 import {
   buildTtsRequestPayload,
   inferAudioMimeFromName,
@@ -16,8 +16,8 @@ import {
   resolveEffectiveTtsFormat,
   resolveEffectiveTtsSpeed,
   type PlaygroundAudioOutputFormat,
-} from './shared/tts-payload'
-import { fixWavHeaderSizes, wrapPcmAsWav } from './audio/tts-stream'
+} from './tts-payload'
+import { fixWavHeaderSizes, wrapPcmAsWav } from './tts-stream'
 import type {
   PlaygroundAsrResult,
   PlaygroundAsrSegment,
@@ -27,7 +27,7 @@ import type {
   PlaygroundTtsStreamFormat,
   PlaygroundUploadedVoice,
   PlaygroundVoiceCloneResult,
-} from './types'
+} from '../types'
 
 export interface CreateAudioSenderOptions extends PlaygroundClientOptions {
   /** 管理端经 BFF 转发使用共享平台 Key(支持 ?model= 查询与 DELETE 删除音色)。 */

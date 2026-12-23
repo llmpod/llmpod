@@ -3,14 +3,14 @@ import type {
   PlaygroundTtsRefAudioSource,
   PlaygroundTtsSampleRate,
   PlaygroundTtsSynthesisMode,
-} from './shared/tts-payload'
+} from './audio/tts-payload'
 
 export type {
   PlaygroundAudioOutputFormat,
   PlaygroundTtsRefAudioSource,
   PlaygroundTtsSampleRate,
   PlaygroundTtsSynthesisMode,
-} from './shared/tts-payload'
+} from './audio/tts-payload'
 
 /** OpenAI 兼容多模态文本片段。 */
 export interface ChatCompletionContentPartText {

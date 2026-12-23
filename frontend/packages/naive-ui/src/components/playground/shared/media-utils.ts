@@ -13,7 +13,7 @@ export interface OpenAIGatewayErrorBody {
   code?: string | null
 }
 
-/** 原生 fetch 非 2xx 错误:对齐 parsePlaygroundError 读取的 status/type/code/param/requestID/error 字段。 */
+/** 原生 fetch 非 2xx 错误:对齐 parsePlaygroundError 读取的 status/type/code/param/requestID/error/rawBody 字段。 */
 export class OpenAICompatHttpError extends Error {
   readonly status: number
   readonly type?: string | null
@@ -21,12 +21,15 @@ export class OpenAICompatHttpError extends Error {
   readonly param?: string | null
   readonly requestID?: string
   readonly error?: OpenAIGatewayErrorBody
+  /** 服务端返回的完整原始错误 JSON 对象(如有),用于原始 JSON 检视。 */
+  readonly rawBody?: Record<string, unknown>
 
   constructor(
     status: number,
     message: string,
     errorBody?: OpenAIGatewayErrorBody,
     requestID?: string,
+    rawBody?: Record<string, unknown>,
   ) {
     super(message)
     this.status = status
@@ -35,6 +38,7 @@ export class OpenAICompatHttpError extends Error {
     this.code = errorBody?.code
     this.param = errorBody?.param
     this.requestID = requestID
+    this.rawBody = rawBody
   }
 }
 
@@ -74,19 +78,39 @@ export function readResponseRequestId(response: Response): string | undefined {
   ) || undefined
 }
 
-/** 解析非 2xx HTTP 响应为 OpenAI 兼容错误对象。 */
+/** 解析非 2xx HTTP 响应为 OpenAI 兼容错误对象(完整保留 JSON 错误体供原始响应检视)。 */
 export async function buildOpenAIHttpError(response: Response): Promise<OpenAICompatHttpError> {
   const requestId = readResponseRequestId(response)
   const rawText = await response.text().catch(() => '')
   if (rawText) {
     try {
-      const parsed = JSON.parse(rawText) as { error?: OpenAIGatewayErrorBody }
-      if (parsed && typeof parsed.error === 'object' && parsed.error !== null) {
-        const msg =
-          typeof parsed.error.message === 'string' && parsed.error.message !== ''
-            ? `${response.status} ${parsed.error.message}`
-            : `${response.status} ${response.statusText || 'Request failed'}`
-        return new OpenAICompatHttpError(response.status, msg, parsed.error, requestId)
+      const parsed: unknown = JSON.parse(rawText)
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const record = parsed as Record<string, unknown>
+        const errorObj =
+          record.error && typeof record.error === 'object' && !Array.isArray(record.error)
+            ? (record.error as OpenAIGatewayErrorBody)
+            : undefined
+        if (errorObj) {
+          const msg =
+            typeof errorObj.message === 'string' && errorObj.message !== ''
+              ? `${response.status} ${errorObj.message}`
+              : `${response.status} ${response.statusText || 'Request failed'}`
+          return new OpenAICompatHttpError(response.status, msg, errorObj, requestId, record)
+        }
+        const detailMsg =
+          typeof record.message === 'string' && record.message !== ''
+            ? record.message
+            : typeof record.detail === 'string' && record.detail !== ''
+              ? record.detail
+              : rawText.slice(0, 200)
+        return new OpenAICompatHttpError(
+          response.status,
+          `${response.status} ${detailMsg}`,
+          undefined,
+          requestId,
+          record,
+        )
       }
     } catch {
       // 非 JSON 错误体直接回落文本

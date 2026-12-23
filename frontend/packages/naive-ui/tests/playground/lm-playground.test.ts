@@ -438,13 +438,38 @@ describe('LmPlayground 多模态工坊切换与路由自动定位', () => {
     expect(wrapper.find('.lm-audio-player').exists()).toBe(true)
     expect(wrapper.find('audio[controls]').exists()).toBe(false)
 
-    // 切到文字描述合成方式：快捷声线标签默认折叠，点击展开后可追加特征
+    // 切到文字描述合成方式：快捷声线标签与高级设置均默认折叠(箭头朝右)，点击展开后切换为「收起」且箭头朝下
     await wrapper.find('.lm-audio-studio__mini-btn[data-synthesis-mode="voice-design"]').trigger('click')
     await nextTick()
+    const traitsTrigger = wrapper.find('.lm-audio-studio__collapse-trigger')
+    expect(traitsTrigger.text()).toContain('快捷声线标签')
+    expect(traitsTrigger.attributes('aria-expanded')).toBe('false')
+    expect(traitsTrigger.find('.lm-audio-studio__collapse-arrow').classes()).toContain(
+      'lm-audio-studio__collapse-arrow--collapsed',
+    )
     expect(wrapper.find('.lm-audio-studio__collapse-body').exists()).toBe(false)
-    await wrapper.find('.lm-audio-studio__collapse-trigger').trigger('click')
+    await traitsTrigger.trigger('click')
     await nextTick()
+    expect(traitsTrigger.text()).toBe('收起')
+    expect(traitsTrigger.attributes('aria-expanded')).toBe('true')
+    expect(traitsTrigger.find('.lm-audio-studio__collapse-arrow').classes()).not.toContain(
+      'lm-audio-studio__collapse-arrow--collapsed',
+    )
     expect(wrapper.find('.lm-audio-studio__collapse-body').exists()).toBe(true)
+
+    const advancedTrigger = wrapper.find('.lm-audio-studio__advanced-trigger')
+    expect(advancedTrigger.text()).toBe('高级设置')
+    expect(advancedTrigger.attributes('aria-expanded')).toBe('false')
+    expect(advancedTrigger.find('.lm-audio-studio__collapse-arrow').classes()).toContain(
+      'lm-audio-studio__collapse-arrow--collapsed',
+    )
+    await advancedTrigger.trigger('click')
+    await nextTick()
+    expect(advancedTrigger.text()).toBe('收起')
+    expect(advancedTrigger.attributes('aria-expanded')).toBe('true')
+    expect(advancedTrigger.find('.lm-audio-studio__collapse-arrow').classes()).not.toContain(
+      'lm-audio-studio__collapse-arrow--collapsed',
+    )
 
     // 切到音色上传：参考人声上传槽位于左侧参数面板内
     await wrapper.find('.lm-audio-studio__subtab[data-submode="voice-clone"]').trigger('click')

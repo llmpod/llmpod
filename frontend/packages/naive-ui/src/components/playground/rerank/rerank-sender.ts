@@ -3,14 +3,14 @@ import {
   fetchOpenAIJson,
   type OpenAIGatewayErrorBody,
   type PlaygroundClientOptions,
-} from './shared/media-utils'
+} from '../shared/media-utils'
 import type {
   PlaygroundRerankItem,
   PlaygroundRerankParams,
   PlaygroundRerankResult,
   PlaygroundRerankSender,
   PlaygroundRerankUsage,
-} from './types'
+} from '../types'
 
 export type CreateRerankSenderOptions = PlaygroundClientOptions
 
@@ -40,11 +40,13 @@ interface RerankApiResponse {
 class RerankGatewayError extends Error {
   readonly error: OpenAIGatewayErrorBody
   readonly requestID?: string
+  readonly rawBody?: Record<string, unknown>
 
-  constructor(body: OpenAIGatewayErrorBody, requestId?: string) {
+  constructor(body: OpenAIGatewayErrorBody, requestId?: string, rawBody?: Record<string, unknown>) {
     super(typeof body.message === 'string' && body.message !== '' ? body.message : '重排失败')
     this.error = body
     this.requestID = requestId
+    this.rawBody = rawBody
   }
 }
 
@@ -124,7 +126,7 @@ export function createRerankSender(options: CreateRerankSenderOptions): Playgrou
     const requestId = headerRequestId || bodyRequestId
 
     if (data.error) {
-      throw new RerankGatewayError(data.error, requestId)
+      throw new RerankGatewayError(data.error, requestId, data as Record<string, unknown>)
     }
 
     const rawResults = Array.isArray(data.results) ? data.results : []
@@ -164,10 +166,7 @@ export function createRerankSender(options: CreateRerankSenderOptions): Playgrou
       results,
       usage: normalizeUsage(data.usage),
       requestId,
-      rawResponse: {
-        ...(requestId && !data.request_id ? { request_id: requestId } : {}),
-        ...(data as Record<string, unknown>),
-      },
+      rawResponse: data as Record<string, unknown>,
     }
   }
 }

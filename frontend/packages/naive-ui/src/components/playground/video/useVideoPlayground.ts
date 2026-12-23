@@ -1,6 +1,6 @@
 import { computed, getCurrentScope, onScopeDispose, reactive, ref } from 'vue'
-import { parsePlaygroundError } from './parse-error'
-import { safeRevokeObjectUrl } from './shared/media-utils'
+import { parsePlaygroundError } from '../shared/parse-error'
+import { safeRevokeObjectUrl } from '../shared/media-utils'
 import {
   PLAYGROUND_VIDEO_ASPECT_RATIOS,
   type AspectRatioOption,
@@ -8,7 +8,7 @@ import {
   type PlaygroundVideoResolution,
   type PlaygroundVideoSender,
   type PlaygroundVideoTask,
-} from './types'
+} from '../types'
 
 export interface UseVideoPlaygroundOptions {
   sender?: PlaygroundVideoSender

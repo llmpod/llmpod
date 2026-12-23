@@ -4,14 +4,14 @@ import {
   fetchOpenAIJson,
   type OpenAIGatewayErrorBody,
   type PlaygroundClientOptions,
-} from './shared/media-utils'
+} from '../shared/media-utils'
 import type {
   PlaygroundEmbeddingItem,
   PlaygroundEmbeddingParams,
   PlaygroundEmbeddingResult,
   PlaygroundEmbeddingSender,
   PlaygroundEmbeddingUsage,
-} from './types'
+} from '../types'
 
 export type CreateEmbeddingSenderOptions = PlaygroundClientOptions
 
@@ -42,11 +42,13 @@ interface EmbeddingApiResponse {
 class EmbeddingGatewayError extends Error {
   readonly error: OpenAIGatewayErrorBody
   readonly requestID?: string
+  readonly rawBody?: Record<string, unknown>
 
-  constructor(body: OpenAIGatewayErrorBody, requestId?: string) {
+  constructor(body: OpenAIGatewayErrorBody, requestId?: string, rawBody?: Record<string, unknown>) {
     super(typeof body.message === 'string' && body.message !== '' ? body.message : '向量生成失败')
     this.error = body
     this.requestID = requestId
+    this.rawBody = rawBody
   }
 }
 
@@ -114,7 +116,10 @@ export function buildEmbeddingPayload(
   return payload
 }
 
-/** 生成适合 JSON 检视器展示的响应副本(截断超长向量数组与 base64 字符串,避免渲染卡顿)。 */
+/**
+ * @deprecated 保留导出以维持向后兼容；在线调试已改用虚拟滚动直出完整原始响应 JSON，不再截断向量数据。
+ * 生成截断后的向量响应摘要副本。
+ */
 export function sanitizeEmbeddingRawResponse(
   response: Record<string, unknown>,
   requestId?: string,
@@ -187,7 +192,7 @@ export function createEmbeddingSender(
     const requestId = headerRequestId || bodyRequestId
 
     if (data.error) {
-      throw new EmbeddingGatewayError(data.error, requestId)
+      throw new EmbeddingGatewayError(data.error, requestId, data as Record<string, unknown>)
     }
 
     const rawItems = Array.isArray(data.data) ? data.data : []
@@ -241,7 +246,7 @@ export function createEmbeddingSender(
       items,
       usage: normalizeUsage(data.usage),
       requestId,
-      rawResponse: sanitizeEmbeddingRawResponse(data as Record<string, unknown>, requestId),
+      rawResponse: data as Record<string, unknown>,
     }
   }
 }
