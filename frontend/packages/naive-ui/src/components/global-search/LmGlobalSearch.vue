@@ -40,6 +40,8 @@ const keyword = ref('')
 const activeIndex = ref(0)
 const inputRef = ref<HTMLInputElement>()
 const listRef = ref<HTMLElement>()
+/** 打开前记住的待恢复焦点元素:仅在取消关闭(Esc/遮罩/Ctrl+K)时恢复,选中条目跳转/执行时清空 */
+let restoreTarget: HTMLElement | null = null
 /** 键鼠隔离:键盘 ↑/↓ 滚动列表时鼠标可能静止在某行上触发伪 hover,须真实指针位移才切回鼠标高亮 */
 let ignoreMouseSelection = false
 let lastPointerX = -1
@@ -198,14 +200,54 @@ watch(keyword, () => {
   activeIndex.value = 0
 })
 
-function open() {
+watch(show, (visible) => {
+  if (visible) return
+  // 离场过渡期间 v-show 尚未置 display:none,先主动让出搜索框焦点避免残留在淡出中的输入框内
+  if (inputRef.value && document.activeElement === inputRef.value) {
+    inputRef.value.blur()
+  }
+  const target = restoreTarget
+  restoreTarget = null
+  if (!target || !target.isConnected) return
+  void nextTick(() => {
+    // 等待 VFocusTrap 完成 deactivate 移除捕获阶段 focus 监听后再归还焦点;
+    // 若面板已重新打开或焦点已被其他交互(如新弹窗/页面元素)接管,不再抢回。
+    if (show.value || !target.isConnected) return
+    if (document.activeElement && document.activeElement !== document.body) return
+    target.focus({ preventScroll: true })
+  })
+})
+
+function openPanel(restoreOnCancel: boolean) {
+  // 打开前主动让出当前焦点:NModal 内置的 vueuc VFocusTrap 默认 returnFocusOnDeactivated=true
+  // 且 NModal 未暴露关闭开关(离场卸载还会二次触发 deactivate)。先 blur 使 VFocusTrap 捕获
+  // document.body,防止选中条目跳转页面后把焦点拉回侧栏搜索框或旧元素;取消关闭时的焦点恢复由组件自管。
+  const active = document.activeElement
+  if (active instanceof HTMLElement && active !== document.body) {
+    restoreTarget = restoreOnCancel ? active : null
+    active.blur()
+  } else {
+    restoreTarget = null
+  }
   show.value = true
   keyword.value = ''
   activeIndex.value = 0
   ignoreMouseSelection = false
   lastPointerX = -1
   lastPointerY = -1
-  void nextTick(() => inputRef.value?.focus())
+  void nextTick(() => {
+    if (show.value) inputRef.value?.focus()
+  })
+}
+
+function open() {
+  openPanel(false)
+}
+
+function onTriggerClick(event: MouseEvent) {
+  // 鼠标点击(detail > 0)取消时也不回焦触发按钮,避免残留 focus ring;
+  // 键盘触发(detail === 0, 如 Tab 聚焦后按 Enter/Space)取消时回到触发按钮,保留键盘无障碍惯例。
+  openPanel(event.detail === 0)
 }
 
 function onItemMouseMove(event: MouseEvent, index: number) {
@@ -219,6 +261,11 @@ function onItemMouseMove(event: MouseEvent, index: number) {
 }
 
 async function run(item: GlobalSearchItem) {
+  // 选中条目即将跳转页面或触发业务操作:放弃恢复打开前焦点,避免跳转后焦点回落到侧栏搜索框或旧元素
+  restoreTarget = null
+  if (inputRef.value && document.activeElement === inputRef.value) {
+    inputRef.value.blur()
+  }
   show.value = false
   pushRecent(item.key)
   await item.onSelect()
@@ -255,7 +302,7 @@ function onGlobalKeydown(event: KeyboardEvent) {
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
     event.preventDefault()
     if (show.value) show.value = false
-    else open()
+    else openPanel(true)
   }
 }
 
@@ -292,7 +339,7 @@ defineExpose({ open })
   <!-- 触发入口 · icon 形态:头部纯图标按钮,点击或 Ctrl/⌘+K 唤起 -->
   <n-tooltip v-if="variant === 'icon'" trigger="hover" :delay="500">
     <template #trigger>
-      <n-button quaternary circle :aria-label="placeholder" @click="open">
+      <n-button quaternary circle :aria-label="placeholder" @click="onTriggerClick">
         <template #icon>
           <n-icon :size="18">
             <SearchOutline />
@@ -310,7 +357,7 @@ defineExpose({ open })
     class="h-[3.6rem] flex items-center rounded-[var(--n-border-radius)] border border-line bg-fill-2 text-tertiary cursor-pointer transition-colors hover:bg-fill-4 hover:border-line-strong"
     :class="collapsed ? 'w-[3.6rem] justify-center' : 'w-full gap-[.8rem] px-[1rem]'"
     :aria-label="placeholder"
-    @click="open"
+    @click="onTriggerClick"
   >
     <n-icon :size="16" class="shrink-0">
       <SearchOutline />

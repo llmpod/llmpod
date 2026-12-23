@@ -64,3 +64,168 @@ describe('LmGlobalSearch 键鼠隔离与 ARIA 语义', () => {
     wrapper.unmount()
   })
 })
+
+describe('LmGlobalSearch 跳转与取消后的焦点归属', () => {
+  it('Ctrl+K 打开后按 Enter 跳转:不会把焦点拉回侧栏搜索框', async () => {
+    const onSelect = vi.fn()
+    const wrapper = mount(LmGlobalSearch, {
+      props: {
+        items: [{ key: 'p1', label: '总览大屏', group: '监控', onSelect }],
+        variant: 'bar',
+        hotkey: true,
+      },
+      global: { stubs: { transition: false } },
+      attachTo: document.body,
+    })
+
+    const triggerBtn = wrapper.find('button').element as HTMLButtonElement
+    triggerBtn.focus()
+    expect(document.activeElement).toBe(triggerBtn)
+
+    // Ctrl+K 打开全局搜索
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true }))
+    await nextTick()
+    await nextTick()
+
+    const input = document.body.querySelector<HTMLInputElement>('input.lm-global-search-input')!
+    expect(input).not.toBeNull()
+    expect(document.activeElement).toBe(input)
+
+    // 按 Enter 选中跳转
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+    await nextTick()
+    await nextTick()
+
+    expect(onSelect).toHaveBeenCalledTimes(1)
+    expect(document.activeElement).not.toBe(triggerBtn)
+    expect(document.activeElement).not.toBe(input)
+
+    wrapper.unmount()
+  })
+
+  it('鼠标点击侧栏搜索框打开后按 Enter 跳转,及后续再 Ctrl+K 跳转,均不会回焦侧栏搜索框', async () => {
+    const onSelect = vi.fn()
+    const wrapper = mount(LmGlobalSearch, {
+      props: {
+        items: [{ key: 'p1', label: '节点列表', group: '资源', onSelect }],
+        variant: 'bar',
+        hotkey: true,
+      },
+      global: { stubs: { transition: false } },
+      attachTo: document.body,
+    })
+
+    const triggerBtn = wrapper.find('button').element as HTMLButtonElement
+    triggerBtn.focus()
+    triggerBtn.dispatchEvent(new MouseEvent('click', { detail: 1, bubbles: true }))
+    await nextTick()
+    await nextTick()
+
+    const input = document.body.querySelector<HTMLInputElement>('input.lm-global-search-input')!
+    expect(document.activeElement).toBe(input)
+
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+    await nextTick()
+    await nextTick()
+
+    expect(onSelect).toHaveBeenCalledTimes(1)
+    expect(document.activeElement).not.toBe(triggerBtn)
+
+    // 再次按 Ctrl+K 并按 Enter 跳转
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true }))
+    await nextTick()
+    await nextTick()
+    const input2 = document.body.querySelector<HTMLInputElement>('input.lm-global-search-input')!
+    input2.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+    await nextTick()
+    await nextTick()
+
+    expect(onSelect).toHaveBeenCalledTimes(2)
+    expect(document.activeElement).not.toBe(triggerBtn)
+
+    // 点击搜索结果行跳转同样不回焦侧栏搜索框
+    triggerBtn.focus()
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true }))
+    await nextTick()
+    await nextTick()
+    const option = document.body.querySelector<HTMLElement>('[role="option"]')!
+    option.click()
+    await nextTick()
+    await nextTick()
+
+    expect(onSelect).toHaveBeenCalledTimes(3)
+    expect(document.activeElement).not.toBe(triggerBtn)
+
+    wrapper.unmount()
+  })
+
+  it('Ctrl+K 打开后按 Esc 或再按 Ctrl+K 取消关闭:焦点恢复回原页面输入框', async () => {
+    const pageInput = document.createElement('input')
+    document.body.appendChild(pageInput)
+    pageInput.focus()
+    expect(document.activeElement).toBe(pageInput)
+
+    const wrapper = mount(LmGlobalSearch, {
+      props: { items, variant: 'bar', hotkey: true },
+      global: { stubs: { transition: false } },
+      attachTo: document.body,
+    })
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true }))
+    await nextTick()
+    await nextTick()
+
+    const searchInput = document.body.querySelector<HTMLInputElement>('input.lm-global-search-input')!
+    expect(document.activeElement).toBe(searchInput)
+
+    // 按 Escape 取消关闭(不选中条目)
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }))
+    await nextTick()
+    await nextTick()
+    expect(document.activeElement).toBe(pageInput)
+
+    // 再次 Ctrl+K 打开后再按 Ctrl+K 取消关闭
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true }))
+    await nextTick()
+    await nextTick()
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true }))
+    await nextTick()
+    await nextTick()
+
+    expect(document.activeElement).toBe(pageInput)
+
+    wrapper.unmount()
+  })
+
+  it('鼠标点击侧栏搜索框打开后取消关闭:不回焦侧栏搜索框;键盘触发打开后取消关闭:保留回焦', async () => {
+    const wrapper = mount(LmGlobalSearch, {
+      props: { items, variant: 'bar', hotkey: true },
+      global: { stubs: { transition: false } },
+      attachTo: document.body,
+    })
+
+    const triggerBtn = wrapper.find('button').element as HTMLButtonElement
+
+    // 1. 鼠标点击打开(detail=1) -> 取消关闭:不留残留焦点框
+    triggerBtn.focus()
+    triggerBtn.dispatchEvent(new MouseEvent('click', { detail: 1, bubbles: true }))
+    await nextTick()
+    await nextTick()
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true }))
+    await nextTick()
+    await nextTick()
+    expect(document.activeElement).not.toBe(triggerBtn)
+
+    // 2. 键盘触发打开(detail=0) -> 取消关闭:回到触发按钮
+    triggerBtn.focus()
+    triggerBtn.dispatchEvent(new MouseEvent('click', { detail: 0, bubbles: true }))
+    await nextTick()
+    await nextTick()
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true }))
+    await nextTick()
+    await nextTick()
+    expect(document.activeElement).toBe(triggerBtn)
+
+    wrapper.unmount()
+  })
+})
