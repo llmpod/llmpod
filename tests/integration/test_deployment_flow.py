@@ -1418,6 +1418,8 @@ class TestDeployHandoff:
 class TestReconcilerAdvance:
     """reconciler.advance_deployment：容器阶段 phase 逐步推进（Task 驱动 + 双门判定）。"""
 
+    _default_image = "vllm/vllm-openai:v0.35.0"
+
     def _instance(self, session, dep, status="PENDING", spec_extra=None):
         """单副本单引擎四层预置：replica + engine(full) 行 + 容器行挂引擎。"""
         from llmpod.apps.manager.deployment.schemas import InstanceSpec
@@ -1474,7 +1476,7 @@ class TestReconcilerAdvance:
     def _pull_task(self, session, dep, status, attempt=1):
         from llmpod.apps.manager.deployment.task_ops import pull_resource_key
 
-        image = "vllm/vllm-openai:v0.27.1"
+        image = self._default_image
         return session.preload(
             Task(
                 id=f"pull-{attempt}",
@@ -1518,7 +1520,7 @@ class TestReconcilerAdvance:
         await advance_deployment(dep.deployment_id)
 
         assert ensures and ensures[0].type == TaskType.PULL_IMAGE
-        assert ensures[0].payload == {"image": "vllm/vllm-openai:v0.27.1"}
+        assert ensures[0].payload == {"image": self._default_image}
         assert ensures[0].resource_key.startswith(f"image:{dep.deployment_id}:n1:")  # 键含部署：失败预算按部署隔离
         d = await session.get(ModelDeployment, dep.deployment_id)
         assert d.phase == "PULL_IMAGE"  # task 未完成，不推进
@@ -1629,7 +1631,7 @@ class TestReconcilerAdvance:
         p = ensures[0].payload
         assert p["deployment_id"] == dep.deployment_id and p["instance_id"] == "i1"
         assert p["container_name"].startswith("llmpod-dep-aaaa")
-        assert p["spec"]["image"] == "vllm/vllm-openai:v0.27.1"
+        assert p["spec"]["image"] == self._default_image
         assert p["readiness"]["url"] == "http://10.0.1.5:8000/health"
         assert irow.status == "STARTING"
         d = await session.get(ModelDeployment, dep.deployment_id)
