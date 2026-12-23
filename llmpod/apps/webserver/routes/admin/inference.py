@@ -92,9 +92,7 @@ async def _forward(request: Request, path: str, db: AsyncSession):
     if path.rstrip("/") in ("images/generations", "images/edits"):
         read_timeout = settings.upstream_image_timeout + 60.0
         write_timeout = settings.upstream_image_timeout + 30.0
-    client = httpx.AsyncClient(
-        timeout=httpx.Timeout(connect=10.0, read=read_timeout, write=write_timeout, pool=10.0)
-    )
+    client = httpx.AsyncClient(timeout=httpx.Timeout(connect=10.0, read=read_timeout, write=write_timeout, pool=10.0))
     try:
         req = client.build_request(
             request.method, url, params=request.query_params.multi_items(), content=body, headers=headers

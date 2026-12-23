@@ -254,7 +254,7 @@ async def probe_endpoint(target: ProbeTarget) -> EndpointProbeResult:
 
     双层时限：``httpx`` 的分段超时（同一常量）管「连接不上/两次读之间卡死」的快速失败，
     ``asyncio.timeout`` 管**整次探测的墙钟上限**。只有后者能真正兑现「单次探测不超过
-    ``settings.endpoint_probe_timeout``」——分段超时管的是「两次读之间」，滴答式上游可以
+    对应操作的超时上限」——分段超时管的是「两次读之间」，滴答式上游可以
     逐段续命，把一次人工操作拖成分钟级。
 
     地址无法解析（端口非数字、URL 括坏等）抛 422 而非 500：这是入参问题，与协议未知
@@ -320,10 +320,7 @@ async def probe_endpoint(target: ProbeTarget) -> EndpointProbeResult:
             if target.operation in IMAGE_OPERATIONS:
                 # 保留上游原文：形状不对时运维要靠它判断是「不认这个接口」还是「参数被拒」，
                 # 一句固定文案会把排障线索全抹掉（与其余失败分支「不翻译上游」同口径）
-                detail = (
-                    "图像生成应答缺少 data[0].b64_json/url（已强制 response_format=b64_json）："
-                    f"{_clamp(text)}"
-                )
+                detail = f"图像生成应答缺少 data[0].b64_json/url（已强制 response_format=b64_json）：{_clamp(text)}"
             else:
                 detail = _clamp(text)
             return EndpointProbeResult(
