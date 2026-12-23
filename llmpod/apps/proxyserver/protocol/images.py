@@ -271,27 +271,31 @@ class ImagesAdapter(ProtocolAdapter):
         resp = await client.send(request, stream=True)
         content_type = resp.headers.get("content-type", "")
         mime = content_type.partition(";")[0].strip().lower()
-        declared = resp.headers.get("content-length")
-        if resp.is_success and declared and declared.isdigit() and int(declared) > self.max_response_bytes:
+        declared = resp.headers.get("content-length", "")
+        # 压缩响应的 Content-Length 是传输大小，按实际解压结果判限。
+        if "content-encoding" not in resp.headers and declared.isdecimal() and int(declared) > self.max_response_bytes:
             await resp.aclose()
-            raise ImageResponseTooLarge(
-                f"image response content-length {declared} exceeds {self.max_response_bytes}"
-            )
+            raise ImageResponseTooLarge(f"image response content-length {declared} exceeds {self.max_response_bytes}")
         if resp.is_success and self.is_streaming(payload) and mime == "text/event-stream":
             return await eager_stream(self._stream_images_sse(resp, payload, alias_name))
 
         # 上游可能忽略 stream，按真实响应形态校验、改写、结算。
         try:
-            await resp.aread()
+            with io.BytesIO() as buffer:
+                async for chunk in self._bounded_bytes(resp):
+                    buffer.write(chunk)
+                content = buffer.getvalue()
         finally:
             await resp.aclose()
-        resp.raise_for_status()
-        if len(resp.content) > self.max_response_bytes:
-            raise ImageResponseTooLarge(f"image response body exceeds {self.max_response_bytes} bytes")
+        if not resp.is_success:
+            # 保留上游错误原文，供拒绝原因解析与日志记录。
+            httpx.Response(
+                resp.status_code, request=request, headers={"content-type": content_type}, content=content
+            ).raise_for_status()
         delivery = _ImageDelivery(payload)
         if mime == "application/json" or mime.endswith("+json"):
             try:
-                dumped = parse_wire_json(resp.content)
+                dumped = parse_wire_json(content)
             except (ValueError, RecursionError) as exc:
                 raise InvalidImageResponse("invalid upstream image JSON") from exc
             if not isinstance(dumped, dict) or dumped.get("error") is not None:
@@ -305,26 +309,39 @@ class ImagesAdapter(ProtocolAdapter):
             if "model" in dumped:
                 return ForwardResult(body=rewrite_model_if_present(dumped, alias_name), usage=usage)
             # 多 MB 的 b64_json 不需改写时保留原始字节。
-            return ForwardResult(raw=resp.content, raw_content_type=content_type, usage=usage)
+            return ForwardResult(raw=content, raw_content_type=content_type, usage=usage)
         # file 模式：二进制（单图或 zip）——Content-Disposition 随体透传
-        if not delivery.add_file(resp.content):
+        if not delivery.add_file(content):
             raise InvalidImageResponse("invalid upstream image file")
         raw_headers: dict[str, str] = {}
         disposition = resp.headers.get("content-disposition")
         if disposition:
             raw_headers["content-disposition"] = disposition
         return ForwardResult(
-            raw=resp.content,
+            raw=content,
             raw_content_type=content_type or "application/octet-stream",
             raw_headers=raw_headers or None,
             usage=delivery.usage(),
         )
 
+    async def _bounded_bytes(self, resp: httpx.Response):
+        """按解压后的实际字节计数，分块响应和 SSE 共用同一上限。"""
+        size = 0
+        async for chunk in resp.aiter_bytes():
+            size += len(chunk)
+            if size > self.max_response_bytes:
+                raise ImageResponseTooLarge(f"image response body exceeds {self.max_response_bytes} bytes")
+            yield chunk
+
     async def _stream_images_sse(self, resp: httpx.Response, payload: dict, alias_name: str):
         """官方 completed 与 vLLM-Omni image.edit.chunk 终图累加，预览不参与结算。"""
         delivery = _ImageDelivery(payload)
+        # 在 SSE 解析器拼接长行之前检查大小。字节已解压，避免再次应用上游的 Content-Encoding。
+        bounded = httpx.Response(200, content=self._bounded_bytes(resp))
+        started = False
         try:
-            async for event, data in iter_sse_frames(resp):
+            async for event, data in iter_sse_frames(bounded):
+                started = True
                 if data.strip() == "[DONE]":
                     yield StreamEvent(wire=b"data: [DONE]\n\n")
                     return
@@ -368,6 +385,10 @@ class ImagesAdapter(ProtocolAdapter):
                     finish_reason="stop",
                     usage=delivery.usage(parsed.get("usage")),
                 )
+        except ImageResponseTooLarge as exc:
+            if not started:
+                raise
+            yield _stream_error(str(exc))
         finally:
             await resp.aclose()
 

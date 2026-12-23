@@ -906,7 +906,10 @@ class TestImagesAdapter:
 
     @pytest.mark.parametrize(
         "payload, expect_format",
-        [({"model": "m1", "prompt": "cat"}, "b64_json"), ({"model": "m1", "prompt": "cat", "response_format": "url"}, "url")],
+        [
+            ({"model": "m1", "prompt": "cat"}, "b64_json"),
+            ({"model": "m1", "prompt": "cat", "response_format": "url"}, "url"),
+        ],
     )
     async def test_sglang_response_format_defaults_b64(self, payload, expect_format):
         """SGLang 缺省 response_format=url 且未配云存储必 400；缺省补 b64_json，显式传值保留。"""
@@ -1129,3 +1132,63 @@ class TestImagesResponseShaping:
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
             with pytest.raises(ImageResponseTooLarge):
                 await adapter.forward(client, self._target(), alias_name="m1", payload={"model": "m1", "prompt": "cat"})
+
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_chunked_overflow_stops_before_next_chunk(self, stream):
+        from llmpod.apps.proxyserver.protocol.images import ImageResponseTooLarge
+
+        adapter = self._adapter()
+        adapter.max_response_bytes = 10
+
+        async def chunks():
+            yield b"data: "
+            yield b"12345"
+            pytest.fail("超限后仍在读取上游")
+
+        mime = "text/event-stream" if stream else "application/json"
+        upstream = httpx.Response(200, headers={"content-type": mime}, content=chunks())
+        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda request: upstream)) as client:
+            with pytest.raises(ImageResponseTooLarge):
+                await adapter.forward(client, self._target(), alias_name="m1", payload={"stream": stream})
+        assert upstream.is_closed
+
+    async def test_sse_overflow_after_preview_returns_error_event(self):
+        adapter = self._adapter()
+        preview = b'data: {"type":"image_generation.partial_image"}\n\n'
+        adapter.max_response_bytes = len(preview)
+
+        async def chunks():
+            yield preview
+            yield preview
+
+        upstream = httpx.Response(200, headers={"content-type": "text/event-stream"}, content=chunks())
+        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda request: upstream)) as client:
+            result = await adapter.forward(client, self._target(), alias_name="m1", payload={"stream": True})
+            first, last = [event async for event in result.stream]
+        assert b"partial_image" in first.wire
+        assert last.upstream_error and b"event: error" in last.wire
+        assert last.usage is None
+        assert upstream.is_closed
+
+    async def test_compressed_response_limited_by_decoded_size(self):
+        import gzip
+
+        from llmpod.apps.proxyserver.protocol.images import ImageResponseTooLarge
+
+        adapter = self._adapter()
+        adapter.max_response_bytes = 256
+        body = gzip.compress(json.dumps({"data": [{"b64_json": self._PNG}], "pad": "x" * 300}).encode())
+        assert len(body) < adapter.max_response_bytes
+
+        async def chunks():
+            yield body
+
+        upstream = httpx.Response(
+            200,
+            headers={"content-encoding": "gzip", "content-type": "application/json", "content-length": str(len(body))},
+            content=chunks(),
+        )
+        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda request: upstream)) as client:
+            with pytest.raises(ImageResponseTooLarge):
+                await adapter.forward(client, self._target(), alias_name="m1", payload={})
+        assert upstream.is_closed

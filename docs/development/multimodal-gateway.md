@@ -74,7 +74,7 @@ JSON 使用 `application/json`，multipart 使用带 `boundary` 的 `multipart/f
 | 文件 | 单图或 ZIP 字节，上游提供的 `Content-Disposition` 随文件返回 |
 | `text/event-stream` | 生成用 `image_generation.partial_image`、`image_generation.completed`，编辑用 `image_edit.partial_image`、`image_edit.completed`。预览和终图可分别出现多次。事件 JSON 可直接含 `b64_json`，也可在 `data[]` 内返回终图。兼容 `object="image.edit.chunk"` 且 `type="image"` 的终图。单独的 `[DONE]` 不代表已交付图片 |
 
-图片响应体上限 32 MiB，超限按上游失败处理（HTTP 502，`bad_gateway`）。
+图片响应体按解压后的字节累计，上限 32 MiB。超限时停止读取上游，返回 HTTP 502（`bad_gateway`）。若 SSE 已开始发送，则发送 `error` 事件并结束流。
 
 ### 语音合成
 

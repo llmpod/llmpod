@@ -65,7 +65,7 @@ curl --fail-with-body "$LLMPOD_BASE_URL/v1/chat/completions" \
 
 | 操作 | 请求 | 响应与限制 |
 | --- | --- | --- |
-| 生成图片 | JSON，传 `model`、`prompt`，可指定 `n`、`size` | `n` 为正整数，默认 1。常见响应为 `data[].b64_json` 或 `data[].url`。单次响应上限 32 MiB，超出返回 502 |
+| 生成图片 | JSON，传 `model`、`prompt`，可指定 `n`、`size` | `n` 为正整数，默认 1。常见响应为 `data[].b64_json` 或 `data[].url`。单次响应上限 32 MiB，超出返回 502，已开始的 SSE 流以 `error` 事件结束 |
 | 编辑图片（图生图） | multipart，传 `model`、`prompt`、`image`，多图可重复传 `image[]`，可选 `mask` | 也接受 JSON 的 `images` 数组，可内嵌 base64 data URL。远程 URL 引用默认关闭，不支持 `file_id`。单次响应上限同上 |
 | 合成语音 | JSON，传 `model`、`input`，可指定 `voice`、`response_format`、`speed` | 通常返回音频字节。支持流式输出的引擎可用 `stream_format` 选择 `audio` 或 `sse` |
 | 转写或翻译 | multipart，传 `model` 和恰好一个 `file` 文件，转写可指定 `language` | 按 `response_format` 返回 JSON 或文本。翻译接口输出英文 |

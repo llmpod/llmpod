@@ -134,18 +134,17 @@ def sanitize_response_payload(operation: str, payload: Any) -> Any:
     data = payload.get("data")
     if not isinstance(data, list):
         return payload
-    # 无一张带 b64 时原样返回（不新建列表）：这个函数在每次落账的热路径上
-    if not any(isinstance(i, dict) and isinstance(i.get("b64_json"), str) and i["b64_json"] for i in data):
-        return payload
-    out = dict(payload)
-    items = []
-    for item in data:
-        if isinstance(item, dict) and isinstance(item.get("b64_json"), str) and item["b64_json"]:
-            item = dict(item)
-            item["b64_json"] = f"[b64_json omitted: {len(item['b64_json'])} chars]"
-        items.append(item)
-    out["data"] = items
-    return out
+    items = None
+    for index, item in enumerate(data):
+        if not isinstance(item, dict):
+            continue
+        encoded = item.get("b64_json")
+        if not isinstance(encoded, str) or not encoded:
+            continue
+        if items is None:
+            items = data.copy()
+        items[index] = {**item, "b64_json": f"[b64_json omitted: {len(encoded)} chars]"}
+    return payload if items is None else {**payload, "data": items}
 
 
 def _truncate_strings(obj: Any, max_bytes: int) -> tuple[Any, bool]:
