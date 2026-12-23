@@ -95,7 +95,7 @@ class TestStageProgression:
         result = await _inspect(s)
         resolved = result["data"]["resolved"]
         assert resolved is not None
-        assert resolved["image"] == "vllm/vllm-openai:v0.27.1"
+        assert resolved["image"] == "vllm/vllm-openai:v0.35.0"
         assert resolved["args"] == [
             "--model",
             "<model-1>",
@@ -589,6 +589,7 @@ async def test_sglang_image_options_exclude_llm_flags():
         db=db,
     )
     assert {entry.engine_version for entry in entries["data"]} == {
+        "1.0.1",
         "1.0.0",
         "0.5.23",
         "0.5.19",

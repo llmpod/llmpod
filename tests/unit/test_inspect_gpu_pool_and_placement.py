@@ -368,7 +368,7 @@ class TestPlacementStructure:
                 "ep": 1,
                 "nnodes": 1,
                 "gpus_per_engine": 2,
-                "image": "vllm/vllm-openai:v0.27.1",
+                "image": "vllm/vllm-openai:v0.35.0",
             }
         ]
         assert rp["total_gpus"] == 2
@@ -479,7 +479,7 @@ class TestRecommendationImageArch:
         """全 NVIDIA 集群回归：仍是 nvidia 默认镜像，不因按 arch 重取而漂移。"""
         s = _seed(_M, _node("n1"), _gpu(1, "g1"))
         result = await _inspect(s)
-        assert result["data"]["recommendation"]["image"] == "vllm/vllm-openai:v0.27.1"
+        assert result["data"]["recommendation"]["image"] == "vllm/vllm-openai:v0.35.0"
 
     async def test_follows_manual_card_arch(self):
         """手选 AMD 卡：按所选卡架构给，与自动路径同一口径。"""

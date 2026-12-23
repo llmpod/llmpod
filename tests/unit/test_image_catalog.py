@@ -17,7 +17,7 @@ class TestResolve:
         # ≥580 cu130 默认；575-579 cu129；570-574 cu128；550-569 cu124；525-549 cu121；<525 无解
         assert (
             image_catalog.pick_image(engine="vllm", arch="nvidia", driver_version="595.84")
-            == "vllm/vllm-openai:v0.27.1"
+            == "vllm/vllm-openai:v0.35.0"
         )
         assert (
             image_catalog.pick_image(engine="vllm", arch="nvidia", driver_version="575.51")
@@ -39,7 +39,7 @@ class TestResolve:
     def test_nvidia_no_driver_falls_to_default(self):
         # 节点未上报驱动 → 保守放行（不按 driver 过滤）；default 优先（driver 未知时
         # driver-constrained 条目不越过 default，避免误选旧驱动镜像）
-        assert image_catalog.pick_image(engine="vllm", arch="nvidia") == "vllm/vllm-openai:v0.27.1"
+        assert image_catalog.pick_image(engine="vllm", arch="nvidia") == "vllm/vllm-openai:v0.35.0"
 
     def test_sglang_picks_by_driver(self):
         assert (
@@ -180,6 +180,7 @@ class TestResolve:
             "0.30.0": "vllm/vllm-openai:v0.30.0",
             "0.32.0": "vllm/vllm-openai:v0.32.0",
             "0.34.0": "vllm/vllm-openai:v0.34.0",
+            "0.35.0": "vllm/vllm-openai:v0.35.0",
         }
         for version, image in expected.items():
             assert (
@@ -261,6 +262,7 @@ class TestResolve:
             "0.27.0",
             "0.32.0",
             "0.34.0",
+            "0.35.0",
         ):
             vocab = image_catalog.engine_vocab("vllm", version)
             assert vocab is not None and vocab.pooling_flags == "runner_convert" and vocab.multinode is True
@@ -1282,7 +1284,7 @@ class TestSglangListedVersions:
     """部署向导按引擎和模型类别查询，不指定卡型号或驱动。"""
 
     def test_lists_all_open_sglang_versions(self):
-        """放开的版本：1.0.0、0.5.23、0.5.19；更早的 0.5.x 与 0.5.20～0.5.22 仍隐藏。"""
+        """放开的版本：1.0.1、1.0.0、0.5.23、0.5.19；更早的 0.5.x 与 0.5.20～0.5.22 仍隐藏。"""
         from llmpod.apps.webserver.routes.admin.inference_image import list_inference_images
 
         payload = asyncio.run(
@@ -1293,7 +1295,7 @@ class TestSglangListedVersions:
         visible = list(
             dict.fromkeys(e.engine_version for e in payload["data"] if e.engine_version and e.engine_version >= "0.5")
         )
-        assert visible == ["1.0.0", "0.5.23", "0.5.19"]
+        assert visible == ["1.0.1", "1.0.0", "0.5.23", "0.5.19"]
         # 0.5.10～0.5.22 中除 0.5.19 外仍保持隐藏。
         for hidden in (
             "0.5.10",
@@ -1340,6 +1342,28 @@ class TestSglangListedVersions:
                 engine="sglang", arch="nvidia", gpu_model="NVIDIA A100-80G", driver_version="595.84"
             )
             == "lmsysorg/sglang:v1.0.0"
+        )
+
+    def test_sglang_101_pinned_non_default(self):
+        """v1.0.1 可按版本精确选中、Turing 被排除，默认仍为 1.0.0。"""
+        entry = image_catalog.pick_entry(
+            engine="sglang",
+            arch="nvidia",
+            gpu_model="NVIDIA A100-80G",
+            driver_version="595.84",
+            engine_version="1.0.1",
+        )
+        assert entry is not None and entry.image == "lmsysorg/sglang:v1.0.1"
+        assert entry.default is False
+        assert (
+            image_catalog.pick_entry(
+                engine="sglang",
+                arch="nvidia",
+                gpu_model="NVIDIA GeForce RTX 2080 Ti",
+                driver_version="595.84",
+                engine_version="1.0.1",
+            )
+            is None
         )
 
     def test_listed_default_matches_real_deployment(self):

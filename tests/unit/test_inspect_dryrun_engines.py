@@ -132,7 +132,7 @@ class TestEngineDryRunShapes:
         result = await _inspect(s, image_tag="0.27.1")
         d = result["data"]
         assert d["resolved"]["image"] == "vllm/vllm-openai:v0.27.1"
-        assert d["recommendation"]["image"] == "vllm/vllm-openai:v0.27.1"  # 推荐层不带 tag 维度
+        assert d["recommendation"]["image"] == "vllm/vllm-openai:v0.35.0"  # 推荐层不带 tag 维度
 
 
 class TestKvParallelScope:
