@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from _fakes import FakeSession
+from _fakes import ProxySession
 
 from llmpod.apps.proxyserver.app import ProxyRuntime
 from llmpod.config.operations import OPENAI_CHAT
@@ -17,8 +17,8 @@ from llmpod.models import ModelEndpoint, Route, RouteBinding, SystemConfig
 _NOW = datetime(2024, 1, 1, tzinfo=timezone.utc)
 
 
-def _seeded_db() -> FakeSession:
-    db = FakeSession()
+def _seeded_db() -> ProxySession:
+    db = ProxySession()
     db.preload(
         Route(
             id=1,
@@ -36,6 +36,7 @@ def _seeded_db() -> FakeSession:
         ModelEndpoint(
             id=10,
             deployment_id="dep-1",
+            model_deployment_replica_id="replica-10",
             engine_type="vllm",
             protocol="openai",
             api_base="http://engine.test",

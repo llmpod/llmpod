@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 import httpx
 import pytest
 from httpx import ASGITransport, AsyncClient
-from _fakes import FakeRedis, FakeSession
+from _fakes import FakeRedis, ProxySession
 
 import llmpod.apps.proxyserver.routes.inference as app_mod
 from llmpod.apps.proxyserver.app import create_proxy_app
@@ -27,9 +27,9 @@ def _hash(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
 
-def _seeded_db() -> FakeSession:
+def _seeded_db() -> ProxySession:
     """配置态：路由 m1(published, 1 端点) + 平台直发 Key（tenant_id=None）+ 租户 Key。"""
-    db = FakeSession()
+    db = ProxySession()
     now = datetime(2024, 1, 1, tzinfo=timezone.utc)
     db.preload(Tenant(id=5, name="租户5", status="active", created_at=now, updated_at=now))
     db.preload(
@@ -49,6 +49,7 @@ def _seeded_db() -> FakeSession:
         ModelEndpoint(
             id=10,
             deployment_id="dep-1",
+            model_deployment_replica_id="replica-10",
             instance_id=None,
             engine_type="vllm",
             protocol="openai",

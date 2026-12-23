@@ -16,6 +16,7 @@ from typing import Any, AsyncIterator
 import httpx
 from pydantic_core import from_json
 
+from llmpod.apps.proxyserver.data_tunnel import TunnelChatClient
 from llmpod.apps.proxyserver.protocol.base import (
     ForwardResult,
     ProtocolAdapter,
@@ -106,8 +107,10 @@ async def _chat_data(resp: EngineBody | httpx.Response) -> AsyncIterator[tuple[s
         yield line[5:].strip(), False
 
 
-def _open_chat(client: httpx.AsyncClient, url: str, body: dict, headers: dict, *, stream: bool):
+def _open_chat(client: httpx.AsyncClient | TunnelChatClient, url: str, body: dict, headers: dict, *, stream: bool):
     content = json_payload(body)
+    if isinstance(client, TunnelChatClient):
+        return client.open_json(url, content, headers, stream=stream)
     return open_json(client, url, content, headers, stream=stream)
 
 
@@ -116,7 +119,7 @@ class OpenAIChatAdapter(OpenAIAdapterBase):
 
     async def forward(
         self,
-        client: httpx.AsyncClient,
+        client: httpx.AsyncClient | TunnelChatClient,
         target: RouteTarget,
         *,
         alias_name: str,
@@ -140,7 +143,7 @@ class OpenAIChatAdapter(OpenAIAdapterBase):
         return ForwardResult(body=shaped, usage=usage, finish_reason=_chat_finish_reason(shaped))
 
     async def _stream_chat(
-        self, client: httpx.AsyncClient, url: str, body: dict, headers: dict, alias_name: str
+        self, client: httpx.AsyncClient | TunnelChatClient, url: str, body: dict, headers: dict, alias_name: str
     ) -> AsyncIterator[StreamEvent]:
         """流式 SSE 逐 chunk 整形 → StreamEvent（model 回写别名），[DONE] 收尾。"""
         async with _open_chat(client, url, body, headers, stream=True) as resp:

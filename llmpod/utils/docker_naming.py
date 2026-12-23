@@ -29,3 +29,8 @@ def deployment_container_name(deployment_id: str, instance_id: str) -> str:
     完整 deployment_id/instance_id 进 labels 供 docker_list 反查。
     """
     return f"{LLMPOD_CONTAINER_PREFIX}-{deployment_id[:8]}-{instance_id}"
+
+
+# Only service-bearing containers get a local HTTP target.
+LABEL_ENGINE_PORT = f"{LLMPOD_CONTAINER_PREFIX}.engine-port"
+LABEL_ENGINE_TYPE = f"{LLMPOD_CONTAINER_PREFIX}.engine-type"

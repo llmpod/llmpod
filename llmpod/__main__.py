@@ -40,9 +40,9 @@ def main():
             loop="asyncio",
         )
     elif args.mode == "node":
-        from llmpod.apps.node.app import main as node_main
+        from llmpod.apps.node.app import run as run_node
 
-        asyncio.run(node_main())
+        run_node()
 
 
 if __name__ == "__main__":

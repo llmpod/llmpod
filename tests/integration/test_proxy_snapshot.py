@@ -97,6 +97,22 @@ class TestBuildConfigSnapshot:
         assert t.weight == 3 and t.priority == 2
         assert t.protocol == "openai" and t.api_key is None
 
+    async def test_local_endpoint_without_replica_or_legacy_instance_is_never_direct(self, caplog):
+        db = FakeSession()
+        unresolved = _endpoint()
+        unresolved.deployment_id = "missing"
+        _seed(
+            db,
+            route=_route(),
+            bindings=[_binding(), _binding(id=2, endpoint_id=11)],
+            endpoints=[unresolved, _endpoint(id=11)],
+        )
+
+        snapshot = (await build_config_snapshot(db)).routes["qwen3-8b"]
+        assert [t.endpoint_id for t in snapshot.targets] == [11]
+        assert snapshot == await load_route_entry(db, "qwen3-8b")
+        assert "endpoint=10 deployment=missing replica=None" in caplog.text
+
     async def test_unhealthy_endpoint_excluded(self):
         db = FakeSession()
         _seed(db, route=_route(), bindings=[_binding()], endpoints=[_endpoint(health="down")])

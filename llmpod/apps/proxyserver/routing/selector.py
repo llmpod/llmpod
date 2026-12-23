@@ -84,12 +84,14 @@ class EndpointSelector:
     def __init__(
         self,
         *,
+        reachable=None,
         cooldown_seconds: int = DEFAULT_COOLDOWN_SECONDS,
         failure_threshold: int = DEFAULT_FAILURE_THRESHOLD,
         affinity: EndpointAffinity | None = None,
         clock=time.monotonic,
         rng: random.Random | None = None,
     ):
+        self._reachable = reachable
         self._cooldown_seconds = cooldown_seconds
         self._failure_threshold = failure_threshold
         self._affinity = affinity
@@ -138,7 +140,11 @@ class EndpointSelector:
             return None
         exclude = exclude or frozenset()
         available = {
-            t.endpoint_id: t for t in targets if t.endpoint_id not in exclude and self._available(t.endpoint_id)
+            t.endpoint_id: t
+            for t in targets
+            if t.endpoint_id not in exclude
+            and self._available(t.endpoint_id)
+            and (self._reachable is None or self._reachable(t.engine))
         }
         if not available:
             return None

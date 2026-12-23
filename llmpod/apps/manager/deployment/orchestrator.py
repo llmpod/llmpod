@@ -86,6 +86,8 @@ from llmpod.tunnel.schemas import DeploySpec
 from llmpod.utils.crypto import generate_uuid
 from llmpod.utils.docker_naming import (
     LABEL_DEPLOYMENT_ID,
+    LABEL_ENGINE_PORT,
+    LABEL_ENGINE_TYPE,
     LABEL_INSTANCE_ID,
     LABEL_MANAGED,
     LABEL_NODE_ID,
@@ -1309,11 +1311,7 @@ class DeploymentOrchestrator:
                         eng.instance_id[:8],
                     )
                     continue
-                # TODO(API 网关代理): api_base 用 head 的 master_addr（= 节点 advertise IP）。这隐含
-                # 「manager/上层代理能对称访问到 head」的假设。非对称可达拓扑（节点在 manager
-                # 够不着的子网里，它能连 manager 但 manager 连不回它）时，单节点部署虽能 running，
-                # 但上层转发 /v1/* 请求到 api_endpoint 会失败。v1 不解决：需 API 网关 proxy/隧道（v1.5）
-                # 或 overlay 网络把引擎端点暴露成 manager 可达地址。
+                # 保留直连地址，隧道目标由网关按副本和 head 分片解析。
                 # 本地部署 api_base 携带版本根 /v1，path 为不含版本根的子路径（category_to_path 派生）
                 api_base = f"http://{head.master_addr or '127.0.0.1'}:{head.port or adapter.default_port}/v1"
                 # 展示名取**部署名**（非 model.name）：端点名要当着「上游」标签显示给用户，
@@ -1540,6 +1538,11 @@ def build_run_spec(
             LABEL_INSTANCE_ID: inst.instance_id,
             LABEL_NODE_ID: inst.assigned_node,
             LABEL_ROLE: inst.role,
+            **(
+                {LABEL_ENGINE_PORT: str(inst.port or adapter.default_port), LABEL_ENGINE_TYPE: dep.engine}
+                if inst.node_rank == 0 and inst.role in ("full", "decode")
+                else {}
+            ),
         },
         network_mode=adapter.default_network_mode,
         restart_policy=adapter.default_restart_policy,

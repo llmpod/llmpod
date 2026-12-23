@@ -22,7 +22,7 @@ from llmpod.models.task import Task
 from llmpod.services.cluster_service import get_cluster_name_map
 from llmpod.services.deployment_projection import reproject_after_node_transition
 from llmpod.services.version_service import parse_version
-from llmpod.tunnel.schemas.system import GpuInfo, NodeReport
+from llmpod.tunnel.schemas.system import GpuInfo, NodeReport, TUNNEL_VERSION_ERROR
 from llmpod.apps.webserver.schemas.out_models import GpuRuntimeOut
 from llmpod.utils import now_utc
 from llmpod.config.constants import ClusterStatus, GpuStatus, InstanceStatus, NodeStatus
@@ -100,8 +100,11 @@ async def register_node(
     ip_changed = False
 
     if node is not None:
-        # 更新已有节点
-        node.status = NodeStatus.ONLINE
+        # 接入模式只在首次登记选定，重连及升级均沿用库中配置。
+        info.network_mode = node.network_mode or "direct"
+        # 控制连接重建不能解除运维人员设置的隧道排空状态。
+        if not _tunnel_in_maintenance(node):
+            node.status = NodeStatus.ONLINE
         node.hostname = hostname
         # ip 变迁落审计：互联地址是部署可达性的根，换址必须留痕（谁换的、何时、
         # 从什么值换成什么值）——地址选定只在 $hello 期发生，正常情况变迁 =
@@ -125,6 +128,7 @@ async def register_node(
         node = Node(
             id=node_id,
             cluster_id=cluster_id,
+            network_mode=info.network_mode,
             hostname=hostname,
             ip=ip,
             net_ifname=net_ifname,
@@ -273,12 +277,16 @@ async def sync_gpus(node_id: str, gpus: list[GpuInfo], db: AsyncSession):
     await db.flush()
 
 
+def _tunnel_in_maintenance(node: Node) -> bool:
+    return node.network_mode == "tunnel" and node.status in (NodeStatus.MAINTENANCE, NodeStatus.DRAINED)
+
+
 async def mark_node_offline(node_id: str, db: AsyncSession):
     """将节点及其 GPU 标记为离线。"""
     stmt = select(Node).where(Node.id == node_id)
     result = await db.execute(stmt)
     node = result.scalar_one_or_none()
-    if node:
+    if node and not _tunnel_in_maintenance(node):
         node.status = NodeStatus.OFFLINE
 
     # 将 GPU 标记为离线
@@ -402,13 +410,18 @@ def enrich_nodes_runtime(nodes: list[Node]) -> list[Node]:
     if not nodes:
         return nodes
     try:
-        from llmpod.apps.manager.app import system_buffer
+        from llmpod.apps.manager.app import node_hub, system_buffer
     except Exception:
         return nodes  # manager 未初始化，无实时数据可装配
 
     gpu_summaries = node_gpu_summaries({n.id for n in nodes})
 
     for n in nodes:
+        live = node_hub.get(n.id) if node_hub is not None else None
+        n.control_online = live is not None if node_hub is not None else None
+        n.tunnel_error = None
+        if n.network_mode == "tunnel" and live and live.info and not live.info.supports_data_tunnel:
+            n.tunnel_error = TUNNEL_VERSION_ERROR
         runtime: dict = {}
 
         # 系统实时（CPU / 内存 / 磁盘）

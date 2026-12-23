@@ -13,6 +13,7 @@ from typing import Any, Callable
 
 from pydantic import BaseModel, Field, computed_field
 
+from llmpod.tunnel.schemas.engine import engine_health_path
 from llmpod.apps.manager.deployment.schemas import (
     DeviceConfig,
     EngineConfig,
@@ -486,7 +487,7 @@ class EngineAdapter(ABC):
     @classmethod
     def health_check(cls) -> tuple[str, Callable[[Any], bool]]:
         """返回 (path, predicate)。默认 /health 200（vLLM 对所有 task 一致）。"""
-        return "/health", lambda r: getattr(r, "status_code", 0) == 200
+        return engine_health_path(cls.engine_name), lambda r: getattr(r, "status_code", 0) == 200
 
     @classmethod
     def expand_topology(

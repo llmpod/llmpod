@@ -1,4 +1,4 @@
-"""短期节点引导令牌：绑定集群，允许目标机修改安装参数。"""
+"""短期节点引导令牌：绑定集群和接入模式，允许目标机修改其他安装参数。"""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import hmac
 import json
 import time
 from hashlib import sha256
+from typing import Literal
 
 
 def bootstrap_signing_key(config) -> str:
@@ -26,26 +27,29 @@ def _b64u_decode(s: str) -> bytes:
     return base64.urlsafe_b64decode(s + pad)
 
 
-def mint_bootstrap_token(node_token: str, cluster_id: int, ttl: int) -> tuple[str, int]:
+def mint_bootstrap_token(
+    node_token: str, cluster_id: int, ttl: int, *, network_mode: Literal["direct", "tunnel"] = "direct"
+) -> tuple[str, int]:
     """签发引导令牌。
 
     Args:
         node_token: HMAC 签名密钥（调用方传入用途隔离后的密钥）。
         cluster_id: 绑定的集群 ID（验签时会再比对，防跨集群挪用）。
         ttl: 有效期（秒）。
+        network_mode: 首次接入模式，防止旧镜像忽略引导脚本中的隧道配置。
 
     Returns:
         ``(token, expires_at_unix)``。
     """
     exp = int(time.time()) + int(ttl)
-    payload = {"cid": int(cluster_id), "exp": exp}
+    payload = {"cid": int(cluster_id), "exp": exp, "network_mode": network_mode}
     payload_raw = json.dumps(payload, separators=(",", ":")).encode()
     payload_b64 = _b64u(payload_raw)
     sig = _b64u(hmac.new(node_token.encode(), payload_b64.encode(), sha256).digest())
     return f"{payload_b64}.{sig}", exp
 
 
-def verify_bootstrap_token(node_token: str, token: str, cluster_id: int) -> bool:
+def verify_bootstrap_token(node_token: str, token: str, cluster_id: int, network_mode: str | None = None) -> bool:
     """验签、查过期并校验集群。
 
     任一不符（格式错、签名不符、已过期、cluster_id 不匹配）均返回 False；
@@ -67,6 +71,9 @@ def verify_bootstrap_token(node_token: str, token: str, cluster_id: int) -> bool
     except (ValueError, KeyError, TypeError):
         return False
 
+    # 握手阶段还没有 $hello。旧版引导令牌没有接入模式，仍可在有效期内使用。
+    if network_mode is not None and data.get("network_mode", network_mode) != network_mode:
+        return False
     if cid != int(cluster_id):
         return False
     if exp < time.time():

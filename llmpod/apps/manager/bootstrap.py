@@ -6,15 +6,17 @@ import hmac
 import logging
 import time
 from collections.abc import Mapping
-from typing import NamedTuple
 
 import llmpod
 from llmpod.apps.manager import app as manager_app_mod
 from llmpod.apps.manager.dispatch import send_node_upgrade
 from llmpod.apps.manager.node_addr import resolve_node_ip
 from llmpod.config.settings import settings as global_settings
+from llmpod.core.exceptions import ConfigError
+from llmpod.core.node_auth import NodeAdmission, authenticate_node_headers
 from llmpod.db import get_db_context
 from llmpod.models.node import Node
+from llmpod.services.node_tunnel import tunnel_url
 from llmpod.services.node_service import (
     node_tombstone_hit,
     register_node,
@@ -27,7 +29,7 @@ from llmpod.apps.manager.nodehub import NodeHub
 from llmpod.tunnel.core.rpc_channel import RpcChannel
 from llmpod.tunnel.core.registry import ServiceRegistry
 from llmpod.tunnel.schemas import NodeReport
-from llmpod.tunnel.schemas.system import REGISTER_NACK_DECOMMISSIONED
+from llmpod.tunnel.schemas.system import DATA_TUNNEL_VERSION, REGISTER_NACK_DECOMMISSIONED, TUNNEL_VERSION_ERROR
 from llmpod.apps.webserver.utils.bootstrap_token import bootstrap_signing_key, verify_bootstrap_token
 
 log = logging.getLogger("llmpod.apps.manager.bootstrap")
@@ -42,34 +44,12 @@ _UPGRADE_PROPOSE_AT: dict[str, float] = {}
 _UPGRADE_REPROPOSE_COOLDOWN = 600.0
 
 
-class NodeAdmission(NamedTuple):
-    node_id: str
-    cluster_id: int
-    node_token: str
-    bootstrap_token: str
-
-
 async def authenticate_upgrade(headers: Mapping[str, str], lifespan) -> NodeAdmission | None:
-    """在 WebSocket accept 前校验节点身份，不创建通道或改变节点状态。"""
-    authorization = headers.get("authorization", "")
-    scheme, separator, node_token = authorization.partition(" ")
-    node_id = headers.get("x-llmpod-node-id", "")
-    cluster_text = headers.get("x-llmpod-cluster-id", "")
-    bootstrap_token = headers.get("x-llmpod-bootstrap-token", "")
-    if (
-        scheme.lower() != "bearer"
-        or not separator
-        or not 0 < len(node_token) <= 256
-        or len(node_id) > 64
-        or not cluster_text.isdecimal()
-        or len(cluster_text) > 10
-        or len(bootstrap_token) > 2048
-    ):
+    """控制通道允许持引导令牌首次登记，重连时核对已有节点。"""
+    admission = authenticate_node_headers(headers, lifespan.node_token)
+    if admission is None:
         return None
-    cluster_id = int(cluster_text)
-    if cluster_id <= 0 or not lifespan.node_token or not hmac.compare_digest(node_token, lifespan.node_token):
-        return None
-
+    node_id, cluster_id, _, bootstrap_token = admission
     if node_id:
         async with get_db_context() as db:
             node = await db.get(Node, node_id)
@@ -79,7 +59,7 @@ async def authenticate_upgrade(headers: Mapping[str, str], lifespan) -> NodeAdmi
         bootstrap_signing_key(lifespan.settings or global_settings), bootstrap_token, cluster_id
     ):
         return None
-    return NodeAdmission(node_id, cluster_id, node_token, bootstrap_token)
+    return admission
 
 
 def _upgrade_proposal_due(node_id: str) -> bool:
@@ -105,13 +85,22 @@ def setup_callbacks(channel: RpcChannel, hub: NodeHub, lifespan):
         if not lifespan.node_token or not hmac.compare_digest(lifespan.node_token, str(token or "")):
             await channel.close()
             return
-        if not node_id and not verify_bootstrap_token(
-            bootstrap_signing_key(lifespan.settings or global_settings),
-            str(params.get("bootstrap_token") or ""),
-            int(cluster_id or 0),
-        ):
-            await channel.close()
-            return
+        if not node_id:
+            reason = None
+            if not verify_bootstrap_token(
+                bootstrap_signing_key(lifespan.settings or global_settings),
+                str(params.get("bootstrap_token") or ""),
+                int(cluster_id or 0),
+                info.network_mode,
+            ):
+                reason = "引导令牌无效或接入模式不匹配，请使用新版节点镜像和原安装命令"
+            elif info.network_mode == "tunnel" and not info.supports_data_tunnel:
+                reason = TUNNEL_VERSION_ERROR
+            if reason:
+                log.warning("拒绝首次注册：%s", reason)
+                await channel.send_notification("$register_nack", {"reason": reason})
+                await channel.close()
+                return
 
         # 1. 注销标记拦截：删除节点后残活/自清理失败的容器重连，在此终结
         # （注销标记读写见 services.node_service，Redis 不可用 fail-open）
@@ -189,7 +178,23 @@ def setup_callbacks(channel: RpcChannel, hub: NodeHub, lifespan):
             "heartbeat_interval": settings.node_heartbeat_interval if settings else 10,
             "allowed_capabilities": info.capabilities,
         }
+        # 重连时沿用已登记的模式。旧镜像仍需控制通道接收升级指令。
+        data_url = None
+        if info.network_mode == "tunnel":
+            if not info.supports_data_tunnel:
+                ack_params["tunnel_error"] = TUNNEL_VERSION_ERROR
+            else:
+                try:
+                    data_url = tunnel_url(settings or global_settings)
+                except ConfigError as exc:
+                    ack_params["tunnel_error"] = str(exc)
+            if "tunnel_error" in ack_params:
+                log.warning("node=%s %s", node_id, ack_params["tunnel_error"])
         await channel.send_notification("$register_ack", ack_params)
+        if data_url:
+            await channel.send_notification(
+                "$data_tunnel", dict(version=DATA_TUNNEL_VERSION, url=data_url, node_id=node_id)
+            )
 
         # 8. 升级联动（重连补发）：manager 升级重启 → 节点重连即在此对账——
         # 落后即提议（在线检查/落后判定/官方镜像推导与 admin 手动升级同源
@@ -225,6 +230,12 @@ def setup_callbacks(channel: RpcChannel, hub: NodeHub, lifespan):
             # 每 10s 查一遍库），地址沿用由断线重连的 $hello 查库实现。
             if node.info and node.info.ip:
                 info.ip = node.info.ip
+            if node.channel is not channel:
+                return
+            if node.info:
+                info.network_mode = node.info.network_mode
+                info.engine_proxy_version = node.info.engine_proxy_version
+                info.data_tunnel_version = node.info.data_tunnel_version
             node.last_heartbeat = time.time()
             node.info = info
 

@@ -5,6 +5,8 @@ Node 端只需要 node_* 配置；PG/Redis/CH 的默认值不会产生影响，
 因为 Node 不会导入数据库层。
 """
 
+from typing import Literal
+
 from pydantic import AliasChoices, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -45,6 +47,13 @@ class Settings(BaseSettings):
     # API 网关对外宣告地址（external_url 风格完整地址，如 https://api.xxx.com）：固定 IP/域名或
     # Nginx 统一接入时配置，优先于「请求 Host + proxy_port」推导；空=按请求推导
     proxy_advertise_url: str = ""
+    proxy_tunnel_url: str = ""  # 节点可达的完整 ws(s) 地址，留空从网关宣告地址推导
+    tunnel_max_streams: int = Field(default=2048, ge=1)
+    tunnel_node_max_streams: int = Field(default=1024, ge=1, le=2048)
+    tunnel_response_window_mib: int = Field(default=1, ge=1, le=2047)  # HTTP/2 连接窗口上限为 2³¹−1 字节
+    engine_probe_interval: float = Field(default=15, ge=1)
+    engine_probe_timeout: float = Field(default=3, gt=0)
+    engine_probe_failures: int = Field(default=3, ge=1)
     # 网关内部地址（管理端调网关用，如在线调试转发）：容器部署下两者分容器，回环够不到
     # 对方，须由 compose 指到服务名（http://proxyserver:<proxy_port>）。空 = 127.0.0.1 回环，
     # dev 两进程同宿主直连即此。
@@ -277,6 +286,7 @@ class Settings(BaseSettings):
     # 节点侧：要连的 manager 完整 WS 地址，由引导脚本注入（LLMPOD_NODE_MANAGER_URL，见
     # scripts/addnode_template.sh）。管理机不配这个，配 node_manager_ip。
     node_manager_url: str = "ws://localhost:8080/ws/node"
+    node_network_mode: Literal["direct", "tunnel"] = "direct"
     # 本节点对外 advertise 的 IP（多机 rendezvous / API 转发用，别的节点靠它连本机）。
     # 引导脚本必选显式指定（参数/env/菜单），正常节点都有值；留空 = 自报自动探测值
     # （host 网络下=宿主 LAN IP），manager 按未固定节点收下并告警。

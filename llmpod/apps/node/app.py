@@ -12,6 +12,7 @@ from pathlib import Path
 from llmpod.config.settings import settings
 from llmpod.core.exceptions import ConfigError
 from llmpod.core.logging import setup_logging
+from llmpod.core.node_auth import read_node_token
 from llmpod.core.taskwatch import BackgroundTaskManager
 from llmpod.tunnel import TunnelClient
 from llmpod.tunnel.core.registry import ServiceRegistry
@@ -41,6 +42,10 @@ async def main():
     if not settings.node_cluster_id:
         raise ConfigError("LLMPOD_NODE_CLUSTER_ID 未设置：须由引导脚本注入")
 
+    token = read_node_token(settings)
+    if not token:
+        raise ConfigError("节点令牌缺失：请设置 LLMPOD_NODE_TOKEN 或创建 node_token 文件")
+
     # 初始化服务实现（容器操作委托 Deployer）
     deployer = make_deployer(settings)
     container_svc = ContainerServiceImpl(deployer)
@@ -63,6 +68,11 @@ async def main():
     from llmpod.tunnel.schemas.system import REGISTER_NACK_DECOMMISSIONED
 
     task_store = TaskStore(settings.node_task_db)
+    from llmpod.apps.node.engine_proxy import EngineProxyService, ControlAdapter, DataLink
+
+    engine_proxy = EngineProxyService(deployer, lambda: client.node_id, task_store)
+    registry.register(ControlAdapter(engine_proxy), "EngineService")
+    data_link = DataLink(engine_proxy, token=token, cluster_id=settings.node_cluster_id)
     node_agent = NodeAgent(task_store, default_registry(deployer))
 
     # 自升级执行器：维护回调挂 agent（取消任务 + 关/重开 sqlite）；结果经 live
@@ -74,14 +84,22 @@ async def main():
             return
         await ch.send_notification("$node_upgrade_result", outcome.to_params(client.node_id))
 
+    async def resume_after_upgrade():
+        try:
+            await node_agent.resume_after_upgrade()
+        finally:
+            await data_link.resume()
+
     upgrader = NodeUpgrader(
         settings,
         suspend=node_agent.suspend_for_upgrade,
-        resume=node_agent.resume_after_upgrade,
+        resume=resume_after_upgrade,
+        drain_tunnel=data_link.suspend,
         report_result=_report_upgrade_result,
     )
 
     async def _on_decommission(params: dict) -> None:
+        await data_link.suspend()
         await upgrader.self_destruct("decommission")
 
     async def _on_register_nack(params: dict) -> None:
@@ -89,7 +107,7 @@ async def main():
         if reason == REGISTER_NACK_DECOMMISSIONED:
             await upgrader.self_destruct(f"register_nack: {reason}")
             return
-        log.error("注册被拒：%s（token 失效或 manager 拒绝），稍后重连重试", reason)
+        log.error("注册被拒：%s，稍后重连重试", reason)
 
     async def _on_registered(node_id: str) -> None:
         # $register_ack 后写 ready marker（每次注册都写；老容器的升级轮询据此判定）
@@ -101,15 +119,6 @@ async def main():
         TaskServiceImpl(node_agent, upgrade_busy=lambda: upgrader.busy),
         "TaskService",
     )
-
-    # 读取 node token（优先级：环境变量 LLMPOD_NODE_TOKEN > node_token_file）
-    token = settings.node_token
-    if not token:
-        token_path = Path(settings.node_token_file)
-        if token_path.exists():
-            token = token_path.read_text().strip()
-        else:
-            raise ConfigError("节点令牌缺失：请设置 LLMPOD_NODE_TOKEN 或创建 node_token 文件")
 
     # 节点信息采集器：$hello/$heartbeat 携带的 info 由它产出（系统 + GPU + capabilities）
     from llmpod.apps.node.collectors import collect_node_info
@@ -128,11 +137,13 @@ async def main():
         reconnect_slow_interval=settings.node_reconnect_slow_interval,
         reconnect_fast_window=settings.node_reconnect_fast_window,
         # info_collector：$hello/$heartbeat 的 info 由它产出（系统 + GPU +
-        # capabilities；引擎 /metrics 已改由管理端 scraper 直接抓取）
+        # capabilities；引擎 /metrics 按需走独立 RPC）
+        network_mode=settings.node_network_mode,
         info_collector=collect_node_info,
         # manager 下发的升级/注销/注册拒绝通知 → upgrader（$register_nack：
         # 注销标记命中 → 自清理；token 失效 → 重连循环重试）
         notification_handlers={
+            "$data_tunnel": data_link.configure,
             "$node_upgrade": upgrader.handle_upgrade,
             "$node_decommission": _on_decommission,
             "$register_nack": _on_register_nack,
@@ -170,8 +181,23 @@ async def main():
     except KeyboardInterrupt:
         log.info("Node shutting down...")
     finally:
+        await data_link.stop()
+        await engine_proxy.aclose()
         await background_tasks.stop()
 
 
-if __name__ == "__main__":
+def run():
+    """隧道节点的高频读写优先使用 uvloop，其他环境沿用 asyncio。"""
+    if settings.node_network_mode == "tunnel":
+        try:
+            import uvloop
+        except ImportError:
+            pass
+        else:
+            asyncio.run(main(), loop_factory=uvloop.new_event_loop)
+            return
     asyncio.run(main())
+
+
+if __name__ == "__main__":
+    run()

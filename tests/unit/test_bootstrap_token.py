@@ -15,6 +15,13 @@ def test_roundtrip_binds_cluster_and_returns_exp():
     assert verify_bootstrap_token("cluster-secret", token, 7) is True
 
 
+def test_bootstrap_mode_is_checked_once_node_reports_it():
+    token, _ = mint_bootstrap_token("k", 1, 3600, network_mode="tunnel")
+    assert verify_bootstrap_token("k", token, 1)
+    assert verify_bootstrap_token("k", token, 1, "tunnel")
+    assert not verify_bootstrap_token("k", token, 1, "direct")
+
+
 def test_wrong_signing_key_fails():
     token, _ = mint_bootstrap_token("cluster-secret", 1, 3600)
     assert verify_bootstrap_token("other-key", token, 1) is False

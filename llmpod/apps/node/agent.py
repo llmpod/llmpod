@@ -85,6 +85,9 @@ class NodeAgent:
 
     async def resume_after_upgrade(self) -> None:
         """退出维护：重开 sqlite + 恢复接收任务（失败回滚路径用）。"""
+        # 排空隧道时控制连接可能中断，此时 sqlite 尚未关闭。
+        if not self._maintenance:
+            return
         await self._store.init()
         self._maintenance = False
         log.info("维护模式退出：sqlite 已重开")

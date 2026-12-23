@@ -329,7 +329,7 @@ class TestDance:
         return cli
 
     async def test_pull_failed_classification(self, env, agent, monkeypatch):
-        """pull 失败分类上报；容器不动、维护退出。"""
+        """pull 失败分类上报；容器不动，任务库与隧道保持可用。"""
         cli = self._base_cli()
         cli.images_local.clear()
         cli.pull_error = Exception("pull access denied")
@@ -337,9 +337,30 @@ class TestDance:
         out = await u._dance("99.0.0", "reg.local/a:1")
         assert out.result == "pull_failed" and out.error_class == "auth_failure"
         assert cli.find("llmpod-node").name == "llmpod-node"  # 未 rename
-        assert calls == ["suspend", "resume"]
+        assert not calls
         assert not (env["data"] / up.STATE_FILE).exists()
-        assert not u._snapshot_path().exists()  # 快照已弃
+        assert not u._snapshot_path().exists()
+
+    async def test_drain_after_pull_before_suspending_tasks(self, env, agent, monkeypatch):
+        cli = self._base_cli()
+        cli.images_local.clear()
+        calls, _, resume = agent
+        image = "reg.local/a:1"
+
+        async def drain():
+            assert cli.pulled == [image]
+            calls.append("drain")
+
+        async def suspend():
+            calls.append("suspend")
+            raise RuntimeError("cannot suspend")
+
+        monkeypatch.setattr(up, "get_docker_client", lambda: cli)
+        u = up.NodeUpgrader(env["settings"], suspend=suspend, resume=resume, drain_tunnel=drain)
+        out = await u._dance("99.0.0", image)
+        assert out.error_class == "suspend_failed"
+        assert calls == ["drain", "suspend", "resume"]
+        assert not cli.created
 
     @pytest.mark.parametrize("image_ref", ["reg.local/a:1", "reg.local/a@sha256:" + "a" * 64])
     @pytest.mark.parametrize("cached", [True, False])
@@ -1300,6 +1321,29 @@ class TestDanceCancelled:
         state = json.loads((env["data"] / up.STATE_FILE).read_text())
         assert state["phase"] == "cancelled:"
         assert me.name == "llmpod-node-old"  # rename 已生效，恢复留待 boot 收敛
+
+    async def test_cancel_during_drain_resumes_without_suspending_tasks(self, env, agent, monkeypatch):
+        cli = FakeDockerClient()
+        cli.add(FakeContainer("llmpod-node"))
+        calls, suspend, resume = agent
+        draining = asyncio.Event()
+
+        async def drain():
+            calls.append("drain")
+            draining.set()
+            await asyncio.Event().wait()
+
+        u = up.NodeUpgrader(env["settings"], suspend=suspend, resume=resume, drain_tunnel=drain)
+        monkeypatch.setattr(up, "get_docker_client", lambda: cli)
+        task = asyncio.create_task(u.handle_upgrade({"target_version": "99.0.0", "image_ref": "reg.local/a:1"}))
+        await asyncio.wait_for(draining.wait(), 2)
+        assert u.busy
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 2)
+        assert not u.busy
+        assert calls == ["drain", "resume"]
+        assert not cli.created
 
     async def test_cancel_during_suspend_writes_state_and_resumes(self, env, agent, monkeypatch):
         """suspend 阶段被取消：同样写状态 + resume，不卡维护。"""

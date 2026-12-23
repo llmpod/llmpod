@@ -84,7 +84,7 @@ def collect_node_info() -> NodeReport:
     供 TunnelClient.info_collector 注入使用（$hello/$heartbeat）；与
     NodeServiceImpl.info() 共用，保证心跳和按需 RPC 上报口径一致。
     任何采集异常均被各子采集器内部兜底，因此本函数不会抛出。
-    （引擎 /metrics 指标已改由管理端 scraper 直接抓取，不经心跳上报。）
+    （引擎 /metrics 由管理端通过控制 RPC 单独抓取，不经心跳上报。）
     """
     # 延迟导入避免模块初始化期循环依赖
     import llmpod

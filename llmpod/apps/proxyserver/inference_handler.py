@@ -66,11 +66,13 @@ from llmpod.config.operations import (
     ANTHROPIC_MESSAGES,
     IMAGE_OPERATIONS,
     OPENAI_AUDIO_SPEECH,
+    OPENAI_CHAT,
     OPENAI_IMAGES_EDITS,
     TRANSCRIPTION_OPERATIONS,
 )
 from llmpod.config.settings import settings
 from llmpod.core.async_cleanup import finish_cleanup
+from llmpod.tunnel.h2_session import TunnelBusy, TunnelDisconnected, Unavailable
 
 log = logging.getLogger("llmpod.proxyserver")
 _SSE_WRITE_LIMIT = 16 * 1024  # 合并上限，单帧超过该大小时仍完整交付。
@@ -141,12 +143,14 @@ def error_response(protocol: str, status: int, message: str, err_type: str, code
 
 
 def upstream_error_response(e: Exception, protocol: str = "openai") -> JSONResponse:
-    """上游异常归一：上游 4xx 原码透传（含 429）、超时 504、其余 502 bad_gateway。
+    """上游异常归一：部分 4xx 透传、隧道满载 503、超时 504、其余 502。
 
     状态判定只走 :func:`_upstream_status`（与错误落账同源），避免两处
     isinstance 规则各自演化出现「落账 504、响应 502」的漂移。
     """
     status = _upstream_status(e)
+    if status == 503:
+        return error_response(protocol, 503, "tunnel capacity exhausted", "service_unavailable", "tunnel_busy")
     if status == 429:
         return error_response(protocol, 429, "upstream rate limited", "rate_limit_error", "engine_rate_limited")
     if status == 504:
@@ -161,7 +165,7 @@ _UPSTREAM_PASSTHROUGH_STATUSES = frozenset({400, 413, 422})
 
 
 def _upstream_status(e: Exception) -> int:
-    """上游失败的对外状态码（429 与请求类 4xx 透传/超时 504/其余 502）；错误落账与响应归一共用。
+    """上游失败的对外状态码，错误落账与响应归一共用。
 
     上游 400/413/422 是对「这个请求」的拒绝（超长、参数非法、body 结构不合法），
     换个端点大概率同样被拒：归成 502 会把客户端自己的问题误标成网关故障，带自动
@@ -170,6 +174,8 @@ def _upstream_status(e: Exception) -> int:
     的事（端点密钥配错、路径/模型名配错），回给客户端 401 会被理解成「客户端自己
     的 Key 失效」，误导排障方向，仍归 502。
     """
+    if isinstance(e, TunnelBusy):
+        return 503
     if isinstance(e, httpx.HTTPStatusError):
         code = e.response.status_code
         if code == 429 or code in _UPSTREAM_PASSTHROUGH_STATUSES:
@@ -230,18 +236,18 @@ def _failure_counts_toward_cooldown(e: Exception, candidate_count: int) -> bool:
     端点级 = 真连接类故障（引擎死/网络断），即便只有一个候选也熔断——否则每个请求
     都会再挂满整个超时才失败，流量持续灌进黑洞。
 
-    三类失败与端点无关，候选再多也不计——换哪个端点结果都一样，摘掉端点只会让别的
-    端点接住同样的坏请求：
+    以下失败不计入引擎熔断：
+    - ``Unavailable`` / ``TunnelDisconnected``：共享隧道不可用或断线，重连后独立探测；
     - ``httpx.PoolTimeout``：本进程连接池饱和，引擎活着；
     - ``UpstreamDeadlineExceeded``：我们自己的墙钟预算耗尽（长 prefill 首字节慢）；
     - ``httpx.HTTPStatusError`` 且状态码为 4xx：请求本身被拒绝（超上下文、参数非法）。
 
-    为什么这三类必须排除：一次请求 4xx 后会换端重试，每个端点各记一笔失败——不排除的话，
-    只要几次超限请求就能把全部端点同时摘掉，之后所有人的请求都是 503。
+    一次数据隧道断开会同时中止多条在途流。按流累计这类失败会让正常引擎在
+    隧道重连并通过探测后仍处于冷却期。是否允许换端重试由请求提交状态单独决定。
 
     多候选时上游 5xx 与其余传输错误也冷却（慢/挤的端点让路给其他候选）。
     """
-    if isinstance(e, (UpstreamDeadlineExceeded, httpx.PoolTimeout)):
+    if isinstance(e, (UpstreamDeadlineExceeded, httpx.PoolTimeout, Unavailable, TunnelDisconnected)):
         return False
     if isinstance(e, httpx.HTTPStatusError):
         return e.response.status_code >= 500 and candidate_count > 1
@@ -263,6 +269,8 @@ def _note_endpoint_success(runtime, target: RouteTarget, hashes: list[str] | Non
     自然解除。
     """
     runtime.selector.report_success(target.endpoint_id)
+    if target.engine:
+        runtime.tunnels.succeeded(target.engine)
     runtime.selector.bind_affinity(hashes, target.endpoint_id, scope=scope)
 
 
@@ -1490,6 +1498,10 @@ async def _forward_with_failover(
         reason = route_reason(retried=attempt > 0, via_affinity=selection.via_affinity)
         tried = tried | {target.endpoint_id}
         client = get_client(target.api_base, target.api_key)
+        tunneled = target.engine is not None and target.engine.mode == "tunnel"
+        if tunneled:
+            factory = runtime.tunnels.chat_client if operation == OPENAI_CHAT else runtime.tunnels.client
+            client = factory(target.engine, client.timeout)
         # 在线调试可同时选择详细 JSON 和流式，vLLM 只允许整包返回详细分段。
         # 仅调整本次转发，保留原始请求供日志和切换到其他上游时使用。
         payload = body
@@ -1523,6 +1535,9 @@ async def _forward_with_failover(
             last_error = e
             last_target = target  # 失败落账需记录最后失败的端点（与 last_error 同源）
             last_reason = reason
+            # Once h2 headers were sent the engine may already have started work.
+            if tunneled and not isinstance(e, Unavailable):
+                break
             # strict（缓存优先）且本次目标来自亲和：不换端，快速失败，不把会话甩到
             # 别的上游。rebind 与冷会话（无缓存可保）的换端仍带 affinity：刚失败的
             # 那个已被 exclude 挡掉，若同一会话还有绑到其他端点的较短边界，那端至少

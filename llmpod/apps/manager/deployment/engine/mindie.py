@@ -35,6 +35,7 @@ import shlex
 from functools import cache
 from typing import Any, Callable
 
+from llmpod.tunnel.schemas.engine import engine_health_path
 from llmpod.apps.manager.deployment.engine.base import EngineAdapter
 from llmpod.apps.manager.deployment.schemas import DeviceConfig, EngineConfig, InstanceSpec, Topology
 from llmpod.config.enums import ModelType
@@ -410,7 +411,7 @@ class MindIEAdapter(EngineAdapter):
         # 权威探针 /v2/health/ready 只在管理口 127.0.0.2:port+1，平台探活 URL 够不着）。
         # 弱语义：/v1/models 比「模型加载完」早约 10~20s 返回 200，早放流量由代理侧
         # 故障切换/冷却兜底——接受该窗口是「不动 reconciler 共用逻辑」的取舍
-        return "/v1/models", lambda r: getattr(r, "status_code", 0) == 200
+        return engine_health_path("mindie"), lambda r: getattr(r, "status_code", 0) == 200
 
     def generate_start_args(
         self,

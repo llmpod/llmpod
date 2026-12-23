@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import re
 from pathlib import Path
+from typing import Literal
 
 from fastapi import APIRouter, Query, Response
 
@@ -18,6 +19,7 @@ from llmpod.apps.webserver.utils.bootstrap_params import BootstrapNodeParams
 from llmpod.apps.webserver.utils.bootstrap_token import verify_bootstrap_token, bootstrap_signing_key
 from llmpod.core.advertise import manager_ws_candidates, manager_ws_url
 from llmpod.core.exceptions import AuthError, ConfigError, NotFound
+from llmpod.core.node_auth import read_node_token
 from llmpod.db import get_db_context
 from llmpod.services.node_service import validate_cluster
 
@@ -37,6 +39,7 @@ _UNRESOLVED_PLACEHOLDER_RE = re.compile(r"\{\{[a-z_]+\}\}")
 async def get_bootstrap_script(
     cluster_id: int = Query(..., description="集群ID"),
     token: str = Query(..., description="节点引导令牌，通过 POST /admin/nodes/bootstrap-token 获取"),
+    network_mode: Literal["direct", "tunnel"] = "direct",
     node_ip: str | None = Query(None, description="节点互联 IP；无终端安装时必填，交互安装时可在脚本中选择"),
     container_name: str | None = Query(None, description="节点容器名，默认 llmpod-node"),
     data_volume: str | None = Query(None, description="节点数据卷，可填卷名或宿主机绝对路径；默认 llmpod-node-data"),
@@ -62,8 +65,8 @@ async def get_bootstrap_script(
 
     # 1. 验证引导令牌（部署密钥签名 + 过期 + cluster_id 绑定）。
     signing_key = bootstrap_signing_key(settings)
-    if not verify_bootstrap_token(signing_key, token, cluster_id):
-        raise AuthError("节点引导令牌无效或已过期")
+    if not verify_bootstrap_token(signing_key, token, cluster_id, network_mode):
+        raise AuthError("节点引导令牌无效、已过期或接入模式不匹配")
 
     # 3. 校验集群存在且活跃（复用 node_service.validate_cluster）
     async with get_db_context() as db:
@@ -80,10 +83,7 @@ async def get_bootstrap_script(
         extra_mounts=extra_mounts or [],
         image=image,
     ).resolved(settings.model_store_dir)
-    node_token = settings.node_token
-    if not node_token:
-        token_path = Path(settings.node_token_file)
-        node_token = token_path.read_text().strip() if token_path.exists() else ""
+    node_token = read_node_token(settings)
     if not node_token:
         raise ConfigError("节点共享令牌未就绪")
 
@@ -99,6 +99,7 @@ async def get_bootstrap_script(
     #    manager_ws_candidates 是它的多地址版（内网直连候选在前、主地址兜底压轴），
     #    渲染成单引号空格串直接落进 bash 数组，节点机逐个探活自选回连路径。
     replacements = {
+        "network_mode": network_mode,
         "node_token": node_token,
         "bootstrap_token": token,
         "manager_ws_url": manager_ws_url(),

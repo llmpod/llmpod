@@ -39,7 +39,7 @@ from llmpod.apps.proxyserver.protocol.base import (
     normalize_api_base,
 )
 from llmpod.apps.proxyserver.request_body import BodyTooLargeError, read_json_bounded
-from llmpod.apps.proxyserver.snapshot import RouteTarget
+from llmpod.apps.proxyserver.snapshot import RouteTarget, engine_targets
 from llmpod.apps.proxyserver.voice import (
     RegisteredVoice,
     VOICE_NOT_FOUND_MESSAGE,
@@ -162,13 +162,16 @@ async def _admit(runtime, request, db, redis, *, model: str | None):
     return ctx, entry
 
 
-def _speech_capable_target(entry):
-    """按合成请求的候选规则，取最高优先级组的第一个端点。"""
+def _speech_targets(entry, runtime):
     candidates = _face_candidates(entry, OPENAI_AUDIO_SPEECH)
-    if not candidates:
-        return None
-    best = max(candidates, key=lambda t: t.priority)
-    return best
+    if runtime is None:
+        return candidates
+    return tuple(t for t in candidates if runtime.tunnels.available(t.engine))
+
+
+def _speech_capable_target(entry, runtime=None):
+    """按合成请求的候选规则，取最高优先级组的第一个端点。"""
+    return max(_speech_targets(entry, runtime), key=lambda t: t.priority, default=None)
 
 
 async def _voice_create_fields(request: Request) -> tuple[dict, list]:
@@ -209,11 +212,11 @@ async def handle_voice_list(runtime, request: Request, db, redis):
     except HandledError as e:
         return _voice_reject(e)
 
-    targets = _face_candidates(entry, OPENAI_AUDIO_SPEECH) if entry is not None else ()
+    targets = _speech_targets(entry, runtime) if entry is not None else ()
     if targets:
         # 等待各副本响应期间不占用数据库连接。
         await db.rollback()
-    catalogs = await asyncio.gather(*(_fetch_voices(target) for target in targets))
+    catalogs = await asyncio.gather(*(_fetch_voices(target, runtime) for target in targets))
     if targets and all(catalog is None for catalog in catalogs):
         return error_response("openai", 502, "voice list unavailable", "api_error", "voice_list_unavailable")
 
@@ -256,11 +259,20 @@ async def handle_voice_list(runtime, request: Request, db, redis):
     return JSONResponse({"voices": presets, "uploaded_voices": uploaded})
 
 
-async def _fetch_voices(target: RouteTarget) -> tuple[list[str], set[str] | None] | None:
+def _voice_client(runtime, engine):
+    client = get_shared_client()
+    if engine and engine.mode == "tunnel":
+        return runtime.tunnels.client(engine, client.timeout)
+    return client
+
+
+async def _fetch_voices(target: RouteTarget, runtime=None) -> tuple[list[str], set[str] | None] | None:
     """区分上游未提供上传清单与明确返回空清单，永不直接公开上游上传记录。"""
     url = normalize_api_base(target.api_base).rstrip("/") + _VOICES_FACE_PATH
     try:
-        resp = await get_shared_client().get(url, headers=bearer_auth_headers(target.api_key), timeout=5.0)
+        resp = await _voice_client(runtime, target.engine).get(
+            url, headers=bearer_auth_headers(target.api_key), timeout=5.0
+        )
         resp.raise_for_status()
         data = resp.json()
         if not isinstance(data, dict) or not isinstance(data.get("voices"), list):
@@ -326,7 +338,7 @@ async def handle_voice_create(runtime, request: Request, db, redis):
         ctx, entry = await _admit(runtime, request, db, redis, model=model)
     except HandledError as e:
         return _voice_reject(e)
-    target = _speech_capable_target(entry) if entry is not None else None
+    target = _speech_capable_target(entry, runtime) if entry is not None else None
     if target is None:
         return error_response(
             "openai",
@@ -365,7 +377,7 @@ async def handle_voice_create(runtime, request: Request, db, redis):
     upstream_fields["consent"] = consent_placeholder(ctx.tenant_id, ctx.key_id)
 
     url = normalize_api_base(target.api_base).rstrip("/") + _VOICES_FACE_PATH
-    client = get_shared_client()
+    client = _voice_client(runtime, target.engine)
     # 文件件重建与字段过滤走 multipart_args（与推理面同一条构造路径：
     # dict 形态供 AsyncClient、``__`` 前缀键跳过——upstream_fields 已无
     # name/consent/model，全部进上游表单）
@@ -463,9 +475,17 @@ async def handle_voice_delete(runtime, request: Request, db, redis, platform_id:
     if endpoint is None:
         return _voice_error(503, "original voice endpoint unavailable")
     url = normalize_api_base(endpoint.api_base).rstrip("/") + _VOICES_FACE_PATH + "/" + row.engine_name
+    engine = (await engine_targets(db, [endpoint])).get(endpoint.id)
+    if endpoint.deployment_id is not None and engine is None:
+        return _voice_error(503, "original voice endpoint unavailable")
     client = get_shared_client()
+    headers = bearer_auth_headers(endpoint.api_key)
     try:
-        resp = await client.delete(url, headers=bearer_auth_headers(endpoint.api_key))
+        if engine and engine.mode == "tunnel":
+            async with runtime.tunnels.voice_delete_client(engine, client.timeout) as tunnel:
+                resp = await tunnel.delete(url, headers=headers)
+        else:
+            resp = await client.delete(url, headers=headers)
         _check_voice_result(resp, deleting=True, local=row.deployment_id is not None)
     except httpx.HTTPError as e:
         log.warning("voice delete upstream error (endpoint=%s): %r", endpoint.id, e)

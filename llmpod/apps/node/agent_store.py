@@ -91,6 +91,24 @@ class TaskStore:
         async with self._session() as s:
             return await s.get(LocalTask, task_id)
 
+    async def legacy_engine_port(self, instance_id: str, name: str) -> int | None:
+        """Older containers have no port label. Match the local launch record."""
+        from urllib.parse import urlsplit
+        from llmpod.config.constants import TaskType
+
+        async with self._session() as db:
+            endpoint = await db.scalar(
+                select(LocalTask.payload["endpoint"].as_string())
+                .where(
+                    LocalTask.type == TaskType.START_INSTANCE,
+                    LocalTask.payload["instance_id"].as_string() == instance_id,
+                    LocalTask.payload["container_name"].as_string() == name,
+                )
+                .order_by(LocalTask.updated_at.desc())
+                .limit(1)
+            )
+        return urlsplit(endpoint).port if endpoint else None
+
     async def list_all(self) -> list[LocalTask]:
         async with self._session() as s:
             return list((await s.execute(select(LocalTask))).scalars())

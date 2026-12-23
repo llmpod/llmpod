@@ -6,6 +6,8 @@ arch 缺失的 GPU 不应中断整个节点注册——跳过+告警，其余 GP
 
 from __future__ import annotations
 
+import pytest
+
 from llmpod.tunnel.schemas.system import GpuInfo, NodeReport
 
 
@@ -170,6 +172,41 @@ async def test_sync_gpus_update_overwrites_driver_with_new_value():
     )
 
     assert upgraded.driver_version == "550.127.05"
+
+
+@pytest.mark.parametrize("status", ["maintenance", "drained"])
+async def test_tunnel_maintenance_survives_control_reconnect(status):
+    from llmpod.models.node import Node
+    from llmpod.services.node_service import mark_node_offline, register_node
+    from tests.integration._fakes import FakeSession
+
+    db = FakeSession()
+    node = db.preload(Node(id="n1", cluster_id=1, hostname="h", ip="1", status=status, network_mode="tunnel"))
+    await mark_node_offline(node.id, db)
+    assert node.status == status
+    report = NodeReport(hostname="h", ip="1")
+    await register_node(node.id, 1, report, db)
+    assert report.network_mode == "tunnel"
+    assert node.status == status
+
+
+def test_control_and_tunnel_capability_are_independent_of_node_status(monkeypatch):
+    from llmpod.models.node import Node
+    from llmpod.services.node_service import enrich_nodes_runtime
+    from llmpod.tunnel.core.hub import Hub
+    from llmpod.tunnel.schemas.system import TUNNEL_VERSION_ERROR
+
+    hub = Hub()
+    monkeypatch.setattr("llmpod.apps.manager.app.node_hub", hub)
+    node = Node(id="n1", cluster_id=1, hostname="h", ip="1", status="maintenance", network_mode="tunnel")
+    hub.register(node.id, object(), NodeReport(network_mode="tunnel"))
+    enrich_nodes_runtime([node])
+    assert node.control_online is True
+    assert node.tunnel_error == TUNNEL_VERSION_ERROR
+    hub.remove(node.id)
+    enrich_nodes_runtime([node])
+    assert node.control_online is False
+    assert node.tunnel_error is None
 
 
 def test_enrich_nodes_runtime_merges_buffers(monkeypatch):

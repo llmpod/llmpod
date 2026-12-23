@@ -973,6 +973,26 @@ class TestScraperFixes:
         assert s._target_health["i-9"].consecutive_failures == 1
         assert "http://10.0.0.5:8000/metrics" not in s._target_health
 
+    @pytest.mark.parametrize("mode", ["direct", "tunnel"])
+    async def test_control_offline_only_direct_targets_fall_back_to_http(self, monkeypatch, mode):
+        from llmpod.apps.manager import dispatch
+
+        monkeypatch.setattr(dispatch, "_get_hub", lambda: SimpleNamespace(get=lambda _: None))
+        scraper = MetricsScraper(_cfg())
+        target = _target()
+        target.node_id = "node"
+        target.network_mode = mode
+        requests = []
+
+        def respond(request):
+            requests.append(str(request.url))
+            return httpx.Response(200, text=VLLM_TEXT)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            await scraper._scrape_engine_one(client, target, NOW)
+        assert requests == ([target.url] if mode == "direct" else [])
+        assert scraper._target_health[target.instance_id].consecutive_failures == (0 if mode == "direct" else 1)
+
     async def test_discovery_prunes_stale_health(self, monkeypatch):
         """实例下线后其健康项被清；proxy URL 的健康保留。"""
         from llmpod.apps.webserver.metrics_scraper import EngineSnapshot
@@ -990,7 +1010,7 @@ class TestScraperFixes:
             endpoint="http://10.0.0.5:8000",  # head 实例：有端点才值得抓 /metrics
             spec={"port": 8000},
         )
-        rows = [(inst, "10.0.0.5", "vllm")]
+        rows = [(inst, "10.0.0.5", "vllm", "tunnel")]
 
         import contextlib
 
@@ -1007,6 +1027,7 @@ class TestScraperFixes:
         monkeypatch.setattr(db_mod, "get_db_context", _fake_ctx)
         out = await s._discover_engine_targets()
         assert set(out) == {"i-live"}
+        assert out["i-live"].network_mode == "tunnel"
         assert "i-dead" not in s._target_health
         assert "http://t1/metrics" in s._target_health
 
@@ -1028,7 +1049,7 @@ class TestScraperFixes:
             endpoint=None,
             spec={"port": 8000},
         )
-        rows = [(head, "10.0.0.5", "vllm"), (worker, "10.0.0.6", "vllm")]
+        rows = [(head, "10.0.0.5", "vllm", "direct"), (worker, "10.0.0.6", "vllm", "direct")]
 
         import contextlib
 
@@ -1069,7 +1090,7 @@ class TestScraperFixes:
         live = SimpleNamespace(
             instance_id="i-1", deployment_id="d", status="RUNNING", endpoint="http://10.0.0.5:8000", spec={"port": 8000}
         )
-        rows = [(live, "10.0.0.5", "vllm")]
+        rows = [(live, "10.0.0.5", "vllm", "direct")]
 
         import contextlib
 

@@ -8,13 +8,14 @@
   与「路由不存在」的 404 区分开，不把「下架」与「不存在」混同）；
 - 每个路由的候选来源 = RouteBinding（enabled）+ ModelEndpoint（enabled + healthy）展开；
 - RouteTarget 带 protocol/operations/api_key：转发按协议族筛选候选、api_key 设
-  header（网关零部署感知；operations 为端点声明，不参与运行时候选过滤）；
+  header（请求阶段仅读快照；operations 为端点声明，不参与运行时候选过滤）；
 - 维护态随快照下发（全局设置的 maintenance 字段），管道据此拦租户 Key——
   复用既有轮询周期热更新，不新增轮询任务。
 """
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from decimal import Decimal
 
@@ -25,6 +26,78 @@ from llmpod.models import ModelEndpoint, Route, RouteBinding, Tenant, TenantMode
 from llmpod.models.route import FAILOVER_ENABLED_DEFAULT, FAILOVER_MAX_RETRIES_DEFAULT
 from llmpod.services.publish_service import get_route_by_name, list_bindings
 from llmpod.services.settings_service import MaintenanceState, get_maintenance, get_settings
+from llmpod.tunnel.schemas.engine import engine_health_path
+
+
+log = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class EngineTarget:
+    node_id: str
+    instance_id: str
+    mode: str
+    base: str
+    health_path: str
+
+
+async def engine_targets(db, endpoints) -> dict[int, EngineTarget]:
+    """Batch-resolve the head shard of each serving replica, for both snapshot paths."""
+    from llmpod.models.instance import Instance
+    from llmpod.models.model_deployment_instance import ModelDeploymentInstance as Engine
+    from llmpod.models.node import Node
+
+    local = [e for e in endpoints if e.deployment_id is not None]
+    replicas = {e.model_deployment_replica_id for e in local if e.model_deployment_replica_id}
+    heads = {}
+    if replicas:
+        rows = await db.execute(
+            select(Engine.replica_id, Instance.deployment_id, Instance.instance_id, Node.id, Node.network_mode)
+            .join_from(Engine, Instance, Instance.model_deployment_instance_id == Engine.instance_id)
+            .join(Node, Node.id == Instance.assigned_node)
+            .where(
+                Engine.replica_id.in_(replicas),
+                Engine.role.in_(("full", "decode")),
+                Instance.spec["node_rank"].as_integer() == 0,
+            )
+        )
+        for replica, deployment, instance, node, mode in rows:
+            key = (replica, deployment)
+            heads[key] = None if key in heads else (node, instance, mode)
+
+    # 四层拓扑引入前，端点直接记录 rank-0 实例。仅保留可确认归属的旧直连地址。
+    legacy = {}
+    legacy_ids = {e.instance_id for e in local if not e.model_deployment_replica_id and e.instance_id}
+    if legacy_ids:
+        rows = await db.execute(
+            select(Instance.instance_id, Instance.deployment_id, Instance.assigned_node)
+            .join(Node, Node.id == Instance.assigned_node)
+            .where(
+                Instance.instance_id.in_(legacy_ids),
+                Instance.model_deployment_instance_id.is_(None),
+                Instance.rank == 0,
+                Node.network_mode == "direct",
+            )
+        )
+        for instance, deployment, node in rows:
+            legacy[instance, deployment] = (node, instance, "direct")
+
+    result = {}
+    for e in local:
+        if e.model_deployment_replica_id:
+            head = heads.get((e.model_deployment_replica_id, e.deployment_id))
+        else:
+            head = legacy.get((e.instance_id, e.deployment_id))
+        if head:
+            result[e.id] = EngineTarget(*head, e.api_base, engine_health_path(e.engine_type))
+        else:
+            log.warning(
+                "无法确定服务实例，暂停端点 endpoint=%s deployment=%s replica=%s",
+                e.id,
+                e.deployment_id,
+                e.model_deployment_replica_id,
+            )
+    return result
 
 
 @dataclass(frozen=True)
@@ -48,6 +121,7 @@ class RouteTarget:
     # 「供应商」——原来取自可空的 ModelEndpoint.provider_name，空值会让上游认不出来。
     # 快照装配恒显式传值；缺省 None 仅兜底 wire/测试构造（同 RouteEntry 的 failover 缺省口径）
     provider_name: str | None = None
+    engine: EngineTarget | None = None
 
     @property
     def upstream_type(self) -> str:
@@ -108,6 +182,7 @@ def build_route_entry(
     route: Route,
     bindings: list[RouteBinding],
     endpoints_by_id: dict[int, ModelEndpoint],
+    engines: dict[int, EngineTarget],
 ) -> RouteEntry:
     """单条路由装配：成员逐条展开为候选端点。
 
@@ -120,6 +195,9 @@ def build_route_entry(
             continue
         e = endpoints_by_id.get(b.endpoint_id)
         if e is None or not e.enabled or e.health_status != "healthy":
+            continue
+        engine = engines.get(e.id)
+        if e.deployment_id is not None and engine is None:
             continue
         targets.append(
             RouteTarget(
@@ -135,6 +213,7 @@ def build_route_entry(
                 api_key=e.api_key,
                 operations=tuple(e.operations or []),
                 provider_name=e.name,
+                engine=engine,
             )
         )
     return RouteEntry(
@@ -167,10 +246,11 @@ async def build_config_snapshot(db: AsyncSession, *, version: int = 0) -> Config
         bindings_by_route.setdefault(b.route_id, []).append(b)
 
     ep_by_id = {e.id: e for e in endpoints}
+    engines = await engine_targets(db, endpoints)
 
     entries: dict[str, RouteEntry] = {}
     for route in routes:
-        entries[route.name] = build_route_entry(route, bindings_by_route.get(route.id, []), ep_by_id)
+        entries[route.name] = build_route_entry(route, bindings_by_route.get(route.id, []), ep_by_id, engines)
 
     # 租户域授权态：active 封禁集 + 租户状态（authz 热路径消费，随轮询热更新）
     tenant_blocked_routes: dict[int, set[int]] = {}
@@ -209,4 +289,4 @@ async def load_route_entry(db: AsyncSession, name: str) -> RouteEntry | None:
         endpoint_ids = [b.endpoint_id for b in bindings]
         endpoints = list((await db.execute(select(ModelEndpoint).where(ModelEndpoint.id.in_(endpoint_ids)))).scalars())
         endpoints_by_id = {e.id: e for e in endpoints}
-    return build_route_entry(route, bindings, endpoints_by_id)
+    return build_route_entry(route, bindings, endpoints_by_id, await engine_targets(db, endpoints_by_id.values()))

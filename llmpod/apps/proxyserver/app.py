@@ -19,6 +19,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from llmpod.apps.proxyserver.data_tunnel import DataTunnels
 from llmpod.apps.proxyserver.billing import BillingService, reset_frozen_state
 from llmpod.apps.proxyserver.routes import router as inference_router
 from llmpod.apps.proxyserver.routes.inference import chat_completions
@@ -66,7 +67,8 @@ class _ResolvedRoute:
 class ProxyRuntime:
     """网关运行态：配置快照（原子替换）+ 快照外的回源 + 端点选择器 + 后台任务登记。"""
 
-    def __init__(self) -> None:
+    def __init__(self, cfg=settings) -> None:
+        self.tunnels = DataTunnels(cfg)
         self._snapshot: ConfigSnapshot | None = None
         if settings.affinity_enabled and settings.affinity_failover_policy not in AffinityFailoverPolicy.values():
             # 策略取值写错只告警不拦启动：请求路径按非 strict 处理（rebind 语义），
@@ -77,6 +79,7 @@ class ProxyRuntime:
                 AffinityFailoverPolicy.values(),
             )
         self.selector = EndpointSelector(
+            reachable=self.tunnels.available,
             cooldown_seconds=settings.upstream_cooldown_seconds,
             failure_threshold=settings.upstream_failure_threshold,
             affinity=(
@@ -108,6 +111,7 @@ class ProxyRuntime:
         # 拦得住），并作废回源旁路的旧结论（否则已删路由还能被缓存顶回来一个 TTL）
         clear_settings_cache()
         snap = await build_config_snapshot(db)
+        self.tunnels.update(snap.routes.values(), replace=True)
         self._snapshot = snap  # 引用替换即原子切换（frozen dataclass）
         self._resolved.clear()
         return snap
@@ -138,6 +142,7 @@ class ProxyRuntime:
         loaded = await load_route_entry(db, name)
         self._remember_resolved(name, loaded)
         if loaded is not None:
+            self.tunnels.update([loaded])
             return loaded
         return entry  # 回源也答不出：保留快照那条（存在但无候选），删除滞后交给轮询
 
@@ -217,7 +222,7 @@ class UnhandledErrorMiddleware:
 
 def create_proxy_app(cfg: Settings | None = None) -> FastAPI:
     cfg = cfg or settings
-    runtime = ProxyRuntime()
+    runtime = ProxyRuntime(cfg)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -273,6 +278,7 @@ def create_proxy_app(cfg: Settings | None = None) -> FastAPI:
                 import gc
 
                 gc.collect()
+            background_tasks.start(runtime.tunnels.run, name="engine-probes")
             yield
         finally:
             await background_tasks.stop()
@@ -309,6 +315,7 @@ def create_proxy_app(cfg: Settings | None = None) -> FastAPI:
         openapi_url="/openapi.json" if cfg.docs_enabled else None,
     )
     app.state.proxy = runtime
+    app.add_api_websocket_route("/ws/tunnel", runtime.tunnels.serve)
     # Chat 占推理流量的大头。直接注册到主路由，保留 FastAPI 的依赖、
     # 覆盖和 OpenAPI 契约，省去每次匹配嵌套路由的开销。
     app.post("/v1/chat/completions")(chat_completions)

@@ -277,6 +277,23 @@ class FakeSession:
                     del d[k]
 
 
+class ProxySession(FakeSession):
+    """网关路由契约桩。为本地测试副本提供单个直连 head 的 JOIN 查询结果。"""
+
+    async def execute(self, stmt):
+        from llmpod.models import ModelDeploymentInstance, ModelEndpoint
+
+        columns = getattr(stmt, "column_descriptions", ())
+        if columns and columns[0]["entity"] is ModelDeploymentInstance and columns[0]["name"] == "replica_id":
+            rows = set()
+            for ep in self.all(ModelEndpoint):
+                replica = ep.model_deployment_replica_id
+                if ep.deployment_id and replica:
+                    rows.add((replica, ep.deployment_id, f"head-{replica}", "node-1", "direct"))
+            return rows
+        return await super().execute(stmt)
+
+
 class _FakeResult:
     def __init__(self, objs, *, rowcount: int | None = None):
         self._objs = list(objs)

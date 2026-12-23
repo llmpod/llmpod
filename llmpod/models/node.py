@@ -31,6 +31,9 @@ class Node(Base, TimestampMixin):
     )
     # 逻辑外键 → cluster.id
     cluster_id: Mapped[int] = mapped_column(Integer, nullable=False, comment="所属集群ID")
+    network_mode: Mapped[str] = mapped_column(
+        String(12), nullable=False, server_default="direct", comment="推理接入模式 direct | tunnel"
+    )
     hostname: Mapped[str] = mapped_column(String(255), nullable=False, comment="节点主机名")
     ip: Mapped[str] = mapped_column(String(45), nullable=False, comment="节点 IP 地址")
     net_ifname: Mapped[str | None] = mapped_column(
@@ -66,6 +69,7 @@ class Node(Base, TimestampMixin):
     )
 
     __table_args__ = (
+        CheckConstraint("network_mode IN ('direct','tunnel')", name="ck_node_network_mode"),
         CheckConstraint(
             "status IN ('online', 'offline', 'maintenance', 'busy', 'drained')",
             name="ck_node_status",

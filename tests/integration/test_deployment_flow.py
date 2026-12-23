@@ -1849,7 +1849,7 @@ class TestReconcilerAdvance:
     async def test_restart_preserves_manual_bindings_and_refreshes_endpoint_address(
         self, deployed_stack, monkeypatch, auto_publish, manual_status
     ):
-        from llmpod.apps.proxyserver.snapshot import build_route_entry
+        from llmpod.apps.proxyserver.snapshot import EngineTarget, build_route_entry
         from llmpod.services import deployment_projection
 
         session, dep, _hub = deployed_stack
@@ -1903,7 +1903,15 @@ class TestReconcilerAdvance:
 
         instance.status = "READY"
         await deployment_projection.project_upwards(session, dep.deployment_id)
-        assert build_route_entry(route, bindings, endpoints).targets == ()
+
+        def projected_targets(current_bindings):
+            engines = {
+                ep.id: EngineTarget(instance.assigned_node, instance.instance_id, "direct", ep.api_base, "/health")
+                for ep in endpoints.values()
+            }
+            return build_route_entry(route, current_bindings, endpoints, engines).targets
+
+        assert projected_targets(bindings) == ()
 
         self._set_phase(session, dep, "FINALIZING")
         await advance_deployment(dep.deployment_id)
@@ -1914,7 +1922,7 @@ class TestReconcilerAdvance:
         restored = [b for b in session._store[RouteBinding].values() if b.route_id == route.id]
         assert [(b.id, b.endpoint_id, b.weight, b.priority, b.enabled) for b in restored] == saved_bindings
         assert route.status == manual_status
-        targets = build_route_entry(route, restored, endpoints).targets
+        targets = projected_targets(restored)
         assert len(targets) == 1 and targets[0].api_base == "http://10.0.1.5:8001/v1"
         assert targets[0].weight == 7 and targets[0].priority == 3
 

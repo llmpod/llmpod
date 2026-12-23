@@ -26,7 +26,8 @@ from llmpod.config.settings import settings
 from llmpod.core.exceptions import LLMPodError, NotFound
 from llmpod.services.node_service import version_status_of
 from llmpod.services.version_service import official_image_ref
-from llmpod.tunnel.contract import ContainerService, NodeService, TaskService
+from llmpod.tunnel.contract import ContainerService, NodeService, TaskService, EngineService
+from llmpod.tunnel.schemas.engine import EngineRequest, EngineResponse
 from llmpod.tunnel.entity.errors import NodeOffline, RemoteError
 from llmpod.utils import crashlog
 from llmpod.tunnel.schemas import (
@@ -421,6 +422,21 @@ async def remove_model_dir(node_id: str, path: str) -> RemoveModelDirResult:
         return await proxy.remove_model_dir(path=path)
     except (NodeOffline, RemoteError) as e:
         raise _wrap_rpc_error(e, node_id)
+
+
+async def engine_request(node_id: str, instance_id: str, operation: str) -> EngineResponse | None:
+    """None denotes a legacy node that does not implement the control adapter."""
+    hub, node = _require_node(node_id)
+    if not node.info or node.info.engine_proxy_version != 1:
+        if node.info and node.info.network_mode == "tunnel":
+            raise LLMPodError("隧道节点不支持引擎控制接口")
+        return None
+    try:
+        return await hub.proxy(node_id, EngineService).request(
+            request=EngineRequest(instance_id=instance_id, operation=operation), _rpc_timeout=6
+        )
+    except (NodeOffline, RemoteError) as exc:
+        raise _wrap_rpc_error(exc, node_id) from exc
 
 
 async def check_ports_free(node_id: str, ports: list[int]) -> PortCheckResult:

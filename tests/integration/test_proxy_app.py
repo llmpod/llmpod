@@ -16,7 +16,7 @@ import pytest
 from fastapi.testclient import TestClient
 from httpx import ASGITransport, AsyncClient
 from starlette.websockets import WebSocketDisconnect
-from _fakes import FakeSession, FakeRedis as BaseRedis
+from _fakes import ProxySession, FakeRedis as BaseRedis
 
 import llmpod.apps.proxyserver.routes.inference as app_mod
 from llmpod.apps.proxyserver.app import create_proxy_app
@@ -52,9 +52,9 @@ def _hash(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
 
-def _seeded_db() -> FakeSession:
+def _seeded_db() -> ProxySession:
     """配置态：路由 m1(published, 1 端点) + m2(unpublished) + Key sk-live123。"""
-    db = FakeSession()
+    db = ProxySession()
     now = datetime(2024, 1, 1, tzinfo=timezone.utc)
     db.preload(
         Route(
@@ -86,6 +86,7 @@ def _seeded_db() -> FakeSession:
         ModelEndpoint(
             id=10,
             deployment_id="dep-1",
+            model_deployment_replica_id="replica-10",
             instance_id=None,
             engine_type="vllm",
             protocol="openai",
@@ -206,6 +207,7 @@ def _add_failover_endpoint(db):
         ModelEndpoint(
             id=11,
             deployment_id="dep-2",
+            model_deployment_replica_id="replica-11",
             instance_id=None,
             engine_type="vllm",
             protocol="openai",
@@ -705,6 +707,7 @@ def _add_endpoint_with_binding(
         ModelEndpoint(
             id=endpoint_id,
             deployment_id=f"dep-{endpoint_id}",
+            model_deployment_replica_id=f"replica-{endpoint_id}",
             instance_id=None,
             engine_type="vllm",
             protocol="openai",
@@ -824,7 +827,7 @@ class TestPublishTakesEffectWithoutRebuild:
             resp = await c.post("/v1/chat/completions", json={"model": "m3", "messages": []}, headers=AUTH)
             assert resp.status_code == 200
 
-        assert len(statements) == 3  # 首次回源三查（路由/成员/端点），其后两次命中缓存
+        assert len(statements) == 4  # 首次回源查路由、成员、端点和本地实例，其后两次命中缓存
 
     async def test_unknown_model_miss_is_cached(self, client, monkeypatch):
         """未命中回源结果短期缓存：同一名字重复探测不逐请求打库。
@@ -1534,3 +1537,55 @@ class TestCachedTokenPricing:
         )
         assert row.cached_tokens is None
         assert row.cost == Decimal("1")
+
+
+def _stub_tunnel_failure(app, monkeypatch, error, *, with_backup):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from llmpod.apps.proxyserver import snapshot
+    from llmpod.apps.proxyserver.data_tunnel import Probe
+
+    engine = snapshot.EngineTarget("node", "head", "tunnel", "http://engine-fail.test", "/health")
+    targets = {11 if with_backup else 10: engine}
+    if with_backup:
+        targets[10] = snapshot.EngineTarget("dnode", "dhead", "direct", "http://engine.test", "/health")
+    monkeypatch.setattr(snapshot, "engine_targets", AsyncMock(return_value=targets))
+    session = SimpleNamespace(draining=False, ready=asyncio.Event(), request=AsyncMock(side_effect=error))
+    session.ready.set()
+    tunnels = app.state.proxy.tunnels
+    tunnels.sessions["node"] = session
+    tunnels.probes[engine] = Probe(session, True)
+
+
+@pytest.mark.parametrize("submitted", [True, False])
+async def test_tunnel_failure_with_backup_http_response(client, monkeypatch, submitted):
+    from llmpod.tunnel.h2_session import Unavailable
+
+    c, db, _, app = client
+    _add_failover_endpoint(db)
+    error = httpx.RemoteProtocolError("unknown submission") if submitted else Unavailable("not submitted")
+    _stub_tunnel_failure(app, monkeypatch, error, with_backup=True)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_fake_upstream_ok())) as upstream:
+        monkeypatch.setattr(app_mod, "get_openai_client", lambda *a, **k: upstream)
+        resp = await c.post(
+            "/v1/chat/completions", json={"model": "m1", "messages": [{"role": "user", "content": "hi"}]}, headers=AUTH
+        )
+    if submitted:
+        assert resp.status_code == 502
+        assert resp.json()["error"]["code"] == "bad_gateway"
+    else:
+        assert resp.status_code == 200
+        assert resp.json()["model"] == "m1"
+
+
+async def test_tunnel_full_returns_service_unavailable(client, monkeypatch):
+    from llmpod.tunnel.h2_session import TunnelBusy
+
+    c, _, _, app = client
+    _stub_tunnel_failure(app, monkeypatch, TunnelBusy("full"), with_backup=False)
+    resp = await c.post(
+        "/v1/chat/completions", json={"model": "m1", "messages": [{"role": "user", "content": "hi"}]}, headers=AUTH
+    )
+    assert resp.status_code == 503
+    assert resp.json()["error"]["code"] == "tunnel_busy"

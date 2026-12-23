@@ -13,7 +13,7 @@ import pytest_asyncio
 
 from llmpod.apps.manager.buffers import GpuStatusBuffer
 from llmpod.tunnel.core.hub import Hub
-from llmpod.tunnel.schemas.system import GpuInfo, NodeReport
+from llmpod.tunnel.schemas.system import DATA_TUNNEL_VERSION, GpuInfo, NodeReport
 
 
 class _FakeChannel:
@@ -201,6 +201,48 @@ class TestHelloIpPinning:
             }
         )
         return hub, channel, registered
+
+    @pytest.mark.parametrize("versions", [{}, {"engine_proxy_version": 1, "data_tunnel_version": 2}])
+    async def test_incompatible_first_tunnel_registration_is_rejected(self, wired_hub, monkeypatch, versions):
+        from llmpod.tunnel.schemas.system import TUNNEL_VERSION_ERROR
+
+        wired_hub[1].node_id = None
+        _, channel, registered = await self._hello(
+            wired_hub, monkeypatch, info_extra={"network_mode": "tunnel", **versions}, resolved_ip=None, node_id=None
+        )
+        assert not registered
+        assert channel.sent == [("$register_nack", {"reason": TUNNEL_VERSION_ERROR})]
+        assert channel.closed
+
+    @pytest.mark.parametrize(
+        ("versions", "supported"),
+        [
+            ({"engine_proxy_version": 1}, False),
+            ({"engine_proxy_version": 0, "data_tunnel_version": DATA_TUNNEL_VERSION}, True),
+            ({"engine_proxy_version": 1, "data_tunnel_version": 0}, False),
+        ],
+    )
+    async def test_reconnect_preserves_control_and_negotiated_version(
+        self, wired_hub, monkeypatch, versions, supported
+    ):
+        from llmpod.apps.manager import bootstrap
+        from llmpod.tunnel.schemas.system import TUNNEL_VERSION_ERROR
+
+        url = "wss://api.example.org/ws/tunnel"
+        monkeypatch.setattr(bootstrap, "tunnel_url", lambda _: url)
+        hub, channel, _ = await self._hello(
+            wired_hub, monkeypatch, info_extra={"network_mode": "tunnel", **versions}, resolved_ip=None
+        )
+        method, ack = channel.sent[0]
+        assert method == "$register_ack"
+        assert ack.get("tunnel_error") == (None if supported else TUNNEL_VERSION_ERROR)
+        assert not channel.closed
+        await channel.on_heartbeat({"info": {"data_tunnel_version": int(not supported)}})
+        assert hub.get("node-x").info.supports_data_tunnel is supported
+        if supported:
+            assert channel.sent[1:] == [("$data_tunnel", {"version": 1, "url": url, "node_id": "node-x"})]
+        else:
+            assert len(channel.sent) == 1
 
     async def test_real_resolution_overrides_self_report(self, wired_hub, monkeypatch):
         """真实选定路径（register_node 桩内调用 resolve_ip）：选定值覆盖自报值，

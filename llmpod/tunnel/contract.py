@@ -30,6 +30,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from typing import AsyncIterator
 
+from llmpod.tunnel.schemas.engine import EngineRequest, EngineResponse
 from llmpod.tunnel.schemas import (
     Ack,
     ContainerState,
@@ -252,3 +253,9 @@ class ManagerTaskService(ABC):
         Task 结束 ≠ 容器结束——启动/就绪/失败/停止的长期状态经本通道维护。
         返回 :class:`~llmpod.tunnel.schemas.Ack`。
         """
+
+
+class EngineService(ABC):
+    @abstractmethod
+    async def request(self, request: EngineRequest) -> EngineResponse:
+        """针对本机已登记服务的受限调用。"""

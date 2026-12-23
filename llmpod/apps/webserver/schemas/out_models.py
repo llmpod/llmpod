@@ -371,6 +371,9 @@ class NodeDetailOut(NodeOut):
     """
 
     cluster_name: str | None = Field(default=None, description="所属集群名称（关联 cluster 表装配，可空）")
+    control_online: bool | None = Field(default=None, description="节点控制 WebSocket 是否已连接")
+    tunnel_error: str | None = Field(default=None, description="数据隧道协议协商错误")
+    tunnel_status: str | None = Field(default=None, description="数据隧道 online | offline | unknown，直连为空")
     runtime: NodeRuntimeOut | None = Field(default=None, description="实时资源使用摘要（在线节点装配，离线为 null）")
     version_status: str = Field(
         default="unknown", description="版本比对：ok=同版 | outdated=落后 | newer=超前 | unknown=未上报/不可解析"

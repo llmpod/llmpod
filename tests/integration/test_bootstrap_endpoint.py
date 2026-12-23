@@ -130,6 +130,7 @@ async def test_public_bootstrap_with_valid_token(client, monkeypatch, tmp_path):
     assert resp.status_code == 200, resp.text
     assert "shellscript" in resp.headers["content-type"]
     body = resp.text
+    assert 'NETWORK_MODE="direct"' in body
     assert "docker run" in body
     assert 'NODE_TOKEN="shared-node-secret"' in body
     assert f'BOOTSTRAP_TOKEN="{token}"' in body
@@ -289,3 +290,29 @@ async def test_public_bootstrap_invalid_param_422(client, monkeypatch, tmp_path)
     )
     assert resp.status_code == 422
     assert resp.json()["error_code"] == "VALIDATION_ERROR"
+
+
+async def test_explicit_tunnel_bootstrap(client, monkeypatch, tmp_path):
+    from urllib.parse import urlsplit
+
+    _setup_node_token(monkeypatch, tmp_path)
+    monkeypatch.setattr(admin_node, "validate_cluster", _validate_true)
+    monkeypatch.setattr(pub_node, "validate_cluster", _validate_true)
+    monkeypatch.setattr(pub_node, "get_db_context", _fake_db_ctx)
+    app.dependency_overrides[get_current_user] = _admin_user
+    try:
+        resp = await client.post(
+            "/api/v1/admin/nodes/bootstrap-token", json={"cluster_id": 1, "network_mode": "tunnel"}
+        )
+    finally:
+        app.dependency_overrides.pop(get_current_user, None)
+    command = resp.json()["data"]["command"]
+    query = urlsplit(re.search(r"https?://[^']+", command).group()).query
+    assert "network_mode=tunnel" in query
+    script = await client.get("/api/v1/nodes/bootstrap?" + query)
+    assert 'NETWORK_MODE="tunnel"' in script.text
+    assert "LLMPOD_NODE_NETWORK_MODE=$NETWORK_MODE" in script.text
+    mismatch = await client.get("/api/v1/nodes/bootstrap?" + query.replace("mode=tunnel", "mode=direct"))
+    assert mismatch.status_code == 401
+    invalid = await client.get("/api/v1/nodes/bootstrap?" + query.replace("mode=tunnel", "mode=auto"))
+    assert invalid.status_code == 422

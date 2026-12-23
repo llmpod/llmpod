@@ -6,7 +6,7 @@ import asyncio
 import logging
 import re
 from datetime import datetime, timezone
-from typing import Annotated
+from typing import Annotated, Literal
 from urllib.parse import urlencode
 
 from fastapi import APIRouter, Depends, Path, Query
@@ -15,6 +15,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from llmpod.apps.manager import dispatch
+from llmpod.services.node_tunnel import enrich_tunnel_status, tunnel_url
 from llmpod.apps.webserver.app import get_settings
 from llmpod.apps.webserver.auth.deps import get_current_user, require_permission
 from llmpod.apps.webserver.auth.session import SessionData
@@ -82,6 +83,7 @@ async def list_nodes(
     nodes = enrich_nodes_runtime(nodes)
     # 装配版本比对结果（ok|outdated|newer|unknown）
     nodes = enrich_nodes_version_status(nodes)
+    await enrich_tunnel_status(nodes)
 
     return PaginatedResponse.result(items=nodes, total=total, page=page, page_size=page_size)
 
@@ -105,6 +107,7 @@ async def get_node(
     await enrich_nodes(db, [node])
     enrich_nodes_runtime([node])
     enrich_nodes_version_status([node])
+    await enrich_tunnel_status([node])
     return success(node)
 
 
@@ -192,6 +195,8 @@ async def update_node(
     await db.commit()
     await enrich_nodes(db, [node])
     enrich_nodes_runtime([node])
+    enrich_nodes_version_status([node])
+    await enrich_tunnel_status([node])
     return success(node)
 
 
@@ -324,6 +329,7 @@ async def delete_node(
 
 # ===== 节点引导令牌（短期 HMAC）=====
 class BootstrapTokenRequest(BaseModel):
+    network_mode: Literal["direct", "tunnel"] = "direct"
     cluster_id: int = Field(..., description="集群ID")
     ttl: int | None = Field(None, description="令牌有效期（秒）")
     node_ip: str | None = Field(None, description="节点互联 IP；无终端安装时必填，交互安装时可在脚本中选择")
@@ -379,7 +385,9 @@ async def mint_bootstrap_token_endpoint(
         extra_mounts=request.extra_mounts,
         image=request.image,
     )
-    token, exp = mint_bootstrap_token(bootstrap_signing_key(settings), request.cluster_id, ttl)
+    token, exp = mint_bootstrap_token(
+        bootstrap_signing_key(settings), request.cluster_id, ttl, network_mode=request.network_mode
+    )
 
     # 6. 构造可直接粘贴的 curl 命令（safe 集合保住 / 与 : 原样可读；不含 +，
     #    避免 + 落进 URL 后被 query 解码成空格；仅非默认参数进 URL，不传参数时
@@ -392,6 +400,9 @@ async def mint_bootstrap_token_endpoint(
     #    直接拒绝签发，不产出会炸的命令。
     origin = manager_http_origin()
     query = [("cluster_id", str(request.cluster_id)), ("token", token)]
+    if request.network_mode == "tunnel":
+        tunnel_url(settings)
+        query.append(("network_mode", "tunnel"))
     query += params.query_items(settings.model_store_dir)
     qs = urlencode(query, doseq=True, safe=":/,@-")
     url = f"{origin}/api/v1/nodes/bootstrap?{qs}"

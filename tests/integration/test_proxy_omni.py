@@ -19,7 +19,7 @@ from decimal import Decimal
 import httpx
 import pytest
 from httpx import ASGITransport, AsyncClient
-from _fakes import FakeRedis, FakeSession
+from _fakes import FakeRedis, ProxySession
 
 import llmpod.apps.proxyserver.routes.inference as app_mod
 from llmpod.apps.proxyserver.app import create_proxy_app
@@ -40,9 +40,9 @@ def _hash(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
 
-def _seeded_db(operations: list[str]) -> FakeSession:
+def _seeded_db(operations: list[str]) -> ProxySession:
     """配置态：路由 m1(published, 1 端点承接所测面) + Key sk-live123。"""
-    db = FakeSession()
+    db = ProxySession()
     now = datetime(2024, 1, 1, tzinfo=timezone.utc)
     db.preload(
         Route(
@@ -61,6 +61,7 @@ def _seeded_db(operations: list[str]) -> FakeSession:
         ModelEndpoint(
             id=10,
             deployment_id="dep-1",
+            model_deployment_replica_id="replica-10",
             instance_id=None,
             engine_type="vllm",
             protocol="openai",
@@ -1599,13 +1600,17 @@ class TestVoices:
             await change()
         assert calls == [("POST", "engine.test"), ("DELETE", "engine.test")]
 
-    @pytest.mark.parametrize("action", ["missing", "wrong_deployment", "missing_replica", "failed", "not_found", "pending", "invalid"])
+    @pytest.mark.parametrize(
+        "action", ["missing", "wrong_deployment", "missing_replica", "failed", "not_found", "pending", "invalid"]
+    )
     async def test_unconfirmed_voice_delete_keeps_mapping(self, client, monkeypatch, action):
         from llmpod.apps.proxyserver import voices_api
         from llmpod.models import AuditLog, VoiceMapping
 
         c, db, *_ = client
-        db.all(ModelEndpoint)[0].deployment_id = "dep-1" if action == "missing_replica" else None
+        endpoint = db.all(ModelEndpoint)[0]
+        endpoint.deployment_id = "dep-1" if action == "missing_replica" else None
+        endpoint.model_deployment_replica_id = None
         row = db.preload(
             VoiceMapping(
                 id=1,
@@ -1613,7 +1618,7 @@ class TestVoices:
                 display_name="demo",
                 engine_name="t0k1abcdef",
                 platform_id="voice_demo",
-                endpoint_id=99 if action in ("missing", "missing_replica") else 10,
+                endpoint_id=99 if action == "missing" else 10,
                 deployment_id="dep-1" if action in ("wrong_deployment", "missing_replica") else None,
             )
         )
@@ -1796,6 +1801,7 @@ class TestVoices:
             ModelEndpoint(
                 id=11,
                 deployment_id="dep-1",
+                model_deployment_replica_id="replica-11",
                 protocol="openai",
                 engine_type="vllm-omni",
                 api_base="http://second.test",
@@ -1985,6 +1991,7 @@ class TestVoices:
             ModelEndpoint(
                 id=11,
                 deployment_id=other,
+                model_deployment_replica_id="replica-11" if other else None,
                 protocol="openai",
                 engine_type="external",
                 api_base="http://second.test",

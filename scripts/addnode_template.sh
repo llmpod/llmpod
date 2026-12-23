@@ -14,6 +14,7 @@ CONTAINER_NAME="${LLMPOD_NODE_CONTAINER_NAME:-{{container_name}}}"
 DATA_VOLUME="${LLMPOD_NODE_DATA_VOLUME:-{{data_volume}}}"
 # node_ip 参数优先于目标机环境变量，避免旧环境变量覆盖新地址。
 NODE_IP="{{node_ip}}"
+NETWORK_MODE="{{network_mode}}"
 if [ -z "$NODE_IP" ]; then
     NODE_IP="${LLMPOD_NODE_ADVERTISE_IP:-}"
 fi
@@ -504,6 +505,7 @@ else
     echo "警告: 找不到 curl，使用 $MANAGER_URL"
 fi
 echo "管理端: $MANAGER_URL"
+echo "推理接入模式: $NETWORK_MODE"
 
 # 设备与容器参数。
 RUN_FLAGS=()
@@ -778,7 +780,7 @@ for m in "${EXTRA_MOUNTS[@]}"; do
     RUN_FLAGS+=(-v "$m")
 done
 
-ENV_FLAGS+=(-e "LLMPOD_NODE_ADVERTISE_IP=$NODE_IP")
+ENV_FLAGS+=(-e "LLMPOD_NODE_ADVERTISE_IP=$NODE_IP" -e "LLMPOD_NODE_NETWORK_MODE=$NETWORK_MODE")
 
 # 容器名可能含点号，匹配时按固定字符串处理。
 if docker ps -a --format '{{.Names}}' | grep -qxF "${CONTAINER_NAME}"; then

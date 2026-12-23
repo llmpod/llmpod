@@ -9,11 +9,15 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import BaseModel
 
 # $register_nack 的注销理由（wire 常量）：manager 拒绝已注销节点的重连时发送，
 # node 侧精确匹配此值触发自清理。字符串是双方共享契约——改它必须两端同步发版。
 REGISTER_NACK_DECOMMISSIONED = "node decommissioned"
+DATA_TUNNEL_VERSION = 1
+TUNNEL_VERSION_ERROR = f"节点不支持数据隧道 v{DATA_TUNNEL_VERSION}，请升级节点镜像后重试"
 
 
 class SystemInfo(BaseModel):
@@ -105,6 +109,9 @@ class NodeReport(BaseModel):
     """
 
     # ---- SystemInfo 字段（inline 展开而非嵌套，兼容现有 wire 格式）----
+    network_mode: Literal["direct", "tunnel"] = "direct"
+    engine_proxy_version: int = 0
+    data_tunnel_version: int | None = None
     hostname: str = ""
     ip: str = ""
     ip_candidates: list[str] = []
@@ -140,3 +147,7 @@ class NodeReport(BaseModel):
     node_id: str | None = None
     started: float | None = None
     ts: float | None = None
+
+    @property
+    def supports_data_tunnel(self) -> bool:
+        return self.data_tunnel_version == DATA_TUNNEL_VERSION

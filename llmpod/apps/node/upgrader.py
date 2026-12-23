@@ -2,7 +2,7 @@
 
 收到 manager ``$node_upgrade`` 通知后执行（强制语义：不等在跑任务，取消标记中断，
 由新容器启动恢复 + manager 对账重派续跑）。替换流程全程老容器进程存活、WS 不断——
-manager 视角节点不 offline，引擎（兄弟容器）零影响。
+manager 视角节点不 offline。引擎容器继续运行，隧道推理在替换前限时排空。
 
 状态机（相位落盘数据卷 upgrade_state.json，boot 恢复收敛用；**相位先落盘、后做
 对应 docker 动作**——docker 动作已生效而磁盘无记录的窗口被打断后无法收敛）::
@@ -12,8 +12,8 @@ manager 视角节点不 offline，引擎（兄弟容器）零影响。
                 （只向前）；缺容器名/本地 tag → 上报 not_supported；残留 {name}-old
                 的 running 持有者是异容器 → 上报 not_supported 交人工，是本进程
                 （上次中断后自己活在 -old 名下）→ 上报指引 restart 由启动恢复收敛
-    1 维护      拒新任务 + 取消在跑任务 + sqlite 快照 + 关连接（新容器独占数据卷）
-    2 pull      镜像不在本地才拉；失败按 auth/not_found/network/unknown 分类上报，容器不动
+    1 pull      镜像不在本地才拉；失败按 auth/not_found/network/unknown 分类上报，容器不动
+    2 维护      排空隧道 + 取消在跑任务 + 关 sqlite 连接 + 快照（新容器独占数据卷）
     3 rename    renamed 相位先落盘，再把自己 rename 到 {name}-old
     4 create    creating 相位先落盘 → 原名 + 新镜像 + 整块 HostConfig 回放（低层
                 API）+ 升级 env 覆写 + 升级令牌 env；create 成功才捕获 new_id、
@@ -63,6 +63,7 @@ from pathlib import Path
 import llmpod
 from llmpod.apps.node.deployers.docker import get_docker_client
 from llmpod.config.settings import Settings
+from llmpod.core.async_cleanup import finish_cleanup
 from llmpod.services.version_service import parse_version
 from llmpod.utils import now_utc
 from llmpod.utils.docker_naming import LABEL_MANAGED, LABEL_NODE_ID
@@ -325,6 +326,7 @@ class NodeUpgrader:
         suspend=None,
         resume=None,
         report_result=None,
+        drain_tunnel=None,
     ):
         """:param suspend/resume: 进出维护模式回调（取消在跑任务+关 sqlite / 重开
         sqlite+恢复接收任务），由 apps/node 装配层注入。
@@ -335,6 +337,7 @@ class NodeUpgrader:
         self._suspend = suspend
         self._resume = resume
         self._report_result = report_result
+        self._drain_tunnel = drain_tunnel
         # 升级进行中标志（含排队中的提议）。事件循环单线程下「if 检查 → 赋值」
         # 之间无 await 即原子——并发提议只有第一个能置位，后续直接忽略，
         # 不需要再叠一把 asyncio.Lock。
@@ -604,16 +607,33 @@ class NodeUpgrader:
                     target_version=target,
                 )
 
+        # 1 拉镜像期间仍有请求需要从 sqlite 查询旧容器的服务端口。
+        # _busy 已阻止接收新任务；拉取失败时无需恢复数据通道或任务库。
+        try:
+            await asyncio.to_thread(cli.images.get, image_ref)
+        except Exception:
+            log.info("pulling %s ...", image_ref)
+            try:
+                await asyncio.to_thread(cli.images.pull, image_ref)
+            except Exception as e:
+                return UpgradeOutcome(
+                    "pull_failed", error_class=classify_pull_error(e), detail=str(e)[:300], target_version=target
+                )
+        else:
+            log.info("镜像已在本地，跳过 pull: %s", image_ref)
+
         dance_token = uuid.uuid4().hex
         t0 = time.time()
         new_id: str | None = None  # create 成功前恒为 None——回滚只认它
         # try 从维护模式进入就开始包：suspend/snapshot 期间的 await 同样是取消点
         # （通道关闭即取消本协程），漏包会让节点永久卡维护态。
         try:
-            # 1 维护模式：取消在跑任务 + 快照 + 关 sqlite（新容器独占数据卷，无锁竞争）
+            # 2 先排空隧道，再关闭任务库，确保最后一个请求仍能查到端口。
+            if self._drain_tunnel:
+                await self._drain_tunnel()
             if self._suspend is not None:
                 try:
-                    await self._suspend()
+                    await finish_cleanup(self._suspend())
                 except Exception:
                     # suspend 可能已部分生效（_maintenance=True + 已取消任务），漏 resume 会让
                     # 节点永久卡在维护态（run loop 跳过恢复、sqlite 关闭拒新任务）。尽力恢复。
@@ -632,26 +652,6 @@ class NodeUpgrader:
             me = await asyncio.to_thread(cli.containers.get, name)
             attrs = me.attrs
             hc, cfg = attrs["HostConfig"], attrs["Config"]
-
-            # 2 pull（本地有则跳过；存在性检查 catch 全部异常按需 pull 处理——
-            # 怪 ref 会抛 APIError(400) 而非 ImageNotFound）
-            need_pull = True
-            try:
-                await asyncio.to_thread(cli.images.get, image_ref)
-                need_pull = False
-                log.info("镜像已在本地，跳过 pull: %s", image_ref)
-            except Exception:
-                pass
-            if need_pull:
-                log.info("pulling %s ...", image_ref)
-                try:
-                    await asyncio.to_thread(cli.images.pull, image_ref)
-                except Exception as e:
-                    self._discard_snapshot()
-                    await self._safe_resume()
-                    return UpgradeOutcome(
-                        "pull_failed", error_class=classify_pull_error(e), detail=str(e)[:300], target_version=target
-                    )
 
             # 3 rename（相位先落盘后动手：rename 已生效而磁盘无记录的窗口被打断
             # 后，boot 恢复无从收敛）
@@ -907,7 +907,7 @@ class NodeUpgrader:
     async def _safe_resume(self) -> None:
         if self._resume is not None:
             try:
-                await self._resume()
+                await finish_cleanup(self._resume())
             except Exception:
                 log.exception("退出维护模式失败（sqlite 重开异常，需人工介入）")
 

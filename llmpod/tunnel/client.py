@@ -15,9 +15,11 @@ from typing import Awaitable, Callable
 
 import websockets
 
+from llmpod.core.node_auth import node_headers
+
 from .core.rpc_channel import RpcChannel
 from .core.registry import ServiceRegistry
-from .schemas.system import NodeReport
+from .schemas.system import DATA_TUNNEL_VERSION, NodeReport
 from .util.transport import WebsocketsTransport
 
 log = logging.getLogger("llmpod.tunnel.node")
@@ -47,6 +49,7 @@ class TunnelClient:
         reconnect_slow_interval: int = 30,
         reconnect_fast_window: int = 60,
         hello_ack_timeout: float = 60.0,
+        network_mode: str | None = None,
         info_collector: Callable[[], NodeReport] | None = None,
         notification_handlers: dict[str, Callable[[dict], Awaitable[None]]] | None = None,
         on_registered: Callable[[str], Awaitable[None]] | None = None,
@@ -65,6 +68,7 @@ class TunnelClient:
         # $hello 发出后等 $register_ack 的上限：manager 短暂不可用（依赖重启/半开连接）时
         # 无 ack 也要主动断开进重连退避，绝不能停在「已发 hello 未注册」状态干等
         self.hello_ack_timeout = hello_ack_timeout
+        self.network_mode = network_mode
         self.info_collector = info_collector  # 由 apps/node 注入;为空时仅上报基础信息
         # 扩展通知 handler（$node_upgrade / $node_decommission / $register_nack 等，
         # method → coroutine）。channel 每次重连重建，_serve 内重新绑定。
@@ -104,13 +108,8 @@ class TunnelClient:
         self._connect_time = time.time()
         log.info("连接 manager: %s", self.master_url)
 
-        headers = {
-            "Authorization": f"Bearer {self.token}",
-            "X-LLMPOD-Cluster-ID": str(self.cluster_id),
-        }
-        if self.node_id:
-            headers["X-LLMPOD-Node-ID"] = self.node_id
-        else:
+        headers = node_headers(self.token, self.cluster_id, self.node_id)
+        if not self.node_id:
             headers["X-LLMPOD-Bootstrap-Token"] = self.bootstrap_token
         async with websockets.connect(self.master_url, max_size=2**24, additional_headers=headers) as ws:
             transport = WebsocketsTransport(ws)
@@ -130,6 +129,10 @@ class TunnelClient:
                 "cluster_id": self.cluster_id,
                 "info": await self._collect_info_async(),
             }
+            if self.network_mode is not None:
+                hello_params["info"].network_mode = self.network_mode
+                hello_params["info"].engine_proxy_version = 1
+                hello_params["info"].data_tunnel_version = DATA_TUNNEL_VERSION
             if self.node_id:
                 hello_params["node_id"] = self.node_id
             else:
@@ -184,6 +187,8 @@ class TunnelClient:
         if self._ack_watchdog is not None:
             self._ack_watchdog.cancel()
             self._ack_watchdog = None
+        if error := params.get("tunnel_error"):
+            log.error("控制通道已连接，数据通道不可用：%s", error)
         node_id = params.get("node_id")
         if node_id and node_id != self.node_id:
             self.node_id = node_id

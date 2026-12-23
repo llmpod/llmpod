@@ -5,7 +5,7 @@ Pull 模式的中央聚合器（webserver 进程内常驻后台任务）：
 - 目标来源两路：
   1. ``LLMPOD_METRICS_SCRAPE_TARGETS``（CSV）：各 Proxy 独立确认业务增量批次，
      旧版仍按 Prometheus 文本做差分，聚合交给查询层；
-  2. DB 发现受管实例，通过 HTTP 抓取引擎的 /metrics。
+  2. DB 发现受管实例，优先经控制 RPC 抓取。直连节点的控制通道不可用时回退 HTTP。
 - counter 差分：每 (target, sample) 记上次值，增量 = 本次 − 上次；回绕/重启
   （本次 < 上次）→ 增量 = 本次（当作从零开始）；
 - 5min 桶（本地时区网格）：增量累加进当前桶，桶边界翻转时批量 INSERT
@@ -38,6 +38,7 @@ import httpx
 from prometheus_client.parser import text_string_to_metric_families
 
 from llmpod.config.settings import Settings
+from llmpod.core.exceptions import LLMPodError
 from llmpod.core.proxy_stats import LATENCY_BUCKETS, STATS_ACK_HEADER, STATS_MEDIA_TYPE, StatsBatch, StatsRow as _Accum
 from llmpod.core.taskwatch import BackgroundTaskManager
 from llmpod.models import MetricRollup
@@ -212,6 +213,8 @@ class _EngineTarget:
     instance_id: str
     deployment_id: str
     engine: str
+    node_id: str | None = None
+    network_mode: str = "direct"
 
 
 @dataclass
@@ -572,7 +575,7 @@ class MetricsScraper:
         start = time.monotonic()
         text: str | None
         try:
-            text = await self._fetch_engine_text(client, t.url)
+            text = await self._read_engine_metrics(client, t)
         except Exception as e:
             log.warning("engine metrics scrape failed (target=%s): %r", t.instance_id, e)
             text = None
@@ -585,11 +588,26 @@ class MetricsScraper:
             return
         self._ingest_engine_text(t, text, now)
 
+    async def _read_engine_metrics(self, client: httpx.AsyncClient, target: _EngineTarget) -> str | None:
+        from llmpod.apps.manager import dispatch
+
+        if target.node_id:
+            try:
+                result = await dispatch.engine_request(target.node_id, target.instance_id, "metrics")
+            except (LLMPodError, TimeoutError):
+                if target.network_mode != "direct":
+                    raise
+            else:
+                if result is not None:
+                    return result.body if result.status == 200 else None
+        if target.network_mode == "direct":
+            return await self._fetch_engine_text(client, target.url)
+        return None
+
     async def _discover_engine_targets(self) -> dict[str, _EngineTarget] | None:
         """从 DB 查运行中实例 → 引擎 /metrics target（spec.port + node.ip）。
 
-        引擎 /metrics 与 OpenAI API 同端口（host 网络），能被 proxy 转发就能被
-        抓取；DB 里 port 在 Instance.spec JSONB 内（InstanceSpec.port）。
+        node_id 与 instance_id 用于控制 RPC。仅直连节点可回退到引擎 HTTP 地址。
 
         查询失败返回 None（调用方据此保留旧 target 集），成功返回 dict（可为
         空 = 部署全停，此时一并清快照——面板应显示缺失而非旧值）。
@@ -606,7 +624,7 @@ class MetricsScraper:
                 rows = list(
                     (
                         await db.execute(
-                            select(Instance, Node.ip, ModelDeployment.engine)
+                            select(Instance, Node.ip, ModelDeployment.engine, Node.network_mode)
                             .join(Node, Node.id == Instance.assigned_node)
                             .join(ModelDeployment, ModelDeployment.deployment_id == Instance.deployment_id)
                             .where(Instance.status.in_(("RUNNING", "READY")))
@@ -618,7 +636,7 @@ class MetricsScraper:
             # 异常路径返回 None：调用方保留旧 target 集，快照不动——一次 DB
             # 抖动不应清空面板的 last-known-good
             return None
-        for inst, node_ip, engine in rows:
+        for inst, node_ip, engine, network_mode in rows:
             # endpoint 为空 = PP 多机 headless worker（无 API server，/metrics 也不存在）
             # 或就绪信息未齐的实例：抓了必然失败，还会让 scrape-health 永远挂一条红记录。
             # spec.port 不能当判据——worker 的 spec 同样带端口（vllm serve 参数里就有）。
@@ -631,6 +649,8 @@ class MetricsScraper:
             out[inst.instance_id] = _EngineTarget(
                 url=f"http://{node_ip}:{port}/metrics",
                 instance_id=inst.instance_id,
+                node_id=getattr(inst, "assigned_node", None),
+                network_mode=network_mode,
                 deployment_id=inst.deployment_id,
                 engine=engine or "",
             )

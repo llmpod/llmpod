@@ -31,6 +31,7 @@ def _node(node_id="n1", version=None, status=NodeStatus.ONLINE) -> Node:
         id=node_id,
         cluster_id=1,
         hostname="h1",
+        network_mode="direct",
         ip="10.0.0.1",
         status=status,
         version=version,
