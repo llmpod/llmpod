@@ -196,11 +196,10 @@ def setup_callbacks(channel: RpcChannel, hub: NodeHub, lifespan):
                 "$data_tunnel", dict(version=DATA_TUNNEL_VERSION, url=data_url, node_id=node_id)
             )
 
-        # 8. 升级联动（重连补发）：manager 升级重启 → 节点重连即在此对账——
-        # 落后即提议（在线检查/落后判定/官方镜像推导与 admin 手动升级同源
-        # dispatch.send_node_upgrade，自动路径受 node_auto_upgrade 开关闸门）。
-        # 通知是提议，node 自判（已达标/升级中/目标镜像不可拉 → 忽略）；
-        # 发送失败下次重连 hello 兜底。
+        # 8. 注册和心跳共用自动提议冷却期，防止旧版本回滚重连后立即重复升级。
+        # 管理端重启时冷却表自然清空；管理员手动升级始终可以重试。
+        if not _upgrade_proposal_due(node_id):
+            return
         try:
             dispatched, reason = await send_node_upgrade(node_id, current_version=info.version)
             if dispatched:

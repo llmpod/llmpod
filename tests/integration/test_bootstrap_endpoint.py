@@ -316,3 +316,55 @@ async def test_explicit_tunnel_bootstrap(client, monkeypatch, tmp_path):
     assert mismatch.status_code == 401
     invalid = await client.get("/api/v1/nodes/bootstrap?" + query.replace("mode=tunnel", "mode=auto"))
     assert invalid.status_code == 422
+
+
+@pytest.mark.parametrize("mode", ["direct", "tunnel"])
+async def test_udocker_registration_command(client, monkeypatch, tmp_path, mode):
+    import subprocess
+    from llmpod.config.settings import settings
+
+    _setup_node_token(monkeypatch, tmp_path)
+    monkeypatch.setattr(settings, "node_release_url", "https://downloads.example/node/")
+    monkeypatch.setattr(admin_node, "validate_cluster", _validate_true)
+    monkeypatch.setattr(pub_node, "validate_cluster", _validate_true)
+    monkeypatch.setattr(pub_node, "get_db_context", _fake_db_ctx)
+    app.dependency_overrides[get_current_user] = _admin_user
+    try:
+        response = await client.post(
+            "/api/v1/admin/nodes/bootstrap-token", json={"cluster_id": 1, "deployer": "udocker", "network_mode": mode}
+        )
+    finally:
+        app.dependency_overrides.pop(get_current_user, None)
+    data = response.json()["data"]
+    assert "deployer=udocker" in data["command"]
+    subprocess.run(["bash", "-n"], input=data["command"], text=True, check=True)
+    from urllib.parse import urlsplit
+
+    query = urlsplit(re.search(r"https?://[^']+", data["command"]).group()).query
+    assert ("network_mode=tunnel" in query) == (mode == "tunnel")
+    result = await client.get("/api/v1/nodes/bootstrap?" + query)
+    assert result.status_code == 200
+    body = result.text
+    subprocess.run(["bash", "-n"], input=body, text=True, check=True)
+    assert "https://downloads.example/node" in body
+    assert "LLMPOD_NODE_TOKEN=shared-node-secret" in body
+    assert "/opt/llmpod" in body and "docker run" not in body and ".run " not in body
+    assert "llmpod-runtime-" in body and "src.tar.gz" in body
+    assert 'exec "$LLMPOD_HOME/bin/llmpod-node" start' in body
+
+    # bash -n on the outer script alone does not parse either here document.
+    def embedded_script(name):
+        script = body.split(f"<<'{name}'\n", 1)[1].split(f"\n{name}\n", 1)[0]
+        subprocess.run(["bash", "-n"], input=script, text=True, check=True)
+        return script
+
+    launcher = embedded_script("LLMPOD_ROOT_ENTRY")
+    installer = embedded_script("LLMPOD_INSTALL")
+    assert "setpriv" in launcher and "--no-new-privs" in launcher
+    assert data["token"] not in launcher and "shared-node-secret" not in launcher
+    assert "LLMPOD_NODE_TOKEN=shared-node-secret" in installer
+    assert f"LLMPOD_NODE_NETWORK_MODE={mode}" in installer
+    assert "--allow-root" not in body
+    monkeypatch.setattr(settings, "node_release_url", "http://example.com")
+    response = await client.get("/api/v1/nodes/bootstrap?" + query)
+    assert response.status_code >= 400

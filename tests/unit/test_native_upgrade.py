@@ -1,0 +1,282 @@
+"""Packaged Node update protocol, including rollback across process restarts."""
+
+from contextlib import closing
+import fcntl
+import hashlib
+import io
+import os
+import sqlite3
+import subprocess
+import sys
+import tarfile
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+import httpx
+import pytest
+
+import llmpod
+from llmpod.apps.node import native_upgrade as upgrade
+from llmpod.apps.node import native_cli, native_launcher
+from llmpod.apps.node.native_launcher import Installation
+
+OLD = "26.9.30"
+NEW = "26.10.1"
+PATCH = "26.10.1.1"
+
+
+def test_background_start_transfers_lock_and_detaches(install, monkeypatch):
+    monkeypatch.setattr(Installation, "prepare", lambda self: None)
+    monkeypatch.setenv("LLMPOD_HOME", str(install.home))
+    monkeypatch.setattr(sys, "argv", ["launcher.py", "start"])
+    # Keep the inherited lock in a real child without starting a network client.
+    spawn = subprocess.Popen
+    children = []
+
+    def spawn_probe(args, **kwargs):
+        assert args[-2] == "background" and kwargs["pass_fds"] == (int(args[-1]),)
+        probe = "import time; print('detached', flush=True); time.sleep(30)"
+        children.append(spawn([sys.executable, "-c", probe], **kwargs))
+        return children[-1]
+
+    monkeypatch.setattr(subprocess, "Popen", spawn_probe)
+    try:
+        native_launcher.main()
+        (child,) = children
+        assert os.getsid(child.pid) == child.pid
+        assert (install.home / "logs/node.log").is_file()
+        with pytest.raises(SystemExit, match="already running"):
+            native_launcher.main()
+    finally:
+        for child in children:
+            child.terminate()
+            child.wait(timeout=5)
+
+
+@pytest.fixture
+def install(tmp_path):
+    layout = Installation(tmp_path)
+    layout.src.mkdir()
+    (layout.src / "VERSION").write_text(OLD)
+    (tmp_path / "runtime").mkdir()
+    (tmp_path / "runtime/ID").write_text("base")
+    layout.data.mkdir()
+    layout.lock.touch()
+    (layout.data / "node_id").write_text("node-1")
+    with closing(sqlite3.connect(layout.db)) as db:
+        db.execute("create table tasks (task integer)")
+        db.execute("insert into tasks values (7)")
+        db.commit()
+    return layout
+
+
+def activate(install, version=NEW):
+    (install.stage / "src").mkdir(parents=True)
+    (install.stage / "src/VERSION").write_text(version)
+    install.propose(version, "node-1")
+    install.activate()
+
+
+def test_stale_owner_cannot_control_an_unrelated_lock_holder(install):
+    with install.lock.open("w+b") as lock:
+        install.record(lock.fileno(), os.getpid(), True)
+        assert native_cli.manage(install, ["status"]) == 3
+        assert native_cli.manage(install, ["stop"]) == 0
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        for command in ("status", "stop", "restart"):
+            with pytest.raises(SystemExit, match="无法核实"):
+                native_cli.manage(install, [command])
+        with pytest.raises(SystemExit, match="先停止"):
+            native_cli.manage(install, ["uninstall", "--yes"])
+
+
+@pytest.mark.parametrize("marker", ["request", "pending"])
+def test_uninstall_does_not_remove_recovery_files(install, marker):
+    path = getattr(install, marker)
+    path.touch()
+    with pytest.raises(SystemExit, match="升级或安装恢复"):
+        native_cli.manage(install, ["uninstall", "--yes"])
+    assert path.is_file() and install.src.is_dir()
+
+
+def test_uninstall_protects_nested_bind_mounts(install, monkeypatch):
+    from pathlib import Path
+
+    monkeypatch.setenv("LLMPOD_MODEL_STORE_DIR", str(install.home / "models"))
+    mount = str(install.src / "mounted models").replace(" ", r"\040")
+    monkeypatch.setattr(Path, "read_text", lambda *args, **kwargs: f"1 2 0:3 / {mount} rw - tmpfs tmpfs rw")
+    with pytest.raises(SystemExit, match="挂载点"):
+        native_cli._check_program_paths(install.home, ["src", "runtime"])
+
+
+@pytest.mark.parametrize("version,identity", [(OLD, "node-1"), (NEW, "different")])
+def test_unconfirmed_switch_restores_database_and_identity(install, version, identity):
+    activate(install)
+    with closing(sqlite3.connect(install.db)) as db:
+        db.execute("drop table tasks")
+    (install.data / "node_id").write_text(identity)
+    with pytest.raises(ValueError):
+        install.registered(version, identity)
+    # A new process only has the persistent volume to infer the rollback state.
+    reboot = Installation(install.home)
+    reboot.recover("interrupted")
+    reboot.recover("repeat")
+    assert (reboot.src / "VERSION").read_text() == OLD
+    assert (reboot.data / "node_id").read_text() == "node-1"
+    assert not reboot.stage.exists()
+    with closing(sqlite3.connect(reboot.db)) as db:
+        assert db.execute("select * from tasks").fetchall() == [(7,)]
+    assert reboot.registered(OLD, "node-1")["detail"] == "interrupted"
+    activate(reboot)
+
+
+def test_committed_update_survives_restart_and_is_next_rollback_target(install):
+    activate(install)
+    assert install.registered(NEW, "node-1")["target_version"] == NEW
+    assert not install.pending.exists() and not install.snapshot.exists()
+    install.recover("reboot after ack")
+    assert (install.src / "VERSION").read_text() == NEW
+    activate(install, PATCH)
+    assert (install.src / "VERSION").read_text() == PATCH
+    install.recover("candidate failed")
+    assert (install.src / "VERSION").read_text() == NEW
+    assert not install.stage.exists()
+
+
+@pytest.mark.parametrize("requested", [False, True])
+def test_interrupted_staging_does_not_switch_or_overwrite_tasks(install, requested):
+    install.stage.mkdir(parents=True)
+    (install.stage / "part").write_bytes(b"incomplete")
+    if requested:
+        install.propose(NEW, "node-1")
+    before = install.db.read_bytes()
+    install.recover("interrupted")
+    assert not install.stage.exists() and not install.request.exists()
+    assert (install.src / "VERSION").read_text() == OLD
+    assert install.db.read_bytes() == before
+
+
+@pytest.mark.parametrize("value", ["../bad", "26.12.2/..", "x", "1.2", OLD])
+def test_invalid_or_existing_target(install, value):
+    with pytest.raises(ValueError):
+        install.propose(value, "node-1")
+    assert not install.request.exists()
+
+
+def archive(version, runtime=b"base", path="src/llmpod/apps/node/app.py"):
+    stream = io.BytesIO()
+    with tarfile.open(fileobj=stream, mode="w:gz") as out:
+        for path, content in [("src/VERSION", version.encode()), ("src/RUNTIME", runtime), (path, b"#")]:
+            item = tarfile.TarInfo(path)
+            item.size = len(content)
+            item.mode = 0o755
+            out.addfile(item, io.BytesIO(content))
+    return stream.getvalue()
+
+
+@pytest.mark.parametrize("fault", ["checksum", "version", "runtime", "escape", "redirect", None])
+def test_verify_download_before_extraction(install, monkeypatch, fault):
+    payload = archive(
+        OLD if fault == "version" else NEW,
+        runtime=b"different" if fault == "runtime" else b"base",
+        path="src/../../../data/node_id" if fault == "escape" else "src/llmpod/apps/node/app.py",
+    )
+    digest = hashlib.sha256(payload).hexdigest() if fault != "checksum" else "0" * 64
+    url = "https://updates.example.org/llmpod-node-26.10.1-src.tar.gz"
+
+    def handle(request):
+        if str(request.url) == url + ".sha256":
+            return httpx.Response(200, content=digest.encode())
+        assert str(request.url) == url
+        if fault == "redirect":
+            return httpx.Response(302, headers={"Location": "http://elsewhere.example.org/"})
+        return httpx.Response(200, content=payload)
+
+    client = httpx.Client(transport=httpx.MockTransport(handle))
+    monkeypatch.setattr(upgrade.httpx, "Client", lambda **kwargs: client)
+    args = (install, NEW, "https://updates.example.org/", "")
+    if fault:
+        with pytest.raises((ValueError, httpx.HTTPStatusError)):
+            upgrade.stage_release(*args)
+        if fault in ("checksum", "redirect"):
+            assert not (install.stage / "src").exists()
+        assert (install.data / "node_id").read_text() == "node-1"
+    else:
+        upgrade.stage_release(*args)
+        assert (install.stage / "src/llmpod/apps/node/app.py").is_file()
+    assert (install.src / "VERSION").read_text() == OLD
+
+
+def test_no_http_download(install):
+    with pytest.raises(ValueError, match="HTTPS"):
+        upgrade.stage_release(install, NEW, "http://updates.example.org", "")
+
+
+async def test_notifications_are_deduplicated_and_only_switch_after_staging(install, monkeypatch):
+    monkeypatch.setenv("LLMPOD_HOME", str(install.home))
+    monkeypatch.setattr(llmpod, "__version__", OLD)
+    agent = SimpleNamespace(maintenance=False, suspend_for_upgrade=AsyncMock())
+    settings = SimpleNamespace(node_release_url="https://updates.example.org", node_release_ca="")
+    report, switch = AsyncMock(), Mock()
+    link = SimpleNamespace(paused=False, suspend=AsyncMock(), resume=AsyncMock())
+    native = upgrade.NativeUpgrader(settings, agent, report, switch, data_link=link)
+    await native.registered("node-1")
+    await native.handle_upgrade({"target_version": OLD})
+    assert native.task is None
+    stage = Mock(side_effect=OSError("interrupted"))
+    monkeypatch.setattr(upgrade, "stage_release", stage)
+    await native.handle_upgrade({"target_version": NEW})
+    await native.task
+    assert report.await_args.args[0].result == "pull_failed"
+    link.suspend.assert_not_awaited()
+    agent.suspend_for_upgrade.assert_not_awaited()
+    stage.reset_mock(side_effect=True)
+    for _ in range(2):
+        await native.handle_upgrade({"target_version": NEW, "image_ref": "ignored"})
+    assert not native.busy
+    await native.task
+    stage.assert_called_once_with(native.install, NEW, settings.node_release_url, "")
+    link.suspend.assert_awaited_once()
+    link.resume.assert_not_awaited()
+    agent.suspend_for_upgrade.assert_awaited_once()
+    switch.assert_called_once()
+    assert install.request.exists()
+
+
+async def test_failed_native_switch_resumes_tunnel(install, monkeypatch):
+    monkeypatch.setenv("LLMPOD_HOME", str(install.home))
+    monkeypatch.setattr(llmpod, "__version__", OLD)
+    monkeypatch.setattr(upgrade, "stage_release", Mock())
+    agent = SimpleNamespace(maintenance=False, suspend_for_upgrade=AsyncMock(), resume_after_upgrade=AsyncMock())
+    link = SimpleNamespace(paused=False, suspend=AsyncMock(), resume=AsyncMock())
+    settings = SimpleNamespace(node_release_url="https://updates.example.org", node_release_ca="")
+    report, switch = AsyncMock(), Mock()
+    native = upgrade.NativeUpgrader(settings, agent, report, switch, data_link=link)
+    monkeypatch.setattr(native.install, "propose", Mock(side_effect=OSError("disk full")))
+    await native.registered("node-1")
+    await native.handle_upgrade({"target_version": NEW + "-beta"})
+    await native.task
+    link.suspend.assert_awaited_once()
+    agent.resume_after_upgrade.assert_awaited_once()
+    link.resume.assert_awaited_once()
+    assert report.await_args.args[0].result == "create_failed"
+    switch.assert_not_called()
+
+
+def test_interruption_between_directory_renames(install, monkeypatch):
+    from pathlib import Path
+
+    rename = Path.rename
+
+    def interrupted(self, dest):
+        if self == install.stage / "src":
+            raise OSError("interrupted before activation")
+        return rename(self, dest)
+
+    monkeypatch.setattr(Path, "rename", interrupted)
+    with pytest.raises(OSError):
+        activate(install)
+    assert install.pending.exists() and not install.src.exists()
+    Installation(install.home).recover("reboot")
+    assert (install.src / "VERSION").read_text() == OLD
+    assert not install.stage.exists()

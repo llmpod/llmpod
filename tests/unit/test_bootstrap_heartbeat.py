@@ -56,10 +56,12 @@ def _gpu(uuid: str, **kw) -> GpuInfo:
 async def wired_hub(monkeypatch):
     """装配好回调的 (hub, channel, gpu_buffer)。"""
     from llmpod.apps.manager import app as manager_app_mod
-    from llmpod.apps.manager.bootstrap import setup_callbacks
+    from llmpod.apps.manager import bootstrap as bootstrap_mod
 
     hub = Hub()
     buf = GpuStatusBuffer()
+    # 同一用例的注册和心跳共享冷却时间，其他用例不继承。
+    monkeypatch.setattr(bootstrap_mod, "_UPGRADE_PROPOSE_AT", {})
     # 注入 gpu_buffer 单例（替代 lifespan.startup 中的实例化）
     monkeypatch.setattr(manager_app_mod, "gpu_buffer", buf)
 
@@ -68,7 +70,7 @@ async def wired_hub(monkeypatch):
     hub.register("node-x", channel, NodeReport(hostname="h"))
     hub.get("node-x").last_heartbeat = 0.0
 
-    setup_callbacks(channel, hub, _FakeLifespan())
+    bootstrap_mod.setup_callbacks(channel, hub, _FakeLifespan())
     return hub, channel, buf
 
 
@@ -282,7 +284,7 @@ class TestHelloIpPinning:
 
 
 class TestUpgradeRelayOnHello:
-    """on_hello 的升级联动：落后即发 $node_upgrade 提议（image_ref 由官方镜像推导）。"""
+    """on_hello 的升级联动与回滚重连冷却。"""
 
     async def _run_hello(self, wired_hub, monkeypatch, *, info_extra: dict, auto_upgrade: bool = True):
         from llmpod.apps.manager import bootstrap as bootstrap_mod
@@ -344,6 +346,30 @@ class TestUpgradeRelayOnHello:
         assert upgrades[0]["target_version"] == llmpod.__version__
         # image_ref 由官方镜像 + 当前版本推导（无部署配置）
         assert upgrades[0]["image_ref"] == official_image_ref()
+
+    async def test_rollback_reconnect_obeys_cooldown_but_manual_upgrade_can_retry(self, wired_hub, monkeypatch):
+        from llmpod.apps.manager import bootstrap, dispatch
+
+        hub, _, buf = wired_hub
+
+        async def reconnect():
+            fresh = (hub, _FakeChannel("node-x"), buf)
+            return await self._run_hello(fresh, monkeypatch, info_extra={"version": "0.0.1"})
+
+        first = await reconnect()
+        assert [method for method, _ in first.sent] == ["$register_ack", "$node_upgrade"]
+
+        # 升级失败后旧进程重连，仍能注册，自动提议等待冷却期结束。
+        previous = await reconnect()
+        assert [method for method, _ in previous.sent] == ["$register_ack"]
+        await previous.on_heartbeat({"info": {"version": "0.0.1"}})
+        assert [method for method, _ in previous.sent] == ["$register_ack"]
+        dispatched, _ = await dispatch.send_node_upgrade("node-x", current_version="0.0.1", auto=False)
+        assert dispatched and previous.sent[-1][0] == "$node_upgrade"
+
+        bootstrap._UPGRADE_PROPOSE_AT["node-x"] -= bootstrap._UPGRADE_REPROPOSE_COOLDOWN + 1
+        later = await reconnect()
+        assert [method for method, _ in later.sent] == ["$register_ack", "$node_upgrade"]
 
     async def test_switch_off_no_proposal(self, wired_hub, monkeypatch):
         """node_auto_upgrade 关闭（生产默认）：hello 对账只标落后，不下发提议。"""
@@ -474,7 +500,6 @@ class TestHeartbeatRepropose:
         monkeypatch.setattr(bootstrap_mod, "touch_node_heartbeat", _touch)
         monkeypatch.setattr(manager_app_mod, "node_hub", hub)
         monkeypatch.setattr(global_settings, "node_auto_upgrade", auto_upgrade)
-        monkeypatch.setattr(bootstrap_mod, "_UPGRADE_PROPOSE_AT", {})
         return channel
 
     def _proposals(self, channel):

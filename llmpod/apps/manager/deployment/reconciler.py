@@ -101,6 +101,8 @@ READINESS_STABLE_INTERVAL_S = 4  # workers 稳定存活判定的轮询间隔（�
 # 等容器 RUNNING 门的最长时限：START task 创建后超时仍未 RUNNING → 视为节点无响应/启动卡死，
 # fail（旧流程 phase 立即前进，此门会让 node 离线时 worker 永不启动，需兜底失败而非无限挂）
 _WAIT_RUNNING_TIMEOUT_S = 300.0
+# udocker create 首次启动时才逐层解包，发生在引擎健康检查之前。
+_UDOCKER_START_TIMEOUT_S = 1200.0
 
 
 def resolve_image(
@@ -788,7 +790,13 @@ async def _wait_rows(
         if backfill == InstanceStatus.RUNNING and t is not None and t.created_at is not None:
             age = (now - t.created_at).total_seconds()
             if age > _WAIT_RUNNING_TIMEOUT_S and t.status in (TaskStatus.PENDING, TaskStatus.RUNNING):
-                fail_error = "容器启动超时（节点无响应），请检查节点状态"
+                if t.status == TaskStatus.RUNNING and dispatch.node_has_capability(irow.assigned_node, "udocker"):
+                    if age <= _UDOCKER_START_TIMEOUT_S:
+                        all_ok = False
+                        continue
+                    fail_error = "udocker 容器启动超时，请检查镜像解包进度和节点磁盘"
+                else:
+                    fail_error = "容器启动超时（节点无响应），请检查节点状态"
                 break
         if t is not None and t.status == TaskStatus.SUCCESS:
             # 双门兜底：task 已成功但实例上报丢失 → 补写 backfill（容器确定起来过）。

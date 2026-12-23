@@ -77,6 +77,17 @@ def node_online(node_id: str) -> bool:
     return hub.get(node_id) is not None
 
 
+def node_has_capability(node_id: str | None, capability: str) -> bool:
+    """读取在线节点最近一次上报的能力，不向正在启动容器的节点发 RPC。"""
+    if not node_id:
+        return False
+    try:
+        node = _get_hub().get(node_id)
+    except LLMPodError:
+        return False
+    return node is not None and capability in node.info.capabilities
+
+
 async def send_node_upgrade(
     node_id: str, current_version: str | None = None, *, auto: bool = True
 ) -> tuple[bool, str | None]:

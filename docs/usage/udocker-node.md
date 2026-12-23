@@ -1,25 +1,104 @@
 # Ubuntu 容器中的 Python Node 与 udocker
 
-Node 以普通用户运行，连接现有 Manager。由外层容器平台分配 GPU、可写持久卷和推理服务端口。容器内需要 Python 3.12 或以上，以及 udocker 执行工具所需的 `curl`、`tar`、`find` 和 `file`。模型权重可以由外层以只读卷提供。
+Node 以普通用户连接现有 Manager。外层容器平台分配 GPU 和持久卷，模型可以通过只读卷挂载。以下命令使用 Ubuntu 24.04 amd64。
 
-## 安装和启动
+安装方式与接入模式可以独立选择。默认直连要求网关能访问节点的推理端口。若算力容器位于 NAT 后，可选择[隧道接入](deployment.md)，节点将主动连接管理端的 `/ws/node` 和网关的 `/ws/tunnel`。首次注册后沿用原接入模式。
 
-在包含 udocker 后端的固定源码版本目录中运行。以下命令使用 `uv` 和独立虚拟环境。
+## 在 Web 添加节点
+
+1. 准备可写且可执行的持久目录（默认 `/opt/llmpod`），保证 `src` 与 `tmp` 在同一文件系统。平台应提供 Bash、curl、可信 CA、tar、gzip、sha256sum 和 flock。纯 Ubuntu 镜像可能缺少 curl 和证书。无需预装 Python、udocker、Docker 或 systemd。首次安装也可用 `LLMPOD_HOME` 指定其他持久路径，后续请保持绝对路径不变。
+2. 先按[构建与发布说明](../../scripts/udocker/README.md)准备与 Manager 版本匹配的 HTTPS 分发目录。私有分发站可在节点环境中通过 `LLMPOD_NODE_RELEASE_CA` 提供 CA 文件。正式环境的管理端引导链接也应使用 HTTPS。
+3. 在节点列表添加节点，安装方式选 udocker。将生成的命令整行复制到 root 或普通用户终端运行。命令内有短期凭据，请勿公开。首次引导脚本下载并校验源码与运行环境，写入权限为 0600 的 `.env`，在独立会话中启动 Node 并返回终端。重复引导沿用已有配置和程序。
+4. 在 Web 确认节点上线，关闭终端后再次确认心跳持续更新。启动命令打印的 PID 仅代表后台进程已创建。日志位于实际安装目录的 `logs/node.log`。平台若在退出登录时清理整个会话下的所有进程，后台 Node 也会停止。
+5. 使用 API 时，向 `POST /api/v1/admin/nodes/bootstrap-token` 提交 `{"cluster_id":1,"deployer":"udocker","network_mode":"tunnel"}` 即可签发隧道节点的安装命令。省略 `network_mode` 时默认直连，省略 `deployer` 时默认使用 Docker。额外挂载、GPU 和模型目录由外层容器平台分配。可用 `LLMPOD_MODEL_STORE_DIR` 指定外部模型卷，路径应与部署配方一致。
+
+## 安装身份与目录
+
+同一条 Web 命令会根据当前用户选择运行身份，终端打印最终路径和运行 UID。
+
+- **root 终端**。请使用 root 拥有的专用空目录，可以预先挂载 `models/`。安装脚本创建或复用非 root 账号 `llmpod` 和同名主组。需要 `setpriv`，缺少账号时还需要 `useradd`。目录必须支持更换属组和权限，父级目录须允许该账号进入。根目录用 root 所有的 1770 权限保护 `bin/`，运行用户可替换源码和运行环境。安装脚本不会递归修改模型或已有数据的属主。下载、解包、在线升级、Node 和推理均使用该账号。切换失败时不会用 root 运行 udocker。
+- **普通用户终端**。沿用当前 UID、GID 和附加组，无需 sudo。未显式指定安装目录、默认路径不存在、无法写入 `/opt` 且主目录可写时，自动使用 `$HOME/llmpod`。已有安装或指定目录不可用时，请检查原路径和权限。
+- **只有数字 UID**。无需在系统中创建账号。确保该 UID 能写入安装目录，例如挂载可写的 `/opt/llmpod`。没有可写的用户主目录时，Node 使用安装目录下的 `data/home`。若需指定路径，可在引导前执行 `export LLMPOD_HOME=/workspace/llmpod`，替换为平台实际提供的目录。
+
+root 入口运行时会为当前进程补充支持的 GPU 设备读写组，不修改设备权限或系统组成员。平台仍须允许设备访问。普通用户需要已有的设备权限。预先挂载的模型、私有 CA 证书和镜像下载工具也必须允许实际运行用户读取或执行。若平台重建实例时只保留卷，请同时恢复原 UID/GID，避免切换身份接管已有节点。
+
+## 用 llmpod-node 管理节点
+
+安装目录下的 `bin/llmpod-node` 是统一入口。用原安装账号操作，root 安装的节点会自动切换到运行账号。安装脚本不会修改 shell 配置。可直接使用绝对路径，也可在当前终端把安装目录的 `bin` 加到 PATH。安装在主目录时将下例中的 `/opt/llmpod/bin` 改成 `$HOME/llmpod/bin`。
+
+```bash
+export PATH="/opt/llmpod/bin:$PATH"
+llmpod-node --help
+llmpod-node status
+llmpod-node doctor
+llmpod-node logs -n 50 -f
+```
+
+| 命令 | 行为 |
+| --- | --- |
+| `llmpod-node` | 前台运行，日志写入终端。外部进程管理器应直接运行这个入口，并负责重启 |
+| `llmpod-node start` | 后台启动，重复启动会被锁拦截。作为容器 PID 1 时保持前台 |
+| `llmpod-node status` | 显示本机 PID、运行方式和目录。运行中返回 0，停止返回 3，无法确认返回 1。在线状态请看 Web 心跳 |
+| `llmpod-node stop` | 请求 Node 退出，独立推理进程继续运行。已停止时也返回成功 |
+| `llmpod-node restart` | 停止并重新后台启动。已停止时直接启动。前台模式交给原进程管理器重启 |
+| `llmpod-node logs` | 查看后台日志末尾 100 行，用 `-n` 调整行数，用 `-f` 跟踪，Ctrl+C 退出查看 |
+| `llmpod-node doctor` | 本地检查配置、目录权限、源码和运行环境匹配、udocker 引擎和 GPU 设备访问权限。无 GPU 时给出提示。不会连接管理端或执行推理 |
+| `llmpod-node version` | 查看已安装的 Node 版本和运行环境 ID |
+| `llmpod-node uninstall` | 确认后卸载程序。非交互执行需显式加 `--yes` |
+
+**容器重启后**，若平台没有配置启动命令，用原账号执行 `/opt/llmpod/bin/llmpod-node start` 即可恢复，无需重新签发令牌。若能设置容器启动命令，使用 `exec /opt/llmpod/bin/llmpod-node`。安装包没有额外的常驻守护进程。PID 1 的停止与重启由容器平台处理。
+
+**停止和重启** 使用 `data/launcher.lock` 和仅运行账号可访问的本地 Unix 套接字 `data/node.sock`。安装目录所在文件系统需支持文件锁、Unix 套接字和目录重命名。切换版本期间请等待升级结束。停止等待超过 15 秒时命令会报错，请检查日志和状态。不会强杀进程，也不会向整个进程组发信号。
+
+**卸载前**，在管理端停止托管推理，另行停止手动启动的推理，再运行 `llmpod-node stop`。本地卸载会检查托管实例记录，无法识别全部手动进程。卸载保留 `.env`、`data/`、`models/`、`udocker/` 和 `logs/`，root 安装还会保留专用账号与受保护的切换用户入口。使用原账号在原路径重新执行添加节点命令可复用数据。本地卸载不会注销管理端的节点记录。
+
+## 目录和更新边界
+
+| 路径 | 更新方式 |
+| --- | --- |
+| `src/` | 工程源码、包元数据、VERSION、RUNTIME。日常升级只替换这一项 |
+| `bin/llmpod-node` | 固定入口。root 安装时由引导脚本维护，先切换身份再调用 `runtime/bin/` 中的管理程序。普通用户安装时管理程序均在 `bin/` |
+| `runtime/` | Python、第三方依赖、udocker 工具和运行环境 ID |
+| `.env` 和 `data/` | 配置、身份、任务库和升级记录，失败时恢复任务库快照 |
+| `models/` 和 `udocker/` | 模型、镜像层、实例及运行状态。升级不会覆盖或删除 |
+| `tmp/` 和 `logs/` | 升级临时目录和后台运行日志。升级过程中请勿清理临时文件 |
+
+请保留整个挂载卷。旧实验版的版本目录布局不能直接覆盖安装，脚本遇到旧链接会退出。源码手工运行的进程缺少升级入口，仍需外部维护。
+
+## 在线升级
+
+在管理端点击升级，或调用 `POST /api/v1/admin/nodes/{node_id}/upgrade`。Manager 通过现有 WebSocket 通道发送目标版本，节点只从本地配置的 HTTPS 目录拉取对应源码包。管理端开启 `LLMPOD_NODE_AUTO_UPGRADE` 后，也会在注册和心跳时自动提议。自动重试在同一 Manager 进程内有 600 秒冷却期，手动升级可以立即重试。
+
+`dispatched=true` 仅表示指令已经发出。请确认同一个节点重新上线，版本状态变为 `ok`，并查看系统审计中由节点回传的升级结果。网络异常可能导致审计通知未送达，单凭下发成功不能推断升级成功。
+
+下载时旧 Node 继续工作。SHA-256、版本及运行环境校验通过后，Node 暂停任务并关闭 SQLite，保存快照和切换记录，暂存旧源码，再用 exec 在原 PID 上启动新版本。新版本须在 60 秒内以原 ID 收到注册确认。成功后清理旧副本。Python 启动异常或注册超时会触发回滚。进程被强杀或容器重启后，手动启动 Node 时会恢复未完成的升级。
+
+升级期间管理连接会短暂断开。独立推理进程可以继续工作。隧道模式下，节点会先等待已有推理请求结束，再切换版本。等待有超时限制，长请求可能中断。请在升级后确认数据隧道恢复在线。执行中的部署任务也可能中断，请避开模型冷启动窗口。停止外层容器会一并停止推理进程。
+
+## 运行环境维护
+
+从只支持 `start` 的旧安装迁移到完整 CLI 需要更新一次运行环境。先用原来的方式停止节点和推理，再按下述流程维护。以后只改源码的发版可继续在 Web 升级。
+
+运行环境 ID 不同时，在线升级在切换源码之前停止。请先停止全部推理（包括手动运行的实例）和节点，备份持久卷，再在相同挂载路径、相同用户下设置 `export LLMPOD_REFRESH_RUNTIME=1`，执行管理端新生成的 udocker 引导命令。仅在这次维护中设置该变量。脚本会检查程序和依赖能否加载，替换 `bin`、`runtime`、`src` 并保留配置和数据目录。若文件切换中断，重新执行引导脚本恢复。维护路径在文件替换完成时提交，未提供在线源码升级的注册失败自动回滚保证。
+
+## 从源码启动
+
+源码方式需要 Python 3.12 或以上和 `curl`、`tar`、`find`、`file`。在包含 udocker 后端的固定源码版本目录中运行。以下命令使用 `uv` 和独立虚拟环境。
 
 ```bash
 uv sync --frozen --no-dev --extra node
 uv pip install --python .venv/bin/python 'udocker==1.3.17'
 
 export LLMPOD_DEPLOYER_TYPE=udocker
-export LLMPOD_UDOCKER_REPO_DIR=/persistent/llmpod/udocker
+export LLMPOD_UDOCKER_REPO_DIR=/opt/llmpod/udocker
 export LLMPOD_UDOCKER_EXECUTABLE="$PWD/.venv/bin/udocker"
-export LLMPOD_UDOCKER_EXEC_MODE=F3
+export LLMPOD_UDOCKER_EXEC_MODE=P2
 export UDOCKER_DIR="$LLMPOD_UDOCKER_REPO_DIR"
-export LLMPOD_NODE_ID_FILE=/persistent/llmpod/node_id
-export LLMPOD_NODE_TASK_DB=/persistent/llmpod/node_tasks.db
-export LLMPOD_NODE_TOKEN_FILE=/persistent/llmpod/node_token
-export LLMPOD_MODEL_STORE_DIR=/data/models
-mkdir -p "$UDOCKER_DIR"
+export LLMPOD_NODE_ID_FILE=/opt/llmpod/data/node_id
+export LLMPOD_NODE_TASK_DB=/opt/llmpod/data/node_tasks.db
+export LLMPOD_NODE_TOKEN_FILE=/opt/llmpod/data/node_token
+export LLMPOD_MODEL_STORE_DIR=/opt/llmpod/models
+mkdir -p "$UDOCKER_DIR" /opt/llmpod/data
 "$LLMPOD_UDOCKER_EXECUTABLE" install
 ```
 
@@ -29,7 +108,7 @@ mkdir -p "$UDOCKER_DIR"
 ./.venv/bin/python -m llmpod node
 ```
 
-正式运行由外层平台守护 Node 进程。Node 升级由外层更新安装版本后重启进程。持久卷保持原挂载路径，F3/F4 准备后的实例依赖其绝对路径。
+直接从源码运行时，关闭终端可能会停止 Node，升级需要手动更新源码并重启进程。持久卷保持原挂载路径，F3/F4 准备后的实例依赖其绝对路径。
 
 本次的 vLLM 0.23.0/0.27.1、Qwen2.5-0.5B-Instruct 和 RTX 2080 Ti 组合实测使用 `LLMPOD_UDOCKER_EXEC_MODE=P2`。此模式需要外层容器允许 PRoot 跟踪本用户启动的子进程。后端会将已展开根目录映射到相同的绝对路径，并把已准备的 NVIDIA 驱动库目录加入 `LD_LIBRARY_PATH`。在本次环境中，F3 和 F2 下 vLLM 0.23.0 的模型类导入均失败。
 
@@ -49,3 +128,11 @@ udocker 1.3.17 的该后端以 `repo:tag` 识别镜像。部署应使用不可�
 export UDOCKER_REGISTRY='http://<测试 registry 地址>'
 export UDOCKER_INDEX="$UDOCKER_REGISTRY"
 ```
+
+## 大镜像首次启动和超时
+
+`udocker pull` 只拉取镜像层。首次部署时，`udocker create` 会在节点上逐层展开镜像，再由 `udocker setup` 配置执行模式及驱动。此时启动任务已经是 `RUNNING`，实例仍为 `STARTING`。例如，本地 Ubuntu 24.04 amd64 验证环境中，vLLM 0.30.0 的镜像层约占 8.2 GiB，单个展开实例另占约 21 GiB，模型和临时文件还需额外空间。
+
+Manager 从启动任务创建时开始计时。在线节点上报 `udocker` 能力且任务已经进入 `RUNNING` 时，等待容器启动的上限为 1,200 秒。尚未开始执行的任务、离线节点以及 Docker 节点仍使用 300 秒。引擎健康检查在容器启动后才开始，调整 `health_check.timeout_seconds` 不会改变解包时限。超过时限时检查节点心跳、可用空间和磁盘读写情况。
+
+在 RTX 2080 Ti 上验证 `vllm/vllm-openai:v0.30.0` 和 Qwen2.5-0.5B-Instruct 时使用 P2、单卡、上下文长度 1024，附加参数为 `--dtype half --enforce-eager --gpu-memory-utilization 0.50 --max-num-seqs 4`。该显卡上 vLLM 使用 Triton 注意力后端。停止后用管理 API 重新启动同一部署时，核对节点本地的 udocker 实例 ID、服务端口与网关实际生成结果。

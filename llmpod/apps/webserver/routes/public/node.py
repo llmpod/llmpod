@@ -14,6 +14,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Query, Response
 
+import llmpod
 from llmpod.apps.webserver.app import get_settings
 from llmpod.apps.webserver.utils.bootstrap_params import BootstrapNodeParams
 from llmpod.apps.webserver.utils.bootstrap_token import verify_bootstrap_token, bootstrap_signing_key
@@ -38,6 +39,7 @@ _UNRESOLVED_PLACEHOLDER_RE = re.compile(r"\{\{[a-z_]+\}\}")
 )
 async def get_bootstrap_script(
     cluster_id: int = Query(..., description="集群ID"),
+    deployer: Literal["docker", "udocker"] = Query("docker"),
     token: str = Query(..., description="节点引导令牌，通过 POST /admin/nodes/bootstrap-token 获取"),
     network_mode: Literal["direct", "tunnel"] = "direct",
     node_ip: str | None = Query(None, description="节点互联 IP；无终端安装时必填，交互安装时可在脚本中选择"),
@@ -88,7 +90,7 @@ async def get_bootstrap_script(
         raise ConfigError("节点共享令牌未就绪")
 
     # 5. 读取引导脚本模板（仓库内 scripts/addnode_template.sh，CWD 相对）
-    template_path = Path("scripts/addnode_template.sh")
+    template_path = Path("scripts/udocker/addnode.sh" if deployer == "udocker" else "scripts/addnode_template.sh")
     if not template_path.exists():
         raise ConfigError(f"引导脚本模板缺失: {template_path}")
     template = template_path.read_text()
@@ -107,6 +109,19 @@ async def get_bootstrap_script(
         "cluster_id": str(cluster_id),
         **params.render_items(),
     }
+    if deployer == "udocker":
+        url = (settings.node_release_url or "https://llmpod.ai/src/download/node").rstrip("/")
+        if not re.fullmatch(r"https://[a-zA-Z0-9.-]+(?::[0-9]+)?(?:/[a-zA-Z0-9._~-]+)*", url):
+            raise ConfigError("LLMPOD_NODE_RELEASE_URL 必须为 HTTPS 发布目录")
+        if not re.fullmatch(r"[0-9]{1,4}(?:\.[0-9]{1,4}){2,3}(?:-beta)?", llmpod.__version__):
+            raise ConfigError("当前管理端版本无法解析为节点源码版本")
+        launcher = template_path.with_name("root-launcher")
+        if not launcher.is_file():
+            raise ConfigError(f"节点启动脚本缺失: {launcher}")
+        template = template.replace("{{root_launcher}}", launcher.read_text())
+        replacements.update(node_version=llmpod.__version__, release_url=url)
+        if any("\n" in value or "\r" in value for value in replacements.values()):
+            raise ConfigError("节点配置包含非法换行")
     script = template
     for key, value in replacements.items():
         script = script.replace("{{" + key + "}}", value)

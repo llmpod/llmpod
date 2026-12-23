@@ -298,6 +298,9 @@ class Settings(BaseSettings):
     # 节点重连对账发现落后即自动下发 $node_upgrade 提议；关闭时只标 outdated
     # 不下发，升级走 admin 手动端点（手动路径不受此开关限制）。
     node_auto_upgrade: bool = False
+    # 原生 udocker 安装包的可信 HTTPS 分发根目录和可选的私有 CA。
+    node_release_url: str = ""
+    node_release_ca: str = ""
     node_heartbeat_interval: int = 10
     # 托管容器 liveness 扫描间隔（秒）：Node 周期 list+inspect 托管容器，崩溃/被删上报 CRASHED
     node_container_scan_interval: int = 3

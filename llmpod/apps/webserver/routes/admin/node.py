@@ -330,6 +330,7 @@ async def delete_node(
 # ===== 节点引导令牌（短期 HMAC）=====
 class BootstrapTokenRequest(BaseModel):
     network_mode: Literal["direct", "tunnel"] = "direct"
+    deployer: Literal["docker", "udocker"] = "docker"
     cluster_id: int = Field(..., description="集群ID")
     ttl: int | None = Field(None, description="令牌有效期（秒）")
     node_ip: str | None = Field(None, description="节点互联 IP；无终端安装时必填，交互安装时可在脚本中选择")
@@ -403,6 +404,8 @@ async def mint_bootstrap_token_endpoint(
     if request.network_mode == "tunnel":
         tunnel_url(settings)
         query.append(("network_mode", "tunnel"))
+    if request.deployer == "udocker":
+        query.append(("deployer", "udocker"))
     query += params.query_items(settings.model_store_dir)
     qs = urlencode(query, doseq=True, safe=":/,@-")
     url = f"{origin}/api/v1/nodes/bootstrap?{qs}"
@@ -410,6 +413,13 @@ async def mint_bootstrap_token_endpoint(
         raise ConfigError(f"manager 对外地址含非常规字符，拒绝生成引导命令: {url!r}")
     q = "'\"'\"'"
     curl_command = f"bash -c 'set -eo pipefail; curl -fsSL {q}{url}{q} | bash'"
+
+    if request.deployer == "udocker":
+        # Fetch the entire script before executing it. No permanent pipe
+        # parent, no temporary credentials file and no script text in argv.
+        curl_command = (
+            f"""bash -c 'set -e; script=$(curl -fsS {q}{url}{q}); test -n "$script"; exec bash <<< "$script"'"""
+        )
 
     return success(
         BootstrapTokenData(

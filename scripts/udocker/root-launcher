@@ -1,0 +1,41 @@
+#!/bin/bash
+# Installed by the root bootstrap, never downloaded from the Node runtime.
+set -euo pipefail
+umask 077
+fail() { echo "$*" >&2; exit 1; }
+cd -P -- "$(dirname -- "$0")/.."
+export LLMPOD_HOME="$PWD"
+uid=$(id -u llmpod) || fail '缺少 llmpod 账号，请使用 root 重新执行引导命令。'
+gid=$(id -g llmpod)
+[[ $uid != 0 && $gid != 0 && $(stat -c %g .) == "$gid" ]] || fail 'llmpod 账号与安装目录不匹配，请检查原 UID/GID。'
+if [[ -d data && $(stat -c %u data) != "$uid" ]]; then
+    fail "现有节点数据的属主与 llmpod (UID $uid) 不同，请恢复原 UID。"
+fi
+if [[ ${1:-} == --install ]]; then
+    command=(/bin/bash -s -- dedicated)
+else
+    [[ -x runtime/bin/llmpod-node ]] || fail '未找到 Node 程序，请重新执行添加节点命令。'
+    command=("$LLMPOD_HOME/runtime/bin/llmpod-node" "$@")
+fi
+export USER=llmpod LOGNAME=llmpod HOME="$LLMPOD_HOME/data/home"
+if (( EUID == uid )); then exec "${command[@]}"; fi
+(( EUID == 0 )) || fail '请使用 root 或 llmpod 启动此节点。'
+
+# Add device groups only to this process. Do not change device modes or
+# grant the account permanent group membership.
+groups=$gid
+for device in /dev/nvidia[0-9]* /dev/nvidiactl /dev/nvidia-uvm /dev/kfd /dev/dri/renderD* /dev/davinci[0-9]*; do
+    [[ -c $device && ! -L $device ]] || continue
+    read -r group mode < <(stat -c '%g %a' "$device")
+    if (( group != 0 && (8#$mode & 0060) == 0060 && (8#$mode & 0006) != 0006 )); then
+        [[ ,$groups, == *,$group,* ]] || groups+=",$group"
+    fi
+done
+# Do not pass the root shell's unrelated credentials or shell hooks to Node.
+for var in $(compgen -e); do
+    case "$var" in
+        HOME|USER|LOGNAME|PATH|LANG|LC_*|TZ|LLMPOD_*|UDOCKER_*|NVIDIA_*|CUDA_*|ROCR_*|HIP_*|ASCEND_*|LD_LIBRARY_PATH|SSL_CERT_*|HTTP_PROXY|HTTPS_PROXY|NO_PROXY|http_proxy|https_proxy|no_proxy) ;;
+        *) export -n "$var" ;;
+    esac
+done
+exec setpriv --no-new-privs --reuid="$uid" --regid="$gid" --groups="$groups" "${command[@]}"

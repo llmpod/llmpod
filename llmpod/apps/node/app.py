@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from pathlib import Path
 
 from llmpod.config.settings import settings
@@ -92,6 +93,15 @@ async def main():
         finally:
             await data_link.resume()
 
+    main_task = asyncio.current_task()
+    switching = False
+
+    def _switch():
+        nonlocal switching
+        switching = True
+        main_task.cancel()
+
+    native = None
     upgrader = None
     if udocker is None:
         upgrader = NodeUpgrader(
@@ -101,10 +111,16 @@ async def main():
             drain_tunnel=data_link.suspend,
             report_result=_report_upgrade_result,
         )
+    elif os.environ.get("LLMPOD_NATIVE_LAUNCHER") == "1":
+        from llmpod.apps.node.native_upgrade import NativeUpgrader
+
+        native = NativeUpgrader(settings, node_agent, _report_upgrade_result, _switch, data_link=data_link)
 
     async def _on_upgrade(params: dict) -> None:
         if upgrader is not None:
             await upgrader.handle_upgrade(params)
+        elif native is not None:
+            await native.handle_upgrade(params)
         else:
             await _report_upgrade_result(
                 UpgradeOutcome(
@@ -114,7 +130,6 @@ async def main():
                 )
             )
 
-    main_task = asyncio.current_task()
     decommissioned = False
 
     async def _on_decommission(params: dict) -> None:
@@ -144,6 +159,8 @@ async def main():
 
     async def _on_registered(node_id: str) -> None:
         # $register_ack 后写 ready marker（每次注册都写；老容器的升级轮询据此判定）
+        if native is not None:
+            await native.registered(node_id)
         if upgrader is None:
             return
         upgrader.write_ready_marker(node_id)
@@ -151,7 +168,9 @@ async def main():
         await upgrader.retire_if_superseded()
 
     registry.register(
-        TaskServiceImpl(node_agent, upgrade_busy=lambda: bool(upgrader and upgrader.busy)),
+        TaskServiceImpl(
+            node_agent, upgrade_busy=lambda: bool((upgrader and upgrader.busy) or (native and native.busy))
+        ),
         "TaskService",
     )
 
@@ -213,7 +232,7 @@ async def main():
         # 连接到 Manager（内置分级重连策略；$heartbeat 携带状态信息）
         await client.run()
     except asyncio.CancelledError:
-        if not decommissioned:
+        if not decommissioned and not switching:
             raise
     except KeyboardInterrupt:
         log.info("Node shutting down...")
@@ -221,9 +240,15 @@ async def main():
         await data_link.stop()
         await engine_proxy.aclose()
         await background_tasks.stop()
+        if native is not None:
+            await task_store.close()
+    if switching and not decommissioned:
+        from llmpod.apps.node.native_launcher import SWITCH
+
+        raise SystemExit(SWITCH)
 
 
-def run():
+def run(entrypoint=main):
     """隧道节点的高频读写优先使用 uvloop，其他环境沿用 asyncio。"""
     if settings.node_network_mode == "tunnel":
         try:
@@ -231,9 +256,9 @@ def run():
         except ImportError:
             pass
         else:
-            asyncio.run(main(), loop_factory=uvloop.new_event_loop)
+            asyncio.run(entrypoint(), loop_factory=uvloop.new_event_loop)
             return
-    asyncio.run(main())
+    asyncio.run(entrypoint())
 
 
 if __name__ == "__main__":

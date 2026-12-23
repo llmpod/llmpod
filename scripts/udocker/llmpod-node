@@ -1,0 +1,40 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+(( EUID != 0 )) || { echo '请使用原安装用户启动普通用户安装的节点。' >&2; exit 1; }
+entry=$(cd -- "$(dirname -- "$0")" && pwd -P)
+if [[ $entry != "${LLMPOD_HOME:-}/runtime/bin" ]]; then
+    LLMPOD_HOME=${entry%/bin}
+fi
+export LLMPOD_HOME
+base="$LLMPOD_HOME/runtime"
+cd "$LLMPOD_HOME"
+export PATH="$base/tools/bin:$base/python/bin:$PATH"
+export PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1 PYTHONSAFEPATH=1
+unset PYTHONHOME PYTHONPATH
+export SSL_CERT_FILE="${SSL_CERT_FILE:-$base/tools/lib/ca-certificates.crt}"
+export LLMPOD_DEPLOYER_TYPE=udocker LLMPOD_UDOCKER_EXECUTABLE="$base/tools/bin/udocker"
+export LLMPOD_UDOCKER_REPO_DIR="$LLMPOD_HOME/udocker" LLMPOD_UDOCKER_EXEC_MODE="${LLMPOD_UDOCKER_EXEC_MODE:-P2}"
+export UDOCKER_DIR="$LLMPOD_UDOCKER_REPO_DIR" UDOCKER_TARBALL="$base/tools/udocker-englib-1.2.11.tar.gz"
+export LLMPOD_NODE_ID_FILE="$LLMPOD_HOME/data/node_id" LLMPOD_NODE_TASK_DB="$LLMPOD_HOME/data/node_tasks.db"
+export LLMPOD_NODE_TOKEN_FILE="$LLMPOD_HOME/data/node_token"
+export LLMPOD_MODEL_STORE_DIR="${LLMPOD_MODEL_STORE_DIR:-$LLMPOD_HOME/models}"
+if [[ -z ${HOME:-} || ! -w $HOME || ! -x $HOME ]]; then
+    export HOME="$LLMPOD_HOME/data/home"
+fi
+# GNU id prints the number even on lookup failure. Discard that partial output.
+USER=$(id -un 2>/dev/null) || USER="uid$EUID"
+export USER LOGNAME="$USER"
+python="$base/python/bin/python3"
+[[ -x $python ]] || { echo '缺少内置 Python，请使用添加节点命令修复运行环境。' >&2; exit 1; }
+if (( $# > 0 )) && [[ $# != 1 || $1 != start ]]; then
+    exec "$python" -I -B "$entry/launcher.py" cli "$@"
+fi
+mkdir -p "$LLMPOD_HOME/data"
+for device in /dev/nvidia[0-9]* /dev/nvidiactl /dev/nvidia-uvm /dev/kfd /dev/dri/renderD* /dev/davinci[0-9]*; do
+    if [[ -c $device && ( ! -r $device || ! -w $device ) ]]; then
+        echo "警告：UID $EUID 无法读写 $device，请检查平台的 GPU 设备授权。" >&2
+    fi
+done
+echo "LLMPod Node · $("$python" -V) · udocker $LLMPOD_UDOCKER_EXEC_MODE · $LLMPOD_HOME"
+exec "$python" -I -B "$entry/launcher.py" "$@"

@@ -1,0 +1,3 @@
+#!/bin/sh
+base=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P) || exit 1
+exec "$base/python/bin/python3" -B -I -m udocker.maincmd "$@"
