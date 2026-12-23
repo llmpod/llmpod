@@ -56,15 +56,24 @@ WORKDIR /app
 # 先拷依赖清单 (层缓存) —— 仅 pyproject/uv.lock 变更才重装依赖
 COPY pyproject.toml uv.lock ./
 
-# --no-install-project: 装依赖但不装项目本体 (下一步源码 COPY 不触发重装)
-RUN uv sync --frozen --no-install-project --no-dev --extra node
+# 双架构并行下载时限制每个平台的并发。连接中断后复用已下载的依赖，最多尝试三次。
+ARG TARGETARCH
+ENV UV_HTTP_TIMEOUT=120 UV_CONCURRENT_DOWNLOADS=4
+RUN --mount=type=cache,id=llmpod-uv-${TARGETARCH},target=/root/.cache/uv \
+    for attempt in 1 2 3; do \
+        uv sync --frozen --no-install-project --no-dev --extra node && exit 0; \
+        [ "$attempt" -lt 3 ] || exit 1; \
+        echo "uv sync 失败，稍后重试（已尝试 $attempt/3）" >&2; \
+        sleep "$((attempt * 5))"; \
+    done
 
 # 拷源码并安装项目本体；alembic 迁移脚本一并入镜像（entrypoint DB init 用）
 COPY llmpod ./llmpod
 COPY scripts ./scripts
 COPY alembic.ini ./
 COPY alembic ./alembic
-RUN uv sync --frozen --no-dev --extra node
+RUN --mount=type=cache,id=llmpod-uv-${TARGETARCH},target=/root/.cache/uv \
+    uv sync --frozen --no-dev --extra node
 
 # ---------------------------------------------------------------------
 # Stage 2: runtime
