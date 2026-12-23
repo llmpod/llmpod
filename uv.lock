@@ -1120,7 +1120,7 @@ wheels = [
 
 [[package]]
 name = "llmpod"
-version = "26.12.18"
+version = "26.12.23b0"
 source = { editable = "." }
 dependencies = [
     { name = "aiohttp" },
