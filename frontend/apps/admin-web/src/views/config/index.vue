@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import GeneralSettings from './components/GeneralSettings.vue'
 import MenuVisibility from './components/MenuVisibility.vue'
-import BrandSettings from '@/views/brand/index.vue'
+import BrandSettings from './components/brand/index.vue'
 
 const route = useRoute()
 const router = useRouter()

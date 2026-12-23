@@ -1,6 +1,6 @@
 import { useStore } from './useStore'
 import { useAuthStore } from '@/store/auth'
-import { usePolling } from '@/analytics/usePolling'
+import { usePolling } from '@repo/hooks'
 
 /** 定时刷新间隔:平台总览整屏每 30s 静默拉一轮(§0) */
 const REFRESH_INTERVAL_MS = 30_000

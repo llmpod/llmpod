@@ -30,7 +30,7 @@ import {
   modelApiEndpoints,
   type RouteData as StoreRouteData,
 } from '@/views/model-mark/useStore'
-import { engineBrandIcon, gpuBrandIcon, protocolBrandIcon } from '@/views/model-mark/brandIcons'
+import { engineBrandIcon, gpuBrandIcon, protocolBrandIcon } from '@repo/hooks'
 import { useController } from '@/views/model-mark/useController'
 
 /** 取组件名用于断言命中了哪个品牌 */

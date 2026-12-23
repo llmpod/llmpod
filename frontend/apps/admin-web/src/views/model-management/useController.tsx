@@ -35,7 +35,7 @@ export function useController() {
   function openEdit(row: ModelRecord) {
     useDialog({
       title: '编辑模型',
-      component: () => import('./EditModelDialog.vue'),
+      component: () => import('./components/EditModelDialog.vue'),
       area: 60,
       btn: { confirmText: '保存', cancelText: '取消' },
       props: { initial: row },
@@ -67,7 +67,7 @@ export function useController() {
   function openNodes(row: ModelRecord) {
     useDialog({
       title: `已下载节点 · ${row.name}`,
-      component: () => import('./ModelNodesDialog.vue'),
+      component: () => import('./components/ModelNodesDialog.vue'),
       area: 62,
       btn: false,
       props: { modelId: row.id, modelName: row.name },

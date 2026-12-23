@@ -1,5 +1,4 @@
-import { chartAxisColors, escapeHtml, message, useTable } from '@repo/hooks'
-import { usePolling } from '@/analytics/usePolling'
+import { chartAxisColors, escapeHtml, message, usePolling, useTable } from '@repo/hooks'
 import { emptyChartOption, useChart } from '@/analytics/charts'
 import {
   colorForKey,

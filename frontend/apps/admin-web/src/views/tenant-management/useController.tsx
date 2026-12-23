@@ -3,9 +3,9 @@ import { NButton, NPopover, NTag } from 'naive-ui'
 import { LmTableGroup, renderEllipsisTag } from '@repo/naive-ui'
 import type { LmSelectAction } from '@repo/naive-ui'
 import { useTable, useOperate, useDialog, useConfirm, useEntryAction, message, buildPortalLoginUrl } from '@repo/hooks'
-import TenantManagementForm from './TenantManagementForm.vue'
-import TenantManagementDetail from './TenantManagementDetail.vue'
-import TenantWalletAdjustForm from './TenantWalletAdjustForm.vue'
+import TenantManagementForm from './components/TenantManagementForm.vue'
+import TenantManagementDetail from './components/TenantManagementDetail.vue'
+import TenantWalletAdjustForm from './components/TenantWalletAdjustForm.vue'
 import {
   useStore,
   tenantStatusFilterOptions,

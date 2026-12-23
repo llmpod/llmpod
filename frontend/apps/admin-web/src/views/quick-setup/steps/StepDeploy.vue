@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { message, useConfirm } from '@repo/hooks'
-import StepBasic from '@/views/deploy/components/deploy-list/create-wizard/steps/StepBasic.vue'
-import StepConfirm from '@/views/deploy/components/deploy-list/create-wizard/steps/StepConfirm.vue'
-import StepGpuSelect from '@/views/deploy/components/deploy-list/create-wizard/steps/StepGpuSelect.vue'
-import { useWizardStore } from '@/views/deploy/components/deploy-list/create-wizard/useStore'
+import StepBasic from '@/views/deploy/deploy-list/create-wizard/steps/StepBasic.vue'
+import StepConfirm from '@/views/deploy/deploy-list/create-wizard/steps/StepConfirm.vue'
+import StepGpuSelect from '@/views/deploy/deploy-list/create-wizard/steps/StepGpuSelect.vue'
+import { useWizardStore } from '@/views/deploy/deploy-list/create-wizard/useStore'
 import { useStore } from '../useStore'
 
 /**

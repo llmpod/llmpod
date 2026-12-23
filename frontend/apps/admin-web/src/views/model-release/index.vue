@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import ModelRelease from './components/ModelRelease.vue'
+import ModelRelease from './components/release/ModelRelease.vue'
 import EndpointManage from './components/endpoint/EndpointManage.vue'
 
 const route = useRoute()

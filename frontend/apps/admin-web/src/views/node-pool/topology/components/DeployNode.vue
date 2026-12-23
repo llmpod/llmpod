@@ -2,7 +2,7 @@
 import type { NodeProps } from '@vue-flow/core'
 import { RocketOutline } from '@vicons/ionicons5'
 import NodeCard from './NodeCard.vue'
-import { modelBrandIcon } from './brandIcons'
+import { modelBrandIcon } from '@repo/hooks'
 import { DEPLOY_STATUS_MAP, type DeployNodeData } from '../useStore'
 
 const props = defineProps<NodeProps>()

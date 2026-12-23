@@ -202,12 +202,18 @@ await build({
   resolve: {
     alias: {
       '@repo/hooks/theme': resolve(root, 'packages/hooks/src/theme/index.ts'),
-      '@repo/hooks/nps-feedback': resolve(root, 'packages/hooks/src/nps-feedback.ts'),
+      '@repo/hooks/nps-feedback': resolve(
+        root,
+        'packages/hooks/src/components/nps-feedback/index.ts',
+      ),
       '@repo/hooks': resolve(root, 'packages/hooks/src/index.ts'),
       '@repo/http-client/vue': resolve(root, 'packages/http-client/src/vue.ts'),
       '@repo/http-client': resolve(root, 'packages/http-client/src/index.ts'),
       '@repo/naive-ui/styles': resolve(root, 'packages/naive-ui/src/styles/index.css'),
-      '@repo/naive-ui/nps-feedback': resolve(root, 'packages/naive-ui/src/nps-feedback.ts'),
+      '@repo/naive-ui/nps-feedback': resolve(
+        root,
+        'packages/naive-ui/src/components/nps-feedback/index.ts',
+      ),
       '@repo/naive-ui': resolve(root, 'packages/naive-ui/src'),
       '@repo/ui-automator': resolve(root, 'packages/ui-automator/src/index.ts'),
     },

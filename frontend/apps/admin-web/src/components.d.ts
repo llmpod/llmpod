@@ -13,7 +13,7 @@ export {}
 declare module 'vue' {
   export interface GlobalComponents {
     ChangePasswordDialog: typeof import('./components/ChangePasswordDialog.vue')['default']
-    FirstGuideDialog: typeof import('./components/FirstGuideDialog.vue')['default']
+    FirstGuideDialog: typeof import('./components/first-guide/FirstGuideDialog.vue')['default']
     FlowGuideAlert: typeof import('./components/flow-guide/FlowGuideAlert.vue')['default']
     LmAlert: typeof import('@repo/naive-ui')['LmAlert']
     LmCard: typeof import('@repo/naive-ui')['LmCard']
@@ -76,7 +76,7 @@ declare module 'vue' {
 // For TSX support
 declare global {
   const ChangePasswordDialog: typeof import('./components/ChangePasswordDialog.vue')['default']
-  const FirstGuideDialog: typeof import('./components/FirstGuideDialog.vue')['default']
+  const FirstGuideDialog: typeof import('./components/first-guide/FirstGuideDialog.vue')['default']
   const FlowGuideAlert: typeof import('./components/flow-guide/FlowGuideAlert.vue')['default']
   const LmAlert: typeof import('@repo/naive-ui')['LmAlert']
   const LmCard: typeof import('@repo/naive-ui')['LmCard']

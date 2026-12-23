@@ -1,5 +1,5 @@
 import type { Platform } from '@repo/hooks'
-import { request } from '@/http'
+import { request } from './request'
 
 export interface LoginPayload {
   username: string

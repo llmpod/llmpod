@@ -2,7 +2,7 @@
 import type { NodeProps } from '@vue-flow/core'
 import { HardwareChipOutline } from '@vicons/ionicons5'
 import NodeCard from './NodeCard.vue'
-import { gpuBrandIcon } from './brandIcons'
+import { gpuBrandIcon } from '@repo/hooks'
 import { GPU_STATUS_MAP, type GpuNodeData } from '../useStore'
 
 const props = defineProps<NodeProps>()

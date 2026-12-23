@@ -1,7 +1,7 @@
 import { ref } from 'vue'
 import type { Component } from 'vue'
 import { CubeOutline } from '@vicons/ionicons5'
-import { formatDecimal } from '@repo/hooks'
+import { formatDecimal, modelBrandIcon } from '@repo/hooks'
 import {
   listMarketModels,
   type ImagePriceTier,
@@ -10,7 +10,6 @@ import {
   type RouteStatus,
 } from '@/api/publish'
 import { getProxyEndpoint } from '@/api/proxy-endpoint'
-import { modelBrandIcon } from '@/views/node-pool/topology/components/brandIcons'
 
 export type { RouteData }
 

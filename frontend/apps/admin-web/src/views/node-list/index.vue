@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { useController } from './useController'
-import NodeGpuDrawer from './NodeGpuDrawer.vue'
-import NodeDetailDrawer from './NodeDetailDrawer.vue'
-import NodeCardList from './NodeCardList.vue'
+import NodeGpuDrawer from './components/NodeGpuDrawer.vue'
+import NodeDetailDrawer from './components/NodeDetailDrawer.vue'
+import NodeCardList from './components/NodeCardList.vue'
 
 const {
   LmTableGroup,

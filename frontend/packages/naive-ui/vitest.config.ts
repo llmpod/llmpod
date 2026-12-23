@@ -14,6 +14,9 @@ export default defineConfig({
   resolve: {
     alias: {
       '@': fileURLToPath(new URL('./src', import.meta.url)),
+      '@repo/naive-ui/nps-feedback': fileURLToPath(
+        new URL('./src/components/nps-feedback/index.ts', import.meta.url),
+      ),
       '@repo/naive-ui': fileURLToPath(new URL('./src', import.meta.url)),
       '@repo/hooks': fileURLToPath(new URL('../hooks/src/index.ts', import.meta.url)),
       '@repo/http-client': fileURLToPath(new URL('../http-client/src/index.ts', import.meta.url)),

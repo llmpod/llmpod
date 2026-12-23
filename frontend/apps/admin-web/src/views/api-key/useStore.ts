@@ -1,6 +1,5 @@
 import { ref, type Component } from 'vue'
-import { PROTOCOL_BRAND_HEX, type TableRequestContext } from '@repo/hooks'
-import { protocolBrandIcon } from '@/views/node-pool/topology/components/brandIcons'
+import { PROTOCOL_BRAND_HEX, protocolBrandIcon, type TableRequestContext } from '@repo/hooks'
 import { getProxyEndpoint } from '@/api/proxy-endpoint'
 import {
   listApiKeys,

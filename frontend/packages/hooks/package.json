@@ -9,7 +9,7 @@
     ".": "./src/index.ts",
     "./theme": "./src/theme/index.ts",
     "./tools": "./src/tools/index.ts",
-    "./nps-feedback": "./src/nps-feedback.ts"
+    "./nps-feedback": "./src/components/nps-feedback/index.ts"
   },
   "scripts": {
     "lint": "eslint --config ../../eslint.config.js src",

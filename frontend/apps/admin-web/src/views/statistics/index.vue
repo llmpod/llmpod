@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import '@/analytics/seg-group.css'
+import '@/styles/seg-group.css'
 import { useController } from './useController'
 
 const {

@@ -3,19 +3,19 @@ import { mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 // 子组件 mock 占位:聚焦页面结构与 store 逻辑,不渲染子组件内部
-vi.mock('@/views/cost/BalanceOverview.vue', () => ({ default: { render: () => null } }))
-vi.mock('@/views/cost/TransactionList.vue', () => ({ default: { render: () => null } }))
-vi.mock('@/views/cost/PlanPurchase.vue', () => ({ default: { render: () => null } }))
-vi.mock('@/views/cost/BillManage.vue', () => ({ default: { render: () => null } }))
-vi.mock('@/views/cost/InvoiceManage.vue', () => ({ default: { render: () => null } }))
+vi.mock('@/views/cost/components/BalanceOverview.vue', () => ({ default: { render: () => null } }))
+vi.mock('@/views/cost/components/TransactionList.vue', () => ({ default: { render: () => null } }))
+vi.mock('@/views/cost/components/PlanPurchase.vue', () => ({ default: { render: () => null } }))
+vi.mock('@/views/cost/components/BillManage.vue', () => ({ default: { render: () => null } }))
+vi.mock('@/views/cost/components/InvoiceManage.vue', () => ({ default: { render: () => null } }))
 vi.mock('@/api/wallet', () => ({
   getTenantWallet: vi.fn(),
   listTenantTransactions: vi.fn(),
 }))
 
 import { NTabs } from 'naive-ui'
-import BalanceOverview from '@/views/cost/BalanceOverview.vue'
-import TransactionList from '@/views/cost/TransactionList.vue'
+import BalanceOverview from '@/views/cost/components/BalanceOverview.vue'
+import TransactionList from '@/views/cost/components/TransactionList.vue'
 import {
   getTenantWallet,
   listTenantTransactions,

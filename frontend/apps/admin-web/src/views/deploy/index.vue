@@ -1,5 +1,5 @@
 <script setup lang="ts">
-const DeployList = defineAsyncComponent(() => import('./components/deploy-list/DeployList.vue'))
+const DeployList = defineAsyncComponent(() => import('./deploy-list/DeployList.vue'))
 const ModelManagement = defineAsyncComponent(() => import('@/views/model-management/index.vue'))
 
 const route = useRoute()

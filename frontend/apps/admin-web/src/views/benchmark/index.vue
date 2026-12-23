@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import '@/analytics/seg-group.css'
+import '@/styles/seg-group.css'
 import BenchmarkReady from './components/BenchmarkReady.vue'
 import BenchmarkReport from './components/BenchmarkReport.vue'
 import { useController } from './useController'

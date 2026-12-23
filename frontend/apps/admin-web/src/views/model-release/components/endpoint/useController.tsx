@@ -2,8 +2,15 @@ import { onBeforeUnmount } from 'vue'
 import { NIcon, NSwitch, NTag } from 'naive-ui'
 import { LmTableGroup } from '@repo/naive-ui'
 import type { LmSelectAction } from '@repo/naive-ui'
-import { useTable, useOperate, useDialog, useConfirm, useEntryAction, message } from '@repo/hooks'
-import { protocolBrandIcon } from '@/views/node-pool/topology/components/brandIcons'
+import {
+  useTable,
+  useOperate,
+  useDialog,
+  useConfirm,
+  useEntryAction,
+  message,
+  protocolBrandIcon,
+} from '@repo/hooks'
 import EndpointForm from './EndpointForm.vue'
 import {
   useStore,

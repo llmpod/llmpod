@@ -5,7 +5,7 @@ import { goToPortalLogin, useBrand, useDialog, useVersionCheck } from '@repo/hoo
 import { useAuthStore } from '@/store/auth'
 import { logout as logoutApi } from '@/api/auth'
 import { checkUpdate } from '@/api/version'
-import { maybeShowFirstGuide } from '@/components/firstGuide'
+import { maybeShowFirstGuide } from '@/components/first-guide/firstGuide'
 import { pinyinChars, pinyinMap } from 'virtual:llmpod-pinyin-map'
 import { useSearchActions } from './useSearchActions'
 import { useSubTabs } from './useSubTabs'

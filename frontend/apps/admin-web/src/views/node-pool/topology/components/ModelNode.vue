@@ -2,7 +2,7 @@
 import type { NodeProps } from '@vue-flow/core'
 import { CubeOutline } from '@vicons/ionicons5'
 import NodeCard from './NodeCard.vue'
-import { modelBrandIcon } from './brandIcons'
+import { modelBrandIcon } from '@repo/hooks'
 import type { FlowModel } from '../useStore'
 
 const props = defineProps<NodeProps>()

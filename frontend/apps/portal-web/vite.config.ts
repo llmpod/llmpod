@@ -31,7 +31,7 @@ export default defineConfig(({ command, mode }) => {
       alias: {
         '@': fileURLToPath(new URL('./src', import.meta.url)),
         '@repo/hooks/nps-feedback': fileURLToPath(
-          new URL('../../packages/hooks/src/nps-feedback.ts', import.meta.url),
+          new URL('../../packages/hooks/src/components/nps-feedback/index.ts', import.meta.url),
         ),
         '@repo/hooks': fileURLToPath(new URL('../../packages/hooks/src/index.ts', import.meta.url)),
         '@repo/http-client': fileURLToPath(
@@ -39,6 +39,9 @@ export default defineConfig(({ command, mode }) => {
         ),
         '@repo/naive-ui/styles': fileURLToPath(
           new URL('../../packages/naive-ui/src/styles/index.css', import.meta.url),
+        ),
+        '@repo/naive-ui/nps-feedback': fileURLToPath(
+          new URL('../../packages/naive-ui/src/components/nps-feedback/index.ts', import.meta.url),
         ),
         '@repo/naive-ui': fileURLToPath(new URL('../../packages/naive-ui/src', import.meta.url)),
       },

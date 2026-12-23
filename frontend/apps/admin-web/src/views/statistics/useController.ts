@@ -1,11 +1,9 @@
-import { escapeHtml, message, useTable } from '@repo/hooks'
+import { chartAxisColors, escapeHtml, message, primaryColor, usePolling, useTable } from '@repo/hooks'
 import type { ComponentPublicInstance } from 'vue'
 import type { DataTableColumns, SelectOption } from 'naive-ui'
 import { listApiKeys } from '@/api/api-key'
 import { listPublishes } from '@/api/publish'
 import { listTenants } from '@/api/tenant'
-import { usePolling } from '@/analytics/usePolling'
-import { chartAxisColors, primaryColor } from '@repo/hooks'
 import { emptyChartOption, useChart } from '@/analytics/charts'
 import {
   colorForKey,

@@ -2,7 +2,7 @@
 import type { NodeProps } from '@vue-flow/core'
 import { CogOutline } from '@vicons/ionicons5'
 import NodeCard from './NodeCard.vue'
-import { engineBrandIcon } from './brandIcons'
+import { engineBrandIcon } from '@repo/hooks'
 import type { EngineNodeData } from '../useStore'
 
 const props = defineProps<NodeProps>()
