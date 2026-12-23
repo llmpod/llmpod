@@ -824,3 +824,48 @@ class TestNodeSource:
         await ex.execute(_task(d, source="node", source_kind="transformers_folder"), None, report, asyncio.Event())
         assert calls[-1]["status"] == "FAILED"
         assert "无法自动下载" in (calls[-1]["message"] or "")
+
+
+async def test_udocker_local_storage_keeps_engine_paths_and_maps_all_file_operations(tmp_path, monkeypatch):
+    import shutil
+
+    from llmpod.apps.node.deployers.udocker import UDockerDeployer
+    from llmpod.apps.node.services.node import NodeServiceImpl
+    from llmpod.config.settings import settings
+    from llmpod.tunnel.schemas import DeploySpec
+
+    store = tmp_path / "models"
+    store.mkdir()
+    monkeypatch.setattr(settings, "deployer_type", "udocker")
+    monkeypatch.setattr(settings, "model_store_dir", str(store))
+    checked = []
+    disk_usage = shutil.disk_usage
+    monkeypatch.setattr(shutil, "disk_usage", lambda d: checked.append(d) or disk_usage(d))
+    deployer = UDockerDeployer(repo_dir=tmp_path / "repo")
+    service = NodeServiceImpl(settings, udocker=deployer)
+
+    async def download(payload, secrets, local_dir, report, cancel_event):
+        assert local_dir.is_relative_to(store)
+        _touch(local_dir / "model.gguf")
+
+    executor = EnsureModelExecutor(downloader=download, min_free_gb=0)
+    for source, root in [("huggingface", "/data/models"), ("modelscope", "/shared"), ("local", "/shared")]:
+        monkeypatch.setattr(settings, "udocker_model_root", root)
+        canonical = f"{root}/upload/{source}"
+        physical = store / "upload" / source
+        task = _task(canonical, source=source, source_kind="single_gguf")
+        calls, report = _recorder()
+        await executor.execute(task, None, report, asyncio.Event())
+        assert checked[-1] in (store, physical.parent)
+        assert calls[-1]["status"] == "SUCCESS"
+        assert calls[-1]["extra"] == {"local_dir": canonical, "model_path": canonical + "/model.gguf"}
+        assert (await executor.reconcile(task)).extra == calls[-1]["extra"]
+        assert (await service.probe_model_dir(canonical)).exists
+        _touch(physical / "unfinished.part")
+        await executor.on_cancel(task)
+        assert not (physical / "unfinished.part").exists()
+        spec = DeploySpec(name="example", image="image", args=["engine"], volumes={canonical: canonical})
+        command, _ = deployer._run_command(spec, {}, tmp_path, "id")
+        assert f"--volume={physical}:{canonical}" in command
+        assert (await service.remove_model_dir(canonical)).removed
+        assert not physical.exists()

@@ -28,6 +28,20 @@ _MAX_FILES = 10_000
 _CONFIG_NAMES = ("config.json", "model_index.json")
 
 
+def model_host_path(path: str, settings, *, store_dir: str | None = None) -> str:
+    """uDocker 节点把集群模型路径映射到本地卷，推理容器仍使用集群路径。"""
+    if not path or getattr(settings, "deployer_type", "").strip().lower() != "udocker":
+        return path
+    root = Path(settings.udocker_model_root)
+    local = Path(store_dir or settings.model_store_dir).expanduser()
+    target = Path(path)
+    if not target.is_relative_to(root):
+        return path
+    if not root.is_absolute() or not local.is_absolute() or ".." in target.parts:
+        raise ValueError("无效的 udocker 模型目录")
+    return str(local / target.relative_to(root))
+
+
 def _allowed_roots(store_dir: str, import_roots: str | None) -> list[Path]:
     raw = [store_dir, *(import_roots or "").split(",")]
     roots: list[Path] = []

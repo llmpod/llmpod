@@ -318,6 +318,8 @@ class Settings(BaseSettings):
     udocker_repo_dir: str = "data/udocker"
     udocker_executable: str = "udocker"
     udocker_exec_mode: str = "F3"
+    # Manager 和引擎使用集群统一路径，原生节点用 model_store_dir 读写实际文件。
+    udocker_model_root: str = "/data/models"
 
     # ===== GPU 缓冲区（仅 manager 端）=====
     gpu_flush_interval: int = 10
@@ -327,7 +329,7 @@ class Settings(BaseSettings):
 
     # ===== 模型分发（V1：HF 自动下载 + local）=====
     # upload/ 子目录为 POST /admin/models/upload 通用上传端点的落地路径（manager 本地）。
-    # 所有 Node 必须配同一 model_store_dir（多机 TP 同路径不变量）；模型目录规则唯一定义处
+    # 所有推理引擎使用相同的集群模型路径（多机 TP 同路径不变量）；模型目录规则唯一定义处
     # 见 deployment/placement.py（local 源 = source_url，远程源 = {store}/{name-slug}）。
     # 必须是**绝对路径**：该路径由 manager 算好下发 node，且 docker 卷挂载要求绝对（相对会 invalid mount path 崩）。
     model_store_dir: str = "/data/models"

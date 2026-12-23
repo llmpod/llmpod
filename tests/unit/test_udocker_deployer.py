@@ -4,12 +4,15 @@ import asyncio
 import hashlib
 import json
 import platform
+import sys
 
 import pytest
 
-from llmpod.apps.node.deployers.udocker import UDockerDeployer
+from llmpod.apps.node.deployers.udocker import UDockerDeployer, _locked, _Run, _running
+from llmpod.apps.node.engine_proxy import EngineProxyService
 from llmpod.apps.node.exceptions import ContainerGone, TaskCancelled, TaskExecutionError
 from llmpod.tunnel.schemas import DeploySpec
+from llmpod.utils.docker_naming import LABEL_MANAGED, LABEL_NODE_ID, LABEL_ENGINE_PORT, LABEL_INSTANCE_ID
 
 
 def _image(repo, tag: str, data: bytes):
@@ -55,14 +58,20 @@ import uuid
 
 args = sys.argv[1:]
 root = pathlib.Path(os.environ["UDOCKER_CONTAINERS"])
+def hang():
+    if os.environ.get("LLMPOD_TEST_HANG") == args[0]:
+        (pathlib.Path(os.environ["UDOCKER_DIR"]) / "waiting").touch()
+        time.sleep(60)
+
 if args[0] == "create":
-    time.sleep(float(os.environ.get("LLMPOD_TEST_CREATE_DELAY", "0")))
     root.mkdir(exist_ok=True)
     instance = root / str(uuid.uuid4())
     (instance / "ROOT").mkdir(parents=True)
     (instance / "container.json").write_text("{}")
+    hang()
     (root / args[1].split("=", 1)[1]).symlink_to(instance.name)
 elif args[0] == "setup":
+    hang()
     instance = root / args[-1]
     (instance / "execmode").write_text(args[1].split("=", 1)[1])
     (instance / "root.path").write_text(str(instance / "ROOT"))
@@ -137,25 +146,108 @@ async def test_udocker_runs_and_reuses_versions_after_recreating_deployer(tmp_pa
     assert not list((repo / "containers").iterdir())
 
 
-async def test_udocker_cancel_during_create_removes_new_instance(tmp_path, udocker_cli, monkeypatch):
+@pytest.mark.parametrize("phase", ["create", "setup"])
+@pytest.mark.parametrize("timeout", [False, True])
+async def test_udocker_cancel_during_preparation(tmp_path, udocker_cli, monkeypatch, phase, timeout):
     deployer = UDockerDeployer(repo_dir=tmp_path / "repo", executable=udocker_cli)
     _image(deployer.repo, "v1", b"first")
-    monkeypatch.setenv("LLMPOD_TEST_CREATE_DELAY", "0.2")
+    monkeypatch.setenv("LLMPOD_TEST_HANG", phase)
     spec = DeploySpec(name="llmpod-cancel", image="test/service:v1")
     cancel = asyncio.Event()
     task = asyncio.create_task(deployer.deploy(spec, cancel_event=cancel))
-    path = deployer.runtime_dir / spec.name / "workload.json"
-    for _ in range(100):
-        if path.is_file():
-            break
-        await asyncio.sleep(0.01)
-    else:
-        pytest.fail("udocker create did not begin")
-    cancel.set()
-    with pytest.raises(TaskCancelled):
-        await task
+    async with asyncio.timeout(4):
+        while not (deployer.repo / "waiting").exists():
+            await asyncio.sleep(0.01)
+        if timeout:
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(task, 0.01)
+        else:
+            cancel.set()
+            with pytest.raises(TaskCancelled):
+                await task
+        await deployer.stop(spec.name)
+        assert await deployer.image_exists(spec.image)
     assert not list((deployer.repo / "containers").iterdir())
-    assert not (deployer.runtime_dir / spec.name / "run.json").exists()
+    assert not list(deployer.tmp_dir.glob("create-*"))
+    assert not await deployer.list()
+
+
+async def test_locked_workload_does_not_block_tunnel_or_monitor(tmp_path, udocker_cli):
+    deployer = UDockerDeployer(repo_dir=tmp_path / "repo", executable=udocker_cli)
+    _image(deployer.repo, "v1", b"first")
+    spec = DeploySpec(
+        name="online",
+        image="test/service:v1",
+        labels={LABEL_MANAGED: "true", LABEL_NODE_ID: "node", LABEL_ENGINE_PORT: "8123", LABEL_INSTANCE_ID: "engine"},
+    )
+    other = deployer.runtime_dir / "unpacking"
+    other.mkdir()
+    (other / "workload.json").write_text("{}")
+    try:
+        await deployer.deploy(spec)
+        proxy = EngineProxyService(deployer, lambda: "node")
+        async with _locked(other / "lock"), asyncio.timeout(1):
+            assert (await proxy.resolve("engine")).port == 8123
+            assert (await deployer.inspect(other.name)).Status == "created"
+            assert len(await deployer.list()) == 2
+    finally:
+        await deployer.remove(spec.name, force=True)
+
+
+async def test_exited_engine_with_orphan_worker_is_not_live(tmp_path):
+    deployer = UDockerDeployer(repo_dir=tmp_path)
+    work = deployer.runtime_dir / "exited"
+    work.mkdir()
+    (work / "workload.json").write_text("{}")
+    try:
+        async with _locked(work / "lock") as lock:
+            await deployer._launch(
+                work,
+                lock,
+                [sys.executable, "-c", "import subprocess; subprocess.Popen(['sleep','60']); raise SystemExit(7)"],
+            )
+        async with asyncio.timeout(3):
+            while (run := _Run.model_validate_json((work / "run.json").read_bytes())).exit_code is None:
+                await asyncio.sleep(0.02)
+        assert _running(run)
+        state = await deployer.inspect(work.name)
+        assert not state.Running and state.ExitCode == 7
+        assert not await deployer.list(all=False)
+    finally:
+        await deployer.stop(work.name)
+    assert not _running(run)
+
+
+async def test_decommission_removes_stopped_and_running_instances_only_for_this_node(tmp_path, udocker_cli):
+    from llmpod.apps.node.agent_store import TaskStore
+    from llmpod.apps.node.app import _finish_decommission
+    from llmpod.apps.node.models import LocalTask
+
+    deployer = UDockerDeployer(repo_dir=tmp_path / "repo", executable=udocker_cli)
+    blob = _image(deployer.repo, "v1", b"first")
+    store = TaskStore(str(tmp_path / "node.db"))
+    await store.init()
+    await store.upsert(LocalTask("task", "START_INSTANCE", "INSTANCE", "one", "old", "PENDING"))
+    await store.close()
+    identity = tmp_path / "node_id"
+    identity.write_text("old")
+    (tmp_path / "decommission-pending").write_text("old")
+    try:
+        for name, owner in [("one", "old"), ("two", "old"), ("other", "new"), ("manual", None)]:
+            labels = {LABEL_MANAGED: "true", LABEL_NODE_ID: owner} if owner else {}
+            await deployer.deploy(DeploySpec(name=name, image="test/service:v1", labels=labels))
+            if name != "two":
+                await deployer.stop(name)
+        await _finish_decommission(deployer, store, identity)
+        assert {row.name for row in await deployer.list()} == {"other", "manual"}
+        assert not identity.exists() and (tmp_path / "decommissioned").is_file()
+        assert blob.read_bytes() == b"first"
+        await store.init()
+        assert not await store.list_all()
+    finally:
+        await store.close()
+        for row in await deployer.list():
+            await deployer.remove(row.name, force=True)
 
 
 async def test_udocker_setup_distinguishes_optional_graphics_dirs_from_cuda_errors(tmp_path):

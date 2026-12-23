@@ -35,4 +35,4 @@ bash scripts/udocker/build.sh /tmp/node-dist-next
 bash tests/e2e/udocker_users.sh /tmp/node-dist
 ```
 
-该脚本使用三个无外网容器，分别以 root、ubuntu 和未登记的数字 UID 安装。下载步骤从本地分发目录复制实际构建产物，校验进程身份、配置权限、前后台启停、诊断、日志、卸载保护和重装数据保留。测试用 udocker 部署器的独立进程组运行本地 HTTP 服务，验证 Node 重启后服务可用。管理端注册、升级和 GPU 推理另按节点使用说明验证。部署管理端时请同时发布 `scripts/udocker/addnode.sh` 和 `scripts/udocker/root-launcher`。
+该脚本使用三个无外网容器，分别以 root、ubuntu 和未登记的数字 UID 安装。下载步骤从本地分发目录复制实际构建产物，校验进程身份、配置权限、前后台启停、诊断、日志、卸载保护和重装数据保留。测试用 udocker 部署器的独立进程组运行本地 HTTP 服务，验证 Node 重启后服务可用。脚本还会验证刷新保护，并以普通用户用真实的 udocker 解包本地小镜像、读取映射的模型目录，通过模拟 Manager 的 WebSocket 通知验证注销和重新登记。与真实管理端联调、在线升级和 GPU 推理另按节点使用说明验证。部署管理端时请同时发布 `scripts/udocker/addnode.sh` 和 `scripts/udocker/root-launcher`。

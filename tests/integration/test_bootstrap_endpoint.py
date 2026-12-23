@@ -364,6 +364,7 @@ async def test_udocker_registration_command(client, monkeypatch, tmp_path, mode)
     assert data["token"] not in launcher and "shared-node-secret" not in launcher
     assert "LLMPOD_NODE_TOKEN=shared-node-secret" in installer
     assert f"LLMPOD_NODE_NETWORK_MODE={mode}" in installer
+    assert f"LLMPOD_UDOCKER_MODEL_ROOT={settings.model_store_dir}" in installer
     assert "--allow-root" not in body
     monkeypatch.setattr(settings, "node_release_url", "http://example.com")
     response = await client.get("/api/v1/nodes/bootstrap?" + query)

@@ -12,6 +12,32 @@ fi
 [[ $root == /* && ! -L $root ]] || fail '请使用绝对路径且不要将安装目录设为符号链接。'
 mkdir -p -- "$root" && cd -P -- "$root" || fail '请用 LLMPOD_HOME 指定可写、可执行的持久目录。'
 export LLMPOD_HOME="$PWD"
+[[ $PWD != / ]] || fail '请使用独立安装目录。'
+for item in src runtime bin tmp tmp/install data .env; do
+    [[ ! -L $item ]] || fail "拒绝使用符号链接 $item"
+done
+# Check before replacing even the root entry or recovering an interrupted rename.
+protect_path() {
+    case "$1/" in
+        "$PWD/src/"*|"$PWD/runtime/"*|"$PWD/bin/"*|"$PWD/tmp/install/"*)
+            fail "程序目录下有挂载点或数据目录 $1，取消安装。" ;;
+    esac
+}
+while read -r _ _ _ _ mount _; do
+    printf -v mount '%b' "$mount"
+    protect_path "$mount"
+done < /proc/self/mountinfo
+for item in "${LLMPOD_MODEL_STORE_DIR:-models}" models udocker logs; do
+    path=$(realpath -m -- "$item") || fail "无法解析数据目录 $item"
+    protect_path "$path"
+done
+# Refuse an unrelated directory before writing a launcher, lock or staging area.
+if [[ ${LLMPOD_REFRESH_RUNTIME:-0} == 1 && ! -f tmp/install/pending ]]; then
+    [[ -f src/llmpod/apps/node/app.py && -f runtime/ID && -f src/RUNTIME && -f .env ]] ||
+        fail '无法确认已有 LLMPod 安装，取消替换。'
+    [[ $(<runtime/ID) =~ ^[0-9a-f]{64}$ && $(<src/RUNTIME) == "$(<runtime/ID)" ]] ||
+        fail '运行环境与源码不匹配，取消替换。'
+fi
 installer=(/bin/bash -s -- current)
 if (( EUID == 0 )); then
     # Keep the privileged entry outside all user-replaceable program paths.
@@ -99,19 +125,82 @@ restore_install() {
     done
     unlink tmp/install/pending
 }
-restore_install
-if [[ -x $entry && $refresh != 1 ]]; then start_node; fi
+if [[ -e tmp/install ]]; then
+    [[ -d tmp/install && -O tmp/install && -f tmp/install/.llmpod && ! -L tmp/install/old ]] ||
+        fail '暂存目录不属于 LLMPod，取消安装。'
+    restore_install
+fi
+check_install() {
+    local item id
+    [[ -x $entry && ! -L $entry && -f .env && -f src/llmpod/apps/node/app.py &&
+       -f src/VERSION && -f src/RUNTIME && -f runtime/ID && -x runtime/python/bin/python3 &&
+       -f ${entry%/*}/launcher.py && -f runtime/BUILD && -x runtime/tools/bin/udocker ]] ||
+        fail '无法确认已有 LLMPod 安装，取消替换。'
+    id=$(<runtime/ID)
+    [[ $id =~ ^[0-9a-f]{64}$ && $(<src/RUNTIME) == "$id" ]] ||
+        fail '运行环境与源码不匹配，取消替换。'
+    for item in "${programs[@]}"; do
+        [[ -O $item && -d $item && ! -L $item ]] || fail "安装目录属主或类型异常 $item"
+    done
+    # Only the distribution's program entries may be replaced.
+    shopt -s dotglob nullglob
+    for item in src/* runtime/* "${entry%/*}"/*; do
+        case "$item" in
+            src/.lock|src/VERSION|src/RUNTIME|src/llmpod|src/llmpod-*.dist-info|\
+            runtime/ID|runtime/BUILD|runtime/NOTICES|runtime/python|runtime/tools|\
+            "$entry"|"${entry%/*}/launcher.py"|"${entry%/*}/native_cli.py") ;;
+            runtime/bin) [[ $entry == runtime/bin/* ]] || fail "存在非程序文件 $item" ;;
+            *) fail "存在非程序文件 $item，取消替换。" ;;
+        esac
+    done
+    shopt -u dotglob nullglob
+}
+write_config() {
+    if [[ -f data/decommissioned && ! -s data/node_id ]]; then
+        echo '已注销，将使用新引导命令重新登记。'
+    elif [[ -e .env ]]; then
+        # Migrate an existing installation without rotating its registration.
+        if [[ $refresh == 1 ]] && ! grep -q '^LLMPOD_UDOCKER_MODEL_ROOT=' .env; then
+            cat >> .env <<'LLMPOD_MODEL_ROOT'
+
+LLMPOD_UDOCKER_MODEL_ROOT={{model_dir}}
+LLMPOD_MODEL_ROOT
+        fi
+        return
+    fi
+    local config
+    config=$(mktemp data/.node-env.XXXXXXXX)
+    cat > "$config" <<'LLMPOD_CONFIG'
+LLMPOD_NODE_MANAGER_URL={{manager_ws_url}}
+LLMPOD_NODE_NETWORK_MODE={{network_mode}}
+LLMPOD_NODE_CLUSTER_ID={{cluster_id}}
+LLMPOD_NODE_TOKEN={{node_token}}
+LLMPOD_NODE_BOOTSTRAP_TOKEN={{bootstrap_token}}
+LLMPOD_NODE_ADVERTISE_IP={{node_ip}}
+LLMPOD_NODE_RELEASE_URL={{release_url}}
+LLMPOD_UDOCKER_MODEL_ROOT={{model_dir}}
+LLMPOD_CONFIG
+    if [[ -f .env ]]; then
+        # Keep local tuning, drop only the previous registration's settings.
+        sed -E '/^(LLMPOD_NODE_(MANAGER_URL|NETWORK_MODE|CLUSTER_ID|TOKEN|BOOTSTRAP_TOKEN|ADVERTISE_IP|RELEASE_URL|ID)|LLMPOD_UDOCKER_MODEL_ROOT)=/d' .env >> "$config"
+    fi
+    mv -T "$config" .env
+    if [[ -f data/decommissioned ]]; then unlink data/decommissioned; fi
+}
+if [[ -x $entry && $refresh != 1 ]]; then
+    if [[ -f data/decommissioned ]]; then check_install; write_config; fi
+    start_node
+fi
 if [[ $refresh == 1 ]]; then
+    check_install
     [[ ! -e data/upgrade-pending.json && ! -e data/upgrade-request.json ]] || fail '请先启动节点完成上次升级恢复。'
-    if [[ -x runtime/python/bin/python3 ]]; then
-        runtime/python/bin/python3 -I -B - <<'PY'
+    runtime/python/bin/python3 -I -B - <<'PY'
 from pathlib import Path
 from llmpod.apps.node.deployers.udocker import _Run, _running
 for path in Path("udocker/.llmpod/workloads").glob("*/run.json"):
     if _running(_Run.model_validate_json(path.read_bytes())):
         raise SystemExit("请先停止推理实例，再更新运行环境。")
 PY
-    fi
 elif [[ -e src || -e runtime || ( $1 != dedicated && -e bin ) ]]; then
     fail '安装目录已有程序文件，请先检查目录。'
 fi
@@ -119,6 +208,8 @@ fi
 # All extraction takes place in a private staging directory. Only program
 # directories are moved. Never replace the mount root or a model/data directory.
 if [[ -d tmp/install ]]; then rm -r -- tmp/install; fi
+mkdir -m700 tmp/install
+touch tmp/install/.llmpod
 mkdir -m700 -p tmp/install/{new,old} udocker models logs
 trap 'restore_install' EXIT
 fetch() {
@@ -151,24 +242,14 @@ printf '%s\n' "$runtime_id" > tmp/install/new/runtime/ID
 from llmpod.apps.node.app import main
 if llmpod.__version__ != sys.argv[1]: raise SystemExit("源码版本不匹配")' "$version"
 )
-if [[ ! -e .env ]]; then
-    cat > tmp/install/node.env <<'LLMPOD_CONFIG'
-LLMPOD_NODE_MANAGER_URL={{manager_ws_url}}
-LLMPOD_NODE_NETWORK_MODE={{network_mode}}
-LLMPOD_NODE_CLUSTER_ID={{cluster_id}}
-LLMPOD_NODE_TOKEN={{node_token}}
-LLMPOD_NODE_BOOTSTRAP_TOKEN={{bootstrap_token}}
-LLMPOD_NODE_ADVERTISE_IP={{node_ip}}
-LLMPOD_NODE_RELEASE_URL={{release_url}}
-LLMPOD_CONFIG
-    mv -T tmp/install/node.env .env
-fi
 if [[ $1 == dedicated ]]; then mv -T tmp/install/new/bin tmp/install/new/runtime/bin; fi
+if [[ $refresh == 1 ]]; then check_install; fi
 touch tmp/install/pending
 for name in "${programs[@]}"; do
     if [[ -d $name ]]; then mv -T "$name" "tmp/install/old/$name"; else touch "tmp/install/absent-$name"; fi
     mv -T "tmp/install/new/$name" "$name"
 done
+write_config
 unlink tmp/install/pending
 trap - EXIT
 rm -r -- tmp/install

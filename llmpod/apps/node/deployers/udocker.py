@@ -13,7 +13,9 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
@@ -23,6 +25,8 @@ from pydantic import BaseModel, Field, ValidationError
 
 from llmpod.apps.node.deployers.base import Deployer
 from llmpod.apps.node.exceptions import ContainerGone, TaskCancelled, TaskExecutionError
+from llmpod.apps.node.ops.model_dir import model_host_path
+from llmpod.config.settings import settings
 from llmpod.tunnel.schemas import ContainerState, ContainerSummary, DeployResult, DeploySpec, RemoveResult, StopResult
 
 _NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,199}")
@@ -70,9 +74,10 @@ def _read_record(path: Path, model: type[_Record]) -> _Record | None:
 
 
 @asynccontextmanager
-async def _locked(path: Path) -> AsyncIterator[int]:
+async def _locked(path: Path, cancel_event: asyncio.Event | None = None) -> AsyncIterator[int]:
     with path.open("a+b") as lock:
         while True:
+            _cancelled(cancel_event)
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
@@ -94,7 +99,16 @@ def _boot_id() -> str:
     return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
 
 
+def _service_running(run: _Run) -> bool:
+    """Only the supervisor waiting for the engine can attest to service liveness."""
+    if run.exit_code is not None or run.boot != _boot_id():
+        return False
+    leader = _proc_identity(run.pid)
+    return leader is not None and leader[0] not in ("Z", "X") and leader[1:] == (run.pid, run.pid, run.start)
+
+
 def _running(run: _Run) -> bool:
+    """Process group still needs cleanup, including orphaned workers."""
     if run.boot != _boot_id():
         return False
     leader = _proc_identity(run.pid)
@@ -207,13 +221,16 @@ class UDockerDeployer(Deployer):
             raise TaskExecutionError("无效的 udocker workload 名称")
         return self.runtime_dir / name
 
-    async def _cli(self, *args: str, cancel_event: asyncio.Event | None = None) -> str:
+    async def _cli(self, *args: str, cancel_event: asyncio.Event | None = None, containers: Path | None = None) -> str:
         _cancelled(cancel_event)
+        env = self._env()
+        if containers is not None:
+            env["UDOCKER_CONTAINERS"] = str(containers)
         try:
             proc = await asyncio.create_subprocess_exec(
                 self.executable,
                 *args,
-                env=self._env(),
+                env=env,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
@@ -285,6 +302,9 @@ class UDockerDeployer(Deployer):
                 blobs = [(f"sha256:{digest}", None, f"{digest}.layer") for digest in reversed(ancestry)]
             else:
                 return None
+            # A same-size rewrite within one filesystem timestamp tick may
+            # leave both ctime and mtime unchanged. Cache only settled layers.
+            cache_before_ns = time.time_ns() - 1_000_000_000
             for digest, size, filename in blobs:
                 algorithm, _, value = digest.partition(":")
                 if algorithm != "sha256" or not _SHA256.fullmatch(value):
@@ -301,7 +321,8 @@ class UDockerDeployer(Deployer):
                     if self._verified_blobs.get(target) != signature:
                         if hashlib.file_digest(stream, "sha256").hexdigest() != value:
                             return None
-                        self._verified_blobs[target] = signature
+                        if info.st_ctime_ns < cache_before_ns:
+                            self._verified_blobs[target] = signature
             raw_config = config_file.read_bytes()
             if (image_dir / "v1").is_file():
                 # OCI archive 导入以无算法前缀的文件名保存 blob。
@@ -336,7 +357,7 @@ class UDockerDeployer(Deployer):
         on_progress: Callable[[int, int], Awaitable[None]] | None = None,
     ) -> None:
         repo, tag = self._image_parts(image)
-        async with _locked(self.state_dir / "repo.lock"):
+        async with _locked(self.state_dir / "repo.lock", cancel_event):
             _cancelled(cancel_event)
             if await asyncio.to_thread(self._read_image, image) is None:
                 await self._cli("pull", f"{repo}:{tag}", cancel_event=cancel_event)
@@ -411,6 +432,7 @@ class UDockerDeployer(Deployer):
         if config.get("User"):
             options.append(f"--user={config['User']}")
         for host, target in (spec.volumes or {}).items():
+            host = model_host_path(host, settings)
             if not Path(host).is_absolute() or not Path(target).is_absolute() or ":" in host or ":" in target:
                 raise TaskExecutionError("udocker 卷须为节点可见的绝对路径")
             options.append(f"--volume={host}:{target}")
@@ -420,8 +442,8 @@ class UDockerDeployer(Deployer):
     def _alias(name: str, key: str) -> str:
         return "lp-" + hashlib.sha256(f"{name}:{key}".encode()).hexdigest()[:32]
 
-    def _instance_id(self, alias: str) -> str | None:
-        path = self.repo / "containers" / alias
+    def _instance_id(self, alias: str, containers: Path | None = None) -> str | None:
+        path = (containers or self.repo / "containers") / alias
         if path.is_symlink():
             instance_id = path.readlink().name
             if _INSTANCE_ID.fullmatch(instance_id):
@@ -450,20 +472,47 @@ class UDockerDeployer(Deployer):
         if instance_id:
             await self._cli("rm", "-f", instance_id)
 
-    async def _prepare_instance(self, spec: DeploySpec, alias: str, nvidia: bool) -> str:
-        await self._remove_instance(alias)
+    async def _create_instance(self, spec: DeploySpec, alias: str, event: asyncio.Event) -> str:
+        # udocker only publishes --name AFTER extracting all layers. A private
+        # containers directory lets us reclaim even an unnamed, partial ROOT
+        # without touching a concurrent manual udocker create.
+        containers = self.repo / "containers"
+        containers.mkdir(exist_ok=True)
+        stage = tempfile.TemporaryDirectory(dir=self.tmp_dir, prefix="create-")
         try:
-            await self._cli("create", f"--name={alias}", spec.image)
-            instance_id = self._instance_id(alias)
+            root = Path(stage.name)
+            await self._cli("create", f"--name={alias}", spec.image, cancel_event=event, containers=root)
+            _cancelled(event)
+            instance_id = self._instance_id(alias, root)
             if instance_id is None:
                 raise TaskExecutionError(f"udocker create 未生成实例 {alias}")
-            container = self.repo / "containers" / instance_id
-            if not (container / "ROOT").is_dir() or not (container / "container.json").is_file():
+            instance = root / instance_id
+            if not (instance / "ROOT").is_dir() or not (instance / "container.json").is_file():
                 raise TaskExecutionError(f"udocker create 未生成完整实例 {alias}")
+            # setup must see the final path (F modes store absolute paths).
+            dest = containers / instance_id
+            if dest.exists() or dest.is_symlink():
+                raise TaskExecutionError(f"udocker 实例 ID 已被占用: {instance_id}")
+            instance.rename(dest)
+            try:
+                (containers / alias).symlink_to(instance_id)
+            except OSError:
+                dest.rename(instance)
+                raise
+            return instance_id
+        finally:
+            await asyncio.to_thread(stage.cleanup)
+
+    async def _prepare_instance(self, spec: DeploySpec, alias: str, nvidia: bool, event: asyncio.Event) -> str:
+        await self._remove_instance(alias)
+        instance_id = await self._create_instance(spec, alias, event)
+        try:
+            container = self.repo / "containers" / instance_id
             options = ["setup", f"--execmode={self.exec_mode}"]
             if nvidia:
                 options.append("--nvidia")
-            await self._cli(*options, instance_id)
+            await self._cli(*options, instance_id, cancel_event=event)
+            _cancelled(event)
             if nvidia and not (container / "nvidia").is_file():
                 raise TaskExecutionError("udocker setup 未检测到 NVIDIA 驱动配置")
             if not self._instance_ready(instance_id, nvidia):
@@ -475,7 +524,6 @@ class UDockerDeployer(Deployer):
 
     async def _launch(self, workdir: Path, lock: int, command: list[str]) -> None:
         path = workdir / "run.json"
-        path.unlink(missing_ok=True)
         try:
             with (workdir / "run.log").open("wb") as logs:
                 process = subprocess.Popen(
@@ -529,13 +577,13 @@ class UDockerDeployer(Deployer):
         workdir = self._workdir(spec.name)
         workdir.mkdir(mode=0o700, exist_ok=True)
         state_path = workdir / "workload.json"
-        async with _locked(workdir / "lock") as lock:
+        async with _locked(workdir / "lock", event) as lock:
             _cancelled(event)
             state = _read_record(state_path, _Workload) or _Workload(labels=spec.labels or {})
             spec_hash = hashlib.sha256(
                 json.dumps(spec.model_dump(), sort_keys=True, separators=(",", ":")).encode()
             ).hexdigest()
-            async with _locked(self.state_dir / "repo.lock"):
+            async with _locked(self.state_dir / "repo.lock", event):
                 _cancelled(event)
                 image = await asyncio.to_thread(self._read_image, spec.image)
                 _cancelled(event)
@@ -547,28 +595,28 @@ class UDockerDeployer(Deployer):
                 alias = self._alias(spec.name, key)
                 instance_id = state.instances.get(key)
                 found_id = self._instance_id(alias)
-                if instance_id is not None and self._instance_ready(instance_id, nvidia) and instance_id == found_id:
-                    created = False
-                else:
+                if instance_id is None or instance_id != found_id or not self._instance_ready(instance_id, nvidia):
                     if key not in state.instances and found_id is not None:
                         raise TaskExecutionError(f"udocker 实例别名已被占用: {alias}")
                     if found_id is not None and found_id == instance_id and state.active == key:
                         await self._stop(workdir, 10)
                     state.instances[key] = None
                     _write_json(state_path, state)
-                    instance_id = await self._prepare_instance(spec, alias, nvidia)
+                    try:
+                        instance_id = await self._prepare_instance(spec, alias, nvidia, event)
+                    except TaskCancelled:
+                        del state.instances[key]
+                        if state.active == key:
+                            state.active = state.spec_hash = None
+                        if state.instances:
+                            _write_json(state_path, state)
+                        else:
+                            state_path.unlink()
+                        raise
                     state.instances[key] = instance_id
                     _write_json(state_path, state)
-                    created = True
-            if event.is_set():
-                if created:
-                    async with _locked(self.state_dir / "repo.lock"):
-                        await self._remove_instance(alias)
-                    del state.instances[key]
-                    _write_json(state_path, state)
-                _cancelled(event)
             run = _read_record(workdir / "run.json", _Run)
-            if run is not None and _running(run) and state.active == key and state.spec_hash == spec_hash:
+            if run is not None and _service_running(run) and state.active == key and state.spec_hash == spec_hash:
                 return DeployResult(success=True, container_name=spec.name)
             command, env = self._run_command(spec, config, workdir, instance_id)
             await self._stop(workdir, 10)
@@ -576,6 +624,8 @@ class UDockerDeployer(Deployer):
             with os.fdopen(os.open(workdir / "env", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as stream:
                 for env_key, value in env.items():
                     stream.write(f"{env_key}={value}\n")
+            # Readers must never see a previous run under the next engine's labels.
+            (workdir / "run.json").unlink(missing_ok=True)
             state.active, state.spec_hash = key, spec_hash
             state.labels = spec.labels or {}
             _write_json(state_path, state)
@@ -634,46 +684,57 @@ class UDockerDeployer(Deployer):
         run = _read_record(directory / "run.json", _Run)
         if run is None:
             return ContainerState(Status="created")
-        running = _running(run)
+        running = _service_running(run)
         return ContainerState(
             Status="running" if running else "exited",
             Running=running,
             ExitCode=0 if running else (run.exit_code if run.exit_code is not None else 137),
         )
 
+    @classmethod
+    def _snapshot(cls, directory: Path) -> tuple[_Workload, ContainerState] | None:
+        # Both records are atomically replaced. The writer retires run.json
+        # before switching labels. Retry if the workload changed across a read.
+        path = directory / "workload.json"
+        for _ in range(3):
+            workload = _read_record(path, _Workload)
+            if workload is None:
+                return None
+            status = cls._state(directory)
+            if workload == _read_record(path, _Workload):
+                return workload, status
+        raise TaskExecutionError(f"udocker 实例状态正在切换: {directory.name}")
+
     async def inspect(self, name: str) -> ContainerState:
-        directory = self._workdir(name)
-        if not directory.is_dir():
+        snapshot = self._snapshot(self._workdir(name))
+        if snapshot is None:
             raise ContainerGone(f"udocker 实例不存在: {name}")
-        async with _locked(directory / "lock"):
-            if _read_record(directory / "workload.json", _Workload) is None:
-                raise ContainerGone(f"udocker 实例不存在: {name}")
-            return self._state(directory)
+        return snapshot[1]
 
     async def list(self, label_filter: list[str] | None = None, all: bool = True) -> list[ContainerSummary]:
         results = []
         for directory in self.runtime_dir.iterdir():
             if not directory.is_dir():
                 continue
-            async with _locked(directory / "lock"):
-                state = _read_record(directory / "workload.json", _Workload)
-                if state is None:
-                    continue
-                for label in label_filter or []:
-                    key, separator, value = label.partition("=")
-                    if key not in state.labels or (separator and state.labels[key] != value):
-                        break
-                else:
-                    status = self._state(directory)
-                    if all or status.Running:
-                        results.append(
-                            ContainerSummary(
-                                name=directory.name,
-                                id=state.instances.get(state.active) or "",
-                                state=status.Status,
-                                labels=state.labels,
-                            )
-                        )
+            snapshot = self._snapshot(directory)
+            if snapshot is None:
+                continue
+            state, status = snapshot
+            if not all and not status.Running:
+                continue
+            for label in label_filter or []:
+                key, separator, value = label.partition("=")
+                if key not in state.labels or (separator and state.labels[key] != value):
+                    break
+            else:
+                results.append(
+                    ContainerSummary(
+                        name=directory.name,
+                        id=state.instances.get(state.active) or "",
+                        state=status.Status,
+                        labels=state.labels,
+                    )
+                )
         return results
 
     async def logs(self, name: str, tail: int = 200) -> str:

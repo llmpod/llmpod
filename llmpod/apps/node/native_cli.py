@@ -213,6 +213,7 @@ def _uninstall(install, lock, confirmed):
     # Reuse the offline installer's interrupted-rename recovery protocol.
     stage = home / "tmp/install"
     stage.mkdir(mode=0o700)
+    (stage / ".llmpod").touch()
     (stage / "old").mkdir()
     pending = stage / "pending"
     pending.touch()

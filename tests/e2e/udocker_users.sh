@@ -8,6 +8,7 @@ test -r "$dist/llmpod-node-$version-src.tar.gz"
 work=$(mktemp -d)
 trap 'rm -r -- "$work"' EXIT
 chmod 755 "$work"
+install -m644 tests/e2e/udocker_decommission.py "$work/"
 cat > "$work/curl" <<'SH'
 #!/bin/bash
 set -eu
@@ -44,18 +45,28 @@ r scripts/udocker/root-launcher
 d
 }' -e "s/{{node_version}}/$version/g" -e 's|{{release_url}}|https://test.invalid|g' \
     -e 's|{{manager_ws_url}}|ws://127.0.0.1:1/ws/node|g' -e 's/{{cluster_id}}/1/g' -e 's/{{network_mode}}/tunnel/g' \
-    -e 's/{{node_ip}}//g' -e 's/{{node_token}}/test-only/g' -e 's/{{bootstrap_token}}/test-only/g' \
+    -e 's|{{model_dir}}|/data/models|g' -e 's/{{node_ip}}//g' -e 's/{{node_token}}/test-only/g' -e 's/{{bootstrap_token}}/test-only/g' \
     scripts/udocker/addnode.sh > "$work/install"
 chmod 644 "$work/install"
 for account in 0:0 1000:1000 12345:23456; do
     opts=()
     if [[ $account != 0:0 ]]; then opts+=(--cap-drop ALL); fi
     if [[ $account == 12345:* ]]; then opts+=(--tmpfs /opt/llmpod:exec,uid=12345,gid=23456); fi
+    opts+=(-v "$work:/tmp/protected/src/volume:ro")
     docker run --rm --network none --user "$account" "${opts[@]}" --security-opt no-new-privileges \
         -v "$work:/fixture:ro" -v "$dist:/dist:ro" -i ubuntu:24.04 bash -seu <<'SH'
 set -o pipefail
 trap 'echo "Failure on line $LINENO" >&2' ERR
 export PATH=/fixture:$PATH
+if LLMPOD_HOME=/tmp/protected LLMPOD_REFRESH_RUNTIME=1 bash < /fixture/install > /tmp/error 2>&1; then exit 1; fi
+grep -q '挂载点' /tmp/error
+if (( EUID != 0 )); then
+    mkdir -p /tmp/project/{src,bin,runtime}
+    echo important > /tmp/project/src/user-code
+    if LLMPOD_HOME=/tmp/project LLMPOD_REFRESH_RUNTIME=1 bash < /fixture/install > /tmp/error 2>&1; then exit 1; fi
+    grep -q '已有 LLMPod 安装' /tmp/error
+    grep -q important /tmp/project/src/user-code
+fi
 bash < /fixture/install > /tmp/install.log
 dir=/opt/llmpod
 case $EUID in
@@ -109,6 +120,21 @@ expect_error 1 llmpod-node uninstall --yes
 grep -q '托管推理' /tmp/error
 alive
 probe stop
+refresh() { LLMPOD_HOME="$dir" LLMPOD_REFRESH_RUNTIME=1 bash < /fixture/install; }
+LLMPOD_MODEL_STORE_DIR="$dir/src/models" expect_error 1 refresh
+grep -q '数据目录' /tmp/error
+touch src/user-file
+expect_error 1 refresh
+grep -q '非程序文件' /tmp/error
+unlink src/user-file
+cp runtime/ID /tmp/runtime-id
+echo invalid > runtime/ID
+expect_error 1 refresh
+grep -q '运行环境与源码不匹配' /tmp/error
+cat /tmp/runtime-id > runtime/ID
+refresh > /tmp/refresh.log
+llmpod-node stop
+sha256sum -c /tmp/keep
 LLMPOD_MODEL_STORE_DIR="$dir/src/models" expect_error 1 llmpod-node uninstall --yes
 grep -q '模型目录' /tmp/error
 mv udocker/lib/VERSION udocker/lib/VERSION.saved
@@ -138,6 +164,10 @@ expect_error 1 llmpod-node restart
 llmpod-node stop
 wait "$foreground" || test "$?" = 143
 expect_error 3 llmpod-node status
+if (( EUID == 1000 )); then
+    PATH="$dir/runtime/tools/bin:$PATH" LLMPOD_DEPLOYER_TYPE=udocker LLMPOD_MODEL_STORE_DIR="$dir/models" \
+        runtime/python/bin/python3 -I -B /fixture/udocker_decommission.py || { tail -60 logs/node.log; exit 1; }
+fi
 echo "CLI lifecycle OK ($EUID)"
 SH
 done

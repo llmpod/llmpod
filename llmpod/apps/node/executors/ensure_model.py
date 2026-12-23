@@ -28,6 +28,7 @@ from typing import Awaitable, Callable
 
 from llmpod.apps.node.executors.base import Executor, ReconcileResult, ReportFn, parse_payload
 from llmpod.apps.node.models import LocalTask
+from llmpod.apps.node.ops.model_dir import model_host_path
 from llmpod.tunnel.schemas import MANIFEST_FILE_NAME, EnsureModelPayload
 from llmpod.config.settings import settings
 from llmpod.config.constants import EnsureModelStage, TaskStatus
@@ -76,6 +77,14 @@ class EnsureModelExecutor(Executor):
             NODE_DOWNLOAD_RETRY_BACKOFF if download_retry_backoff is None else download_retry_backoff
         )
 
+    def _local_dir(self, payload: EnsureModelPayload) -> Path:
+        return Path(model_host_path(payload.local_dir, settings, store_dir=self._store_dir))
+
+    @staticmethod
+    def _model_path(payload: EnsureModelPayload, local_dir: Path, verified: str) -> str:
+        # 集群路径也用于多机 TP、mmproj 配套件及推理容器的挂载目标。
+        return str(Path(payload.local_dir) / Path(verified).relative_to(local_dir))
+
     async def execute(
         self,
         task: LocalTask,
@@ -89,7 +98,6 @@ class EnsureModelExecutor(Executor):
             await report(TaskStatus.FAILED, message="ENSURE_MODEL 配方无效")
             return
         raw_dir = payload.local_dir or ""
-        local_dir = Path(raw_dir)
         # source 在 _default_downloader 内按 payload 取（execute 不再用 source 分流）
         source_kind = payload.source_kind or "unknown"
         source_subpath = payload.source_subpath
@@ -101,14 +109,17 @@ class EnsureModelExecutor(Executor):
             await report(TaskStatus.FAILED, message="ENSURE_MODEL 缺 local_dir")
             return
 
-        # 进度上报经包装：统一注入冻结local_dir（node 实际落盘目录）——manager
+        local_dir = self._local_dir(payload)
+        # 进度上报经包装：统一注入冻结的集群 local_dir——manager
         # 投影读 extra["local_dir"] 写 node_model.local_dir。downloader 与
         # cancel-checkpoint 复用同一包装，保证每条 task_event 都带冻结键。
         _raw_report = report
 
         async def _report(status, progress=0, *, stage=None, message=None, extra=None):
             ex = dict(extra or {})
-            ex.setdefault("local_dir", str(local_dir))
+            ex["local_dir"] = raw_dir
+            if ex.get("model_path"):
+                ex["model_path"] = self._model_path(payload, local_dir, ex["model_path"])
             await _raw_report(status, progress, stage=stage, message=message, extra=ex)
 
         # 1. check existing（重启恢复 / 重复下发短路；无需 secrets）
@@ -136,7 +147,7 @@ class EnsureModelExecutor(Executor):
         if await self._abort_if_cancelled(cancel_event, _report, local_dir):
             return
         # 3. 磁盘预检
-        if not self._has_free_space(payload.total_bytes):
+        if not self._has_free_space(payload.total_bytes, local_dir):
             await _report(TaskStatus.FAILED, message=f"INSUFFICIENT_DISK: 剩余空间 < {self._min_free_gb}GB")
             return
 
@@ -209,19 +220,21 @@ class EnsureModelExecutor(Executor):
         raw_dir = payload.local_dir or ""
         if not raw_dir:  # 按原始串判空（bool(Path("")) 为 True）
             return None
+        local_dir = self._local_dir(payload)
         path = _verify_existing(
-            Path(raw_dir), payload.source_kind or "unknown", payload.source_subpath, payload.extra_files
+            local_dir, payload.source_kind or "unknown", payload.source_subpath, payload.extra_files
         )
         if not path:
             return None
-        return ReconcileResult(TaskStatus.SUCCESS, extra={"model_path": path})
+        return ReconcileResult(
+            TaskStatus.SUCCESS, extra={"model_path": self._model_path(payload, local_dir, path), "local_dir": raw_dir}
+        )
 
     async def on_cancel(self, task: LocalTask) -> None:
         """取消收口：清 .part 中间残留（rmtree/rglob 走线程池，不卡事件循环）。"""
         payload = parse_payload(task, EnsureModelPayload)
-        raw_dir = (payload.local_dir if payload else "") or ""
-        if raw_dir:  # 按原始串判空（Path("")→"."，避免扫 CWD）
-            await asyncio.to_thread(_cleanup_part, Path(raw_dir))
+        if payload and payload.local_dir:
+            await asyncio.to_thread(_cleanup_part, self._local_dir(payload))
 
     # ---- cancel checkpoint ----
 
@@ -246,10 +259,13 @@ class EnsureModelExecutor(Executor):
             return floor
         return max(floor, int(total_bytes * self._SIZE_RESERVE_FACTOR) + self._SIZE_RESERVE_MARGIN_BYTES)
 
-    def _has_free_space(self, total_bytes: int | None = None) -> bool:
+    def _has_free_space(self, total_bytes: int | None = None, local_dir: Path | None = None) -> bool:
         need = self._required_free_bytes(total_bytes)
         try:
-            usage = shutil.disk_usage(self._store_dir)
+            directory = local_dir or Path(self._store_dir)
+            while directory.parent != directory and not directory.exists():
+                directory = directory.parent
+            usage = shutil.disk_usage(directory)
         except OSError:
             return True  # 路径暂不存在：不阻断（下载步骤会创建并暴露真因）
         return usage.free >= need

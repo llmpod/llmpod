@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 
 from llmpod.config.settings import settings
+from llmpod.core.async_cleanup import finish_cleanup
 from llmpod.core.exceptions import ConfigError
 from llmpod.core.logging import setup_logging
 from llmpod.core.node_auth import read_node_token
@@ -24,6 +25,27 @@ from llmpod.apps.node.deployers.udocker import UDockerDeployer
 log = logging.getLogger("llmpod.apps.node")
 
 
+async def _finish_decommission(deployer: UDockerDeployer, store, id_path: Path) -> None:
+    """A pending marker blocks reconnect and makes interrupted cleanup retryable."""
+    from llmpod.utils.docker_naming import LABEL_MANAGED, LABEL_NODE_ID
+
+    pending = id_path.with_name("decommission-pending")
+    node_id = pending.read_text().strip()
+    id_path.unlink(missing_ok=True)
+    for instance in await deployer.list(label_filter=[f"{LABEL_MANAGED}=true"], all=True):
+        owner = instance.labels.get(LABEL_NODE_ID)
+        if owner and owner != node_id:
+            continue
+        await deployer.remove(instance.name, force=True)
+    await store.init()
+    try:
+        await store.forget_node(node_id)
+    finally:
+        await store.close()
+    pending.replace(id_path.with_name("decommissioned"))
+    log.info("已注销节点 %s，保留模型和镜像层。请使用新添加节点命令重新登记。", node_id)
+
+
 async def main():
     """Node 主入口函数。"""
     setup_logging(settings.log_level)
@@ -32,8 +54,8 @@ async def main():
 
     # Node ID：首次注册时由 Manager 生成的 UUID，持久化到 node_id_file。
     # 优先级：环境变量 LLMPOD_NODE_ID > 本地文件 > 空（首次注册，等待 Manager 分配）
+    id_path = Path(settings.node_id_file)
     if not settings.node_id:
-        id_path = Path(settings.node_id_file)
         if id_path.exists():
             settings.node_id = id_path.read_text().strip()
             log.info("Reusing registered node_id from %s: %s", settings.node_id_file, settings.node_id)
@@ -71,6 +93,14 @@ async def main():
     from llmpod.tunnel.schemas.system import REGISTER_NACK_DECOMMISSIONED
 
     task_store = TaskStore(settings.node_task_db)
+    if udocker is not None:
+        if id_path.with_name("decommission-pending").exists():
+            await _finish_decommission(udocker, task_store, id_path)
+            return
+        if id_path.with_name("decommissioned").exists():
+            log.warning("节点已注销，请使用新添加节点命令重新登记。")
+            return
+
     from llmpod.apps.node.engine_proxy import EngineProxyService, ControlAdapter, DataLink
 
     engine_proxy = EngineProxyService(deployer, lambda: client.node_id, task_store)
@@ -133,19 +163,31 @@ async def main():
     decommissioned = False
 
     async def _on_decommission(params: dict) -> None:
-        await data_link.suspend()
+        nonlocal decommissioned
         if upgrader is not None:
+            await data_link.suspend()
             await upgrader.self_destruct("decommission")
             return
-
-        from llmpod.utils.docker_naming import LABEL_MANAGED
-
-        nonlocal decommissioned
-        await node_agent.suspend_for_upgrade()
-        for instance in await deployer.list(label_filter=[f"{LABEL_MANAGED}=true"], all=False):
-            await deployer.stop(instance.name)
+        if decommissioned:
+            return
+        # Persist intent before closing the channel. The Manager can reject
+        # every subsequent connection once the node record has been deleted.
+        id_path.parent.mkdir(parents=True, exist_ok=True)
+        id_path.with_name("decommission-pending").write_text(client.node_id)
         decommissioned = True
         main_task.cancel()
+
+    async def _retire_native() -> None:
+        if native is not None:
+            if native.task is not None:
+                native.task.cancel()
+                await asyncio.gather(native.task, return_exceptions=True)
+            # A trial version must never roll back to the retired identity.
+            native.install.pending.unlink(missing_ok=True)
+            native.install.request.unlink(missing_ok=True)
+            native.install.result.unlink(missing_ok=True)
+        await node_agent.suspend_for_upgrade()
+        await _finish_decommission(udocker, task_store, id_path)
 
     async def _on_register_nack(params: dict) -> None:
         reason = str(params.get("reason") or "")
@@ -240,7 +282,9 @@ async def main():
         await data_link.stop()
         await engine_proxy.aclose()
         await background_tasks.stop()
-        if native is not None:
+        if decommissioned:
+            await finish_cleanup(_retire_native())
+        elif native is not None:
             await task_store.close()
     if switching and not decommissioned:
         from llmpod.apps.node.native_launcher import SWITCH

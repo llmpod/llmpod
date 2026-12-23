@@ -12,7 +12,7 @@ from __future__ import annotations
 import logging
 import os
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from llmpod.apps.node.models import LocalTask, NodeBase
@@ -137,6 +137,12 @@ class TaskStore:
             if last_error is not None:
                 t.last_error = last_error
             await s.commit()
+
+    async def forget_node(self, node_id: str) -> None:
+        """注销后不向新节点同步旧任务，也不重放中断的部署。"""
+        async with self._session() as session:
+            await session.execute(delete(LocalTask).where(LocalTask.node_id == node_id))
+            await session.commit()
 
     async def delete(self, task_id: str) -> None:
         async with self._session() as s:
