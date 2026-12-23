@@ -101,10 +101,17 @@ echo "LLMPod 安装目录 $LLMPOD_HOME，运行 UID $EUID"
 version='{{node_version}}'
 base='{{release_url}}'
 refresh=${LLMPOD_REFRESH_RUNTIME:-0}
+model_store_dir=${LLMPOD_MODEL_STORE_DIR:-}
+[[ $model_store_dir != *$'\n'* ]] || fail 'LLMPOD_MODEL_STORE_DIR 不能包含换行'
 [[ ! -L current && ! -L supervisor ]] || fail '检测到旧实验包，请保留原卷并先迁移，不能原地覆盖。'
 mkdir -p data tmp
 exec 9>>data/launcher.lock
-flock -n 9 || fail '节点正在运行。日常升级请使用管理端的升级按钮。'
+if ! flock -n 9; then
+    if [[ ${LLMPOD_REFRESH_RUNTIME:-0} == 1 ]]; then
+        fail '节点或推理进程仍在占用安装目录，请先停止节点后再更新运行环境。'
+    fi
+    fail '节点正在运行。日常升级请使用管理端的升级按钮。'
+fi
 start_node() {
     printf '管理命令 %q --help\n' "$LLMPOD_HOME/bin/llmpod-node"
     exec 9>&-
@@ -166,6 +173,9 @@ write_config() {
 LLMPOD_UDOCKER_MODEL_ROOT={{model_dir}}
 LLMPOD_MODEL_ROOT
         fi
+        if [[ -n ${model_store_dir:-} ]] && ! grep -q '^LLMPOD_MODEL_STORE_DIR=' .env; then
+            printf 'LLMPOD_MODEL_STORE_DIR=%s\n' "$model_store_dir" >> .env
+        fi
         return
     fi
     local config
@@ -180,9 +190,18 @@ LLMPOD_NODE_ADVERTISE_IP={{node_ip}}
 LLMPOD_NODE_RELEASE_URL={{release_url}}
 LLMPOD_UDOCKER_MODEL_ROOT={{model_dir}}
 LLMPOD_CONFIG
+    if [[ -n ${model_store_dir:-} ]]; then
+        printf 'LLMPOD_MODEL_STORE_DIR=%s\n' "$model_store_dir" >> "$config"
+    fi
     if [[ -f .env ]]; then
         # Keep local tuning, drop only the previous registration's settings.
         sed -E '/^(LLMPOD_NODE_(MANAGER_URL|NETWORK_MODE|CLUSTER_ID|TOKEN|BOOTSTRAP_TOKEN|ADVERTISE_IP|RELEASE_URL|ID)|LLMPOD_UDOCKER_MODEL_ROOT)=/d' .env >> "$config"
+    fi
+    if [[ -n ${model_store_dir:-} ]]; then
+        # 引导时指定的模型卷写入 .env，后续 llmpod-node start 不必依赖当前 shell 环境。
+        awk -v key='LLMPOD_MODEL_STORE_DIR=' 'index($0, key) != 1' "$config" > "$config.tmp"
+        printf 'LLMPOD_MODEL_STORE_DIR=%s\n' "$model_store_dir" >> "$config.tmp"
+        mv -T "$config.tmp" "$config"
     fi
     mv -T "$config" .env
     if [[ -f data/decommissioned ]]; then unlink data/decommissioned; fi
@@ -194,13 +213,6 @@ fi
 if [[ $refresh == 1 ]]; then
     check_install
     [[ ! -e data/upgrade-pending.json && ! -e data/upgrade-request.json ]] || fail '请先启动节点完成上次升级恢复。'
-    runtime/python/bin/python3 -I -B - <<'PY'
-from pathlib import Path
-from llmpod.apps.node.deployers.udocker import _Run, _running
-for path in Path("udocker/.llmpod/workloads").glob("*/run.json"):
-    if _running(_Run.model_validate_json(path.read_bytes())):
-        raise SystemExit("请先停止推理实例，再更新运行环境。")
-PY
 elif [[ -e src || -e runtime || ( $1 != dedicated && -e bin ) ]]; then
     fail '安装目录已有程序文件，请先检查目录。'
 fi
@@ -243,7 +255,16 @@ from llmpod.apps.node.app import main
 if llmpod.__version__ != sys.argv[1]: raise SystemExit("源码版本不匹配")' "$version"
 )
 if [[ $1 == dedicated ]]; then mv -T tmp/install/new/bin tmp/install/new/runtime/bin; fi
-if [[ $refresh == 1 ]]; then check_install; fi
+if [[ $refresh == 1 ]]; then
+    tmp/install/new/runtime/python/bin/python3 -I -B - <<'PY'
+from pathlib import Path
+from llmpod.apps.node.deployers.udocker import _Run, _running
+for path in Path("udocker/.llmpod/workloads").glob("*/run.json"):
+    if _running(_Run.model_validate_json(path.read_bytes())):
+        raise SystemExit("请先停止推理实例，再更新运行环境。")
+PY
+    check_install
+fi
 touch tmp/install/pending
 for name in "${programs[@]}"; do
     if [[ -d $name ]]; then mv -T "$name" "tmp/install/old/$name"; else touch "tmp/install/absent-$name"; fi

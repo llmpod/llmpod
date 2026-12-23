@@ -18,6 +18,9 @@ export LLMPOD_UDOCKER_REPO_DIR="$LLMPOD_HOME/udocker" LLMPOD_UDOCKER_EXEC_MODE="
 export UDOCKER_DIR="$LLMPOD_UDOCKER_REPO_DIR" UDOCKER_TARBALL="$base/tools/udocker-englib-1.2.11.tar.gz"
 export LLMPOD_NODE_ID_FILE="$LLMPOD_HOME/data/node_id" LLMPOD_NODE_TASK_DB="$LLMPOD_HOME/data/node_tasks.db"
 export LLMPOD_NODE_TOKEN_FILE="$LLMPOD_HOME/data/node_token"
+if [[ -z ${LLMPOD_MODEL_STORE_DIR:-} ]]; then
+    LLMPOD_MODEL_STORE_DIR=$(sed -n 's/^LLMPOD_MODEL_STORE_DIR=//p' .env 2>/dev/null | tail -n 1)
+fi
 export LLMPOD_MODEL_STORE_DIR="${LLMPOD_MODEL_STORE_DIR:-$LLMPOD_HOME/models}"
 if [[ -z ${HOME:-} || ! -w $HOME || ! -x $HOME ]]; then
     export HOME="$LLMPOD_HOME/data/home"

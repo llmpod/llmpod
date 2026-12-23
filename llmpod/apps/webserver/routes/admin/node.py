@@ -377,15 +377,26 @@ async def mint_bootstrap_token_endpoint(
     ttl = request.ttl if request.ttl is not None else settings.bootstrap_token_ttl
     ttl = max(60, min(int(ttl), settings.bootstrap_token_max_ttl))
 
-    # 引导参数只作为目标机安装时的默认值。
-    params = BootstrapNodeParams.from_raw(
-        node_ip=request.node_ip,
-        container_name=request.container_name,
-        data_volume=request.data_volume,
-        model_host_dir=request.model_host_dir,
-        extra_mounts=request.extra_mounts,
-        image=request.image,
-    )
+    # 引导参数只作为目标机安装时的默认值。udocker 安装的容器、卷和挂载由外层平台分配，
+    # 不校验也不拼进 URL；携带这些 Docker 专用参数会被明确拒绝。
+    if request.deployer == "udocker":
+        if any(
+            getattr(request, name) is not None
+            for name in ("container_name", "data_volume", "model_host_dir", "extra_mounts", "image")
+        ):
+            raise LLMPodValidationError(
+                "udocker 安装不支持 container_name / data_volume / model_host_dir / extra_mounts / image"
+            )
+        params = BootstrapNodeParams.from_raw(node_ip=request.node_ip)
+    else:
+        params = BootstrapNodeParams.from_raw(
+            node_ip=request.node_ip,
+            container_name=request.container_name,
+            data_volume=request.data_volume,
+            model_host_dir=request.model_host_dir,
+            extra_mounts=request.extra_mounts,
+            image=request.image,
+        )
     token, exp = mint_bootstrap_token(
         bootstrap_signing_key(settings), request.cluster_id, ttl, network_mode=request.network_mode
     )

@@ -74,12 +74,13 @@ def _read_record(path: Path, model: type[_Record]) -> _Record | None:
 
 
 @asynccontextmanager
-async def _locked(path: Path, cancel_event: asyncio.Event | None = None) -> AsyncIterator[int]:
+async def _locked(path: Path, cancel_event: asyncio.Event | None = None, *, shared: bool = False) -> AsyncIterator[int]:
+    mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
     with path.open("a+b") as lock:
         while True:
             _cancelled(cancel_event)
             try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(lock, mode | fcntl.LOCK_NB)
                 break
             except BlockingIOError:
                 await asyncio.sleep(0.05)
@@ -204,7 +205,10 @@ class UDockerDeployer(Deployer):
         self.state_dir.chmod(0o700)
         self.tmp_dir = self.state_dir / "tmp"
         self.tmp_dir.mkdir(mode=0o700, exist_ok=True)
+        self.image_locks_dir = self.state_dir / "image-locks"
+        self.image_locks_dir.mkdir(mode=0o700, exist_ok=True)
         self._verified_blobs: dict[Path, tuple[int, ...]] = {}
+        self._verified_lock = threading.Lock()
 
     def _env(self) -> dict[str, str]:
         return os.environ | {
@@ -318,11 +322,14 @@ class UDockerDeployer(Deployer):
                     if not stat.S_ISREG(info.st_mode) or (size is not None and size != info.st_size):
                         return None
                     signature = (info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns, info.st_mtime_ns)
-                    if self._verified_blobs.get(target) != signature:
+                    with self._verified_lock:
+                        cached = self._verified_blobs.get(target) == signature
+                    if not cached:
                         if hashlib.file_digest(stream, "sha256").hexdigest() != value:
                             return None
                         if info.st_ctime_ns < cache_before_ns:
-                            self._verified_blobs[target] = signature
+                            with self._verified_lock:
+                                self._verified_blobs[target] = signature
             raw_config = config_file.read_bytes()
             if (image_dir / "v1").is_file():
                 # OCI archive 导入以无算法前缀的文件名保存 blob。
@@ -346,9 +353,14 @@ class UDockerDeployer(Deployer):
         except OSError as exc:
             raise TaskExecutionError(f"无法读取 udocker 镜像 {image}: {exc}") from exc
 
+    def _image_lock_path(self, image: str) -> Path:
+        repo, tag = self._image_parts(image)
+        digest = hashlib.sha256(f"{repo}:{tag}".encode()).hexdigest()[:32]
+        return self.image_locks_dir / f"{digest}.lock"
+
     async def image_exists(self, image: str) -> bool:
-        async with _locked(self.state_dir / "repo.lock"):
-            return await asyncio.to_thread(self._read_image, image) is not None
+        # 只读探测不进锁：容器解包或镜像拉取期间也要能及时回答 Manager 的 10 秒探针。
+        return await asyncio.to_thread(self._read_image, image) is not None
 
     async def pull_image(
         self,
@@ -357,13 +369,19 @@ class UDockerDeployer(Deployer):
         on_progress: Callable[[int, int], Awaitable[None]] | None = None,
     ) -> None:
         repo, tag = self._image_parts(image)
-        async with _locked(self.state_dir / "repo.lock", cancel_event):
+        if await asyncio.to_thread(self._read_image, image) is not None:
             _cancelled(cancel_event)
-            if await asyncio.to_thread(self._read_image, image) is None:
-                await self._cli("pull", f"{repo}:{tag}", cancel_event=cancel_event)
+            return
+        # 拉取串行化：udocker 会把共享层直接写入 layers 目录，并发拉取可能互相覆盖；
+        # 同一镜像的拉取与实例创建共用镜像级锁，不同镜像的部署互不阻塞。
+        async with _locked(self.state_dir / "pull.lock", cancel_event):
+            async with _locked(self._image_lock_path(image), cancel_event):
+                _cancelled(cancel_event)
                 if await asyncio.to_thread(self._read_image, image) is None:
-                    raise TaskExecutionError(f"udocker 镜像 {image} 缺少完整的镜像配置或内容失败校验")
-            _cancelled(cancel_event)
+                    await self._cli("pull", f"{repo}:{tag}", cancel_event=cancel_event)
+                    if await asyncio.to_thread(self._read_image, image) is None:
+                        raise TaskExecutionError(f"udocker 镜像 {image} 缺少完整的镜像配置或内容失败校验")
+                _cancelled(cancel_event)
 
     @staticmethod
     def _validate_spec(spec: DeploySpec) -> None:
@@ -467,10 +485,17 @@ class UDockerDeployer(Deployer):
         except FileNotFoundError:
             return False
 
-    async def _remove_instance(self, alias: str) -> None:
-        instance_id = self._instance_id(alias)
-        if instance_id:
-            await self._cli("rm", "-f", instance_id)
+    async def _remove_instance(self, alias: str, instance_id: str | None = None) -> None:
+        targets: list[str] = []
+        found = self._instance_id(alias)
+        if found:
+            targets.append(found)
+        if instance_id and instance_id not in targets and _INSTANCE_ID.fullmatch(instance_id):
+            container = self.repo / "containers" / instance_id
+            if container.is_dir() and not container.is_symlink():
+                targets.append(instance_id)
+        for target in targets:
+            await self._cli("rm", "-f", target)
 
     async def _create_instance(self, spec: DeploySpec, alias: str, event: asyncio.Event) -> str:
         # udocker only publishes --name AFTER extracting all layers. A private
@@ -503,8 +528,10 @@ class UDockerDeployer(Deployer):
         finally:
             await asyncio.to_thread(stage.cleanup)
 
-    async def _prepare_instance(self, spec: DeploySpec, alias: str, nvidia: bool, event: asyncio.Event) -> str:
-        await self._remove_instance(alias)
+    async def _prepare_instance(
+        self, spec: DeploySpec, alias: str, nvidia: bool, event: asyncio.Event, old_instance_id: str | None = None
+    ) -> str:
+        await self._remove_instance(alias, old_instance_id)
         instance_id = await self._create_instance(spec, alias, event)
         try:
             container = self.repo / "containers" / instance_id
@@ -583,7 +610,7 @@ class UDockerDeployer(Deployer):
             spec_hash = hashlib.sha256(
                 json.dumps(spec.model_dump(), sort_keys=True, separators=(",", ":")).encode()
             ).hexdigest()
-            async with _locked(self.state_dir / "repo.lock", event):
+            async with _locked(self._image_lock_path(spec.image), event, shared=True):
                 _cancelled(event)
                 image = await asyncio.to_thread(self._read_image, spec.image)
                 _cancelled(event)
@@ -598,12 +625,13 @@ class UDockerDeployer(Deployer):
                 if instance_id is None or instance_id != found_id or not self._instance_ready(instance_id, nvidia):
                     if key not in state.instances and found_id is not None:
                         raise TaskExecutionError(f"udocker 实例别名已被占用: {alias}")
-                    if found_id is not None and found_id == instance_id and state.active == key:
+                    if instance_id is not None and state.active == key:
                         await self._stop(workdir, 10)
+                    old_instance_id = instance_id
                     state.instances[key] = None
                     _write_json(state_path, state)
                     try:
-                        instance_id = await self._prepare_instance(spec, alias, nvidia, event)
+                        instance_id = await self._prepare_instance(spec, alias, nvidia, event, old_instance_id)
                     except TaskCancelled:
                         del state.instances[key]
                         if state.active == key:
@@ -671,9 +699,8 @@ class UDockerDeployer(Deployer):
             if run is not None and _running(run) and not force:
                 raise TaskExecutionError(f"udocker 实例 {name} 仍在运行")
             await self._stop(directory, 10)
-            async with _locked(self.state_dir / "repo.lock"):
-                for key in state.instances:
-                    await self._remove_instance(self._alias(name, key))
+            for key, instance_id in state.instances.items():
+                await self._remove_instance(self._alias(name, key), instance_id)
             for filename in ("run.json", "run.log", "env"):
                 (directory / filename).unlink(missing_ok=True)
             state_path.unlink()

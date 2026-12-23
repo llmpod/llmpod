@@ -289,3 +289,34 @@ def test_udocker_p2_binds_the_prepared_root_at_its_proc_maps_path(tmp_path):
     assert deployer._instance_ready(instance_id, nvidia=True)
     assert f"--volume={root}:{root}" in command
     assert env["LD_LIBRARY_PATH"] == "/usr/local/cuda/lib64:/usr/lib/x86_64-linux-gnu"
+
+
+async def test_image_exists_is_not_blocked_by_pull_or_image_locks(tmp_path, udocker_cli):
+    deployer = UDockerDeployer(repo_dir=tmp_path / "repo", executable=udocker_cli)
+    _image(deployer.repo, "v1", b"first")
+    async with _locked(deployer._image_lock_path("test/service:v1")), asyncio.timeout(1):
+        assert await deployer.image_exists("test/service:v1")
+    async with _locked(deployer.state_dir / "pull.lock"), asyncio.timeout(1):
+        assert await deployer.image_exists("test/service:v1")
+
+
+async def test_rebuild_reclaims_lost_alias_instance(tmp_path, udocker_cli):
+    repo = tmp_path / "repo"
+    deployer = UDockerDeployer(repo_dir=repo, executable=udocker_cli)
+    _image(deployer.repo, "v1", b"first")
+    spec = DeploySpec(name="llmpod-orphan", image="test/service:v1")
+    try:
+        await deployer.deploy(spec)
+        first = (await deployer.list())[0].id
+        for alias in (repo / "containers").iterdir():
+            if alias.is_symlink() and alias.readlink().name == first:
+                alias.unlink()
+        await deployer.deploy(spec)
+        second = (await deployer.list())[0].id
+        assert second != first
+        assert not (repo / "containers" / first).exists()
+        assert (await deployer.inspect(spec.name)).Running
+        directories = [item.name for item in (repo / "containers").iterdir() if not item.is_symlink()]
+        assert directories == [second]
+    finally:
+        await deployer.remove(spec.name, force=True)

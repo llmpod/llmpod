@@ -19,7 +19,7 @@ from llmpod.apps.webserver.app import get_settings
 from llmpod.apps.webserver.utils.bootstrap_params import BootstrapNodeParams
 from llmpod.apps.webserver.utils.bootstrap_token import verify_bootstrap_token, bootstrap_signing_key
 from llmpod.core.advertise import manager_ws_candidates, manager_ws_url
-from llmpod.core.exceptions import AuthError, ConfigError, NotFound
+from llmpod.core.exceptions import AuthError, ConfigError, LLMPodValidationError, NotFound
 from llmpod.core.node_auth import read_node_token
 from llmpod.db import get_db_context
 from llmpod.services.node_service import validate_cluster
@@ -77,14 +77,21 @@ async def get_bootstrap_script(
 
     # 4. 引导参数校验 + 填默认（canonical 容器内路径恒取 manager 的 model_store_dir，
     #    集群全节点一致）。校验放在鉴权之后：未认证者拿 401 而非 422 细节。
-    params = BootstrapNodeParams.from_raw(
-        node_ip=node_ip,
-        container_name=container_name,
-        data_volume=data_volume,
-        model_host_dir=model_host_dir,
-        extra_mounts=extra_mounts or [],
-        image=image,
-    ).resolved(settings.model_store_dir)
+    if deployer == "udocker":
+        if any(v is not None for v in (container_name, data_volume, model_host_dir, extra_mounts, image)):
+            raise LLMPodValidationError(
+                "udocker 安装不支持 container_name / data_volume / model_host_dir / extra_mounts / image"
+            )
+        params = BootstrapNodeParams.from_raw(node_ip=node_ip).resolved(settings.model_store_dir)
+    else:
+        params = BootstrapNodeParams.from_raw(
+            node_ip=node_ip,
+            container_name=container_name,
+            data_volume=data_volume,
+            model_host_dir=model_host_dir,
+            extra_mounts=extra_mounts or [],
+            image=image,
+        ).resolved(settings.model_store_dir)
     node_token = read_node_token(settings)
     if not node_token:
         raise ConfigError("节点共享令牌未就绪")

@@ -10,7 +10,7 @@ Node 以普通用户连接现有 Manager。外层容器平台分配 GPU 和持�
 2. 先按[构建与发布说明](../../scripts/udocker/README.md)准备与 Manager 版本匹配的 HTTPS 分发目录。私有分发站可在节点环境中通过 `LLMPOD_NODE_RELEASE_CA` 提供 CA 文件。正式环境的管理端引导链接也应使用 HTTPS。
 3. 在节点列表添加节点，安装方式选 udocker。将生成的命令整行复制到 root 或普通用户终端运行。命令内有短期凭据，请勿公开。首次引导脚本下载并校验源码与运行环境，写入权限为 0600 的 `.env`，在独立会话中启动 Node 并返回终端。重复引导沿用已有配置和程序。
 4. 在 Web 确认节点上线，关闭终端后再次确认心跳持续更新。启动命令打印的 PID 仅代表后台进程已创建。日志位于实际安装目录的 `logs/node.log`。平台若在退出登录时清理整个会话下的所有进程，后台 Node 也会停止。
-5. 使用 API 时，向 `POST /api/v1/admin/nodes/bootstrap-token` 提交 `{"cluster_id":1,"deployer":"udocker","network_mode":"tunnel"}` 即可签发隧道节点的安装命令。省略 `network_mode` 时默认直连，省略 `deployer` 时默认使用 Docker。额外挂载、GPU 和模型目录由外层容器平台分配。模型默认保存到 `$LLMPOD_HOME/models`。外部模型卷请在每次启动时设置 `LLMPOD_MODEL_STORE_DIR`。安装脚本把 Manager 的集群模型根目录写入 `LLMPOD_UDOCKER_MODEL_ROOT`，默认是 `/data/models`。下载、磁盘预检、探测和删除都使用节点上的实际目录，推理引擎通过挂载访问集群路径。
+5. 使用 API 时，向 `POST /api/v1/admin/nodes/bootstrap-token` 提交 `{"cluster_id":1,"deployer":"udocker","network_mode":"tunnel"}` 即可签发隧道节点的安装命令。省略 `network_mode` 时默认直连，省略 `deployer` 时默认使用 Docker。udocker 安装不接受 `container_name` / `data_volume` / `model_host_dir` / `extra_mounts` / `image`，这些参数会被拒绝。额外挂载、GPU 和模型目录由外层容器平台分配。模型默认保存到 `$LLMPOD_HOME/models`。外部模型卷可在引导命令的环境中设置 `LLMPOD_MODEL_STORE_DIR`，安装脚本会把它写入 `.env`，之后执行 `llmpod-node start` 无需重复设置。安装脚本把 Manager 的集群模型根目录写入 `LLMPOD_UDOCKER_MODEL_ROOT`，默认是 `/data/models`。下载、磁盘预检、探测和删除都使用节点上的实际目录，推理引擎通过挂载访问集群路径。
 
 ## 安装身份与目录
 
@@ -81,7 +81,7 @@ llmpod-node logs -n 50 -f
 
 从只支持 `start` 的旧安装迁移到完整 CLI 需要更新一次运行环境。先用原来的方式停止节点和推理，再按下述流程维护。以后只改源码的发版可继续在 Web 升级。
 
-运行环境 ID 不同时，在线升级在切换源码之前停止。请先停止全部推理（包括手动运行的实例）和节点，备份持久卷，再在相同挂载路径、相同用户下设置 `export LLMPOD_REFRESH_RUNTIME=1`，执行管理端新生成的 udocker 引导命令。仅在这次维护中设置该变量。脚本会检查原安装的源码和运行环境 ID 是否匹配。请勿将数据卷挂在程序目录或 `tmp/install` 下，也不要在程序目录中存放个人文件。校验通过后，脚本替换 `bin`、`runtime`、`src` 并保留配置和数据目录。若文件切换中断，重新执行引导脚本恢复。维护路径在文件替换完成时提交，未提供在线源码升级的注册失败自动回滚保证。
+运行环境 ID 不同时，在线升级在切换源码之前停止。请先停止全部推理（包括手动运行的实例）和节点，备份持久卷，再在相同挂载路径、相同用户下设置 `export LLMPOD_REFRESH_RUNTIME=1`，执行管理端新生成的 udocker 引导命令。仅在这次维护中设置该变量。脚本会检查原安装的源码和运行环境 ID 是否匹配。请勿将数据卷挂在程序目录或 `tmp/install` 下，也不要在程序目录中存放个人文件。校验通过后，脚本替换 `bin`、`runtime`、`src` 并保留配置和数据目录。若文件切换中断，重新执行引导脚本恢复。维护路径在文件替换完成时提交，未提供在线源码升级的注册失败自动回滚保证。旧安装源码中没有推理实例检查代码，脚本会用新运行环境中的版本检查。
 
 ## 从源码启动
 

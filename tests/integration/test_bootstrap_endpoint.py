@@ -369,3 +369,37 @@ async def test_udocker_registration_command(client, monkeypatch, tmp_path, mode)
     monkeypatch.setattr(settings, "node_release_url", "http://example.com")
     response = await client.get("/api/v1/nodes/bootstrap?" + query)
     assert response.status_code >= 400
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("container_name", "llmpod-node-gpu"),
+        ("data_volume", "llmpod-data"),
+        ("model_host_dir", "/data/models"),
+        ("extra_mounts", ["/host:/mnt"]),
+        ("image", "llmpod:v1"),
+    ],
+)
+async def test_udocker_rejects_docker_only_bootstrap_params(client, monkeypatch, tmp_path, field, value):
+    from llmpod.config.settings import settings
+
+    _setup_node_token(monkeypatch, tmp_path)
+    monkeypatch.setattr(settings, "node_release_url", "https://downloads.example/node")
+    monkeypatch.setattr(admin_node, "validate_cluster", _validate_true)
+    monkeypatch.setattr(pub_node, "validate_cluster", _validate_true)
+    monkeypatch.setattr(pub_node, "get_db_context", _fake_db_ctx)
+    app.dependency_overrides[get_current_user] = _admin_user
+    payload = {"cluster_id": 1, "deployer": "udocker", field: value}
+    try:
+        response = await client.post("/api/v1/admin/nodes/bootstrap-token", json=payload)
+    finally:
+        app.dependency_overrides.pop(get_current_user, None)
+    assert response.status_code == 422
+    assert response.json()["error_code"] == "VALIDATION_ERROR"
+    token, _ = _mint_test_token()
+    response = await client.get(
+        "/api/v1/nodes/bootstrap", params={"cluster_id": 1, "token": token, "deployer": "udocker", field: value}
+    )
+    assert response.status_code == 422
+    assert response.json()["error_code"] == "VALIDATION_ERROR"
