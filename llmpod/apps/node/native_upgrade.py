@@ -24,6 +24,7 @@ from llmpod.core.async_cleanup import finish_cleanup
 from llmpod.services.version_service import parse_version
 
 log = logging.getLogger(__name__)
+OFFICIAL_RELEASE_URL = "https://llmpod.ai/src/download/node"
 
 
 def check_idle(home: Path):
@@ -53,6 +54,16 @@ def check_idle(home: Path):
             raise RuntimeError("无法确认手动推理进程状态，请检查进程访问权限。") from exc
 
 
+def _download_official(helper: str, archive: Path, expected: str, ca: str):
+    subprocess.run(
+        ["bash", Path(__file__).with_name(helper), archive.name, expected, archive],
+        env={**os.environ, "LLMPOD_NODE_RELEASE_CA": ca or ""},
+        check=True,
+    )
+    with archive.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256")
+
+
 def stage_runtime(install, digest, base, ca):
     if not re.fullmatch("[a-f0-9]{64}", digest):
         raise ValueError("无效的运行环境 ID")
@@ -60,15 +71,8 @@ def stage_runtime(install, digest, base, ca):
     name = f"llmpod-runtime-{digest}-linux-{runtime_arch()}.tar.gz"
     stage = install.stage
     archive = stage / name
-    if base.rstrip("/") == "https://llmpod.ai/src/download/node":
-        downloader = Path(__file__).with_name("runtime_download.sh")
-        subprocess.run(
-            ["bash", downloader, name, digest, archive],
-            env={**os.environ, "LLMPOD_NODE_RELEASE_CA": ca or ""},
-            check=True,
-        )
-        with archive.open("rb") as stream:
-            sha = hashlib.file_digest(stream, "sha256")
+    if base.rstrip("/") == OFFICIAL_RELEASE_URL:
+        sha = _download_official("runtime_download.sh", archive, digest, ca)
     else:
         sha = hashlib.sha256()
         with httpx.Client(verify=ssl.create_default_context(cafile=ca or None), timeout=60) as client:
@@ -132,14 +136,18 @@ def stage_release(install: Installation, version: str, url: str, ca: str):
             checksum = next(response.iter_bytes(1024), b"").split()
         if not checksum or not re.fullmatch(rb"[A-Fa-f0-9]{64}", checksum[0]):
             raise ValueError("SHA-256 校验文件无效")
-        with client.stream("GET", package_url) as response, archive.open("wb") as dest:
-            response.raise_for_status()
-            for chunk in response.iter_bytes(1024 * 1024):
-                if dest.tell() + len(chunk) > 64 * 1024**2:
-                    raise ValueError("节点源码包超过 64 MiB")
-                dest.write(chunk)
-                digest.update(chunk)
-    if digest.hexdigest() != checksum[0].decode().lower():
+        expected = checksum[0].decode().lower()
+        if url.rstrip("/") == OFFICIAL_RELEASE_URL:
+            digest = _download_official("source_download.sh", archive, expected, ca)
+        else:
+            with client.stream("GET", package_url) as response, archive.open("wb") as dest:
+                response.raise_for_status()
+                for chunk in response.iter_bytes(1024 * 1024):
+                    if dest.tell() + len(chunk) > 64 * 1024**2:
+                        raise ValueError("节点源码包超过 64 MiB")
+                    dest.write(chunk)
+                    digest.update(chunk)
+    if digest.hexdigest() != expected:
         raise ValueError("源码包校验失败")
     with tarfile.open(archive, "r:gz") as package:
         size = 0

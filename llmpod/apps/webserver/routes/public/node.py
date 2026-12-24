@@ -138,6 +138,10 @@ async def get_bootstrap_script(
         if not launcher.is_file():
             raise ConfigError(f"节点启动脚本缺失: {launcher}")
         template = template.replace("{{root_launcher}}", launcher.read_text())
+        # The downloader must be available before the first source archive arrives.
+        helper = Path("llmpod/apps/node/source_download.sh")
+        downloader = helper.read_text() if url == "https://llmpod.ai/src/download/node" else ""
+        template = template.replace("{{source_downloader}}", downloader)
         replacements.update(node_version=llmpod.__version__, release_url=url)
         if any("\n" in value or "\r" in value for value in replacements.values()):
             raise ConfigError("节点配置包含非法换行")

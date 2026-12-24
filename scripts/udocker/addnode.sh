@@ -442,7 +442,13 @@ fetch "$code.sha256"
 read -r sha _ < "tmp/install/$code.sha256"
 [[ $sha =~ ^[0-9a-f]{64}$ ]] || fail '无效的 SHA-256'
 echo "  下载源码包 $code"
-fetch "$code"
+if [[ $base == https://llmpod.ai/src/download/node ]]; then
+    bash -s -- "$code" "$sha" "tmp/install/$code" <<'LLMPOD_SOURCE_DOWNLOAD'
+{{source_downloader}}
+LLMPOD_SOURCE_DOWNLOAD
+else
+    fetch "$code"
+fi
 unpack "$code" "$sha"
 [[ $(<tmp/install/new/src/VERSION) == "$version" ]] || fail '源码版本不一致'
 [[ -f tmp/install/new/src/$LLMPOD_RUNTIME_MARKER ]] || fail "此版本缺少 Linux $LLMPOD_RUNTIME_ARCH 运行环境"

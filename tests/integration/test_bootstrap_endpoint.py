@@ -372,6 +372,16 @@ async def test_udocker_registration_command(client, monkeypatch, tmp_path, mode,
     assert f"LLMPOD_NODE_NETWORK_MODE={mode}" in installer
     assert f"LLMPOD_UDOCKER_MODEL_ROOT={settings.model_store_dir}" in installer
     assert "--allow-root" not in body
+    assert "/releases/download/node-source" not in installer
+    monkeypatch.setattr(settings, "node_release_url", "")
+    result = await client.get("/api/v1/nodes/bootstrap?" + query)
+    assert result.status_code == 200
+    body = result.text
+    embedded_script("LLMPOD_INSTALL")
+    downloader = embedded_script("LLMPOD_SOURCE_DOWNLOAD")
+    assert "github.com/llmpod/llmpod/releases/download/node-source" in downloader
+    assert "cnb.cool/btpanel/llmpod/-/releases/download/node-source" in downloader
+    assert "shared-node-secret" not in downloader and data["token"] not in downloader
     monkeypatch.setattr(settings, "node_release_url", "http://example.com")
     response = await client.get("/api/v1/nodes/bootstrap?" + query)
     assert response.status_code >= 400

@@ -459,3 +459,32 @@ def test_official_runtime_uses_shared_mirrors_and_rechecks_digest(install, monke
     monkeypatch.setattr(subprocess, "run", run)
     with pytest.raises(ValueError, match="校验失败"):
         upgrade.stage_runtime(install, digest, "https://llmpod.ai/src/download/node/", "custom.pem")
+
+
+@pytest.mark.parametrize("corrupt", [True, False])
+def test_official_source_uses_origin_digest_before_unpacking(install, monkeypatch, corrupt):
+    payload = archive(NEW)
+    digest = hashlib.sha256(payload).hexdigest()
+    name = f"llmpod-node-{NEW}-src.tar.gz"
+
+    def handle(request):
+        assert str(request.url) == f"{upgrade.OFFICIAL_RELEASE_URL}/{name}.sha256"
+        return httpx.Response(200, content=f"{digest}  {name}\n".encode())
+
+    def download(command, *, env, check):
+        helper = Path(upgrade.__file__).with_name("source_download.sh")
+        assert command == ["bash", helper, name, digest, install.stage / name]
+        assert helper.is_file() and check
+        command[-1].write_bytes(archive(OLD) if corrupt else payload)
+
+    client = httpx.Client(transport=httpx.MockTransport(handle))
+    monkeypatch.setattr(upgrade.httpx, "Client", lambda **kwargs: client)
+    monkeypatch.setattr(subprocess, "run", download)
+    args = (install, NEW, upgrade.OFFICIAL_RELEASE_URL + "/", "")
+    if corrupt:
+        with pytest.raises(ValueError, match="源码包校验失败"):
+            upgrade.stage_release(*args)
+        assert not (install.stage / "src").exists()
+    else:
+        upgrade.stage_release(*args)
+        assert (install.stage / "src/VERSION").read_text() == NEW
