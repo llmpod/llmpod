@@ -7,7 +7,7 @@ import {
   GlobeOutline,
   ChevronDownOutline,
 } from '@vicons/ionicons5'
-import { LmTableGroup, renderEllipsisTag } from '@repo/naive-ui'
+import { LmTableGroup, renderEllipsisTagList } from '@repo/naive-ui'
 import type { LmSelectAction } from '@repo/naive-ui'
 import type { SelectOption } from 'naive-ui'
 import { useTable, useOperate, useDialog, useConfirm, useEntryAction, message, copyToClipboard } from '@repo/hooks'
@@ -283,14 +283,10 @@ export function useController() {
         minWidth: 200,
         render: (row) =>
           row.allowed_models.length
-            ? h(
-                'div',
-                { class: 'flex min-w-0 flex-wrap gap-[.25rem]' },
-                // 模型别名可能很长：统一走 renderEllipsisTag 的限宽 + 单行省略
-                row.allowed_models.map((model) =>
-                  renderEllipsisTag(model, { key: model }),
-                ),
-              )
+            ? renderEllipsisTagList(row.allowed_models, {
+                maxVisible: 2,
+                popoverTitle: '授权模型',
+              })
             : h(NTag, { size: 'small', bordered: false }, { default: () => '全部模型' }),
       },
       {

@@ -1,6 +1,6 @@
 import { computed, defineComponent, h, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { PropType, VNode } from 'vue'
-import { NTag, NTooltip } from 'naive-ui'
+import { NPopover, NTag, NTooltip } from 'naive-ui'
 import type { TagProps } from 'naive-ui'
 
 /** 渲染单行省略标签的可选项 */
@@ -265,4 +265,203 @@ export function renderEllipsisTag(
     ...(bordered !== undefined ? { bordered } : {}),
     ...(color !== undefined ? { color } : {}),
   })
+}
+
+// ---------------------------------------------------------------------------
+// 多标签折叠列表:超出上限折叠为 +N 角标,悬停 Popover 展示全部完整标签
+// ---------------------------------------------------------------------------
+
+/** 渲染多标签折叠列表的可选项 */
+export interface EllipsisTagListOptions extends Omit<EllipsisTagOptions, 'key'> {
+  /**
+   * 单元格内最多直接展示的标签数量;超出后折叠为 `+N` 角标,悬停弹出 Popover 查看全部。
+   * @default 2
+   */
+  maxVisible?: number
+  /** Popover 顶部标题(如「授权模型」);未传时顶部仅展示总数 */
+  popoverTitle?: string
+  /**
+   * Popover 内容最大宽度(rem,项目 1rem=10px);实际取值会用 min(popoverMaxWidth, 85vw) 兜底。
+   * @default 36
+   */
+  popoverMaxWidth?: number
+  /**
+   * Popover 列表区最大高度(rem,超出纵向滚动,标题固定在顶部)。
+   * @default 24
+   */
+  popoverMaxHeight?: number
+}
+
+const TAG_LIST_CONTAINER_STYLE: Record<string, string> = {
+  display: 'flex',
+  minWidth: '0',
+  flexWrap: 'wrap',
+  alignItems: 'center',
+  gap: '.4rem',
+}
+
+const OVERFLOW_BADGE_STYLE: Record<string, string> = {
+  cursor: 'pointer',
+  flexShrink: '0',
+  fontVariantNumeric: 'tabular-nums',
+  fontWeight: '500',
+}
+
+const POPOVER_HEADER_STYLE: Record<string, string> = {
+  display: 'flex',
+  alignItems: 'center',
+  justifyContent: 'space-between',
+  gap: '1.2rem',
+  paddingBottom: '.6rem',
+  borderBottom: '1px solid var(--c-line)',
+  fontSize: '1.2rem',
+  lineHeight: '1.4',
+}
+
+const POPOVER_TITLE_STYLE: Record<string, string> = {
+  color: 'var(--c-strong)',
+  fontWeight: '600',
+}
+
+const POPOVER_COUNT_STYLE: Record<string, string> = {
+  color: 'var(--c-secondary)',
+  fontVariantNumeric: 'tabular-nums',
+  flexShrink: '0',
+}
+
+/** Popover 内的完整标签样式:不省略、允许超长名在浮层宽度内自然换行 */
+const POPOVER_FULL_TAG_STYLE: Record<string, string> = {
+  maxWidth: '100%',
+  height: 'auto',
+  minHeight: 'var(--n-height)',
+  paddingTop: '.3rem',
+  paddingBottom: '.3rem',
+  whiteSpace: 'normal',
+  overflowWrap: 'anywhere',
+  lineHeight: '1.4',
+}
+
+/**
+ * 渲染带溢出折叠的多标签列表。
+ *
+ * - 数量 ≤ `maxVisible` 时直接平铺为 `renderEllipsisTag`,不创建 Popover 实例;
+ * - 数量超出时只渲染前 `maxVisible` 个省略标签 + `+N` 中性角标,避免表格单行被撑高;
+ * - 悬停 `+N` 弹出 `NPopover`,顶部固定展示标题与总数,列表区展示全部**完整**标签(超长自动换行、超出最大高度可滚动)。
+ *
+ * 样式全内联(消费方 UnoCSS 不扫描 `packages/*`),文字/分割线走 `--c-*` token,标签配色走 Naive 主题变量,明暗与主题色自动联动。
+ *
+ * @param items 标签文案列表
+ * @param options 展示上限、标签样式与 Popover 尺寸/标题配置
+ */
+export function renderEllipsisTagList(
+  items: readonly string[],
+  options: EllipsisTagListOptions = {},
+): VNode {
+  const {
+    maxVisible = 2,
+    popoverTitle,
+    popoverMaxWidth = 36,
+    popoverMaxHeight = 24,
+    maxWidth,
+    type = 'primary',
+    size = 'small',
+    bordered = false,
+    color,
+  } = options
+
+  const limit = Number.isFinite(maxVisible) ? Math.max(0, Math.floor(maxVisible)) : 2
+  const tagOptions: EllipsisTagOptions = {
+    ...(maxWidth !== undefined ? { maxWidth } : {}),
+    type,
+    size,
+    bordered,
+    ...(color ? { color } : {}),
+  }
+
+  if (items.length <= limit) {
+    return h(
+      'div',
+      { style: TAG_LIST_CONTAINER_STYLE },
+      items.map((item, index) =>
+        renderEllipsisTag(item, { ...tagOptions, key: `${index}-${item}` }),
+      ),
+    )
+  }
+
+  const visibleItems = items.slice(0, limit)
+  const hiddenCount = items.length - visibleItems.length
+
+  return h('div', { style: TAG_LIST_CONTAINER_STYLE }, [
+    ...visibleItems.map((item, index) =>
+      renderEllipsisTag(item, { ...tagOptions, key: `${index}-${item}` }),
+    ),
+    h(
+      NPopover,
+      {
+        trigger: 'hover',
+        placement: 'top',
+      },
+      {
+        trigger: () =>
+          h(
+            NTag,
+            {
+              type: 'default',
+              size,
+              bordered: false,
+              'aria-label': popoverTitle
+                ? `查看全部 ${items.length} 项${popoverTitle}`
+                : `查看全部 ${items.length} 项`,
+              style: OVERFLOW_BADGE_STYLE,
+            },
+            { default: () => `+${hiddenCount}` },
+          ),
+        default: () =>
+          h(
+            'div',
+            {
+              style: {
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '.8rem',
+                maxWidth: `min(${popoverMaxWidth}rem, 85vw)`,
+              },
+            },
+            [
+              h('div', { style: POPOVER_HEADER_STYLE }, [
+                popoverTitle ? h('span', { style: POPOVER_TITLE_STYLE }, popoverTitle) : null,
+                h('span', { style: POPOVER_COUNT_STYLE }, `共 ${items.length} 项`),
+              ]),
+              h(
+                'div',
+                {
+                  style: {
+                    display: 'flex',
+                    flexWrap: 'wrap',
+                    gap: '.4rem',
+                    maxHeight: `${popoverMaxHeight}rem`,
+                    overflowY: 'auto',
+                    paddingRight: '.2rem',
+                  },
+                },
+                items.map((item, index) =>
+                  h(
+                    NTag,
+                    {
+                      key: `${index}-${item}`,
+                      type,
+                      size,
+                      bordered,
+                      ...(color ? { color } : {}),
+                      style: POPOVER_FULL_TAG_STYLE,
+                    },
+                    { default: () => item },
+                  ),
+                ),
+              ),
+            ],
+          ),
+      },
+    ),
+  ])
 }

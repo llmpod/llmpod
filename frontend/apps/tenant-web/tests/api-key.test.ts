@@ -577,4 +577,37 @@ describe('api-key useController', () => {
 
     wrapper.unmount()
   })
+
+  it('授权模型列: 空列表展示全部模型;≤2 个平铺;超过 2 个折叠为前 2 个 + +N 角标', () => {
+    const { wrapper } = mountController()
+    expect(useTableSpy).toHaveBeenCalledTimes(1)
+    const tableOpts = useTableSpy.mock.calls[0][0] as {
+      columns: Array<Record<string, unknown>>
+    }
+    const modelsCol = tableOpts.columns.find((col) => col.key === 'allowed_models') as unknown as {
+      render: (row: ApiKeyData) => ReturnType<typeof h>
+    }
+    expect(modelsCol).toBeTruthy()
+
+    const mountModels = (allowedModels: string[]) =>
+      mount({ render: () => modelsCol.render(makeKey({ allowed_models: allowedModels })) })
+
+    const all = mountModels([])
+    expect(all.text()).toBe('全部模型')
+    all.unmount()
+
+    const two = mountModels(['deepseek-v3', 'qwen-max'])
+    expect(two.findAll('.n-tag').map((tag) => tag.text())).toEqual(['deepseek-v3', 'qwen-max'])
+    two.unmount()
+
+    const many = mountModels(['deepseek-v3', 'qwen-max', 'gpt-4o', 'claude-sonnet'])
+    expect(many.findAll('.n-tag').map((tag) => tag.text())).toEqual([
+      'deepseek-v3',
+      'qwen-max',
+      '+2',
+    ])
+    many.unmount()
+
+    wrapper.unmount()
+  })
 })

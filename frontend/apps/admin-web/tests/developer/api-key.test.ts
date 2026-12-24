@@ -585,4 +585,36 @@ describe('api-key useController', () => {
 
     wrapper.unmount()
   })
+
+  it('授权模型列: 空列表展示全部模型;≤2 个平铺;超过 2 个折叠为前 2 个 + +N 角标', () => {
+    const { wrapper } = mountController()
+    const modelsCol = tableOptions().columns.find((col) => col.key === 'allowed_models') as unknown as {
+      render: (row: ApiKeyData) => ReturnType<typeof h>
+    }
+    expect(modelsCol).toBeTruthy()
+
+    const mountModels = (allowedModels: string[]) =>
+      mount({ render: () => modelsCol.render(makeKey({ allowed_models: allowedModels })) })
+
+    const all = mountModels([])
+    expect(all.text()).toBe('全部模型')
+    all.unmount()
+
+    const two = mountModels(['FLUX.2-klein-4B', 'Z-Image-Turbo'])
+    expect(two.findAll('.n-tag').map((tag) => tag.text())).toEqual([
+      'FLUX.2-klein-4B',
+      'Z-Image-Turbo',
+    ])
+    two.unmount()
+
+    const many = mountModels(['sd-turbo', 'sdxl-turbo', 'stable-diffusion-xl', 'dreamshaper-8'])
+    expect(many.findAll('.n-tag').map((tag) => tag.text())).toEqual([
+      'sd-turbo',
+      'sdxl-turbo',
+      '+2',
+    ])
+    many.unmount()
+
+    wrapper.unmount()
+  })
 })
