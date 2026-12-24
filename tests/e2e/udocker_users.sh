@@ -48,16 +48,20 @@ d
     -e 's|{{model_dir}}|/data/models|g' -e 's/{{node_ip}}//g' -e 's/{{node_token}}/test-only/g' -e 's/{{bootstrap_token}}/test-only/g' \
     scripts/udocker/addnode.sh > "$work/install"
 chmod 644 "$work/install"
-for account in 0:0 1000:1000 12345:23456; do
+for account in ${TEST_ACCOUNTS:-0:0 1000:1000 12345:23456}; do
     opts=()
     if [[ $account != 0:0 ]]; then opts+=(--cap-drop ALL); fi
     if [[ $account == 12345:* ]]; then opts+=(--tmpfs /opt/llmpod:exec,uid=12345,gid=23456); fi
     opts+=(-v "$work:/tmp/protected/src/volume:ro")
     docker run --rm --network none --user "$account" "${opts[@]}" --security-opt no-new-privileges \
-        -v "$work:/fixture:ro" -v "$dist:/dist:ro" -i ubuntu:24.04 bash -seu <<'SH'
+        -v "$work:/fixture:ro" -v "$dist:/dist:ro" -i "ubuntu:${UBUNTU_VERSION:-24.04}" bash -seu <<'SH'
 set -o pipefail
 trap 'echo "Failure on line $LINENO" >&2' ERR
 export PATH=/fixture:$PATH
+if (( EUID == 1000 )) && ! id -un >/dev/null 2>&1; then
+    export HOME=/tmp/home
+    mkdir -p "$HOME"
+fi
 if LLMPOD_HOME=/tmp/protected LLMPOD_REFRESH_RUNTIME=1 bash < /fixture/install > /tmp/error 2>&1; then exit 1; fi
 grep -q '挂载点' /tmp/error
 if (( EUID != 0 )); then
@@ -71,7 +75,7 @@ bash < /fixture/install > /tmp/install.log
 dir=/opt/llmpod
 case $EUID in
     0) user=llmpod; uid=$(id -u llmpod); test "$uid" != 0; test -O "$dir/bin/llmpod-node" ;;
-    1000) user=ubuntu; uid=$EUID; dir=$HOME/llmpod ;;
+    1000) user=$(id -un 2>/dev/null || true); [[ $user != 1000 ]] || user=uid1000; uid=$EUID; dir=$HOME/llmpod ;;
     *) user=uid$EUID; uid=$EUID ;;
 esac
 test "$(stat -c %u:%a "$dir/.env")" = "$uid:600"
@@ -109,6 +113,17 @@ sha256sum .env data/node_id models/test udocker/lib/VERSION > /tmp/keep
 probe start
 alive
 llmpod-node logs -n 100 | grep -F 'Starting LLMPod Node'
+worker_pid() { runtime/python/bin/python3 -I -c 'import json;print(json.load(open("data/guardian.json"))["pid"])'; }
+old=$(worker_pid)
+kill -KILL "$old"
+for _ in {1..80}; do
+    new=$(worker_pid)
+    if [[ $new != None && $new != "$old" ]]; then break; fi
+    sleep .1
+done
+test "$new" != None && test "$old" != "$new"
+llmpod-node status | grep -F '重启次数 1'
+alive
 llmpod-node restart
 llmpod-node status > /tmp/status
 if grep -q "PID $pid，" /tmp/status; then exit 1; fi

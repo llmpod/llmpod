@@ -148,6 +148,8 @@ _STAGE_TO_STEP = {
     EnsureModelStage.DOWNLOADING: DeployStep.STAGING_MODEL,
     EnsureModelStage.VERIFYING: DeployStep.STAGING_MODEL,
     PullImageStage.PULLING: DeployStep.PULL_IMAGE,
+    "pull_verify": DeployStep.PULL_IMAGE,
+    "pull_wait": DeployStep.PULL_IMAGE,
 }
 
 
@@ -219,7 +221,9 @@ async def project_deploy_log_progress(db: AsyncSession, task: Task, evt: TaskEve
     image_txt = f": {image}" if prev is None and isinstance(image, str) and image else ""
     sizes = f"{done / 2**30:.1f}GB / {total / 2**30:.1f}GB" if has_bytes else None
     rate_txt = f"（{_fmt_rate(rate)}）" if has_rate else ""
-    if stage == EnsureModelStage.VERIFYING:
+    if stage in {"pull_verify", "pull_wait"}:
+        message = "校验镜像" if stage == "pull_verify" else "等待拉取镜像"
+    elif stage == EnsureModelStage.VERIFYING:
         message = "校验中"
     elif stage == EnsureModelStage.DOWNLOADING:
         message = f"已下载 {sizes}{rate_txt}" if sizes else "开始下载"
@@ -287,10 +291,45 @@ async def _resolve_deployments(db: AsyncSession, task: Task) -> list[str]:
         dep_ids = sorted({i.deployment_id for i in insts})
         if not dep_ids:
             return []
-        deps = list((await db.execute(select(ModelDeployment).where(ModelDeployment.deployment_id.in_(dep_ids)))).scalars())
+        deps = list(
+            (await db.execute(select(ModelDeployment).where(ModelDeployment.deployment_id.in_(dep_ids)))).scalars()
+        )
         return [
             d.deployment_id
             for d in deps
             if d.status == DeploymentStatus.CREATING and d.phase == phase and d.model_id == mid
         ]
     return []
+
+
+@register(TaskResourceType.INSTANCE)
+async def project_instance_preparation(db: AsyncSession, task: Task, evt: TaskEventPayload) -> None:
+    if evt.status in TASK_TERMINAL_STATUSES:
+        _LOG_THROTTLE.pop(task.id, None)
+        return
+    if evt.stage not in {"unpack", "setup", "gpu", "launch", "waiting_ready"} or not evt.message:
+        return
+    deployment_id = (task.payload or {}).get("deployment_id")
+    if not deployment_id:
+        return
+    extra = evt.extra or {}
+    done, total = extra.get("layers_done"), extra.get("layers_total")
+    prev = _LOG_THROTTLE.get(task.id)
+    now = time.monotonic()
+    if (
+        prev
+        and prev[0] == evt.stage
+        and (prev[2] == done or (done != total and now - prev[3] < _LOG_PROGRESS_INTERVAL))
+    ):
+        return
+    _LOG_THROTTLE[task.id] = (evt.stage, 0, done, now)
+    await deploy_log_service.append_log(
+        db,
+        deployment_id=deployment_id,
+        node_id=task.node_id,
+        task_id=task.id,
+        step=DeployStep.START_INSTANCE,
+        status=LogStatus.RUNNING,
+        message=evt.message[:200],
+        extra={"stage": evt.stage, "layers_done": done, "layers_total": total, "trigger": "system"},
+    )

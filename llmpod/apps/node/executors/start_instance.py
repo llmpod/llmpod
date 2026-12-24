@@ -134,10 +134,29 @@ class StartInstanceExecutor(Executor):
             )
             return
 
+        from llmpod.apps.node.deployers.udocker import UDockerDeployer
+
         await report(TaskStatus.RUNNING, instance_status=InstanceStatus.STARTING)
         if not already_running:
             try:
-                await self._deployer.deploy(spec, cancel_event=cancel_event)
+                if isinstance(self._deployer, UDockerDeployer):
+
+                    async def progress(stage, done, total):
+                        text = {"unpack": "解压镜像", "setup": "配置执行环境", "gpu": "配置 GPU", "launch": "启动引擎"}[
+                            stage
+                        ]
+                        if total:
+                            text += f"（已完成 {done}/{total} 层）"
+                        await report(
+                            TaskStatus.RUNNING,
+                            stage=stage,
+                            message=text,
+                            extra={"layers_done": done, "layers_total": total},
+                        )
+
+                    await self._deployer.deploy_with_progress(spec, cancel_event, progress)
+                else:
+                    await self._deployer.deploy(spec, cancel_event=cancel_event)
             except TaskCancelled:
                 await self._cancel_cleanup(container_name, report)
                 return
@@ -155,6 +174,11 @@ class StartInstanceExecutor(Executor):
             TaskStatus.RUNNING,
             instance_status=InstanceStatus.RUNNING,
             container_id=container_name,
+            **(
+                {"stage": "waiting_ready", "message": "等待推理就绪"}
+                if isinstance(self._deployer, UDockerDeployer)
+                else {}
+            ),
         )
 
         # readiness 探活：每 tick 先 cancel 检查点（后存活判定）→ 按模式判就绪 → 超时判定。

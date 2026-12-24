@@ -189,6 +189,16 @@ async def main():
         await node_agent.suspend_for_upgrade()
         await _finish_decommission(udocker, task_store, id_path)
 
+    async def _confirm_upgrade(params: dict):
+        if native is not None:
+            await native.confirm(params)
+
+    async def _ask_manager(params: dict):
+        await client.channel.send_notification("$node_upgrade_confirm", params)
+
+    if native is not None:
+        native.ask_manager = _ask_manager
+
     async def _on_register_nack(params: dict) -> None:
         reason = str(params.get("reason") or "")
         if reason == REGISTER_NACK_DECOMMISSIONED:
@@ -241,6 +251,7 @@ async def main():
         notification_handlers={
             "$data_tunnel": data_link.configure,
             "$node_upgrade": _on_upgrade,
+            "$node_upgrade_confirm": _confirm_upgrade,
             "$node_decommission": _on_decommission,
             "$register_nack": _on_register_nack,
         },

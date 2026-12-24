@@ -34,52 +34,38 @@ tar --no-same-owner --no-same-permissions -xzf "$tools/$name" -C "$notices/engli
 cat > "$tools/bin/curl" <<'EOF'
 #!/bin/sh
 lib="$(CDPATH= cd -- "$(dirname -- "$0")/../lib" && pwd)" || exit 1
-export LD_LIBRARY_PATH="$lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export CURL_CA_BUNDLE="${CURL_CA_BUNDLE:-$lib/ca-certificates.crt}"
-exec "$lib/curl.bin" "$@"
+exec "$lib/ld-musl-x86_64.so.1" --library-path "$lib" "$lib/curl.bin" "$@"
 EOF
 cat > "$tools/bin/file" <<'EOF'
 #!/bin/sh
 lib="$(CDPATH= cd -- "$(dirname -- "$0")/../lib" && pwd)" || exit 1
-export LD_LIBRARY_PATH="$lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export MAGIC="$lib/magic.mgc"
-exec "$lib/file.bin" "$@"
+exec "$lib/ld-musl-x86_64.so.1" --library-path "$lib" "$lib/file.bin" "$@"
 EOF
 chmod 755 "$tools"/bin/{curl,file}
-cp /usr/bin/file "$tools/lib/file.bin"
-cp /usr/bin/curl "$tools/lib/curl.bin"
-cp /usr/lib/file/magic.mgc "$tools/lib/"
-# Only Mozilla's public trust roots from the Ubuntu package, never local CAs.
+# Use a private musl loader so neither command links to the container's glibc.
+docker run --rm --platform linux/amd64 -v "$out:/out" alpine@sha256:5291449c3df73caf6ed85e649dec1b9e818b39a5d8c871e97afc13e9cd5e8fa8 sh -ec '
+    apk add --no-cache curl=8.14.1-r4 file=5.46-r2
+    apk info -v | sort > /out/NOTICES/alpine-packages.txt
+    apk info --license > /out/NOTICES/alpine-licenses.txt
+    cd /out/tools/lib
+    cp /lib/ld-musl-x86_64.so.1 .
+    cp /usr/bin/curl curl.bin
+    cp /usr/bin/file file.bin
+    cp /usr/share/misc/magic.mgc .
+    ldd /usr/bin/file > /tmp/libraries
+    ldd /usr/bin/curl >> /tmp/libraries
+    awk "\$3 ~ /^\\/usr\\/lib/ {print \$3}" /tmp/libraries | sort -u | while read -r lib; do cp -L "$lib" .; done
+'
 cat /usr/share/ca-certificates/mozilla/*.crt > "$tools/lib/ca-certificates.crt"
-
-# Difference between ldd for /usr/bin/{curl,file} and ldconfig -p on stock
-# Ubuntu 24.04 amd64, image digest in the notes. No glibc or loader bundled.
-libs=(
-  libbrotlicommon.so.1 libbrotlidec.so.1 libcurl.so.4 libgssapi_krb5.so.2
-  libk5crypto.so.3 libkeyutils.so.1 libkrb5.so.3 libkrb5support.so.0
-  liblber.so.2 libldap.so.2 libmagic.so.1 libnghttp2.so.14 libpsl.so.5
-  librtmp.so.1 libsasl2.so.2 libssh.so.4
-)
-for name in "${libs[@]}"; do
-  cp -L "/usr/lib/x86_64-linux-gnu/$name" "$tools/lib/$name"
-done
-
-pkgs=(
-  ca-certificates curl file libbrotli1 libcurl4t64 libgssapi-krb5-2 libk5crypto3
-  libkeyutils1 libkrb5-3 libkrb5support0 libldap2 libmagic-mgc libmagic1t64
-  libnghttp2-14 libpsl5t64 librtmp1 libsasl2-2 libssh-4
-)
-for pkg in "${pkgs[@]}"; do
-  cp -L "/usr/share/doc/$pkg/copyright" "$notices/ubuntu/$pkg.copyright"
-done
-dpkg-query -W -f='${binary:Package}\t${Version}\t${source:Package}\t${source:Version}\n' "${pkgs[@]}" > "$notices/ubuntu/packages.tsv"
-cp -L /usr/share/common-licenses/* "$notices/common-licenses/"
+cp /usr/share/doc/ca-certificates/copyright "$notices/ubuntu/ca-certificates.copyright"
+"$tools/bin/curl" --version
+"$tools/bin/file" "$tools/lib/curl.bin" | grep ELF
 (cd "$tools" && sha256sum bin/* lib/* *.tar.gz) > "$notices/SHA256SUMS"
 cat > "$notices/README.md" <<'EOF'
 # 工具包来源与授权文件
 
-本目录仅记录 tools 目录中的运行工具，适用于 Ubuntu 24.04 amd64。
-本次测试所用基础镜像为 ubuntu@sha256:008173c23f95b170204355c12626cb5a965d779a7e1283b09e9cffbb1bf33ca3。
 在 tools 目录运行 sha256sum -c ../NOTICES/SHA256SUMS 可核对文件内容。
 
 ## udocker 执行工具
@@ -93,15 +79,9 @@ PRoot、Patchelf、crun、runc、Fakechroot 与 udocker 等组件。
 - 备用下载 https://raw.githubusercontent.com/jorge-lip/udocker-builds/master/tarballs/udocker-englib-1.2.11.tar.gz
 - 构建及源码索引 https://github.com/jorge-lip/udocker-builds
 
-## Ubuntu 文件
+## 运行库
 
-curl、file、共享库和 magic.mgc 由 Ubuntu 24.04 amd64 的发行版包提供。
-公有 CA 证书合并自 ca-certificates 包的 /usr/share/ca-certificates/mozilla/*.crt。
-ubuntu/packages.tsv 各列依次记录二进制包名、版本、源包名与源包版本。
-ubuntu/*.copyright 保存各包的完整版权声明和许可条款。
-common-licenses/ 收录这些文件引用的发行版通用许可证。
-可从 https://launchpad.net/ubuntu/+source/ 查阅各源包与对应版本。
-
-该目录记录测试工具来源。正式再分发时还应逐项核对各组件的许可条件，
-包括适用的源码提供要求，以及 Python 运行环境和应用本身的第三方许可。
+curl、file、magic.mgc、musl 和依赖来自 Alpine 3.22，版本与授权见 alpine-*.txt。
+发行源码 https://gitlab.alpinelinux.org/alpine/aports/-/tree/3.22-stable/main
+公有 CA 证书来自 Ubuntu ca-certificates 包的 /usr/share/ca-certificates/mozilla/*.crt。
 EOF

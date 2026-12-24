@@ -1,0 +1,86 @@
+--- a/docker.py
++++ b/docker.py
+@@ -453,6 +453,9 @@
+         """Get all layer data files belonging to a image tag"""
+         files = []
+         blob = ""
++        if fslayers and all("size" in item and "digest" in item for item in fslayers):
++            from udocker.llmpod_transfer import pull
++            return pull(self, imagerepo, fslayers)
+         if fslayers:
+             for layer in reversed(fslayers):
+                 if "blobSum" in layer:
+@@ -604,12 +607,21 @@
+         else:
+             self.localrepo.setup_imagerepo(imagerepo)
+             new_repo = True
+-        if self.is_v2():
+-            if not platform:
+-                platform = HostInfo().platform()
+-            files = self.get_v2(remoterepo, tag, platform)  # try v2
+-        else:
+-            files = self.get_v1(remoterepo, tag)  # try v1
++        from udocker.llmpod_transfer import registries
++        original = self.registry_url
++        files = []
++        try:
++            for registry in registries(self):
++                self.registry_url = registry
++                self.v2_auth_header = ""
++                if self.is_v2():
++                    files = self.get_v2(remoterepo, tag, platform or HostInfo().platform())
++                elif registry == original:
++                    files = self.get_v1(remoterepo, tag)
++                if files:
++                    break
++        finally:
++            self.registry_url = original
+         if new_repo and not files:
+             self.localrepo.del_imagerepo(imagerepo, tag, False)
+         return files
+--- a/container/structure.py
++++ b/container/structure.py
+@@ -167,7 +167,8 @@
+ 
+         self.localrepo.save_json(
+             container_dir + "/container.json", container_json)
+-        status = self._untar_layers(layer_files, container_dir + "/ROOT")
++        from udocker.llmpod_cache import unpack
++        status = unpack(layer_files, container_dir + "/ROOT", self._untar_layers)
+         if not status:
+             Msg().err("Error: creating container:", self.container_id)
+         elif not self._chk_container_root():
+@@ -274,7 +275,7 @@
+         for option in optional_flags:
+             if not HostInfo().cmd_has_option("tar", option):
+                 optional_flags.remove(option)
+-        for tarf in tarfiles:
++        for number, tarf in enumerate(tarfiles, 1):
+             if tarf != '-':
+                 self._apply_whiteouts(tarf, destdir)
+             verbose = ''
+@@ -303,6 +304,9 @@
+             if subprocess.call(cmd, stderr=Msg.chlderr, close_fds=True):
+                 status = False
+                 Msg().err("Error: while modifying attributes of image layer")
++            if not status:
++                break
++            print("LLMPOD_PROGRESS unpack", number, len(tarfiles), flush=True)
+         return status
+ 
+     def export_tofile(self, clone_file):
+--- a/container/localrepo.py
++++ b/container/localrepo.py
+@@ -205,7 +205,12 @@
+                 FileUtil(container_dir).rchmod(stat.S_IWUSR | stat.S_IRUSR,
+                                                stat.S_IWUSR | stat.S_IRUSR |
+                                                stat.S_IXUSR)
++            from pathlib import Path
++            from udocker.llmpod_cache import release
++            marker = Path(container_dir) / ".llmpod-base"
++            key = marker.read_text() if marker.is_file() else ""
+             if FileUtil(container_dir).remove(recursive=True):
++                release(key)
+                 self.cur_containerdir = ""
+                 return True
+ 

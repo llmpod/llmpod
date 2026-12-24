@@ -39,7 +39,7 @@ _UNRESOLVED_PLACEHOLDER_RE = re.compile(r"\{\{[a-z_]+\}\}")
 )
 async def get_bootstrap_script(
     cluster_id: int = Query(..., description="集群ID"),
-    deployer: Literal["docker", "udocker"] = Query("docker"),
+    deployer: Literal["docker", "udocker", "auto"] = Query("docker"),
     token: str = Query(..., description="节点引导令牌，通过 POST /admin/nodes/bootstrap-token 获取"),
     network_mode: Literal["direct", "tunnel"] = "direct",
     node_ip: str | None = Query(None, description="节点互联 IP；无终端安装时必填，交互安装时可在脚本中选择"),
@@ -116,11 +116,23 @@ async def get_bootstrap_script(
         "cluster_id": str(cluster_id),
         **params.render_items(),
     }
-    if deployer == "udocker":
+    if deployer == "auto":
+        fields = [
+            (container_name, "容器名称"),
+            (data_volume, "数据卷"),
+            (model_host_dir, "宿主机模型目录"),
+            (extra_mounts, "额外挂载"),
+            (image, "Node 镜像"),
+        ]
+        replacements["ignored"] = "、".join(label for value, label in fields if value)
+        template = Path("scripts/addnode_auto.sh").read_text().replace("{{docker_script}}", template)
+        template_path = Path("scripts/udocker/addnode.sh")
+        template = template.replace("{{native_script}}", template_path.read_text())
+    if deployer != "docker":
         url = (settings.node_release_url or "https://llmpod.ai/src/download/node").rstrip("/")
         if not re.fullmatch(r"https://[a-zA-Z0-9.-]+(?::[0-9]+)?(?:/[a-zA-Z0-9._~-]+)*", url):
             raise ConfigError("LLMPOD_NODE_RELEASE_URL 必须为 HTTPS 发布目录")
-        if not re.fullmatch(r"[0-9]{1,4}(?:\.[0-9]{1,4}){2,3}(?:-beta)?", llmpod.__version__):
+        if not re.fullmatch(r"[0-9]{1,4}(?:\.[0-9]{1,4}){2,3}(?:-(?:beta|test))?", llmpod.__version__):
             raise ConfigError("当前管理端版本无法解析为节点源码版本")
         launcher = template_path.with_name("root-launcher")
         if not launcher.is_file():

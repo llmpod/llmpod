@@ -114,7 +114,8 @@ async def send_node_upgrade(
     log.info("Dispatching $node_upgrade to node=%s target=%s image=%s", node_id, target_version, image_ref)
     try:
         await node.channel.send_notification(
-            "$node_upgrade", {"target_version": target_version, "image_ref": image_ref}
+            "$node_upgrade",
+            {"target_version": target_version, "image_ref": image_ref, **({"auto": True} if auto else {})},
         )
     except (NodeOffline, RemoteError) as e:
         return False, f"下发失败: {_wrap_rpc_error(e, node_id)}"

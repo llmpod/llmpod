@@ -280,3 +280,61 @@ def test_interruption_between_directory_renames(install, monkeypatch):
     Installation(install.home).recover("reboot")
     assert (install.src / "VERSION").read_text() == OLD
     assert not install.stage.exists()
+
+
+@pytest.mark.parametrize("dedicated", [False, True])
+def test_runtime_swaps_recover_identity_and_block_only_failed_target(install, dedicated):
+    (install.home / "bin").mkdir()
+    if dedicated:
+        (install.home / "bin/.dedicated").touch()
+    entry = "runtime/bin" if dedicated else "bin"
+    (install.home / entry).mkdir(exist_ok=True)
+    (install.home / entry / "launcher.py").write_text("old")
+    (install.stage / "runtime").mkdir(parents=True)
+    (install.stage / entry).mkdir()
+    (install.stage / entry / "launcher.py").write_text("candidate")
+    (install.stage / "runtime/ID").write_text("candidate")
+    activate(install)
+    assert install.runtime_id == "candidate"
+    assert (install.home / entry / "launcher.py").read_text() == "candidate"
+    reboot = Installation(install.home)
+    reboot.recover("candidate exited")
+    assert reboot.runtime_id == "base"
+    assert (install.home / entry / "launcher.py").read_text() == "old"
+    assert reboot.blocked("node-1", NEW)
+    assert not reboot.blocked("node-2", NEW)
+    assert not reboot.blocked("node-1", PATCH)
+    activate(reboot)
+    assert reboot.registered(NEW, "node-1")["target_version"] == NEW
+
+
+async def test_auto_proposal_rechecks_manager_before_cutover(install, monkeypatch):
+    monkeypatch.setenv("LLMPOD_HOME", str(install.home))
+    monkeypatch.setattr(llmpod, "__version__", OLD)
+    monkeypatch.setattr(upgrade, "stage_release", Mock())
+    report, switch = AsyncMock(), Mock()
+    settings = SimpleNamespace(node_release_url="https://updates.example.org", node_release_ca="")
+    agent = SimpleNamespace(maintenance=False, suspend_for_upgrade=AsyncMock(), resume_after_upgrade=AsyncMock())
+    link = SimpleNamespace(paused=False, suspend=AsyncMock(), resume=AsyncMock())
+    native = upgrade.NativeUpgrader(settings, agent, report, switch, data_link=link)
+
+    async def deny(params):
+        await native.confirm({"request": params["request"], "allowed": False})
+
+    native.ask_manager = deny
+    await native.registered("node-1")
+    await native.handle_upgrade({"target_version": NEW, "auto": True})
+    await native.task
+    switch.assert_not_called()
+    link.resume.assert_awaited_once()
+    assert "Manager" in report.await_args.args[0].detail
+
+
+def test_auto_probe_falls_back_if_p1_did_not_accelerate(install, monkeypatch):
+    def run(cmd, **kwargs):
+        return SimpleNamespace(returncode=0, stdout="Seccomp_filters: 0", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    mode, reasons = native_launcher.probe_mode(install.home, install.data)
+    assert mode == "P2"
+    assert "P1 失败" in reasons[0]

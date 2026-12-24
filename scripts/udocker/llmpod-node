@@ -14,7 +14,13 @@ export PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1 PYTHONSAFEPATH=1
 unset PYTHONHOME PYTHONPATH
 export SSL_CERT_FILE="${SSL_CERT_FILE:-$base/tools/lib/ca-certificates.crt}"
 export LLMPOD_DEPLOYER_TYPE=udocker LLMPOD_UDOCKER_EXECUTABLE="$base/tools/bin/udocker"
-export LLMPOD_UDOCKER_REPO_DIR="$LLMPOD_HOME/udocker" LLMPOD_UDOCKER_EXEC_MODE="${LLMPOD_UDOCKER_EXEC_MODE:-P2}"
+for key in LLMPOD_UDOCKER_REPO_DIR LLMPOD_UDOCKER_EXEC_MODE LLMPOD_UDOCKER_REGISTRY_MIRRORS LLMPOD_UDOCKER_DOWNLOAD_CONCURRENCY LLMPOD_UDOCKER_DOWNLOAD_BPS; do
+    if [[ -z ${!key:-} && -r .env ]]; then
+        value=$(sed -n "s/^$key=//p" .env | tail -1)
+        if [[ $value ]]; then export "$key=$value"; fi
+    fi
+done
+export LLMPOD_UDOCKER_REPO_DIR="${LLMPOD_UDOCKER_REPO_DIR:-$LLMPOD_HOME/udocker}"
 export UDOCKER_DIR="$LLMPOD_UDOCKER_REPO_DIR" UDOCKER_TARBALL="$base/tools/udocker-englib-1.2.11.tar.gz"
 export LLMPOD_NODE_ID_FILE="$LLMPOD_HOME/data/node_id" LLMPOD_NODE_TASK_DB="$LLMPOD_HOME/data/node_tasks.db"
 export LLMPOD_NODE_TOKEN_FILE="$LLMPOD_HOME/data/node_token"
@@ -39,5 +45,5 @@ for device in /dev/nvidia[0-9]* /dev/nvidiactl /dev/nvidia-uvm /dev/kfd /dev/dri
         echo "警告：UID $EUID 无法读写 $device，请检查平台的 GPU 设备授权。" >&2
     fi
 done
-echo "LLMPod Node · $("$python" -V) · udocker $LLMPOD_UDOCKER_EXEC_MODE · $LLMPOD_HOME"
+echo "LLMPod Node · $("$python" -V) · udocker ${LLMPOD_UDOCKER_EXEC_MODE:-auto} · $LLMPOD_HOME"
 exec "$python" -I -B "$entry/launcher.py" "$@"

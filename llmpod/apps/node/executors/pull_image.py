@@ -102,7 +102,16 @@ class PullImageExecutor(Executor):
 
         seed_task = asyncio.create_task(_seed_probe_total())
         try:
-            await self._deployer.pull_image(image, cancel_event, on_progress=reporter.report)
+            from llmpod.apps.node.deployers.udocker import UDockerDeployer
+
+            if isinstance(self._deployer, UDockerDeployer):
+
+                async def phase(stage):
+                    await report(TaskStatus.RUNNING, stage=stage, extra={"image": image})
+
+                await self._deployer.pull_image(image, cancel_event, on_progress=reporter.report, on_phase=phase)
+            else:
+                await self._deployer.pull_image(image, cancel_event, on_progress=reporter.report)
         except TaskCancelled:
             await report(TaskStatus.CANCELLED, message="任务已取消")
             return

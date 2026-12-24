@@ -330,7 +330,7 @@ async def delete_node(
 # ===== 节点引导令牌（短期 HMAC）=====
 class BootstrapTokenRequest(BaseModel):
     network_mode: Literal["direct", "tunnel"] = "direct"
-    deployer: Literal["docker", "udocker"] = "docker"
+    deployer: Literal["docker", "udocker", "auto"] = "docker"
     cluster_id: int = Field(..., description="集群ID")
     ttl: int | None = Field(None, description="令牌有效期（秒）")
     node_ip: str | None = Field(None, description="节点互联 IP；无终端安装时必填，交互安装时可在脚本中选择")
@@ -415,8 +415,8 @@ async def mint_bootstrap_token_endpoint(
     if request.network_mode == "tunnel":
         tunnel_url(settings)
         query.append(("network_mode", "tunnel"))
-    if request.deployer == "udocker":
-        query.append(("deployer", "udocker"))
+    if request.deployer != "docker":
+        query.append(("deployer", request.deployer))
     query += params.query_items(settings.model_store_dir)
     qs = urlencode(query, doseq=True, safe=":/,@-")
     url = f"{origin}/api/v1/nodes/bootstrap?{qs}"
@@ -425,7 +425,7 @@ async def mint_bootstrap_token_endpoint(
     q = "'\"'\"'"
     curl_command = f"bash -c 'set -eo pipefail; curl -fsSL {q}{url}{q} | bash'"
 
-    if request.deployer == "udocker":
+    if request.deployer != "docker":
         # Fetch the entire script before executing it. No permanent pipe
         # parent, no temporary credentials file and no script text in argv.
         curl_command = (

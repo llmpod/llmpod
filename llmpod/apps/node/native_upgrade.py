@@ -10,7 +10,9 @@ from pathlib import Path
 import re
 import shutil
 import ssl
+import subprocess
 import tarfile
+import uuid
 
 import httpx
 
@@ -21,6 +23,81 @@ from llmpod.core.async_cleanup import finish_cleanup
 from llmpod.services.version_service import parse_version
 
 log = logging.getLogger(__name__)
+
+
+def check_idle(home: Path):
+    from llmpod.apps.node.deployers.udocker import _Run, _running
+
+    repo = Path(os.environ.get("UDOCKER_DIR", home / "udocker"))
+    busy = "运行环境更新需先停止推理，再点击升级。自动升级将在空闲后重试。"
+    for record in (repo / ".llmpod/workloads").glob("*/run.json"):
+        if _running(_Run.model_validate_json(record.read_bytes())):
+            raise RuntimeError(busy)
+    for proc in Path("/proc").glob("[0-9]*"):
+        try:
+            if proc.stat().st_uid != os.geteuid() or int(proc.name) == os.getpid():
+                continue
+            args = (proc / "cmdline").read_bytes().split(b"\0")
+            if any(os.fsencode(repo / "containers") in arg for arg in args) or (
+                b"run" in args and any(b"udocker" in arg for arg in args)
+            ):
+                raise RuntimeError(busy)
+            if args and (b"proot" in args[0] or b"fakechroot" in args[0]):
+                raise RuntimeError("发现手动启动的推理环境，请确认停止后重试。")
+            if b"FAKECHROOT_BASE=" in (proc / "environ").read_bytes():
+                raise RuntimeError(busy)
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except PermissionError as exc:
+            raise RuntimeError("无法确认手动推理进程状态，请检查进程访问权限。") from exc
+
+
+def stage_runtime(install, digest, base, ca):
+    if not re.fullmatch("[a-f0-9]{64}", digest):
+        raise ValueError("invalid runtime ID")
+    check_idle(install.home)
+    name = f"llmpod-runtime-{digest}-linux-amd64.tar.gz"
+    stage = install.stage
+    archive = stage / name
+    sha = hashlib.sha256()
+    with httpx.Client(verify=ssl.create_default_context(cafile=ca or None), timeout=60) as client:
+        with client.stream("GET", base.rstrip("/") + "/" + name) as response, archive.open("wb") as dest:
+            response.raise_for_status()
+            for chunk in response.iter_bytes(1024**2):
+                if dest.tell() + len(chunk) > 1024**3:
+                    raise ValueError("运行环境包过大")
+                dest.write(chunk)
+                sha.update(chunk)
+    if sha.hexdigest() != digest:
+        raise ValueError("runtime SHA-256 mismatch")
+    with tarfile.open(archive, "r:gz") as package:
+        size = 0
+        for member in package:
+            size += member.size
+            path = Path(member.name)
+            if size > 4 * 1024**3 or not path.parts or path.parts[0] not in {"bin", "runtime"} or ".." in path.parts:
+                raise ValueError("invalid runtime archive")
+            package.extract(member, stage, filter="data")
+    archive.unlink()
+    runtime = stage / "runtime"
+    (runtime / "ID").write_text(digest + "\n")
+    entry = stage / "bin"
+    for file in (
+        entry / "llmpod-node",
+        entry / "launcher.py",
+        entry / "native_cli.py",
+        runtime / "BUILD",
+        runtime / "tools/bin/udocker",
+    ):
+        if not file.is_file():
+            raise ValueError(f"运行环境不完整 {file.name}")
+    if (install.home / "bin/.dedicated").is_file():
+        entry.rename(runtime / "bin")
+    subprocess.run(
+        [runtime / "python/bin/python3", "-I", "-B", "-c", "import udocker, llmpod.apps.node.native_upgrade"],
+        check=True,
+        timeout=30,
+    )
 
 
 def stage_release(install: Installation, version: str, url: str, ca: str):
@@ -71,7 +148,7 @@ def stage_release(install: Installation, version: str, url: str, ca: str):
     if (src / "VERSION").read_text().strip() != version or not (src / "llmpod/apps/node/app.py").is_file():
         raise ValueError("package version mismatch or missing node entry")
     if (src / "RUNTIME").read_text().strip() != install.runtime_id:
-        raise ValueError("运行环境需要更新，请先停止推理并用添加节点脚本更新运行环境")
+        stage_runtime(install, (src / "RUNTIME").read_text().strip(), url, ca)
 
 
 class NativeUpgrader:
@@ -84,6 +161,21 @@ class NativeUpgrader:
         self.data_link = data_link
         self.task = None
         self.node_id = ""
+        self.ask_manager = None
+        self.confirmation = None
+        self.request_id = ""
+
+    async def confirm(self, params):
+        future = self.confirmation
+        if future and not future.done() and params.get("request") == self.request_id:
+            future.set_result(params.get("allowed") is True)
+
+    async def recheck(self, target):
+        self.request_id = uuid.uuid4().hex
+        self.confirmation = asyncio.get_running_loop().create_future()
+        await self.ask_manager({"target_version": target, "request": self.request_id})
+        if not await asyncio.wait_for(self.confirmation, 10):
+            raise RuntimeError("Manager 已取消自动升级或目标版本已变化")
 
     @property
     def busy(self) -> bool:
@@ -95,6 +187,8 @@ class NativeUpgrader:
         self.node_id = node_id
         if result:
             detail = result.get("detail")
+            if detail and result.get("rolled_back"):
+                detail = f"已回滚至 {result['previous']}，{detail}。此版本须手动重试。"
             await self.report(
                 UpgradeOutcome(
                     "not_ready" if detail else "success", target_version=result["target_version"], detail=detail
@@ -113,12 +207,15 @@ class NativeUpgrader:
                 )
             )
             return
+        if params.get("auto") and self.install.blocked(self.node_id, target):
+            log.info("跳过已回滚版本 %s 的自动升级", target)
+            return
         current = parse_version(llmpod.__version__)
         desired = parse_version(target)
         if current is None or desired is None or desired <= current:
             return
         # Leave the channel reader available for heartbeats and other RPCs.
-        self.task = asyncio.create_task(self._prepare(target), name="native-upgrade")
+        self.task = asyncio.create_task(self._prepare(target, bool(params.get("auto"))), name="native-upgrade")
 
     async def _resume(self):
         try:
@@ -126,7 +223,7 @@ class NativeUpgrader:
         finally:
             await self.data_link.resume()
 
-    async def _prepare(self, target: str):
+    async def _prepare(self, target: str, auto=False):
         stage = self.install.stage
         phase = "pull_failed"
         try:
@@ -140,6 +237,12 @@ class NativeUpgrader:
             try:
                 await self.data_link.suspend()
                 await finish_cleanup(self.agent.suspend_for_upgrade())
+                if (stage / "runtime").is_dir():
+                    await asyncio.to_thread(check_idle, self.install.home)
+                if auto:
+                    await self.recheck(target)
+                    if (stage / "runtime").is_dir():
+                        await asyncio.to_thread(check_idle, self.install.home)
                 self.install.propose(target, self.node_id)
             except (Exception, asyncio.CancelledError):
                 await finish_cleanup(self._resume())

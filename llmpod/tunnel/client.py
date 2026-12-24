@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
+import os
 import time
 from typing import Awaitable, Callable
 
@@ -137,6 +138,8 @@ class TunnelClient:
                 hello_params["node_id"] = self.node_id
             else:
                 hello_params["bootstrap_token"] = self.bootstrap_token
+            if self.node_id and os.environ.get("LLMPOD_NODE_RECOVER"):
+                hello_params["recover"] = True
             await self.channel.send_notification("$hello", hello_params)
             log.info(
                 "已发送 $hello (cluster_id=%s, node_id=%s)", self.cluster_id, self.node_id or "(首次,等待 Manager 分配)"
@@ -187,6 +190,7 @@ class TunnelClient:
         if self._ack_watchdog is not None:
             self._ack_watchdog.cancel()
             self._ack_watchdog = None
+        os.environ.pop("LLMPOD_NODE_RECOVER", None)
         if error := params.get("tunnel_error"):
             log.error("控制通道已连接，数据通道不可用：%s", error)
         node_id = params.get("node_id")
@@ -251,7 +255,10 @@ class TunnelClient:
 
         from llmpod.config.settings import settings
 
-        return NodeReport(hostname=settings.node_name or socket.gethostname())
+        return NodeReport(
+            hostname=settings.node_name or socket.gethostname(),
+            capabilities=[settings.deployer_type.strip().lower() or "docker"],
+        )
 
     async def _collect_info_async(self, timeout: float = 30.0) -> NodeReport:
         """异步采集节点信息。

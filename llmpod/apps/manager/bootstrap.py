@@ -113,6 +113,12 @@ def setup_callbacks(channel: RpcChannel, hub: NodeHub, lifespan):
             await channel.close()
             return
 
+        if node_id and params.get("recover") and hub.get(node_id) is not None:
+            log.warning("节点 %s 仍在线，拒绝复用身份", node_id)
+            await channel.send_notification("$register_nack", {"reason": "原节点仍在线，请先停止原节点"})
+            await channel.close()
+            return
+
         # 2. 验证 cluster_id 必填且存在
         if not cluster_id:
             log.warning("cluster_id not provided, rejecting registration")
@@ -335,6 +341,9 @@ def setup_callbacks(channel: RpcChannel, hub: NodeHub, lifespan):
             detail["error_class"] = params["error_class"]
         if params.get("detail"):
             detail["detail"] = str(params["detail"])[:300]
+        channel.upgrade_message = f"{detail['target_version']} · " + (
+            "已升级并重新注册" if result == "success" else detail.get("detail", result)
+        )
         from llmpod.services.audit_service import write_audit
 
         await write_audit(
@@ -346,8 +355,15 @@ def setup_callbacks(channel: RpcChannel, hub: NodeHub, lifespan):
             detail=detail,
         )
 
+    async def confirm_auto_upgrade(params: dict):
+        if not getattr(channel, "node_id", None):
+            return
+        allowed = bool(global_settings.node_auto_upgrade and llmpod.__version__ == params.get("target_version"))
+        await channel.send_notification("$node_upgrade_confirm", {"request": params.get("request"), "allowed": allowed})
+
     # 绑定回调
     channel.on_hello = on_hello
     channel.on_heartbeat = on_heartbeat
     channel.on_close = on_close
+    channel.on_notification("$node_upgrade_confirm", confirm_auto_upgrade)
     channel.on_notification("$node_upgrade_result", on_upgrade_result)

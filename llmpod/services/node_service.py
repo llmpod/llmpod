@@ -268,9 +268,7 @@ async def sync_gpus(node_id: str, gpus: list[GpuInfo], db: AsyncSession):
         if row.uuid not in reported and row.status != GpuStatus.OFFLINE
     ]
     if dropped:
-        log.warning(
-            "节点 %s 的 GPU 本次未上报，置为离线：%s", node_id, ", ".join(r.uuid for r in dropped)
-        )
+        log.warning("节点 %s 的 GPU 本次未上报，置为离线：%s", node_id, ", ".join(r.uuid for r in dropped))
     for row in dropped:
         row.status = GpuStatus.OFFLINE
 
@@ -419,6 +417,7 @@ def enrich_nodes_runtime(nodes: list[Node]) -> list[Node]:
     for n in nodes:
         live = node_hub.get(n.id) if node_hub is not None else None
         n.control_online = live is not None if node_hub is not None else None
+        n.upgrade_message = getattr(live.channel, "upgrade_message", None) if live else None
         n.tunnel_error = None
         if n.network_mode == "tunnel" and live and live.info and not live.info.supports_data_tunnel:
             n.tunnel_error = TUNNEL_VERSION_ERROR
@@ -706,9 +705,7 @@ async def _force_remove_node(node: Node, db: AsyncSession) -> DecommissionResult
         # 并发取消：每个部署最多等 _FORCE_CANCEL_WAIT_SECONDS，串行等会让一次请求
         # 拖成「部署数 × 上限」
         await asyncio.gather(*(orch.request_cancel(did) for did in deployment_ids))
-        await asyncio.gather(
-            *(orch.await_deploy(did, timeout=_FORCE_CANCEL_WAIT_SECONDS) for did in deployment_ids)
-        )
+        await asyncio.gather(*(orch.await_deploy(did, timeout=_FORCE_CANCEL_WAIT_SECONDS) for did in deployment_ids))
 
     # 级联删部署（与「删除部署」路由同一套清理：四层规划产物 / 端点 / 路由绑定 / 日志）
     for deployment_id in deployment_ids:

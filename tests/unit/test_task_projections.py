@@ -96,7 +96,7 @@ class TestRegistry:
             tp.project_deploy_log_progress,
         ]
         assert tp.TASK_PROJECTORS.get("IMAGE_PULL") == [tp.project_deploy_log_progress]
-        assert not tp.TASK_PROJECTORS.get("INSTANCE")  # 瞬时任务无投影
+        assert tp.TASK_PROJECTORS["INSTANCE"] == [tp.project_instance_preparation]
         assert not tp.TASK_PROJECTORS.get("UNKNOWN_TYPE")  # 未知类型 miss 不炸
         assert tp.TASK_PROJECTORS.get(TaskResourceType.MODEL_PLACEMENT) is tp.TASK_PROJECTORS.get("MODEL_PLACEMENT")
 
@@ -423,3 +423,23 @@ class TestResolveDeployments:
 
         task = _pull_task(session, resource_key="image:n1:abc123")
         assert await tp._resolve_deployments(session, task) == []
+
+
+async def test_udocker_layer_counts_are_not_byte_percentages():
+    session = FakeSession()
+    task = Task(
+        id="t1",
+        resource_type="INSTANCE",
+        resource_key="instance:i:0",
+        node_id="n1",
+        type="START_INSTANCE",
+        status="RUNNING",
+        payload={"deployment_id": "dep1"},
+    )
+    for n in (0, 1, 2, 2):
+        await tp.project_instance_preparation(
+            session, task, _evt(stage="unpack", message=f"解压镜像 {n}/2", extra={"layers_done": n, "layers_total": 2})
+        )
+    logs = session.all(DeployLog)
+    assert [row.message for row in logs] == ["解压镜像 0/2", "解压镜像 2/2"]
+    assert logs[1].extra["layers_done"] == 2 and "progress" not in logs[1].extra

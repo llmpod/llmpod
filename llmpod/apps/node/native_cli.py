@@ -78,6 +78,10 @@ def _control(install, lock, command):
     if _idle(lock):
         if command == "status":
             print("Node 已停止" + ("，有未完成的升级或安装" if _transition(install) else ""))
+            state = install.data / "guardian.json"
+            if state.exists():
+                previous = json.loads(state.read_text())
+                print("上次后台运行重启次数", previous["retries"], "最近退出", previous["reason"] or "未知")
             return 3
         if command == "stop":
             print("Node 已停止")
@@ -86,7 +90,22 @@ def _control(install, lock, command):
         pid, background, start = _owner(install, lock)
         if command == "status":
             mode = "后台" if background else "前台"
-            print(f"Node {mode}运行中，PID {pid}，目录 {install.home}")
+            state = install.data / "guardian.json"
+            if background:
+                value = json.loads(state.read_text()) if state.exists() else {}
+                if value.get("guardian") != pid:
+                    value = {}
+                print(f"守护进程运行中，PID {pid}，目录 {install.home}")
+                print(
+                    "Node",
+                    value.get("pid") or "等待启动",
+                    "重启次数",
+                    value.get("retries", 0),
+                    "最近退出",
+                    value.get("reason") or "无",
+                )
+            else:
+                print(f"Node {mode}运行中，PID {pid}，目录 {install.home}")
             if _transition(install):
                 print("正在切换版本")
             return 0
@@ -118,6 +137,11 @@ def _control(install, lock, command):
 
 def _doctor(install):
     errors = []
+    path = install.data / "proot.json"
+    if path.exists():
+        probe = json.loads(path.read_text())
+        print("最近一次执行模式检测", *probe["results"])
+        os.environ.setdefault("LLMPOD_UDOCKER_EXEC_MODE", probe["mode"])
 
     def check(name, ok):
         print(f"[{'OK' if ok else '失败'}] {name}")
@@ -126,7 +150,7 @@ def _doctor(install):
 
     home = install.home
     print(
-        f"{home} · UID {os.geteuid()} · Python {sys.version.split()[0]} · udocker {os.environ['LLMPOD_UDOCKER_EXEC_MODE']}"
+        f"{home} · UID {os.geteuid()} · Python {sys.version.split()[0]} · udocker {os.environ.get('LLMPOD_UDOCKER_EXEC_MODE', 'auto')}"
     )
     try:
         import llmpod
@@ -150,9 +174,9 @@ def _doctor(install):
         check("加载程序和配置，请检查 src、runtime 和 .env", False)
     check("配置文件权限", (home / ".env").is_file() and not (home / ".env").stat().st_mode & 0o077)
     check("udocker 可执行", os.access(os.environ["LLMPOD_UDOCKER_EXECUTABLE"], os.X_OK))
-    engine = home / "udocker/lib/VERSION"
+    engine = Path(os.environ["UDOCKER_DIR"]) / "lib/VERSION"
     check("udocker 引擎已安装", engine.is_file() and engine.stat().st_size)
-    for path in [home, install.data, home / "udocker", home / "logs", home / "tmp"]:
+    for path in [home, install.data, Path(os.environ["UDOCKER_DIR"]), home / "logs", home / "tmp"]:
         check(f"可读写 {path}", path.is_dir() and os.access(path, os.R_OK | os.W_OK | os.X_OK))
     models = Path(os.environ["LLMPOD_MODEL_STORE_DIR"])
     check(f"模型可读 {models}", models.is_dir() and os.access(models, os.R_OK | os.X_OK))
@@ -172,6 +196,7 @@ def _check_program_paths(home, names):
         raise SystemExit("安装目录无效，取消卸载。")
     # rmtree would descend into bind mounts, including same-device ones.
     protected = [Path(os.environ["LLMPOD_MODEL_STORE_DIR"]).resolve()]
+    protected.append(Path(os.environ.get("UDOCKER_DIR", home / "udocker")).resolve())
     for line in Path("/proc/self/mountinfo").read_text(errors="surrogateescape").splitlines():
         mount = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), line.split()[4])
         protected.append(Path(mount))
@@ -196,7 +221,7 @@ def _uninstall(install, lock, confirmed):
     try:
         from llmpod.apps.node.deployers.udocker import _Run, _running
 
-        workloads = home / "udocker/.llmpod/workloads"
+        workloads = Path(os.environ["UDOCKER_DIR"]) / ".llmpod/workloads"
         if workloads.exists():
             for directory in workloads.iterdir():
                 path = directory / "run.json"

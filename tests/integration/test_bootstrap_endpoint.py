@@ -319,7 +319,8 @@ async def test_explicit_tunnel_bootstrap(client, monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("mode", ["direct", "tunnel"])
-async def test_udocker_registration_command(client, monkeypatch, tmp_path, mode):
+@pytest.mark.parametrize("deployer", ["udocker", "auto"])
+async def test_udocker_registration_command(client, monkeypatch, tmp_path, mode, deployer):
     import subprocess
     from llmpod.config.settings import settings
 
@@ -331,12 +332,12 @@ async def test_udocker_registration_command(client, monkeypatch, tmp_path, mode)
     app.dependency_overrides[get_current_user] = _admin_user
     try:
         response = await client.post(
-            "/api/v1/admin/nodes/bootstrap-token", json={"cluster_id": 1, "deployer": "udocker", "network_mode": mode}
+            "/api/v1/admin/nodes/bootstrap-token", json={"cluster_id": 1, "deployer": deployer, "network_mode": mode}
         )
     finally:
         app.dependency_overrides.pop(get_current_user, None)
     data = response.json()["data"]
-    assert "deployer=udocker" in data["command"]
+    assert f"deployer={deployer}" in data["command"]
     subprocess.run(["bash", "-n"], input=data["command"], text=True, check=True)
     from urllib.parse import urlsplit
 
@@ -346,6 +347,11 @@ async def test_udocker_registration_command(client, monkeypatch, tmp_path, mode)
     assert result.status_code == 200
     body = result.text
     subprocess.run(["bash", "-n"], input=body, text=True, check=True)
+    if deployer == "auto":
+        assert "标准 Docker 环境安装" in body and "udocker 环境安装" in body
+        assert "docker run" in body
+        body = body.split("<<'LLMPOD_NATIVE_INSTALLER'\n")[1].split("\nLLMPOD_NATIVE_INSTALLER\n")[0]
+        subprocess.run(["bash", "-n"], input=body, text=True, check=True)
     assert "https://downloads.example/node" in body
     assert "LLMPOD_NODE_TOKEN=shared-node-secret" in body
     assert "/opt/llmpod" in body and "docker run" not in body and ".run " not in body

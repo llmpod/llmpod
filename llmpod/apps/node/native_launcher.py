@@ -19,15 +19,143 @@ import sqlite3
 import subprocess
 import sys
 import traceback
+import tempfile
+import time
 
 SWITCH = 75
-VERSION = re.compile(r"[0-9]{1,4}(?:\.[0-9]{1,4}){2,3}(?:-beta)?")
+VERSION = re.compile(r"[0-9]{1,4}(?:\.[0-9]{1,4}){2,3}(?:-(?:test|beta))?")
 
 
 def _write(path: Path, value: str):
     tmp = path.with_suffix(".tmp")
     tmp.write_text(value)
     tmp.replace(path)
+
+
+def _filters(status):
+    for line in status.splitlines():
+        if line.startswith("Seccomp_filters:"):
+            return int(line.split()[1])
+    raise ValueError("内核未报告 Seccomp_filters")
+
+
+def probe_mode(repo: Path, data: Path):
+    proot = repo / "bin/proot-x86_64-4_8_0"
+    reasons = []
+    with tempfile.TemporaryDirectory(dir=data) as folder:
+        Path(folder, "probe").write_text("ok")
+        for mode in ("P1", "P2"):
+            env = os.environ.copy()
+            env.pop("PROOT_NO_SECCOMP", None)
+            if mode == "P2":
+                env["PROOT_NO_SECCOMP"] = "1"
+            try:
+                output = subprocess.run(
+                    [
+                        proot,
+                        "-r",
+                        "/",
+                        "-b",
+                        f"{folder}:/tmp",
+                        "/bin/sh",
+                        "-c",
+                        'test "$(cat /tmp/probe)" = ok && cat /proc/self/status',
+                    ],
+                    env=env,
+                    capture_output=True,
+                    timeout=8,
+                    text=True,
+                )
+                if output.returncode:
+                    raise ValueError(output.stderr.strip()[:250] or str(output.returncode))
+                if mode == "P1" and _filters(output.stdout) <= _filters(Path("/proc/self/status").read_text()):
+                    raise ValueError("seccomp 加速未启用")
+            except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                reasons.append(f"{mode} 失败 {exc}")
+                continue
+            reasons.append(f"{mode} 通过")
+            return mode, reasons
+    raise SystemExit("，".join(reasons) + "。请检查平台进程跟踪权限及镜像目录执行权限。")
+
+
+def _exchange(a, b):
+    # Linux renameat2 keeps both launchers executable across a power loss.
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.renameat2(-100, os.fsencode(a), -100, os.fsencode(b), 2):
+        raise OSError(ctypes.get_errno(), f"无法原子交换 {a} 和 {b}")
+
+
+def guard(install, fd):
+    record = install.data / "guardian.json"
+    expected = f"stop {os.getpid()} {install.start_ticks(os.getpid())}".encode()
+    stopping = False
+
+    def stop(*_):
+        nonlocal stopping
+        stopping = True
+
+    signal.signal(signal.SIGTERM, stop)
+    retries = failures = 0
+    reason = ""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as control:
+        if install.control.is_socket():
+            install.control.unlink()
+        control.bind(str(install.control))
+        control.settimeout(0.25)
+
+        def poll():
+            try:
+                if control.recv(128) == expected and not (install.pending.exists() or install.request.exists()):
+                    stop()
+            except TimeoutError:
+                pass
+
+        try:
+            while not stopping:
+                started = time.monotonic()
+                child = subprocess.Popen([sys.executable, "-I", "-B", __file__, "worker", str(fd)], pass_fds=(fd,))
+
+                def report(pid, delay=0):
+                    _write(
+                        record,
+                        json.dumps(
+                            dict(
+                                guardian=os.getpid(),
+                                pid=pid,
+                                retries=retries,
+                                reason=reason,
+                                retry_at=time.time() + delay if delay else None,
+                            )
+                        ),
+                    )
+
+                report(child.pid)
+                while child.poll() is None:
+                    poll()
+                    if stopping:
+                        child.terminate()
+                        child.wait()
+                        break
+                code = child.returncode
+                reason = f"退出码 {code}" if code >= 0 else f"信号 {-code}"
+                if stopping or code in (0, 78) or (install.data / "decommissioned").exists():
+                    report(None)
+                    print(f"Node 已停止，{reason}", flush=True)
+                    return
+                if time.monotonic() - started >= 600:
+                    failures = 0
+                delay = (3, 5, 10, 30, 60)[min(failures, 4)]
+                failures += 1
+                retries += 1
+                report(None, delay)
+                print(f"Node 意外退出，{reason}，{delay} 秒后重试，累计 {retries} 次", flush=True)
+                deadline = time.monotonic() + delay
+                while not stopping and time.monotonic() < deadline:
+                    poll()
+        finally:
+            install.control.unlink(missing_ok=True)
 
 
 class Installation:
@@ -61,21 +189,61 @@ class Installation:
     def prepare(self):
         for key in ("HOME", "UDOCKER_DIR", "LLMPOD_MODEL_STORE_DIR"):
             Path(os.environ[key]).mkdir(parents=True, exist_ok=True)
-        version = self.home / "udocker/lib/VERSION"
+        repo = Path(os.environ["UDOCKER_DIR"])
+        version = repo / "lib/VERSION"
         if not version.is_file() or not version.stat().st_size:
             subprocess.run([os.environ["LLMPOD_UDOCKER_EXECUTABLE"], "install"], check=True)
+
+        if not os.environ.get("LLMPOD_UDOCKER_EXEC_MODE"):
+            path = self.data / "proot.json"
+            if os.environ.pop("LLMPOD_REPROBE", "") or not path.exists():
+                mode, results = probe_mode(repo, self.data)
+                _write(path, json.dumps(dict(mode=mode, results=results), ensure_ascii=False))
+            os.environ["LLMPOD_UDOCKER_EXEC_MODE"] = json.loads(path.read_text())["mode"]
+            os.environ["LLMPOD_AUTO_PROOT"] = "1"
+            print("udocker 执行模式", os.environ["LLMPOD_UDOCKER_EXEC_MODE"], flush=True)
+
+    def blocked(self, node_id, version):
+        path = self.data / "upgrade-rollbacks.json"
+        return path.exists() and [node_id, version] in json.loads(path.read_text())
 
     @property
     def runtime_id(self):
         return (self.home / "runtime/ID").read_text().strip()
 
     def propose(self, version: str, node_id: str):
+        if os.environ.get("LLMPOD_NATIVE_LAUNCHER"):
+            self.check_programs()
         previous = (self.src / "VERSION").read_text().strip()
         if not node_id or not VERSION.fullmatch(version) or not VERSION.fullmatch(previous):
             raise ValueError("invalid release or missing node identity")
         if previous == version or self.pending.exists() or self.request.exists():
             raise ValueError("release already installed or switch in progress")
-        _write(self.request, json.dumps(dict(previous=previous, target_version=version, node_id=node_id)))
+        info = dict(previous=previous, target_version=version, node_id=node_id)
+        if (self.stage / "runtime").is_dir():
+            info["swaps"] = {
+                name: (self.home / name).stat().st_ino for name in ("runtime", "bin") if (self.stage / name).is_dir()
+            }
+        _write(self.request, json.dumps(info))
+
+    def check_programs(self):
+        from llmpod.apps.node.native_cli import _check_program_paths
+
+        names = ["src", "runtime"]
+        if not (self.home / "bin/.dedicated").exists():
+            names.append("bin")
+        try:
+            _check_program_paths(self.home, names)
+        except SystemExit as error:
+            raise ValueError("升级前检查失败，程序目录中存在挂载点或数据目录") from error
+        for folder, allowed in {
+            "src": {"VERSION", "RUNTIME", "llmpod", ".lock"},
+            "runtime": {"python", "tools", "NOTICES", "BUILD", "ID"} | ({"bin"} if "bin" not in names else set()),
+            "runtime/bin" if "bin" not in names else "bin": {"llmpod-node", "native_cli.py", "launcher.py"},
+        }.items():
+            for path in (self.home / folder).iterdir():
+                if path.name not in allowed and not (folder == "src" and path.match("llmpod-*.dist-info")):
+                    raise ValueError(f"程序目录下存在非程序文件 {path}")
 
     def activate(self):
         with closing(sqlite3.connect(self.db.as_uri() + "?mode=ro", uri=True)) as source:
@@ -84,6 +252,8 @@ class Installation:
         # Persist the intention before either directory move. A reboot between
         # the moves still has bin/launcher.py and the complete previous src.
         self.request.replace(self.pending)
+        for name in json.loads(self.pending.read_text()).get("swaps", {}):
+            _exchange(self.stage / name, self.home / name)
         self.src.rename(self.backup)
         (self.stage / "src").rename(self.src)
 
@@ -102,11 +272,19 @@ class Installation:
     def cleanup(self):
         self.snapshot.unlink(missing_ok=True)
         if self.stage.exists():
+            for key in ("UDOCKER_DIR", "LLMPOD_MODEL_STORE_DIR"):
+                if key in os.environ and Path(os.environ[key]).resolve().is_relative_to(self.stage):
+                    raise RuntimeError("数据目录位于升级暂存目录中，拒绝清理")
             shutil.rmtree(self.stage)
 
     def recover(self, reason: str):
         if self.pending.exists():
             info = json.loads(self.pending.read_text())
+            for name, inode in info.get("swaps", {}).items():
+                if (self.home / name).stat().st_ino != inode:
+                    if (self.stage / name).stat().st_ino != inode:
+                        raise RuntimeError(f"无法确认原目录 {name}")
+                    _exchange(self.stage / name, self.home / name)
             if self.backup.exists():
                 if self.src.exists():
                     self.src.rename(self.stage / "failed")
@@ -124,6 +302,12 @@ class Installation:
         else:
             info = None
         if info:
+            if self.pending.exists():
+                path = self.data / "upgrade-rollbacks.json"
+                records = json.loads(path.read_text()) if path.exists() else []
+                if not self.blocked(info["node_id"], info["target_version"]):
+                    _write(path, json.dumps([*records, [info["node_id"], info["target_version"]]]))
+                info["rolled_back"] = True
             print("LLMPod Node rollback:", reason, file=sys.stderr, flush=True)
             _write(self.result, json.dumps(dict(info, detail=reason)))
             self.pending.unlink(missing_ok=True)
@@ -174,8 +358,15 @@ def main():
         print(f"Node 已在后台启动，PID {child.pid}，日志 {log}。请在管理端确认上线。")
         return
 
+    if mode == "background":
+        return guard(install, fd)
+    if mode == "worker":
+        os.environ["LLMPOD_GUARDED"] = "1"
+
     def restart(next_mode):
         signal.alarm(0)
+        if next_mode in {"trial", "restored"} and os.environ.get("LLMPOD_AUTO_PROOT"):
+            os.environ.pop("LLMPOD_UDOCKER_EXEC_MODE", None)
         os.set_inheritable(fd, True)
         os.execv(sys.executable, [sys.executable, "-I", "-B", __file__, next_mode, str(fd)])
 
@@ -200,6 +391,15 @@ def main():
         if was_pending:
             restart("restored")  # re-read the src .pth path after a mid-rename crash
 
+    if mode in {"trial", "restored"}:
+        try:
+            if mode == "restored" or json.loads(install.pending.read_text()).get("swaps"):
+                os.environ["LLMPOD_REPROBE"] = "1"
+            install.prepare()
+        except BaseException:
+            if install.pending.exists():
+                restart("failed")
+            raise
     os.environ["LLMPOD_NATIVE_LAUNCHER"] = "1"
     try:
         import asyncio
@@ -209,6 +409,12 @@ def main():
             loop = asyncio.get_running_loop()
             task = asyncio.current_task()
             loop.add_signal_handler(signal.SIGTERM, task.cancel)
+            if os.environ.get("LLMPOD_GUARDED"):
+                try:
+                    await node_main()
+                except asyncio.CancelledError:
+                    print("Node 已停止", flush=True)
+                return
             with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as control:
                 # Only the lock holder can replace a stale socket. The shell's
                 # umask 077 restricts control to the installation user.
@@ -242,7 +448,10 @@ def main():
                 restart("restored")
         if not install.pending.exists():
             raise
-    except BaseException:
+    except BaseException as exc:
+        if not install.pending.exists() and type(exc).__name__ in {"ValidationError", "ConfigError", "SettingsError"}:
+            print("Node 配置错误，请检查 .env 后重新启动", file=sys.stderr)
+            raise SystemExit(78) from None
         if not install.pending.exists():
             raise
         traceback.print_exc()
