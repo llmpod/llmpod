@@ -83,9 +83,14 @@ for attempt in 1 2; do
     result=0
     bash < /fixture/install > /tmp/install.log 2>&1 || result=$?
     [[ $result == 22 ]] || { cat /tmp/install.log; exit 1; }
+    grep -Fq '[2/5] 下载节点源码' /tmp/install.log
+    grep -Fq '下载失败（curl 22）' /tmp/install.log
+    if grep -Fq '[3/5]' /tmp/install.log; then exit 1; fi
 done
 rm /tmp/fail-fetch
 bash < /fixture/install > /tmp/install.log
+for step in {1..5}; do grep -Fq "[$step/5]" /tmp/install.log; done
+if grep -Eq $'\r|test-only' /tmp/install.log; then exit 1; fi
 dir=/opt/llmpod
 case $EUID in
     0) user=llmpod; uid=$(id -u llmpod); test "$uid" != 0; test -O "$dir/bin/llmpod-node" ;;
@@ -157,10 +162,9 @@ grep -q '托管推理' /tmp/error
 alive
 probe stop
 LLMPOD_UDOCKER_EXEC_MODE=invalid llmpod-node start
-for _ in {1..50}; do
-    if grep -q '退出码 78' logs/node.log; then break; fi
-    sleep .1
-done
+# The guardian logs exit 78 before releasing the launcher lock.
+flock -w 10 data/launcher.lock true
+grep -q '退出码 78' logs/node.log
 grep -q 'LLMPOD_UDOCKER_EXEC_MODE' logs/node.log
 expect_error 3 llmpod-node status
 refresh() { LLMPOD_HOME="$dir" LLMPOD_REFRESH_RUNTIME=1 bash < /fixture/install; }

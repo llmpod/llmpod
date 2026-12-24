@@ -230,6 +230,12 @@ echo "LLMPod 安装目录 $LLMPOD_HOME，运行 UID $EUID"
 version='{{node_version}}'
 base='{{release_url}}'
 refresh=${LLMPOD_REFRESH_RUNTIME:-0}
+step() { printf '[%s/5] %s\n' "$1" "$2"; }
+if [[ -x $entry && $refresh != 1 || -f tmp/install/pending ]]; then
+    echo "检查已有安装和运行权限"
+else
+    step 1 "检查安装目录和运行权限"
+fi
 model_store_dir=${LLMPOD_MODEL_STORE_DIR:-}
 [[ $model_store_dir != *$'\n'* ]] || fail 'LLMPOD_MODEL_STORE_DIR 不能包含换行'
 [[ ! -L current && ! -L supervisor ]] || fail '检测到旧实验包，请保留原卷并先迁移，不能原地覆盖。'
@@ -368,6 +374,7 @@ LLMPOD_CONFIG
 if [[ -x $entry && $refresh != 1 ]]; then
     check_install
     write_config
+    echo "复用已有安装，启动节点并连接管理端"
     start_node
 fi
 if [[ $refresh == 1 ]]; then
@@ -384,28 +391,68 @@ mkdir -m700 tmp/install
 touch tmp/install/.llmpod
 mkdir -m700 -p tmp/install/{new,old} logs
 trap 'restore_install' EXIT
+# curl's meter uses CR-delimited rows. Never treat a chunked transfer's
+# rolling "Total" (often 100% from the first byte) as a known file size.
+download_progress() {
+    local row percent filled bar='####################'
+    local -a fields
+    while IFS= read -r -d $'\r' row || [[ -n $row ]]; do
+        [[ -n $row ]] || continue
+        row=${row%$'\n'}
+        if [[ $row == *'% Total'*$'\n'*Dload*Speed && $row != *curl:* ]]; then continue; fi
+        read -ra fields <<< "$row"
+        if [[ $row == *$'\n'* || ${#fields[@]} != 12 || ! ${fields[2]} =~ ^[0-9]{1,3}$ ]]; then
+            printf '\n%s\n' "$row"
+            continue
+        fi
+        percent=$((10#${fields[2]}))
+        if (( percent > 0 && percent <= 100 )); then
+            filled=$((percent / 5))
+            printf '\r  [%-20s] %3d%%  %sB / %sB  %sB/s       ' \
+                "${bar:0:filled}" "$percent" "${fields[3]}" "${fields[1]}" "${fields[11]}"
+        else
+            printf '\r  已下载 %sB  %sB/s  已用时 %s                ' "${fields[3]}" "${fields[11]}" "${fields[9]}"
+        fi
+    done
+    printf '\n'
+}
 fetch() {
-    local ca=()
-    if [[ -n ${LLMPOD_NODE_RELEASE_CA:-} ]]; then ca=(--cacert "$LLMPOD_NODE_RELEASE_CA"); fi
-    curl --proto '=https' --fail --silent --show-error --retry 2 --connect-timeout 15 --max-time 900 \
-        "${ca[@]}" "$base/$1" -o "tmp/install/$1"
+    local rc=0
+    local args=(--proto '=https' --fail --show-error --retry 2 --connect-timeout 15 --max-time 900)
+    if [[ -n ${LLMPOD_NODE_RELEASE_CA:-} ]]; then args+=(--cacert "$LLMPOD_NODE_RELEASE_CA"); fi
+    if [[ -t 1 && -t 2 && $1 != *.sha256 ]]; then
+        curl "${args[@]}" "$base/$1" -o "tmp/install/$1" 2>&1 | download_progress >&2 || rc=$?
+    else
+        curl --silent "${args[@]}" "$base/$1" -o "tmp/install/$1" || rc=$?
+    fi
+    if (( rc )); then
+        echo "下载失败（curl $rc）$base/$1，请检查网络后重新执行添加节点命令。" >&2
+        return "$rc"
+    fi
 }
 unpack() {
     local file=$1 digest=$2
-    [[ $digest =~ ^[0-9a-f]{64}$ ]] || fail '无效的 SHA-256'
-    fetch "$file"
     (cd tmp/install && printf '%s  %s\n' "$digest" "$file" | sha256sum -c -)
     tar --no-same-owner -xzf "tmp/install/$file" -C tmp/install/new
 }
 code="llmpod-node-$version-src.tar.gz"
+step 2 "下载节点源码 $version"
+echo "  获取源码校验文件 $base/$code.sha256"
 fetch "$code.sha256"
 read -r sha _ < "tmp/install/$code.sha256"
+[[ $sha =~ ^[0-9a-f]{64}$ ]] || fail '无效的 SHA-256'
+echo "  下载源码包 $code"
+fetch "$code"
 unpack "$code" "$sha"
 [[ $(<tmp/install/new/src/VERSION) == "$version" ]] || fail '源码版本不一致'
 [[ -f tmp/install/new/src/$LLMPOD_RUNTIME_MARKER ]] || fail "此版本缺少 Linux $LLMPOD_RUNTIME_ARCH 运行环境"
 runtime_id=$(<tmp/install/new/src/$LLMPOD_RUNTIME_MARKER)
 [[ $runtime_id =~ ^[0-9a-f]{64}$ ]] || fail '无效的运行环境版本'
-unpack "llmpod-runtime-$runtime_id-linux-$LLMPOD_RUNTIME_ARCH.tar.gz" "$runtime_id"
+runtime_file="llmpod-runtime-$runtime_id-linux-$LLMPOD_RUNTIME_ARCH.tar.gz"
+step 3 "下载 Linux $LLMPOD_RUNTIME_ARCH 运行环境"
+fetch "$runtime_file"
+step 4 "校验并解压运行环境，检查 Python 和 udocker"
+unpack "$runtime_file" "$runtime_id"
 printf '%s\n' "$runtime_id" > tmp/install/new/runtime/ID
 (
     cd tmp/install/new
@@ -437,5 +484,6 @@ unlink tmp/install/pending
 trap - EXIT
 rm -r -- tmp/install
 echo "LLMPod Node $version 已安装到 $LLMPOD_HOME"
+step 5 "启动节点并连接管理端"
 start_node
 LLMPOD_INSTALL
