@@ -91,7 +91,23 @@ class PullImageStage(StrEnum):
     """
 
     PULLING = "pulling"  # 拉镜像中
+    PULL_WAIT = "pull_wait"  # 等待拉取锁
+    PULL_VERIFY = "pull_verify"  # 下载完成后的镜像校验
     FINISHED = "finished"  # 拉取结束
+
+
+class InstanceStage(StrEnum):
+    """START_INSTANCE 的子阶段词表（wire 契约同 EnsureModelStage）。
+
+    实例准备期间由节点上报；进度类阶段带 ``layers_done`` / ``layers_total``
+    （已完成层数，不是字节百分比），``waiting_ready`` 表示实例已启动、等待就绪探活。
+    """
+
+    UNPACK = "unpack"  # 解压镜像层
+    SETUP = "setup"  # 配置执行环境
+    GPU = "gpu"  # 配置 GPU
+    LAUNCH = "launch"  # 启动引擎
+    WAITING_READY = "waiting_ready"  # 等待推理就绪
 
 
 # 第三层辅助量的语义约定：``task.progress``（0-100）只有有量任务（ENSURE_MODEL /

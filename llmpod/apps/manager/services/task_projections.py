@@ -35,6 +35,7 @@ from llmpod.apps.manager.deployment.task_ops import parse_pull_deployment_id
 from llmpod.config.constants import (
     TASK_TERMINAL_STATUSES,
     EnsureModelStage,
+    InstanceStage,
     PullImageStage,
     TaskResourceType,
     TaskStatus,
@@ -140,22 +141,26 @@ def _evt_stage(evt: TaskEventPayload) -> str | None:
 # 内读写，无锁。终态 pop 清理防长期运行只增不减；manager 重启丢失只导致多落一行，
 # 无正确性影响。
 _LOG_THROTTLE: dict[str, tuple[str | None, int, int | None, float]] = {}
+# 实例准备阶段独立一张节流表：元组语义不同（stage, 已完成层数, 落库时刻），
+# 不复用 _LOG_THROTTLE，避免两族投影互读对方的元组。
+_INSTANCE_LOG_THROTTLE: dict[str, tuple[str | None, int | None, float]] = {}
 _LOG_PROGRESS_DELTA = 5  # 进度增量阈值（%）
 _LOG_PROGRESS_INTERVAL = 5.0  # 时间阈值（秒）——慢拉取即使 Δ 小也周期性落一行（心跳）
 
 # 子阶段 → deploy_log.step（进度点只落在 RUNNING 期间的阶段上）
-_STAGE_TO_STEP = {
+_STAGE_TO_STEP: dict[str, DeployStep] = {
     EnsureModelStage.DOWNLOADING: DeployStep.STAGING_MODEL,
     EnsureModelStage.VERIFYING: DeployStep.STAGING_MODEL,
     PullImageStage.PULLING: DeployStep.PULL_IMAGE,
-    "pull_verify": DeployStep.PULL_IMAGE,
-    "pull_wait": DeployStep.PULL_IMAGE,
+    PullImageStage.PULL_VERIFY: DeployStep.PULL_IMAGE,
+    PullImageStage.PULL_WAIT: DeployStep.PULL_IMAGE,
 }
 
 
 def reset_log_throttle() -> None:
     """清空节流状态（测试隔离用）。"""
     _LOG_THROTTLE.clear()
+    _INSTANCE_LOG_THROTTLE.clear()
 
 
 def _fmt_rate(rate: int) -> str:
@@ -221,8 +226,8 @@ async def project_deploy_log_progress(db: AsyncSession, task: Task, evt: TaskEve
     image_txt = f": {image}" if prev is None and isinstance(image, str) and image else ""
     sizes = f"{done / 2**30:.1f}GB / {total / 2**30:.1f}GB" if has_bytes else None
     rate_txt = f"（{_fmt_rate(rate)}）" if has_rate else ""
-    if stage in {"pull_verify", "pull_wait"}:
-        message = "校验镜像" if stage == "pull_verify" else "等待拉取镜像"
+    if stage in {PullImageStage.PULL_VERIFY, PullImageStage.PULL_WAIT}:
+        message = "校验镜像" if stage == PullImageStage.PULL_VERIFY else "等待拉取镜像"
     elif stage == EnsureModelStage.VERIFYING:
         message = "校验中"
     elif stage == EnsureModelStage.DOWNLOADING:
@@ -305,25 +310,34 @@ async def _resolve_deployments(db: AsyncSession, task: Task) -> list[str]:
 @register(TaskResourceType.INSTANCE)
 async def project_instance_preparation(db: AsyncSession, task: Task, evt: TaskEventPayload) -> None:
     if evt.status in TASK_TERMINAL_STATUSES:
-        _LOG_THROTTLE.pop(task.id, None)
+        _INSTANCE_LOG_THROTTLE.pop(task.id, None)
         return
     # waiting_ready 随 RUNNING 一起上报，由实例状态变更写入时间线。
-    if evt.stage not in {"unpack", "setup", "gpu", "launch"} or not evt.message:
+    if (
+        evt.stage
+        not in {
+            InstanceStage.UNPACK,
+            InstanceStage.SETUP,
+            InstanceStage.GPU,
+            InstanceStage.LAUNCH,
+        }
+        or not evt.message
+    ):
         return
     deployment_id = (task.payload or {}).get("deployment_id")
     if not deployment_id:
         return
     extra = evt.extra or {}
     done, total = extra.get("layers_done"), extra.get("layers_total")
-    prev = _LOG_THROTTLE.get(task.id)
+    prev = _INSTANCE_LOG_THROTTLE.get(task.id)
     now = time.monotonic()
     if (
         prev
         and prev[0] == evt.stage
-        and (prev[2] == done or (done != total and now - prev[3] < _LOG_PROGRESS_INTERVAL))
+        and (prev[1] == done or (done != total and now - prev[2] < _LOG_PROGRESS_INTERVAL))
     ):
         return
-    _LOG_THROTTLE[task.id] = (evt.stage, 0, done, now)
+    _INSTANCE_LOG_THROTTLE[task.id] = (evt.stage, done, now)
     await deploy_log_service.append_log(
         db,
         deployment_id=deployment_id,

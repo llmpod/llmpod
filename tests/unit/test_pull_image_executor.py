@@ -53,7 +53,7 @@ class FakeDeployer:
         self.probe_calls.append(image)
         return self.probed_size
 
-    async def pull_image(self, image, cancel_event=None, on_progress=None):
+    async def pull_image(self, image, cancel_event=None, on_progress=None, on_phase=None):
         self.pull_calls.append((image, cancel_event))
         if on_progress is not None:
             for done, total in self.progress_points:

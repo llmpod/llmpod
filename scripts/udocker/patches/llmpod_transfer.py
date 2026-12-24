@@ -80,20 +80,20 @@ class Transfers:
                     if ranged and (
                         resp.status_code != 206 or resp.headers.get("content-range") != f"bytes {pos}-{end - 1}/{size}"
                     ):
-                        raise ValueError("invalid Content-Range")
+                        raise ValueError("响应 Content-Range 无效")
                     async for block in resp.aiter_raw(256 * 1024):
                         if pos + len(block) > end:
-                            raise ValueError("oversize blob")
+                            raise ValueError("镜像层数据超出声明大小")
                         if self.bps:
                             now = time.monotonic()
                             self.available = max(self.available, now) + len(block) / self.bps
                             await asyncio.sleep(self.available - now)
                         if os.pwrite(fd, block, pos) != len(block):
-                            raise OSError("short write")
+                            raise OSError("写入长度不足")
                         pos += len(block)
                         self.progress(len(block))
                     if pos != end:
-                        raise httpx.ReadError("incomplete blob")
+                        raise httpx.ReadError("镜像层下载不完整")
                     return
             except httpx.HTTPError as exc:
                 if attempt == 3:
@@ -102,7 +102,7 @@ class Transfers:
                         if isinstance(exc, httpx.HTTPStatusError)
                         else type(exc).__name__
                     )
-                    raise ValueError(f"blob download failed ({error})") from None
+                    raise ValueError(f"镜像层下载失败（{error}）") from None
                 if not ranged:
                     self.progress(start - pos)
                     pos = start
@@ -130,7 +130,7 @@ class Transfers:
             if self.auth == auth:
                 renewed = await asyncio.to_thread(self.refresh, challenge, 2)
                 if not renewed:
-                    raise httpx.RequestError("registry authentication failed")
+                    raise httpx.RequestError("镜像仓库鉴权失效")
                 self.auth = renewed
                 print("Info: refreshed registry authorization (HTTP 401)", flush=True)
         headers["Authorization"] = self.auth.partition(":")[2].strip()
@@ -189,7 +189,7 @@ class Transfers:
             print("LLMPOD_PROGRESS verify", self.done, self.total, flush=True)
         if not await asyncio.to_thread(verified, partial):
             partial.unlink()
-            raise ValueError("SHA256 mismatch " + digest)
+            raise ValueError("镜像层校验失败 " + digest)
         partial.replace(path)
 
     async def run(self, directory, prefix, layers):
@@ -197,7 +197,7 @@ class Transfers:
         for layer in layers:
             digest, size = layer["digest"], layer["size"]
             if not re.fullmatch(r"sha256:[a-f0-9]{64}", digest) or not isinstance(size, int) or not 0 <= size <= 2**40:
-                raise ValueError("invalid blob descriptor")
+                raise ValueError("镜像层描述无效")
             sizes[digest] = size
         self.total = sum(sizes.values())
         async with asyncio.TaskGroup() as group:
@@ -214,7 +214,7 @@ async def transfer(api, repo, layers):
     for layer in reversed(layers):
         digest = layer["digest"]
         if not api.localrepo.add_image_layer(str(directory / digest)):
-            raise ValueError("cannot link image layer")
+            raise ValueError("无法链接镜像层")
         files.append(digest)
     return files
 
@@ -227,7 +227,7 @@ def pull(api, repo, layers):
         except Exception as exc:
             while isinstance(exc, ExceptionGroup):
                 exc = exc.exceptions[0]
-            print("Error: image download", str(exc), flush=True)
+            print("Error: 镜像下载失败", str(exc), flush=True)
             return []
 
 

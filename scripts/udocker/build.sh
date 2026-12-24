@@ -21,7 +21,7 @@ fingerprint=$(
     {
         grep -v '^#' "$work/node.txt"
         sed -n '/^# BEGIN RUNTIME$/,/^# END RUNTIME$/p' "$src/build.sh"
-        cat scripts/udocker/{prepare-tools.sh,udocker,llmpod-node} llmpod/apps/node/native_{launcher,cli}.py
+        cat scripts/udocker/{prepare-tools.sh,udocker,llmpod-node} llmpod/apps/node/native_{launcher,cli,state}.py
         sha256sum scripts/udocker/patches/*.{patch,py} /usr/share/ca-certificates/mozilla/*.crt
     } |
         sha256sum | cut -d' ' -f1
@@ -52,6 +52,7 @@ else
     install -Dm755 "$src/llmpod-node" "$work/bin/llmpod-node"
     install -m644 llmpod/apps/node/native_launcher.py "$work/bin/launcher.py"
     install -m644 llmpod/apps/node/native_cli.py "$work/bin/native_cli.py"
+    install -m644 llmpod/apps/node/native_state.py "$work/bin/native_state.py"
     install -m755 "$src/udocker" "$runtime/tools/bin/udocker"
     (cd "$runtime/tools" && sha256sum bin/* lib/* *.tar.gz) > "$runtime/NOTICES/SHA256SUMS"
     printf '%s\n' "$fingerprint" > "$runtime/BUILD"

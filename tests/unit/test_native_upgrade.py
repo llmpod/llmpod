@@ -5,10 +5,13 @@ import fcntl
 import hashlib
 import io
 import os
+from pathlib import Path
+import shutil
 import sqlite3
 import subprocess
 import sys
 import tarfile
+import tempfile
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -23,6 +26,41 @@ from llmpod.apps.node.native_launcher import Installation
 OLD = "26.9.30"
 NEW = "26.10.1"
 PATCH = "26.10.1.1"
+
+
+@pytest.mark.parametrize("dedicated", [False, True])
+def test_cli_distinguishes_installation_named_runtime_from_dedicated_entry(dedicated):
+    with tempfile.TemporaryDirectory() as directory:
+        base = Path(directory)
+        base.chmod(0o755)
+        home = base if dedicated else base / "runtime"
+        entry = base / "runtime/bin"
+        entry.mkdir(parents=True)
+        if dedicated:
+            (home / "bin").mkdir()
+            (home / "bin/.dedicated").touch()
+        (home / ".env").touch()
+        launcher = entry / "llmpod-node"
+        shutil.copy(Path(__file__).parents[2] / "scripts/udocker/llmpod-node", launcher)
+        python = home / "runtime/python/bin/python3"
+        python.parent.mkdir(parents=True)
+        python.write_text('#!/bin/sh\necho "$LLMPOD_HOME"\n')
+        python.chmod(0o755)
+
+        # Exercise the unprivileged entry even when pytest runs as root.
+        def invoke(path):
+            return subprocess.run(
+                [launcher, "version"],
+                user=os.geteuid() or 65534,
+                env={"PATH": os.defpath, "LLMPOD_HOME": str(path)},
+                capture_output=True,
+                text=True,
+            )
+
+        result = invoke(home)
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == str(home)
+        assert invoke(entry).returncode != 0
 
 
 def test_background_start_transfers_lock_and_detaches(install, monkeypatch):
@@ -100,8 +138,6 @@ def test_uninstall_does_not_remove_recovery_files(install, marker):
 
 
 def test_uninstall_protects_nested_bind_mounts(install, monkeypatch):
-    from pathlib import Path
-
     monkeypatch.setenv("LLMPOD_MODEL_STORE_DIR", str(install.home / "models"))
     mount = str(install.src / "mounted models").replace(" ", r"\040")
     monkeypatch.setattr(Path, "read_text", lambda *args, **kwargs: f"1 2 0:3 / {mount} rw - tmpfs tmpfs rw")

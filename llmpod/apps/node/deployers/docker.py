@@ -544,11 +544,18 @@ class DockerDeployer(Deployer):
         check_cancel(container)
         return container
 
-    async def deploy(self, spec: DeploySpec, *, cancel_event: asyncio.Event | None = None) -> DeployResult:
+    async def deploy(
+        self,
+        spec: DeploySpec,
+        *,
+        cancel_event: asyncio.Event | None = None,
+        on_progress: Callable[[str, int, int], Awaitable[None]] | None = None,
+    ) -> DeployResult:
         """按 spec 启动容器；已存在容器可替换，在途创建先确认结果。返回 DeployResult。
 
         不回传 container_id。per-name 锁在 Deployer 层序列化同名 create/replace（模块级、
         跨实例共享），ContainerServiceImpl（RPC 路径）与执行器（直调 deploy）都受保护。
+        Docker 没有可逐段上报的准备阶段，``on_progress`` 不使用。
         """
         name = spec.name
         kwargs = self._spec_to_run_kwargs(spec)
@@ -746,6 +753,7 @@ class DockerDeployer(Deployer):
         image: str,
         cancel_event: asyncio.Event | None = None,
         on_progress: Callable[[int, int], Awaitable[None]] | None = None,
+        on_phase: Callable[[str], Awaitable[None]] | None = None,
     ) -> None:
         """SDK 流式拉取镜像（低层 ``api.pull(stream=True, decode=True)``）。
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,18 @@ import shutil
 import socket
 import sys
 import time
+
+
+def _load_state():
+    path = Path(__file__).resolve().with_name("native_state.py")
+    spec = importlib.util.spec_from_file_location("llmpod_native_state", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+_state = _load_state()
 
 
 def _arguments(argv):
@@ -78,10 +91,9 @@ def _control(install, lock, command):
     if _idle(lock):
         if command == "status":
             print("Node 已停止" + ("，有未完成的升级或安装" if _transition(install) else ""))
-            state = install.data / "guardian.json"
-            if state.exists():
-                previous = json.loads(state.read_text())
-                print("上次后台运行重启次数", previous["retries"], "最近退出", previous["reason"] or "未知")
+            previous = _state.load_guardian(install.data / "guardian.json")
+            if previous is not None:
+                print("上次后台运行重启次数", previous.retries, "最近退出", previous.reason or "未知")
             return 3
         if command == "stop":
             print("Node 已停止")
@@ -92,17 +104,17 @@ def _control(install, lock, command):
             mode = "后台" if background else "前台"
             state = install.data / "guardian.json"
             if background:
-                value = json.loads(state.read_text()) if state.exists() else {}
-                if value.get("guardian") != pid:
-                    value = {}
+                value = _state.load_guardian(state)
+                if value is None or value.guardian != pid:
+                    value = _state.GuardianState()
                 print(f"守护进程运行中，PID {pid}，目录 {install.home}")
                 print(
                     "Node",
-                    value.get("pid") or "等待启动",
+                    value.pid or "等待启动",
                     "重启次数",
-                    value.get("retries", 0),
+                    value.retries,
                     "最近退出",
-                    value.get("reason") or "无",
+                    value.reason or "无",
                 )
             else:
                 print(f"Node {mode}运行中，PID {pid}，目录 {install.home}")
@@ -139,9 +151,9 @@ def _doctor(install):
     errors = []
     path = install.data / "proot.json"
     if path.exists():
-        probe = json.loads(path.read_text())
-        print("最近一次执行模式检测", *probe["results"])
-        os.environ.setdefault("LLMPOD_UDOCKER_EXEC_MODE", probe["mode"])
+        probe = _state.load_proot(path)
+        print("最近一次执行模式检测", *probe.results)
+        os.environ.setdefault("LLMPOD_UDOCKER_EXEC_MODE", probe.mode)
 
     def check(name, ok):
         print(f"[{'OK' if ok else '失败'}] {name}")
@@ -212,7 +224,12 @@ def _uninstall(install, lock, confirmed):
     home = install.home
     names = ["src", "runtime"]
     if not (home / "bin/.dedicated").is_file():
-        if {p.name for p in (home / "bin").iterdir()} != {"llmpod-node", "launcher.py", "native_cli.py"}:
+        if {p.name for p in (home / "bin").iterdir()} != {
+            "llmpod-node",
+            "launcher.py",
+            "native_cli.py",
+            "native_state.py",
+        }:
             raise SystemExit("bin 中有其他文件，请移出后重试。")
         names.append("bin")
     _check_program_paths(home, names)

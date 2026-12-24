@@ -112,11 +112,11 @@ async def send_node_upgrade(
     target_version = llmpod.__version__
     image_ref = official_image_ref()
     log.info("Dispatching $node_upgrade to node=%s target=%s image=%s", node_id, target_version, image_ref)
+    params: dict[str, str | bool] = {"target_version": target_version, "image_ref": image_ref}
+    if auto:
+        params["auto"] = True
     try:
-        await node.channel.send_notification(
-            "$node_upgrade",
-            {"target_version": target_version, "image_ref": image_ref, **({"auto": True} if auto else {})},
-        )
+        await node.channel.send_notification("$node_upgrade", params)
     except (NodeOffline, RemoteError) as e:
         return False, f"下发失败: {_wrap_rpc_error(e, node_id)}"
     return True, None

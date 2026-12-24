@@ -21,6 +21,8 @@ from llmpod.tunnel.schemas import ContainerState, DeployResult
 class FakeDeployer:
     """可编程 Deployer 桩：记录调用 + 可注入 inspect 序列 / logs / 异常。"""
 
+    reports_preparation = False
+
     def __init__(self, running=True, logs_text="ENGINE-CRASH-STDERR-TRACEBACK", inspect_seq=None):
         self.running = running
         self.logs_text = logs_text
@@ -29,7 +31,7 @@ class FakeDeployer:
         self.stop_calls = []
         self.remove_calls = []
 
-    async def deploy(self, spec, *, cancel_event=None):
+    async def deploy(self, spec, *, cancel_event=None, on_progress=None):
         self.deploy_calls.append(spec.name)
         return DeployResult(success=True, container_name=spec.name)
 
@@ -249,7 +251,7 @@ class TestExecute:
         """deploy 直接抛错且文案含端口冲突（bridge 发布口场景）→ 归因拼进失败消息。"""
 
         class _AllocBoom(FakeDeployer):
-            async def deploy(self, spec, *, cancel_event=None):
+            async def deploy(self, spec, *, cancel_event=None, on_progress=None):
                 raise RuntimeError("Bind for 0.0.0.0:8000 failed: port is already allocated")
 
         # already_running 门：容器未在运行才走 deploy（_AllocBoom.deploy 抛错）
@@ -394,7 +396,7 @@ class TestExecute:
 
     async def test_deploy_failure_reports_failed(self):
         class _Boom(FakeDeployer):
-            async def deploy(self, spec, *, cancel_event=None):
+            async def deploy(self, spec, *, cancel_event=None, on_progress=None):
                 raise RuntimeError("docker daemon down")
 
         # already_running 门：容器未在运行才走 deploy（_Boom.deploy 抛错）
@@ -407,7 +409,7 @@ class TestExecute:
 
     async def test_deploy_cancellation_is_reported_after_cleanup(self):
         class CancelDuringCreate(FakeDeployer):
-            async def deploy(self, spec, *, cancel_event=None):
+            async def deploy(self, spec, *, cancel_event=None, on_progress=None):
                 assert cancel_event is not None
                 cancel_event.set()
                 raise TaskCancelled("late creation cleaned up")

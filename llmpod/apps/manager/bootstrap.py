@@ -348,9 +348,10 @@ def setup_callbacks(channel: RpcChannel, hub: NodeHub, lifespan):
             detail["error_class"] = params["error_class"]
         if params.get("detail"):
             detail["detail"] = str(params["detail"])[:300]
-        channel.upgrade_message = f"{detail['target_version']} · " + (
-            "已升级并重新注册" if result == "success" else detail.get("detail", result)
-        )
+        live = hub.get(node_id)
+        if live is not None and live.channel is channel:
+            summary = "已升级并重新注册" if result == "success" else detail.get("detail", result)
+            live.upgrade_message = f"{detail['target_version']} · {summary}"
         from llmpod.services.audit_service import write_audit
 
         await write_audit(

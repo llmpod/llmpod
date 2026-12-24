@@ -4,6 +4,9 @@ set -euo pipefail
 umask 077
 fail() { echo "$*" >&2; exit 1; }
 [[ $(uname -sm) == 'Linux x86_64' ]] || fail '此包仅支持 Linux x86_64。'
+for bin in curl tar gzip sha256sum flock realpath df awk; do
+    command -v "$bin" >/dev/null 2>&1 || fail "缺少命令 $bin"
+done
 root=${LLMPOD_HOME:-/opt/llmpod}
 if (( EUID != 0 )) && [[ -z ${LLMPOD_HOME:-} && ! -e $root && ! -w /opt && ${HOME:-} == /* && -w $HOME ]]; then
     root="$HOME/llmpod"
@@ -309,7 +312,7 @@ check_install() {
         case "$item" in
             src/.lock|src/VERSION|src/RUNTIME|src/llmpod|src/llmpod-*.dist-info|\
             runtime/ID|runtime/BUILD|runtime/NOTICES|runtime/python|runtime/tools|\
-            "$entry"|"${entry%/*}/launcher.py"|"${entry%/*}/native_cli.py") ;;
+            "$entry"|"${entry%/*}/launcher.py"|"${entry%/*}/native_cli.py"|"${entry%/*}/native_state.py") ;;
             runtime/bin) [[ $entry == runtime/bin/* ]] || fail "存在非程序文件 $item" ;;
             *) fail "存在非程序文件 $item，取消替换。" ;;
         esac
@@ -401,7 +404,7 @@ printf '%s\n' "$runtime_id" > tmp/install/new/runtime/ID
 (
     cd tmp/install/new
     bash -n bin/llmpod-node
-    [[ -x bin/llmpod-node && -f bin/launcher.py && -f bin/native_cli.py ]] || fail '缺少管理程序'
+    [[ -x bin/llmpod-node && -f bin/launcher.py && -f bin/native_cli.py && -f bin/native_state.py ]] || fail '缺少管理程序'
     runtime/python/bin/python3 -I -B -c 'import sys, llmpod, udocker
 from llmpod.apps.node.app import main
 if llmpod.__version__ != sys.argv[1]: raise SystemExit("源码版本不匹配")' "$version"

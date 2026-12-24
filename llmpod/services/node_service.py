@@ -417,7 +417,7 @@ def enrich_nodes_runtime(nodes: list[Node]) -> list[Node]:
     for n in nodes:
         live = node_hub.get(n.id) if node_hub is not None else None
         n.control_online = live is not None if node_hub is not None else None
-        n.upgrade_message = getattr(live.channel, "upgrade_message", None) if live else None
+        n.upgrade_message = live.upgrade_message if live else None
         n.tunnel_error = None
         if n.network_mode == "tunnel" and live and live.info and not live.info.supports_data_tunnel:
             n.tunnel_error = TUNNEL_VERSION_ERROR

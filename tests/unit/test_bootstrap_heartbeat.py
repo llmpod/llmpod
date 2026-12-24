@@ -428,6 +428,12 @@ class TestUpgradeRelayOnHello:
         assert calls[0]["result"] == "success"
         # 身份取自通道（channel.node_id），不是帧内自报
         assert calls[0]["resource_id"] == "node-x"
+        assert hub.get("node-x").upgrade_message == "9.9.9 · 已升级并重新注册"
+
+        # 重连后的新通道不能被旧通道迟到的升级结果覆盖。
+        current = hub.register("node-x", _FakeChannel("node-x"), NodeReport(hostname="h"))
+        await handler({"result": "failed", "target_version": "9.9.9", "detail": "late"})
+        assert current.upgrade_message is None
 
 
 class TestUpgradeResultAuth:

@@ -32,9 +32,23 @@ from llmpod.tunnel.schemas import (
 class Deployer(ABC):
     """部署执行器抽象基类：把 ``DeploySpec`` 翻译成具体 runtime 调用。"""
 
+    # 是否会在 deploy 期间经 on_progress 报告准备阶段（解压、配置环境等）。
+    # 为 True 时 START_INSTANCE 执行器会在启动后补报 waiting_ready 阶段。
+    reports_preparation: bool = False
+
     @abstractmethod
-    async def deploy(self, spec: DeploySpec, *, cancel_event: asyncio.Event | None = None) -> DeployResult:
-        """拉起 workload；取消须等待在途创建收尾并清理，不能把未确认状态当成已停止。"""
+    async def deploy(
+        self,
+        spec: DeploySpec,
+        *,
+        cancel_event: asyncio.Event | None = None,
+        on_progress: Callable[[str, int, int], Awaitable[None]] | None = None,
+    ) -> DeployResult:
+        """拉起 workload；取消须等待在途创建收尾并清理，不能把未确认状态当成已停止。
+
+        ``on_progress(stage, done, total)`` 为可选准备阶段回调（解压、配置环境、
+        配置 GPU、启动引擎等）。无准备阶段可报的 runtime 忽略它即可。
+        """
 
     @abstractmethod
     async def stop(self, name: str, timeout: int = 10) -> StopResult:
@@ -79,6 +93,7 @@ class Deployer(ABC):
         image: str,
         cancel_event: asyncio.Event | None = None,
         on_progress: Callable[[int, int], Awaitable[None]] | None = None,
+        on_phase: Callable[[str], Awaitable[None]] | None = None,
     ) -> None:
         """拉取镜像到本节点；失败抛异常，``cancel_event`` 命中抛 ``TaskCancelled``。
 
@@ -86,6 +101,7 @@ class Deployer(ABC):
         分母）——runtime 中立：无字节进度能力的实现（如 K8s 只有 Pulling/Pulled 事件）
         不回调，只靠 stage 表达，executor/前端无需改动。百分比与单调守卫由上层
         reporter 统一计算（「预探测总量 vs 已出现层聚合」取大），实现不重复算。
+        ``on_phase(stage)`` 为可选阶段回调（等待拉取、校验等），不关心阶段的实现忽略即可。
 
         默认未实现（runtime 无镜像拉取能力）。
         """

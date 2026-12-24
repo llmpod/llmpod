@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from contextlib import closing
 import fcntl
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -22,7 +23,19 @@ import traceback
 import tempfile
 import time
 
+
+def _load_state():
+    path = Path(__file__).resolve().with_name("native_state.py")
+    spec = importlib.util.spec_from_file_location("llmpod_native_state", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+_state = _load_state()
 SWITCH = 75
+_RENAME_EXCHANGE = 2
 VERSION = re.compile(r"[0-9]{1,4}(?:\.[0-9]{1,4}){2,3}(?:-(?:test|beta))?")
 
 
@@ -83,7 +96,7 @@ def _exchange(a, b):
     import ctypes
 
     libc = ctypes.CDLL(None, use_errno=True)
-    if libc.renameat2(-100, os.fsencode(a), -100, os.fsencode(b), 2):
+    if libc.renameat2(-100, os.fsencode(a), -100, os.fsencode(b), _RENAME_EXCHANGE):
         raise OSError(ctypes.get_errno(), f"无法原子交换 {a} 和 {b}")
 
 
@@ -120,16 +133,14 @@ def guard(install, fd):
                 )
 
                 def report(pid, delay=0):
-                    _write(
+                    _state.save_guardian(
                         record,
-                        json.dumps(
-                            dict(
-                                guardian=os.getpid(),
-                                pid=pid,
-                                retries=retries,
-                                reason=reason,
-                                retry_at=time.time() + delay if delay else None,
-                            )
+                        _state.GuardianState(
+                            guardian=os.getpid(),
+                            pid=pid,
+                            retries=retries,
+                            reason=reason,
+                            retry_at=time.time() + delay if delay else None,
                         ),
                     )
 
@@ -200,14 +211,14 @@ class Installation:
             path = self.data / "proot.json"
             if os.environ.pop("LLMPOD_REPROBE", "") or not path.exists():
                 mode, results = probe_mode(repo, self.data)
-                _write(path, json.dumps(dict(mode=mode, results=results), ensure_ascii=False))
-            os.environ["LLMPOD_UDOCKER_EXEC_MODE"] = json.loads(path.read_text())["mode"]
+                _state.save_proot(path, _state.ProotState(mode=mode, results=list(results)))
+            os.environ["LLMPOD_UDOCKER_EXEC_MODE"] = _state.load_proot(path).mode
             os.environ["LLMPOD_AUTO_PROOT"] = "1"
             print("udocker 执行模式", os.environ["LLMPOD_UDOCKER_EXEC_MODE"], flush=True)
 
     def blocked(self, node_id, version):
         path = self.data / "upgrade-rollbacks.json"
-        return path.exists() and [node_id, version] in json.loads(path.read_text())
+        return _state.RollbackRecord(node_id, version) in _state.load_rollbacks(path)
 
     @property
     def runtime_id(self):
@@ -218,9 +229,9 @@ class Installation:
             self.check_programs()
         previous = (self.src / "VERSION").read_text().strip()
         if not node_id or not VERSION.fullmatch(version) or not VERSION.fullmatch(previous):
-            raise ValueError("invalid release or missing node identity")
+            raise ValueError("无效的版本号或缺少节点身份")
         if previous == version or self.pending.exists() or self.request.exists():
-            raise ValueError("release already installed or switch in progress")
+            raise ValueError("版本已安装或切换正在进行")
         info = dict(previous=previous, target_version=version, node_id=node_id)
         if (self.stage / "runtime").is_dir():
             info["swaps"] = {
@@ -241,7 +252,12 @@ class Installation:
         for folder, allowed in {
             "src": {"VERSION", "RUNTIME", "llmpod", ".lock"},
             "runtime": {"python", "tools", "NOTICES", "BUILD", "ID"} | ({"bin"} if "bin" not in names else set()),
-            "runtime/bin" if "bin" not in names else "bin": {"llmpod-node", "native_cli.py", "launcher.py"},
+            "runtime/bin" if "bin" not in names else "bin": {
+                "llmpod-node",
+                "native_cli.py",
+                "launcher.py",
+                "native_state.py",
+            },
         }.items():
             for path in (self.home / folder).iterdir():
                 if path.name not in allowed and not (folder == "src" and path.match("llmpod-*.dist-info")):
@@ -263,7 +279,7 @@ class Installation:
         if self.pending.exists():
             info = json.loads(self.pending.read_text())
             if (version, node_id) != (info["target_version"], info["node_id"]):
-                raise ValueError("candidate version or node identity mismatch")
+                raise ValueError("候选版本或节点身份不匹配")
             self.pending.replace(self.result)
             signal.alarm(0)
             self.cleanup()
@@ -292,7 +308,7 @@ class Installation:
                     self.src.rename(self.stage / "failed")
                 self.backup.rename(self.src)
             if (self.src / "VERSION").read_text().strip() != info["previous"]:
-                raise RuntimeError("missing previous node source")
+                raise RuntimeError("缺少上一版本源码")
             tmp = self.data / "restored.db"
             shutil.copyfile(self.snapshot, tmp)
             for suffix in ("-wal", "-shm", "-journal"):
@@ -306,15 +322,31 @@ class Installation:
         if info:
             if self.pending.exists():
                 path = self.data / "upgrade-rollbacks.json"
-                records = json.loads(path.read_text()) if path.exists() else []
-                if not self.blocked(info["node_id"], info["target_version"]):
-                    _write(path, json.dumps([*records, [info["node_id"], info["target_version"]]]))
+                records = _state.load_rollbacks(path)
+                record = _state.RollbackRecord(info["node_id"], info["target_version"])
+                if record not in records:
+                    records.append(record)
+                    _state.save_rollbacks(path, records)
                 info["rolled_back"] = True
             print("LLMPod Node rollback:", reason, file=sys.stderr, flush=True)
             _write(self.result, json.dumps(dict(info, detail=reason)))
             self.pending.unlink(missing_ok=True)
             self.request.unlink(missing_ok=True)
         self.cleanup()
+
+
+def _is_config_error(exc: BaseException) -> bool:
+    types: list[type[BaseException]] = []
+    for module, name in (
+        ("pydantic", "ValidationError"),
+        ("pydantic_settings", "SettingsError"),
+        ("llmpod.core.exceptions", "ConfigError"),
+    ):
+        try:
+            types.append(getattr(__import__(module, fromlist=[name]), name))
+        except (ImportError, AttributeError):
+            continue
+    return isinstance(exc, tuple(types))
 
 
 def main():
@@ -462,7 +494,7 @@ def main():
         if not install.pending.exists():
             raise
     except BaseException as exc:
-        if not install.pending.exists() and type(exc).__name__ in {"ValidationError", "ConfigError", "SettingsError"}:
+        if not install.pending.exists() and _is_config_error(exc):
             print("Node 配置错误，请检查 .env 后重新启动", file=sys.stderr)
             if type(exc).__name__ == "ConfigError":
                 print(str(exc), file=sys.stderr)

@@ -22,6 +22,7 @@ from llmpod.config.constants import (
     ClusterStatus,
     EnsureModelStage,
     GpuStatus,
+    InstanceStage,
     InstanceStatus,
     NodeStatus,
     PullImageStage,
@@ -144,4 +145,5 @@ def test_task_stage_vocabularies_stable():
     值是 wire 契约 + 前端渲染依据，改名/删除是破坏性变更；允许跨族重复（两族都有
     finished）。"""
     assert _values(EnsureModelStage) == {"downloading", "verifying", "finished"}
-    assert _values(PullImageStage) == {"pulling", "finished"}
+    assert _values(PullImageStage) == {"pulling", "pull_wait", "pull_verify", "finished"}
+    assert _values(InstanceStage) == {"unpack", "setup", "gpu", "launch", "waiting_ready"}

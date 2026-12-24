@@ -10,10 +10,12 @@ from ..schemas.system import NodeReport
 
 
 class NodeInfo:
-    """Manager 端的 worker 连接注册信息: node_id, channel, info, last_heartbeat。"""
+    """Manager 端的 worker 连接注册信息: node_id, channel, info, last_heartbeat, upgrade_message。"""
 
     def __init__(self, node_id: str, channel, info: NodeReport):
         self.node_id = node_id
         self.channel = channel
         self.info = info
         self.last_heartbeat: float | None = None
+        # 本连接最近一次升级结果摘要（$node_upgrade_result 回传时写入，供节点详情展示）
+        self.upgrade_message: str | None = None

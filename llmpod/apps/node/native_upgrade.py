@@ -54,7 +54,7 @@ def check_idle(home: Path):
 
 def stage_runtime(install, digest, base, ca):
     if not re.fullmatch("[a-f0-9]{64}", digest):
-        raise ValueError("invalid runtime ID")
+        raise ValueError("无效的运行环境 ID")
     check_idle(install.home)
     name = f"llmpod-runtime-{digest}-linux-amd64.tar.gz"
     stage = install.stage
@@ -69,14 +69,14 @@ def stage_runtime(install, digest, base, ca):
                 dest.write(chunk)
                 sha.update(chunk)
     if sha.hexdigest() != digest:
-        raise ValueError("runtime SHA-256 mismatch")
+        raise ValueError("运行环境包校验失败")
     with tarfile.open(archive, "r:gz") as package:
         size = 0
         for member in package:
             size += member.size
             path = Path(member.name)
             if size > 4 * 1024**3 or not path.parts or path.parts[0] not in {"bin", "runtime"} or ".." in path.parts:
-                raise ValueError("invalid runtime archive")
+                raise ValueError("运行环境包内容无效")
             package.extract(member, stage, filter="data")
     archive.unlink()
     runtime = stage / "runtime"
@@ -86,6 +86,7 @@ def stage_runtime(install, digest, base, ca):
         entry / "llmpod-node",
         entry / "launcher.py",
         entry / "native_cli.py",
+        entry / "native_state.py",
         runtime / "BUILD",
         runtime / "tools/bin/udocker",
     ):
@@ -106,7 +107,7 @@ def stage_release(install: Installation, version: str, url: str, ca: str):
     # a download URL supplied in an RPC message.
     base = httpx.URL(url)
     if base.scheme != "https" or not base.host or base.query or base.fragment or base.userinfo:
-        raise ValueError("node_release_url must be an HTTPS directory")
+        raise ValueError("node_release_url 必须是 HTTPS 目录")
     name = f"llmpod-node-{version}-src.tar.gz"
     package_url = url.rstrip("/") + "/" + name
     stage.mkdir(parents=True)
@@ -119,16 +120,16 @@ def stage_release(install: Installation, version: str, url: str, ca: str):
             response.raise_for_status()
             checksum = next(response.iter_bytes(1024), b"").split()
         if not checksum or not re.fullmatch(rb"[A-Fa-f0-9]{64}", checksum[0]):
-            raise ValueError("invalid SHA-256 file")
+            raise ValueError("SHA-256 校验文件无效")
         with client.stream("GET", package_url) as response, archive.open("wb") as dest:
             response.raise_for_status()
             for chunk in response.iter_bytes(1024 * 1024):
                 if dest.tell() + len(chunk) > 64 * 1024**2:
-                    raise ValueError("node archive exceeds 64 MiB")
+                    raise ValueError("节点源码包超过 64 MiB")
                 dest.write(chunk)
                 digest.update(chunk)
     if digest.hexdigest() != checksum[0].decode().lower():
-        raise ValueError("SHA-256 mismatch")
+        raise ValueError("源码包校验失败")
     with tarfile.open(archive, "r:gz") as package:
         size = 0
         for member in package:
@@ -141,12 +142,12 @@ def stage_release(install: Installation, version: str, url: str, ca: str):
                 or not (member.isfile() or member.isdir())
                 or size > 128 * 1024**2
             ):
-                raise ValueError("invalid source archive")
+                raise ValueError("源码包内容无效")
             package.extract(member, stage, filter="data")
     archive.unlink()
     src = stage / "src"
     if (src / "VERSION").read_text().strip() != version or not (src / "llmpod/apps/node/app.py").is_file():
-        raise ValueError("package version mismatch or missing node entry")
+        raise ValueError("源码包版本不匹配或缺少 Node 入口")
     if (src / "RUNTIME").read_text().strip() != install.runtime_id:
         stage_runtime(install, (src / "RUNTIME").read_text().strip(), url, ca)
 

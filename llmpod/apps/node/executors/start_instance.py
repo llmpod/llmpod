@@ -134,29 +134,29 @@ class StartInstanceExecutor(Executor):
             )
             return
 
-        from llmpod.apps.node.deployers.udocker import UDockerDeployer
+        from llmpod.config.constants import InstanceStage
 
         await report(TaskStatus.RUNNING, instance_status=InstanceStatus.STARTING)
         if not already_running:
             try:
-                if isinstance(self._deployer, UDockerDeployer):
 
-                    async def progress(stage, done, total):
-                        text = {"unpack": "解压镜像", "setup": "配置执行环境", "gpu": "配置 GPU", "launch": "启动引擎"}[
-                            stage
-                        ]
-                        if total:
-                            text += f"（已完成 {done}/{total} 层）"
-                        await report(
-                            TaskStatus.RUNNING,
-                            stage=stage,
-                            message=text,
-                            extra={"layers_done": done, "layers_total": total},
-                        )
+                async def progress(stage, done, total):
+                    text = {
+                        InstanceStage.UNPACK: "解压镜像",
+                        InstanceStage.SETUP: "配置执行环境",
+                        InstanceStage.GPU: "配置 GPU",
+                        InstanceStage.LAUNCH: "启动引擎",
+                    }[stage]
+                    if total:
+                        text += f"（已完成 {done}/{total} 层）"
+                    await report(
+                        TaskStatus.RUNNING,
+                        stage=stage,
+                        message=text,
+                        extra={"layers_done": done, "layers_total": total},
+                    )
 
-                    await self._deployer.deploy_with_progress(spec, cancel_event, progress)
-                else:
-                    await self._deployer.deploy(spec, cancel_event=cancel_event)
+                await self._deployer.deploy(spec, cancel_event=cancel_event, on_progress=progress)
             except TaskCancelled:
                 await self._cancel_cleanup(container_name, report)
                 return
@@ -170,16 +170,20 @@ class StartInstanceExecutor(Executor):
         if cancel_event.is_set():
             await self._cancel_cleanup(container_name, report)
             return
-        await report(
-            TaskStatus.RUNNING,
-            instance_status=InstanceStatus.RUNNING,
-            container_id=container_name,
-            **(
-                {"stage": "waiting_ready", "message": "等待推理就绪"}
-                if isinstance(self._deployer, UDockerDeployer)
-                else {}
-            ),
-        )
+        if self._deployer.reports_preparation:
+            await report(
+                TaskStatus.RUNNING,
+                instance_status=InstanceStatus.RUNNING,
+                container_id=container_name,
+                stage=InstanceStage.WAITING_READY,
+                message="等待推理就绪",
+            )
+        else:
+            await report(
+                TaskStatus.RUNNING,
+                instance_status=InstanceStatus.RUNNING,
+                container_id=container_name,
+            )
 
         # readiness 探活：每 tick 先 cancel 检查点（后存活判定）→ 按模式判就绪 → 超时判定。
         # 数值默认收敛在 ReadinessConfig 字段默认值（0 是合法值——如 interval_sec=0

@@ -27,11 +27,15 @@ from pydantic import BaseModel, Field, ValidationError
 from llmpod.apps.node.deployers.base import Deployer
 from llmpod.apps.node.exceptions import ContainerGone, TaskCancelled, TaskExecutionError
 from llmpod.apps.node.ops.model_dir import model_host_path
+from llmpod.config.constants import InstanceStage, PullImageStage
 from llmpod.config.settings import settings
 from llmpod.core.exceptions import ConfigError
 from llmpod.tunnel.schemas import ContainerState, ContainerSummary, DeployResult, DeploySpec, RemoveResult, StopResult
 
-_progress = ContextVar("udocker_progress", default=None)
+_ProgressCallback = Callable[[str, int, int], Awaitable[None]]
+_progress: ContextVar[_ProgressCallback | None] = ContextVar("udocker_progress", default=None)
+_EXEC_MODES = frozenset({"F1", "F2", "F3", "F4", "P1", "P2"})
+_PROOT_MODES = frozenset({"P1", "P2"})
 
 
 async def _notify(stage, done=0, total=0):
@@ -204,11 +208,13 @@ def _tail_start(stream, lines: int) -> None:
 class UDockerDeployer(Deployer):
     """Use udocker CLI workers and persistent, per-workload instance records."""
 
+    reports_preparation = True
+
     def __init__(self, *, repo_dir: str | Path, executable: str = "udocker", exec_mode: str = "F3") -> None:
         self.repo = Path(repo_dir).expanduser().resolve()
         self.executable = executable
         self.exec_mode = exec_mode.upper()
-        if self.exec_mode not in {"F1", "F2", "F3", "F4", "P1", "P2"}:
+        if self.exec_mode not in _EXEC_MODES:
             raise ConfigError("LLMPOD_UDOCKER_EXEC_MODE 仅支持 F1/F2/F3/F4/P1/P2")
         self.state_dir = self.repo / ".llmpod"
         self.runtime_dir = self.state_dir / "workloads"
@@ -407,7 +413,7 @@ class UDockerDeployer(Deployer):
         # 拉取串行化：udocker 会把共享层直接写入 layers 目录，并发拉取可能互相覆盖；
         # 同一镜像的拉取与实例创建共用镜像级锁，不同镜像的部署互不阻塞。
         if on_phase:
-            await on_phase("pull_wait")
+            await on_phase(PullImageStage.PULL_WAIT)
         async with _locked(self.state_dir / "pull.lock", cancel_event):
             async with _locked(self._image_lock_path(image), cancel_event):
                 _cancelled(cancel_event)
@@ -417,7 +423,7 @@ class UDockerDeployer(Deployer):
                         if on_progress and stage == "download":
                             await on_progress(done, total)
                         elif on_phase and stage == "verify":
-                            await on_phase("pull_verify")
+                            await on_phase(PullImageStage.PULL_VERIFY)
 
                     token = _progress.set(progress)
                     try:
@@ -479,7 +485,7 @@ class UDockerDeployer(Deployer):
             raise TaskExecutionError("udocker 环境变量包含无法保留的值或名称")
         env_file = workdir / "env"
         options = ["run", "--pull=never", "--nobanner", "--nometa", f"--env-file={env_file}"]
-        if self.exec_mode in {"P1", "P2"}:
+        if self.exec_mode in _PROOT_MODES:
             # FlashInfer reopens CUDA libraries at the absolute paths reported by /proc/self/maps.
             root = self.repo / "containers" / instance_id / "ROOT"
             options.append(f"--volume={root}:{root}")
@@ -524,7 +530,7 @@ class UDockerDeployer(Deployer):
                 root.is_dir()
                 and (container / "container.json").is_file()
                 and (container / "execmode").read_text().strip() == self.exec_mode
-                and (self.exec_mode in {"P1", "P2"} or Path((container / "root.path").read_text().strip()) == root)
+                and (self.exec_mode in _PROOT_MODES or Path((container / "root.path").read_text().strip()) == root)
                 and (not nvidia or (container / "nvidia").is_file())
             )
         except FileNotFoundError:
@@ -577,14 +583,14 @@ class UDockerDeployer(Deployer):
         self, spec: DeploySpec, alias: str, nvidia: bool, event: asyncio.Event, old_instance_id: str | None = None
     ) -> str:
         await self._remove_instance(alias, old_instance_id)
-        await _notify("unpack")
+        await _notify(InstanceStage.UNPACK)
         instance_id = await self._create_instance(spec, alias, event)
         try:
             container = self.repo / "containers" / instance_id
             options = ["setup", f"--execmode={self.exec_mode}"]
             if nvidia:
                 options.append("--nvidia")
-            await _notify("gpu" if nvidia else "setup")
+            await _notify(InstanceStage.GPU if nvidia else InstanceStage.SETUP)
             await self._cli(*options, instance_id, cancel_event=event)
             _cancelled(event)
             if nvidia and not (container / "nvidia").is_file():
@@ -709,35 +715,39 @@ class UDockerDeployer(Deployer):
             state.active, state.spec_hash = key, spec_hash
             state.labels = spec.labels or {}
             _write_json(state_path, state)
-            await _notify("launch")
+            await _notify(InstanceStage.LAUNCH)
             await self._launch(workdir, lock, command)
             if event.is_set():
                 await self._stop(workdir, 10)
                 _cancelled(event)
         return DeployResult(success=True, container_name=spec.name)
 
-    async def deploy_with_progress(self, spec, cancel_event, callback):
-        token = _progress.set(callback)
+    async def deploy(
+        self,
+        spec: DeploySpec,
+        *,
+        cancel_event: asyncio.Event | None = None,
+        on_progress: _ProgressCallback | None = None,
+    ) -> DeployResult:
+        token = _progress.set(on_progress) if on_progress is not None else None
         try:
-            return await self.deploy(spec, cancel_event=cancel_event)
+            event = cancel_event if cancel_event is not None else asyncio.Event()
+            task = asyncio.create_task(self._deploy(spec, event))
+            try:
+                return await asyncio.shield(task)
+            except asyncio.CancelledError:
+                event.set()
+                with suppress(TaskCancelled):
+                    while not task.done():
+                        try:
+                            await asyncio.shield(task)
+                        except asyncio.CancelledError:
+                            continue
+                    task.result()
+                raise
         finally:
-            _progress.reset(token)
-
-    async def deploy(self, spec: DeploySpec, *, cancel_event: asyncio.Event | None = None) -> DeployResult:
-        event = cancel_event if cancel_event is not None else asyncio.Event()
-        task = asyncio.create_task(self._deploy(spec, event))
-        try:
-            return await asyncio.shield(task)
-        except asyncio.CancelledError:
-            event.set()
-            with suppress(TaskCancelled):
-                while not task.done():
-                    try:
-                        await asyncio.shield(task)
-                    except asyncio.CancelledError:
-                        continue
-                task.result()
-            raise
+            if token is not None:
+                _progress.reset(token)
 
     async def stop(self, name: str, timeout: int = 10) -> StopResult:
         directory = self._workdir(name)

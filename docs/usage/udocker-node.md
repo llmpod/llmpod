@@ -6,7 +6,7 @@ Node 以普通用户连接现有 Manager。外层容器平台分配 GPU 和持�
 
 ## 在 Web 添加节点
 
-1. 准备可写且可执行的持久目录（默认 `/opt/llmpod`），保证 `src` 与 `tmp` 在同一文件系统。平台应提供 Bash、curl、可信 CA、tar、gzip、sha256sum 和 flock。纯 Ubuntu 镜像可能缺少 curl 和证书。无需预装 Python、udocker、Docker 或 systemd。首次安装也可用 `LLMPOD_HOME` 指定其他持久路径，后续请保持绝对路径不变。
+1. 准备可写且可执行的持久目录（默认 `/opt/llmpod`），保证 `src` 与 `tmp` 在同一文件系统。平台应提供 Bash、curl、可信 CA、tar、gzip、sha256sum、flock、realpath、df 和 awk。纯 Ubuntu 镜像可能缺少 curl 和证书。无需预装 Python、udocker、Docker 或 systemd。首次安装也可用 `LLMPOD_HOME` 指定其他持久路径，后续请保持绝对路径不变。
 2. 确认节点能通过 HTTPS 下载与 Manager 版本匹配的节点包。如果使用[自建节点包下载目录](../../scripts/udocker/README.md#自建节点包下载目录)，可在节点环境中通过 `LLMPOD_NODE_RELEASE_CA` 指定私有 CA 文件。正式环境的管理端引导链接也应使用 HTTPS。
 3. 在节点列表选择集群与接入模式。将生成的命令整行复制到 root 或普通用户终端运行。在目标终端根据提示选择 udocker，按 `u` 修改安装、镜像和模型目录，确认后按回车安装。命令内有短期凭据，请勿公开。首次引导脚本下载并校验源码与运行环境，写入权限为 0600 的 `.env`，在独立会话中启动 Node 并返回终端。首次下载失败时，用原账号和相同目录重新执行即可。令牌过期后请重新生成命令。已登记节点沿用原身份，仅补齐缺失的目录配置。
 4. 在 Web 确认节点上线，关闭终端后再次确认心跳持续更新。启动命令打印的 PID 仅代表后台进程已创建。日志位于实际安装目录的 `logs/node.log`。平台若在退出登录时清理整个会话下的所有进程，后台 Node 也会停止。

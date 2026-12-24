@@ -55,7 +55,7 @@ def unpack(layers, root, extract):
         with open(path, "rb") as stream:
             sha = hashlib.file_digest(stream, "sha256")
         if Path(path).name.startswith("sha256:") and Path(path).name != "sha256:" + sha.hexdigest():
-            raise ValueError("invalid layer digest")
+            raise ValueError("镜像层摘要无效")
         digest.update(sha.digest())
     key = digest.hexdigest()
     cache = base / key

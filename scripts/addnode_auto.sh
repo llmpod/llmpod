@@ -2,13 +2,13 @@
 set -euo pipefail
 fail() { echo "$*" >&2; exit 1; }
 [[ $(uname -s) == Linux ]] || fail '仅支持 Linux 节点。'
-platform=${container:-}
-container=0
-if [[ -f /.dockerenv || -f /run/.containerenv || -n ${KUBERNETES_SERVICE_HOST:-} || -n $platform ]] ||
+container_marker=${container:-}
+in_container=0
+if [[ -f /.dockerenv || -f /run/.containerenv || -n ${KUBERNETES_SERVICE_HOST:-} || -n $container_marker ]] ||
    grep -Eq '/(docker|kubepods|cri-containerd|lxc)([./:-]|$)' /proc/1/cgroup ||
    awk '$5 == "/" && /\/(docker|containerd|io.containerd.snapshotter.v1.overlayfs)\// { found=1 } END { exit !found }' /proc/1/mountinfo ||
    timeout 2 systemd-detect-virt --container --quiet 2>/dev/null; then
-    container=1
+    in_container=1
 fi
 arch=$(uname -m)
 home=${LLMPOD_HOME:-/opt/llmpod}
@@ -27,7 +27,7 @@ if command -v docker >/dev/null; then
     elif [[ $result == *'permission denied'* ]]; then why='无权访问 Docker'
     else why='Docker 服务未启动或响应超时'
     fi
-elif (( !container && EUID == 0 )); then
+elif (( !in_container && EUID == 0 )); then
     docker_ok=1
     why='未安装 Docker，后续需单独确认依赖安装'
 fi
@@ -39,7 +39,7 @@ if [[ $arch == x86_64 ]] && { (( EUID )) || command -v setpriv >/dev/null; }; th
 fi
 if [[ -f $home/src/RUNTIME && -f $home/.env ]]; then old_native=1; fi
 echo "Linux $arch，UID $EUID，PID 1 为 $(cat /proc/1/comm)，$why。"
-if (( container )); then
+if (( in_container )); then
     echo '检测到容器环境。使用宿主 Docker 时，实例和挂载路径均位于宿主机。'
 fi
 (( native_ok )) || echo 'udocker 需要 x86_64，root 安装还需 setpriv。'
@@ -50,7 +50,7 @@ if (( old_native || old_docker )); then
     if (( old_native && !old_docker && native_ok )); then recommended=2
     elif (( old_docker && !old_native && docker_ok )); then recommended=1; fi
 elif (( !remote )); then
-    if (( native_ok && (container || !docker_ok) )); then recommended=2
+    if (( native_ok && (in_container || !docker_ok) )); then recommended=2
     elif (( docker_ok )); then recommended=1; fi
 fi
 label() {
