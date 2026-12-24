@@ -5,11 +5,32 @@ from pathlib import Path
 import subprocess
 
 
-def test_download_progress_keeps_curl_errors_and_handles_unknown_size():
+def _download_functions():
     template = (Path(__file__).resolve().parents[2] / "scripts/udocker/addnode.sh").read_text()
-    functions = template[template.index("download_progress() {") : template.index("unpack() {")]
+    return template[template.index("download_progress() {") : template.index("unpack() {")]
+
+
+def test_download_limits_connection_time_only():
     script = (
-        functions
+        _download_functions()
+        + r"""
+base=https://example.org/node
+curl() { echo "$@"; }
+fetch source.tar.gz.sha256
+fetch source.tar.gz
+fetch runtime.tar.gz
+"""
+    )
+    args = subprocess.check_output(["bash", "-euo", "pipefail", "-c", script], text=True).splitlines()
+    assert len(args) == 3
+    for line in args:
+        assert "--max-time" not in line and "-m" not in line.split()
+        assert "--connect-timeout 15" in line and "--retry 2" in line
+
+
+def test_download_progress_keeps_curl_errors_and_handles_unknown_size():
+    script = (
+        _download_functions()
         + r"""
 base=https://example.org/node
 curl() {

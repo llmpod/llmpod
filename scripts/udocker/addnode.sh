@@ -418,7 +418,7 @@ download_progress() {
 }
 fetch() {
     local rc=0
-    local args=(--proto '=https' --fail --show-error --retry 2 --connect-timeout 15 --max-time 900)
+    local args=(--proto '=https' --fail --show-error --retry 2 --connect-timeout 15)
     if [[ -n ${LLMPOD_NODE_RELEASE_CA:-} ]]; then args+=(--cacert "$LLMPOD_NODE_RELEASE_CA"); fi
     if [[ -t 1 && -t 2 && $1 != *.sha256 ]]; then
         curl "${args[@]}" "$base/$1" -o "tmp/install/$1" 2>&1 | download_progress >&2 || rc=$?
