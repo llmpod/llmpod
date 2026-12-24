@@ -1,12 +1,12 @@
 <script setup lang="ts">
 import { message, copyToClipboard, protocolTagColor } from '@repo/hooks'
 import { resolvePlaygroundMode } from '@repo/naive-ui'
-import { CheckmarkOutline, CopyOutline } from '@vicons/ionicons5'
+import { CheckmarkOutline, CopyOutline, TerminalOutline } from '@vicons/ionicons5'
 import {
   billingRowsOf,
-  brandIconOf,
   formatContextLength,
   modelApiEndpoints,
+  modelIconMetaOf,
   modelTypeMap,
   useStore,
   type RouteData,
@@ -27,6 +27,9 @@ const innerShow = computed({
 })
 
 const router = useRouter()
+
+/** 图标元数据(品牌 Logo 或类型语义图标) */
+const iconMeta = computed(() => (props.model ? modelIconMetaOf(props.model) : null))
 
 /** API Base URL:按协议分行——OpenAI SDK 的 baseURL 需含版本根 /v1(SDK 只拼 /chat/completions 或 /responses),
  *  Anthropic SDK 的 baseURL 不含 /v1(SDK 自拼 /v1/messages),二者不同,分行展示各自可直贴 SDK 的地址 */
@@ -108,42 +111,55 @@ const billingRows = computed(() => {
     v-model:show="innerShow"
     :width="640"
   >
-    <n-drawer-content closable>
+    <n-drawer-content
+      closable
+      header-class="market-drawer-header"
+    >
       <template #header>
         <div
-          v-if="model"
-          class="flex w-full items-center gap-[.5rem]"
+          v-if="model && iconMeta"
+          class="flex w-full min-w-0 items-center gap-[.6rem] pr-[.5rem]"
         >
-          <div class="flex h-[2.4rem] w-[2.4rem] shrink-0 items-center justify-center rounded-md bg-fill-2">
-            <n-icon
-              :size="15"
-              class="text-tertiary"
-            >
-              <component :is="brandIconOf(model.name)" />
+          <div
+            class="flex h-[2.6rem] w-[2.6rem] shrink-0 items-center justify-center rounded-md"
+            :class="`drawer-icon--${iconMeta.tone}`"
+          >
+            <n-icon :size="18">
+              <component :is="iconMeta.icon" />
             </n-icon>
           </div>
-          <span>{{ model.name }}</span>
+          <span
+            class="min-w-0 flex-1 truncate font-mono text-sm font-semibold text-strong"
+            :title="model.name"
+          >
+            {{ model.name }}
+          </span>
           <n-tag
             size="small"
-            type="success"
+            class="shrink-0"
             :bordered="false"
           >
-            可用
+            {{ modelTypeMap[model.model_type] ?? model.model_type }}
           </n-tag>
           <n-button
             type="primary"
             size="small"
-            class="ml-auto mr-[.5rem]"
+            class="shrink-0"
             @click="goPlayground"
           >
-            在线调试
+            <template #icon>
+              <n-icon :size="14">
+                <TerminalOutline />
+              </n-icon>
+            </template>
+            调试
           </n-button>
         </div>
       </template>
 
       <div
         v-if="model"
-        class="flex flex-col gap-[1rem]"
+        class="flex flex-col gap-[1.2rem]"
       >
         <!-- 基本信息 -->
         <section>
@@ -158,11 +174,12 @@ const billingRows = computed(() => {
             label-class="w-[10rem]"
           >
             <n-descriptions-item label="模型名称">
-              <div class="flex items-center gap-[.25rem]">
-                <span class="font-mono">{{ model.name }}</span>
+              <div class="flex min-w-0 items-center gap-[.35rem]">
+                <span class="min-w-0 break-all font-mono">{{ model.name }}</span>
                 <n-button
                   text
                   size="tiny"
+                  class="shrink-0"
                   @click="copyText(model.name, 'modelName')"
                 >
                   <n-icon :component="copiedKey === 'modelName' ? CheckmarkOutline : CopyOutline" />
@@ -212,51 +229,55 @@ const billingRows = computed(() => {
           <div class="mb-[.5rem] text-sm font-semibold text-strong">
             计费方案
           </div>
-          <n-table
-            size="small"
-            :single-line="false"
-          >
-            <thead>
-              <tr>
-                <th>计费维度</th>
-                <th>价格</th>
-                <th>说明</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr
-                v-for="row in billingRows"
-                :key="row.dimension"
-              >
-                <td>{{ row.dimension }}</td>
-                <td>{{ row.price }}</td>
-                <td>{{ row.desc }}</td>
-              </tr>
-            </tbody>
-          </n-table>
+          <div class="overflow-x-auto">
+            <n-table
+              size="small"
+              :single-line="false"
+            >
+              <thead>
+                <tr>
+                  <th>计费维度</th>
+                  <th>价格</th>
+                  <th>说明</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr
+                  v-for="row in billingRows"
+                  :key="row.dimension"
+                >
+                  <td>{{ row.dimension }}</td>
+                  <td class="whitespace-nowrap">
+                    {{ row.price }}
+                  </td>
+                  <td>{{ row.desc }}</td>
+                </tr>
+              </tbody>
+            </n-table>
+          </div>
         </section>
 
         <!-- API 接入 -->
         <section>
-          <div class="mb-[.5rem] flex items-center justify-between">
-            <span class="text-sm font-semibold text-strong">API接入</span>
+          <div class="mb-[.5rem] flex items-center justify-between gap-[.5rem]">
+            <span class="text-sm font-semibold text-strong">API 接入</span>
             <n-button
               type="primary"
               size="small"
               @click="goApiKey"
             >
-              获取API Key
+              获取 API Key
             </n-button>
           </div>
           <div class="flex flex-col gap-[.75rem]">
-            <!-- API Base URL:区域核心信息;两协议 SDK 的 baseURL 约定不同,分行展示各自可直贴的地址,各自独立复制 -->
-            <div class="flex flex-col gap-[.25rem]">
-              <span class="text-sm text-secondary">API Base URL</span>
+            <!-- API Base URL -->
+            <div class="flex flex-col gap-[.35rem]">
+              <span class="text-xs font-medium text-default">API Base URL</span>
               <div class="flex flex-col gap-[.5rem]">
                 <div
                   v-for="item in apiBaseUrls"
                   :key="item.key"
-                  class="flex items-center gap-[.5rem] rounded-md border border-line-strong px-[.75rem] py-[.5rem] bg-fill-4 dark:bg-fill-1"
+                  class="flex items-center gap-[.5rem] rounded-md border border-line-strong bg-fill-4 px-[.75rem] py-[.5rem] dark:bg-fill-1"
                 >
                   <n-tag
                     size="small"
@@ -266,10 +287,11 @@ const billingRows = computed(() => {
                   >
                     {{ item.label }}
                   </n-tag>
-                  <code class="flex-1 truncate text-sm font-semibold text-strong">{{ item.value }}</code>
+                  <code class="min-w-0 flex-1 truncate text-xs font-semibold text-strong">{{ item.value }}</code>
                   <n-button
                     type="primary"
                     size="small"
+                    class="shrink-0"
                     :disabled="!proxyBaseUrl"
                     @click="copyText(item.value, item.key)"
                   >
@@ -280,18 +302,18 @@ const billingRows = computed(() => {
                   </n-button>
                 </div>
               </div>
-              <span class="text-base text-tertiary">
-                配置 OpenAI / Anthropic SDK 时，请复制对应协议的 Base URL 填入 baseURL，SDK 会自动拼接接口路径。
+              <span class="text-xs text-default">
+                配置 OpenAI / Anthropic SDK 时，复制对应协议地址填入 baseURL，SDK 会自动拼接接口路径。
               </span>
             </div>
-            <!-- 支持的接口:方法+路径为辅助信息,视觉层级低于 Base URL -->
-            <div class="flex flex-col gap-[.25rem]">
-              <span class="text-sm text-secondary">支持的接口</span>
+            <!-- 支持的接口 -->
+            <div class="flex flex-col gap-[.35rem]">
+              <span class="text-xs font-medium text-default">支持的接口</span>
               <div class="flex flex-col gap-[.5rem]">
                 <div
                   v-for="item in apiEndpoints"
                   :key="item.key"
-                  class="flex items-center gap-[.5rem] rounded-md border border-line-strong px-[.75rem] py-[.5rem] bg-fill-4 dark:bg-fill-1"
+                  class="flex items-center gap-[.5rem] rounded-md border border-line-strong bg-fill-4 px-[.75rem] py-[.5rem] dark:bg-fill-1"
                 >
                   <n-tag
                     size="small"
@@ -301,7 +323,7 @@ const billingRows = computed(() => {
                   >
                     {{ item.label }}
                   </n-tag>
-                  <code class="flex-1 text-sm text-default">{{ item.path }}</code>
+                  <code class="min-w-0 flex-1 break-all text-xs text-default">{{ item.path }}</code>
                 </div>
               </div>
             </div>
@@ -311,3 +333,65 @@ const billingRows = computed(() => {
     </n-drawer-content>
   </n-drawer>
 </template>
+
+<style scoped>
+/* 约束 teleport 抽屉主标题容器可收缩,防止窄屏下长模型名把关闭按钮挤出视口 */
+:global(.market-drawer-header .n-drawer-header__main) {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+}
+
+.drawer-icon--brand {
+  border: 1px solid var(--c-line);
+  background-color: var(--c-fill-4);
+}
+
+.drawer-icon--llm {
+  border: 1px solid rgba(var(--n-primary-color), 0.16);
+  background-color: var(--c-tag-purple);
+  color: var(--c-primary-text);
+}
+
+.drawer-icon--multimodal {
+  border: 1px solid color-mix(in srgb, var(--c-accent-blue) 18%, transparent);
+  background-color: color-mix(in srgb, var(--c-tag-purple) 55%, var(--c-tag-pink));
+  color: color-mix(in srgb, var(--c-accent-blue) 45%, var(--c-error-text));
+}
+
+.drawer-icon--image {
+  border: 1px solid rgba(var(--n-warning-color), 0.22);
+  background-color: rgba(var(--n-warning-color), 0.12);
+  color: var(--c-warning-text);
+}
+
+.drawer-icon--tts {
+  border: 1px solid rgba(var(--n-info-color), 0.2);
+  background-color: var(--c-tag-blue);
+  color: var(--c-accent-blue);
+}
+
+.drawer-icon--stt {
+  border: 1px solid rgba(var(--n-success-color), 0.2);
+  background-color: rgba(var(--n-success-color), 0.12);
+  color: var(--c-success-text);
+}
+
+.drawer-icon--embedding {
+  border: 1px solid color-mix(in srgb, var(--c-accent-teal) 24%, transparent);
+  background-color: var(--c-tag-cyan);
+  color: var(--c-accent-teal);
+}
+
+.drawer-icon--rerank {
+  border: 1px solid rgba(var(--n-error-color), 0.18);
+  background-color: var(--c-tag-pink);
+  color: var(--c-error-text);
+}
+
+.drawer-icon--neutral {
+  border: 1px solid var(--c-line);
+  background-color: var(--c-fill-4);
+  color: var(--c-icon);
+}
+</style>

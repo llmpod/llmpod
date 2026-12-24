@@ -11,26 +11,31 @@ vi.mock('@repo/hooks', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@repo/hooks')>()
   return {
     ...actual,
+    copyToClipboard: vi.fn().mockResolvedValue(undefined),
     message: { error: vi.fn(), success: vi.fn() },
   }
 })
 
 const routerMock = { push: vi.fn() }
 
+import { copyToClipboard, engineBrandIcon, gpuBrandIcon, message, protocolBrandIcon } from '@repo/hooks'
 import { listTenantModels, type RouteData } from '@/api/model'
 import { getProxyEndpoint } from '@/api/proxy-endpoint'
 import {
   useStore,
+  MODEL_TYPE_ORDER,
   brandIconOf,
+  modelIconMetaOf,
   modelTypeMap,
   formatContextLength,
+  formatContextBadge,
   billingRowsOf,
   formatImagePriceSummary,
   formatSttPriceSummary,
+  priceSummaryOf,
   modelApiEndpoints,
   type RouteData as StoreRouteData,
 } from '@/views/model-mark/useStore'
-import { engineBrandIcon, gpuBrandIcon, protocolBrandIcon } from '@repo/hooks'
 import { useController } from '@/views/model-mark/useController'
 
 /** 取组件名用于断言命中了哪个品牌 */
@@ -61,16 +66,16 @@ const store = useStore()
 
 beforeEach(() => {
   vi.clearAllMocks()
+  vi.mocked(copyToClipboard).mockResolvedValue(undefined)
   vi.mocked(listTenantModels).mockResolvedValue([
-    makeRoute({ id: 1, name: 'deepseek-v3' }),
-    makeRoute({ id: 2, name: 'qwen3.5-max', input_price_per_mtok: null }),
-    makeRoute({ id: 3, name: 'bge-m3', failover_enabled: false, failover_max_retries: 0 }),
+    makeRoute({ id: 1, name: 'deepseek-v3', model_type: 'llm' }),
+    makeRoute({ id: 2, name: 'qwen3.5-max', model_type: 'image', input_price_per_mtok: null, description: '文生图模型', tags: ['图像生成'] }),
+    makeRoute({ id: 3, name: 'bge-m3', model_type: 'embedding', description: '多语言检索向量', tags: [], failover_enabled: false, failover_max_retries: 0 }),
   ])
 })
 
 describe('model-mark useStore', () => {
   it('fetchModels 拉取全量并填充 records,完成后 loading 回落', async () => {
-    expect(store.records.value).toHaveLength(0)
     const promise = store.fetchModels()
     expect(store.loading.value).toBe(true)
     await promise
@@ -125,10 +130,13 @@ describe('model-mark useStore', () => {
     expect(modelTypeMap.image).toBe('图像生成')
   })
 
-  it('formatContextLength: 千分位 + tokens,空值显示 —', () => {
+  it('formatContextLength 与 formatContextBadge 格式化', () => {
     expect(formatContextLength(131072)).toBe('131,072 tokens')
     expect(formatContextLength(1000000)).toBe('1,000,000 tokens')
     expect(formatContextLength(null)).toBe('—')
+    expect(formatContextBadge(131072)).toBe('128K')
+    expect(formatContextBadge(1000000)).toBe('1M')
+    expect(formatContextBadge(null)).toBeNull()
   })
 
   it('brandIconOf 按名称识别品牌家族,未命中回退通用立方体图标', () => {
@@ -137,6 +145,48 @@ describe('model-mark useStore', () => {
     expect(nameOf(brandIconOf('GLM-4-Plus'))).toBe('BrandGlm')
     expect(brandIconOf('bge-m3')).toBe(CubeOutline)
     expect(brandIconOf('')).toBe(CubeOutline)
+  })
+
+  it('modelIconMetaOf 优先品牌 Logo,未命中按 7 类模型映射互不重复的专属默认图标与色系', () => {
+    expect(nameOf(modelIconMetaOf({ name: 'deepseek-v3', model_type: 'llm' }).icon)).toBe(
+      'BrandDeepSeek',
+    )
+    const resolved = MODEL_TYPE_ORDER.map((type) =>
+      modelIconMetaOf({ name: 'custom-model', model_type: type }),
+    )
+    expect(new Set(resolved.map((item) => nameOf(item.icon))).size).toBe(7)
+    expect(new Set(resolved.map((item) => item.tone)).size).toBe(7)
+
+    expect(nameOf(modelIconMetaOf({ name: 'sd-turbo', model_type: 'image' }).icon)).toBe(
+      'ModelIconImage',
+    )
+    expect(modelIconMetaOf({ name: 'sd-turbo', model_type: 'image' }).tone).toBe('image')
+    expect(nameOf(modelIconMetaOf({ name: 'whisper-small', model_type: 'stt' }).icon)).toBe(
+      'ModelIconStt',
+    )
+    expect(modelIconMetaOf({ name: 'whisper-small', model_type: 'stt' }).tone).toBe('stt')
+  })
+
+  it('priceSummaryOf 统一单行定价口径', () => {
+    expect(
+      priceSummaryOf(
+        makeRoute({
+          model_type: 'llm',
+          input_price_per_mtok: null,
+          output_price_per_mtok: null,
+        }),
+      ),
+    ).toMatchObject({ text: '免费', unit: '', isFree: true })
+
+    expect(
+      priceSummaryOf(
+        makeRoute({
+          model_type: 'llm',
+          input_price_per_mtok: '2.000000',
+          output_price_per_mtok: '8.000000',
+        }),
+      ),
+    ).toMatchObject({ text: '入 ¥2 · 出 ¥8', unit: '/ 百万 tokens', isFree: false })
   })
 
   it('gpuBrandIcon 同步支持 AMD/ROCm/Instinct/Radeon 关键词识别', () => {
@@ -231,25 +281,69 @@ function mountController() {
 }
 
 describe('model-mark useController', () => {
-  it('挂载后自动拉取,filtered 即全量', async () => {
+  it('挂载后自动拉取,filtered 即全量并按实际类型生成分类胶囊', async () => {
     const { controller, wrapper } = mountController()
     await vi.waitFor(() => expect(controller.loading.value).toBe(false))
+    expect(controller.filtered.value.length).toBe(3)
+    expect(controller.typeOptions.value.map((o) => `${o.value}:${o.count}`)).toEqual([
+      'all:3',
+      'llm:1',
+      'image:1',
+      'embedding:1',
+    ])
+    wrapper.unmount()
+  })
+
+  it('支持按模型类别筛选并一键重置筛选条件', async () => {
+    const { controller, wrapper } = mountController()
+    await vi.waitFor(() => expect(controller.loading.value).toBe(false))
+
+    controller.selectedType.value = 'image'
+    expect(controller.filtered.value.map((m) => m.name)).toEqual(['qwen3.5-max'])
+    expect(controller.hasActiveFilters.value).toBe(true)
+
+    controller.resetFilters()
+    expect(controller.selectedType.value).toBe('all')
+    expect(controller.keyword.value).toBe('')
+    expect(controller.hasActiveFilters.value).toBe(false)
     expect(controller.filtered.value.length).toBe(3)
     wrapper.unmount()
   })
 
-  it('关键词按模型名本地过滤(大小写不敏感),无结果为空', async () => {
+  it('关键词按模型名/描述/标签/类型本地过滤(大小写不敏感),无结果为空', async () => {
     const { controller, wrapper } = mountController()
     await vi.waitFor(() => expect(controller.loading.value).toBe(false))
 
     controller.keyword.value = 'DEEPSEEK'
     expect(controller.filtered.value.map((m) => m.name)).toEqual(['deepseek-v3'])
 
+    controller.keyword.value = '检索向量'
+    expect(controller.filtered.value.map((m) => m.name)).toEqual(['bge-m3'])
+
+    controller.keyword.value = '图像生成'
+    expect(controller.filtered.value.map((m) => m.name)).toEqual(['qwen3.5-max'])
+
     controller.keyword.value = '不存在的模型xyz'
     expect(controller.filtered.value).toHaveLength(0)
 
     controller.keyword.value = ''
     expect(controller.filtered.value.length).toBe(3)
+    wrapper.unmount()
+  })
+
+  it('copyModelName 复制模型名并反馈状态,失败时提示错误', async () => {
+    const { controller, wrapper } = mountController()
+    await vi.waitFor(() => expect(controller.loading.value).toBe(false))
+    const model = controller.filtered.value[0] as RouteData
+
+    await controller.copyModelName(model)
+    expect(copyToClipboard).toHaveBeenCalledWith(model.name)
+    expect(controller.copiedModelId.value).toBe(model.id)
+    expect(message.success).toHaveBeenCalledTimes(1)
+
+    vi.mocked(copyToClipboard).mockRejectedValueOnce(new Error('denied'))
+    await controller.copyModelName(model)
+    expect(message.error).toHaveBeenCalledTimes(1)
     wrapper.unmount()
   })
 

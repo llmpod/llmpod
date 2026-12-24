@@ -10,10 +10,22 @@ import {
   type RouteStatus,
 } from '@/api/publish'
 import { getProxyEndpoint } from '@/api/proxy-endpoint'
+import { MODEL_TYPE_DEFAULT_ICONS } from './modelTypeIcons'
 
-export type { RouteData }
+export type { ModelType, RouteData, RouteStatus }
 
-/** 模型类别文案映射(卡片 tag 与详情抽屉共用) */
+/** 模型类别展示顺序(筛选胶囊按此顺序排列) */
+export const MODEL_TYPE_ORDER: readonly ModelType[] = [
+  'llm',
+  'multimodal',
+  'image',
+  'tts',
+  'stt',
+  'embedding',
+  'rerank',
+]
+
+/** 模型类别文案映射(卡片与详情抽屉共用) */
 export const modelTypeMap: Record<ModelType, string> = {
   llm: '语言模型',
   multimodal: '多模态',
@@ -42,11 +54,48 @@ export const routeOriginMap: Record<RouteData['origin'], string> = {
 /** Decimal 字符串去尾零展示("2.000000" → "2","0.0000005" → "0.0000005" 不进科学计数法);空值显示 — */
 export { formatDecimal }
 
+/** 模型图标色系语义(7 类模型各自独立色系,供样式类映射) */
+export type ModelIconTone = 'brand' | ModelType | 'neutral'
+
+/** 卡片/抽屉模型图标元数据 */
+export interface ModelIconMeta {
+  icon: Component
+  tone: ModelIconTone
+  isBrand: boolean
+}
+
+/** 模型卡片图标元数据:优先命中品牌 Logo,未命中按模型类别映射独立双层默认图标与专属色系 */
+export function modelIconMetaOf(
+  model: Pick<RouteData, 'name' | 'model_type'>,
+): ModelIconMeta {
+  const brand = modelBrandIcon(model.name)
+  if (brand) {
+    return { icon: brand, tone: 'brand', isBrand: true }
+  }
+  const fallback = MODEL_TYPE_DEFAULT_ICONS[model.model_type]
+  if (fallback) {
+    return { icon: fallback, tone: model.model_type, isBrand: false }
+  }
+  return { icon: CubeOutline, tone: 'neutral', isBrand: false }
+}
+
 /** 详情抽屉计费明细行 */
 export interface ModelBillingRow {
   dimension: string
   price: string
   desc: string
+}
+
+/** 卡片单行定价摘要 */
+export interface ModelPriceSummary {
+  /** 主价格文本(免费 / ¥0.1 / 入 ¥2 · 出 ¥8) */
+  text: string
+  /** 单位文本(/ 张、/ 秒、/ 百万 tokens 等,免费为空) */
+  unit: string
+  /** 是否免费(未配置任何计费项) */
+  isFree: boolean
+  /** 悬停补充说明(为空时不挂 tooltip) */
+  detail: string
 }
 
 /** 单档/多档图片定价卡片摘要：免费 / ¥x/张 / ¥x/张起 */
@@ -67,6 +116,84 @@ export function formatImagePriceSummary(tiers?: readonly ImagePriceTier[] | null
 export function formatSttPriceSummary(value?: string | null): string {
   if (value == null || String(value).trim() === '') return '免费'
   return `¥${formatDecimal(String(value))} / 秒`
+}
+
+/** 卡片统一单行定价摘要(未定价统一「免费」,保证卡片底栏高度对齐) */
+export function priceSummaryOf(model: RouteData): ModelPriceSummary {
+  if (model.model_type === 'image') {
+    const tiers = model.image_tiers ?? []
+    const validTiers = tiers
+      .map((tier) => ({ tier, price: Number(tier.price) }))
+      .filter((item) => Number.isFinite(item.price))
+    if (validTiers.length === 0) {
+      return { text: '免费', unit: '', isFree: true, detail: '' }
+    }
+    const minTier = validTiers.reduce((min, current) =>
+      current.price < min.price ? current : min,
+    )
+    const priceText = formatDecimal(String(minTier.tier.price))
+    const isMulti = validTiers.length > 1
+    return {
+      text: `¥${priceText}`,
+      unit: isMulti ? '/ 张起' : '/ 张',
+      isFree: false,
+      detail: isMulti ? '按图片分辨率长边分档计费，点击卡片查看明细' : '',
+    }
+  }
+  if (model.model_type === 'stt') {
+    if (model.stt_price_per_second == null || String(model.stt_price_per_second).trim() === '') {
+      return { text: '免费', unit: '', isFree: true, detail: '' }
+    }
+    return {
+      text: `¥${formatDecimal(String(model.stt_price_per_second))}`,
+      unit: '/ 秒',
+      isFree: false,
+      detail: '',
+    }
+  }
+  if (model.model_type === 'embedding' || model.model_type === 'rerank') {
+    if (model.input_price_per_mtok == null) {
+      return { text: '免费', unit: '', isFree: true, detail: '' }
+    }
+    const price = formatDecimal(model.input_price_per_mtok)
+    return {
+      text: `¥${price}`,
+      unit: '/ 百万 tokens',
+      isFree: false,
+      detail: `输入 ¥${price} / 百万 tokens`,
+    }
+  }
+  const hasInput = model.input_price_per_mtok != null
+  const hasOutput = model.output_price_per_mtok != null
+  if (!hasInput && !hasOutput) {
+    return { text: '免费', unit: '', isFree: true, detail: '' }
+  }
+  if (hasInput && hasOutput) {
+    const inputText = formatDecimal(model.input_price_per_mtok)
+    const outputText = formatDecimal(model.output_price_per_mtok)
+    return {
+      text: `入 ¥${inputText} · 出 ¥${outputText}`,
+      unit: '/ 百万 tokens',
+      isFree: false,
+      detail: `输入 ¥${inputText} / 百万 tokens，输出 ¥${outputText} / 百万 tokens`,
+    }
+  }
+  if (hasInput) {
+    const inputText = formatDecimal(model.input_price_per_mtok)
+    return {
+      text: `入 ¥${inputText}`,
+      unit: '/ 百万 tokens',
+      isFree: false,
+      detail: `输入 ¥${inputText} / 百万 tokens，输出免费`,
+    }
+  }
+  const outputText = formatDecimal(model.output_price_per_mtok)
+  return {
+    text: `出 ¥${outputText}`,
+    unit: '/ 百万 tokens',
+    isFree: false,
+    detail: `输入免费，输出 ¥${outputText} / 百万 tokens`,
+  }
 }
 
 /** 按模型类型生成计费明细行（image 逐档、stt 按秒、tts/其他按 Token） */
@@ -130,12 +257,18 @@ export function billingRowsOf(model: RouteData): ModelBillingRow[] {
   return [
     {
       dimension: '输入(chat / embeddings / rerank)',
-      price: model.input_price_per_mtok == null ? '不计费' : `¥${formatDecimal(model.input_price_per_mtok)} / 百万 tokens`,
+      price:
+        model.input_price_per_mtok == null
+          ? '不计费'
+          : `¥${formatDecimal(model.input_price_per_mtok)} / 百万 tokens`,
       desc: 'embeddings 与 rerank 按输入价全量计费',
     },
     {
       dimension: '输出(仅生成类)',
-      price: model.output_price_per_mtok == null ? '不计费' : `¥${formatDecimal(model.output_price_per_mtok)} / 百万 tokens`,
+      price:
+        model.output_price_per_mtok == null
+          ? '不计费'
+          : `¥${formatDecimal(model.output_price_per_mtok)} / 百万 tokens`,
       desc: 'chat 补全输出 token',
     },
     {
@@ -247,6 +380,24 @@ export function modelApiEndpoints(
 export function formatContextLength(value: number | null): string {
   if (value == null) return '—'
   return `${new Intl.NumberFormat('en-US').format(value)} tokens`
+}
+
+/** 卡片紧凑上下文徽标(131072 → 128K, 1000000 → 1M;空或非正数返回 null) */
+export function formatContextBadge(value: number | null): string | null {
+  if (value == null || value <= 0) return null
+  if (value >= 1_048_576 && value % 1_048_576 === 0) {
+    return `${value / 1_048_576}M`
+  }
+  if (value >= 1_000_000) {
+    return `${Number((value / 1_000_000).toFixed(1))}M`
+  }
+  if (value >= 1024 && value % 1024 === 0) {
+    return `${value / 1024}K`
+  }
+  if (value >= 1000) {
+    return `${Math.round(value / 1000)}K`
+  }
+  return String(value)
 }
 
 /** 模型品牌图标:按名称识别品牌家族(Qwen/DeepSeek/Gemma/KIMI/MiniMax/GLM 等),未命中回退通用立方体图标 */
