@@ -26,19 +26,21 @@ def upgrade_fixtures():
     with tarfile.open(root / f"llmpod-node-{version}-src.tar.gz") as source:
         source.extractall("/tmp/candidate", filter="data")
     src = Path("/tmp/candidate/src")
-    initial = (src / "RUNTIME").read_text().strip()
+    arch = os.environ["NODE_ARCH"]
+    marker = src / ("RUNTIME.arm64" if arch == "arm64" else "RUNTIME")
+    initial = marker.read_text().strip()
     # Vary gzip's timestamp to force a real runtime exchange with identical payload.
     tmp = root / "runtime.tmp"
-    shutil.copyfile(root / f"llmpod-runtime-{initial}-linux-amd64.tar.gz", tmp)
+    shutil.copyfile(root / f"llmpod-runtime-{initial}-linux-{arch}.tar.gz", tmp)
     with tmp.open("r+b") as stream:
         stream.seek(4)
         stream.write(bytes([1, 0, 0, 0]))
     with tmp.open("rb") as stream:
         other = hashlib.file_digest(stream, "sha256").hexdigest()
-    tmp.rename(root / f"llmpod-runtime-{other}-linux-amd64.tar.gz")
+    tmp.rename(root / f"llmpod-runtime-{other}-linux-{arch}.tar.gz")
     for target, digest in (("9997.1.1-test", initial), ("9998.1.1", other), ("9999.1.1", initial)):
         (src / "VERSION").write_text(target + "\n")
-        (src / "RUNTIME").write_text(digest + "\n")
+        marker.write_text(digest + "\n")
         (src / "llmpod/__init__.py").write_text(f'__version__="{target}"\n')
         if target == "9999.1.1":
             (src / "llmpod/apps/node/app.py").write_text('raise RuntimeError("simulated startup failure")')
@@ -73,7 +75,7 @@ async def verify_upgrade(ws, connected):
     ws = await asyncio.wait_for(connected.get(), 60)
     assert (await result(ws))["result"] == "success"
     assert Path("runtime/ID").read_text() == old
-    simulate = subprocess.Popen(["proot-x86_64", "60"], executable="/bin/sleep")
+    simulate = subprocess.Popen(["proot", "60"], executable="/bin/sleep")
     try:
         await propose(ws, "9998.1.1")
         assert "手动" in (await result(ws))["detail"]

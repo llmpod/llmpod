@@ -31,18 +31,18 @@ elif (( !in_container && EUID == 0 )); then
     docker_ok=1
     why='未安装 Docker，后续需单独确认依赖安装'
 fi
-if [[ $arch == x86_64 ]] && { (( EUID )) || command -v setpriv >/dev/null; }; then
+if [[ $arch == x86_64 || $arch == aarch64 || $arch == arm64 ]] && { (( EUID )) || command -v setpriv >/dev/null; }; then
     native_ok=1
-    for bin in curl tar gzip sha256sum flock realpath; do
+    for bin in curl tar gzip sha256sum flock realpath df awk; do
         if ! command -v "$bin" >/dev/null; then echo "udocker 安装缺少 $bin"; native_ok=0; fi
     done
 fi
-if [[ -f $home/src/RUNTIME && -f $home/.env ]]; then old_native=1; fi
+if [[ ( -f $home/src/RUNTIME || -f $home/src/RUNTIME.arm64 ) && -f $home/.env ]]; then old_native=1; fi
 echo "Linux $arch，UID $EUID，PID 1 为 $(cat /proc/1/comm)，$why。"
 if (( in_container )); then
     echo '检测到容器环境。使用宿主 Docker 时，实例和挂载路径均位于宿主机。'
 fi
-(( native_ok )) || echo 'udocker 需要 x86_64，root 安装还需 setpriv。'
+(( native_ok )) || echo 'udocker 需要 x86_64 或 ARM64，root 安装还需 setpriv。'
 (( docker_ok || native_ok )) || fail '没有可用的安装方式。'
 recommended=''
 if (( old_native || old_docker )); then

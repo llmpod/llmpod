@@ -491,7 +491,8 @@ class UDockerDeployer(Deployer):
             options.append(f"--volume={root}:{root}")
             if spec.gpus is not None:
                 # NVIDIA setup copies driver libraries without adding them to the image's ldconfig cache.
-                for driver_dir in ("/usr/lib/x86_64-linux-gnu", "/usr/lib64"):
+                cpu = "aarch64" if platform.machine() in ("aarch64", "arm64") else "x86_64"
+                for driver_dir in (f"/usr/lib/{cpu}-linux-gnu", "/usr/lib64"):
                     if (root / driver_dir.lstrip("/") / "libcuda.so.1").is_file():
                         paths = env.get("LD_LIBRARY_PATH", "").split(":")
                         env["LD_LIBRARY_PATH"] = ":".join(dict.fromkeys(filter(None, [*paths, driver_dir])))

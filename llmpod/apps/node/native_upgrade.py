@@ -18,6 +18,7 @@ import httpx
 
 import llmpod
 from llmpod.apps.node.native_launcher import Installation, VERSION
+from llmpod.apps.node.native_state import required_runtime, runtime_arch
 from llmpod.apps.node.upgrader import UpgradeOutcome
 from llmpod.core.async_cleanup import finish_cleanup
 from llmpod.services.version_service import parse_version
@@ -56,7 +57,7 @@ def stage_runtime(install, digest, base, ca):
     if not re.fullmatch("[a-f0-9]{64}", digest):
         raise ValueError("无效的运行环境 ID")
     check_idle(install.home)
-    name = f"llmpod-runtime-{digest}-linux-amd64.tar.gz"
+    name = f"llmpod-runtime-{digest}-linux-{runtime_arch()}.tar.gz"
     stage = install.stage
     archive = stage / name
     sha = hashlib.sha256()
@@ -148,8 +149,9 @@ def stage_release(install: Installation, version: str, url: str, ca: str):
     src = stage / "src"
     if (src / "VERSION").read_text().strip() != version or not (src / "llmpod/apps/node/app.py").is_file():
         raise ValueError("源码包版本不匹配或缺少 Node 入口")
-    if (src / "RUNTIME").read_text().strip() != install.runtime_id:
-        stage_runtime(install, (src / "RUNTIME").read_text().strip(), url, ca)
+    runtime_id = required_runtime(src)
+    if runtime_id != install.runtime_id:
+        stage_runtime(install, runtime_id, url, ca)
 
 
 class NativeUpgrader:

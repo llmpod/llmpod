@@ -3,7 +3,12 @@
 set -euo pipefail
 umask 077
 fail() { echo "$*" >&2; exit 1; }
-[[ $(uname -sm) == 'Linux x86_64' ]] || fail '此包仅支持 Linux x86_64。'
+[[ $(uname -s) == Linux ]] || fail '此包仅支持 Linux。'
+case "$(uname -m)" in
+    x86_64) export LLMPOD_RUNTIME_ARCH=amd64 LLMPOD_RUNTIME_MARKER=RUNTIME ;;
+    aarch64|arm64) export LLMPOD_RUNTIME_ARCH=arm64 LLMPOD_RUNTIME_MARKER=RUNTIME.arm64 ;;
+    *) fail '此包仅支持 Linux x86_64 和 ARM64。' ;;
+esac
 for bin in curl tar gzip sha256sum flock realpath df awk; do
     command -v "$bin" >/dev/null 2>&1 || fail "缺少命令 $bin"
 done
@@ -139,9 +144,9 @@ for item in "${LLMPOD_MODEL_STORE_DIR:-models}" "$store" models udocker logs; do
 done
 # Refuse an unrelated directory before writing a launcher, lock or staging area.
 if [[ ${LLMPOD_REFRESH_RUNTIME:-0} == 1 && ! -f tmp/install/pending ]]; then
-    [[ -f src/llmpod/apps/node/app.py && -f runtime/ID && -f src/RUNTIME && -f .env ]] ||
+    [[ -f src/llmpod/apps/node/app.py && -f runtime/ID && -f src/$LLMPOD_RUNTIME_MARKER && -f .env ]] ||
         fail '无法确认已有 LLMPod 安装，取消替换。'
-    [[ $(<runtime/ID) =~ ^[0-9a-f]{64}$ && $(<src/RUNTIME) == "$(<runtime/ID)" ]] ||
+    [[ $(<runtime/ID) =~ ^[0-9a-f]{64}$ && $(<src/$LLMPOD_RUNTIME_MARKER) == "$(<runtime/ID)" ]] ||
         fail '运行环境与源码不匹配，取消替换。'
 fi
 installer=(/bin/bash -s -- current)
@@ -297,11 +302,11 @@ fi
 check_install() {
     local item id
     [[ -x $entry && ! -L $entry && -f .env && -f src/llmpod/apps/node/app.py &&
-       -f src/VERSION && -f src/RUNTIME && -f runtime/ID && -x runtime/python/bin/python3 &&
+       -f src/VERSION && -f src/$LLMPOD_RUNTIME_MARKER && -f runtime/ID && -x runtime/python/bin/python3 &&
        -f ${entry%/*}/launcher.py && -f runtime/BUILD && -x runtime/tools/bin/udocker ]] ||
         fail '无法确认已有 LLMPod 安装，取消替换。'
     id=$(<runtime/ID)
-    [[ $id =~ ^[0-9a-f]{64}$ && $(<src/RUNTIME) == "$id" ]] ||
+    [[ $id =~ ^[0-9a-f]{64}$ && $(<src/$LLMPOD_RUNTIME_MARKER) == "$id" ]] ||
         fail '运行环境与源码不匹配，取消替换。'
     for item in "${programs[@]}"; do
         [[ -O $item && -d $item && ! -L $item ]] || fail "安装目录属主或类型异常 $item"
@@ -310,7 +315,7 @@ check_install() {
     shopt -s dotglob nullglob
     for item in src/* runtime/* "${entry%/*}"/*; do
         case "$item" in
-            src/.lock|src/VERSION|src/RUNTIME|src/llmpod|src/llmpod-*.dist-info|\
+            src/.lock|src/VERSION|src/RUNTIME|src/RUNTIME.arm64|src/llmpod|src/llmpod-*.dist-info|\
             runtime/ID|runtime/BUILD|runtime/NOTICES|runtime/python|runtime/tools|\
             "$entry"|"${entry%/*}/launcher.py"|"${entry%/*}/native_cli.py"|"${entry%/*}/native_state.py") ;;
             runtime/bin) [[ $entry == runtime/bin/* ]] || fail "存在非程序文件 $item" ;;
@@ -397,9 +402,10 @@ fetch "$code.sha256"
 read -r sha _ < "tmp/install/$code.sha256"
 unpack "$code" "$sha"
 [[ $(<tmp/install/new/src/VERSION) == "$version" ]] || fail '源码版本不一致'
-runtime_id=$(<tmp/install/new/src/RUNTIME)
+[[ -f tmp/install/new/src/$LLMPOD_RUNTIME_MARKER ]] || fail "此版本缺少 Linux $LLMPOD_RUNTIME_ARCH 运行环境"
+runtime_id=$(<tmp/install/new/src/$LLMPOD_RUNTIME_MARKER)
 [[ $runtime_id =~ ^[0-9a-f]{64}$ ]] || fail '无效的运行环境版本'
-unpack "llmpod-runtime-$runtime_id-linux-amd64.tar.gz" "$runtime_id"
+unpack "llmpod-runtime-$runtime_id-linux-$LLMPOD_RUNTIME_ARCH.tar.gz" "$runtime_id"
 printf '%s\n' "$runtime_id" > tmp/install/new/runtime/ID
 (
     cd tmp/install/new

@@ -3,12 +3,17 @@
 set -euo pipefail
 dist=$(realpath "${1:?distribution directory}")
 version=${2:-$(awk -F'"' '/^__version__ = /{print $2;exit}' llmpod/__init__.py)}
-id=$(tar xOf "$dist/llmpod-node-$version-src.tar.gz" src/RUNTIME)
+case "$(uname -m)" in
+    x86_64) arch=amd64 marker=RUNTIME ;;
+    aarch64|arm64) arch=arm64 marker=RUNTIME.arm64 ;;
+    *) echo "Unsupported architecture" >&2; exit 2 ;;
+esac
+id=$(tar xOf "$dist/llmpod-node-$version-src.tar.gz" "src/$marker")
 [[ $id =~ ^[a-f0-9]{64}$ ]]
 work=$(mktemp -d)
 trap 'rm -r -- "$work"' EXIT
 chmod 755 "$work"
-tar -C "$work" -xzf "$dist/llmpod-runtime-$id-linux-amd64.tar.gz" runtime
+tar -C "$work" -xzf "$dist/llmpod-runtime-$id-linux-$arch.tar.gz" runtime
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost -addext subjectAltName=IP:127.0.0.1 \
     -keyout "$work/key.pem" -out "$work/cert.pem" 2>/dev/null
 chmod 644 "$work/key.pem"
@@ -31,5 +36,5 @@ for os in ${UBUNTU_VERSIONS:-20.04 22.04 24.04}; do
     echo "Testing ubuntu:$os"
     docker run --rm --network none --user 1000:1000 --cap-drop=ALL --security-opt=no-new-privileges \
         -v "$work:/fixture:ro" -v "$dist:/dist:ro" -e INITIAL_VERSION="$version" -e UBUNTU_VERSION="$os" -e HOME=/tmp/user -e LLMPOD_NODE_RELEASE_CA=/fixture/cert.pem \
-        "ubuntu:$os" /fixture/runtime/python/bin/python3 -B /fixture/udocker_matrix.py
+        -e NODE_ARCH="$arch" "ubuntu:$os" /fixture/runtime/python/bin/python3 -B /fixture/udocker_matrix.py
 done

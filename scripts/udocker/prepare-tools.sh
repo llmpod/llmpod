@@ -1,16 +1,23 @@
 #!/usr/bin/env bash
-# Assemble runtime tools on an Ubuntu 24.04 amd64 build machine with distribution
+# Assemble runtime tools on an Ubuntu 24.04 build machine with distribution
 # packages curl, file, ca-certificates and their normal dependencies installed.
-# Usage: [ENG_LIB=/path/to/udocker-englib-1.2.11.tar.gz] ./prepare-tools.sh OUT
+# Usage: [ENG_LIB=/path/to/udocker-englib-1.2.11.tar.gz] ./prepare-tools.sh OUT [amd64|arm64]
 set -euo pipefail
 export LC_ALL=C
 umask 022
-if [[ $# != 1 ]]; then echo 'Usage: prepare-tools.sh OUT' >&2; exit 2; fi
+if [[ $# -lt 1 || $# -gt 2 ]]; then echo 'Usage: prepare-tools.sh OUT [amd64|arm64]' >&2; exit 2; fi
 . /etc/os-release
-if [[ $ID != ubuntu || $VERSION_ID != 24.04 || $(dpkg --print-architecture) != amd64 ]]; then
-  echo 'Build on Ubuntu 24.04 amd64' >&2
+host=$(dpkg --print-architecture)
+if [[ $ID != ubuntu || $VERSION_ID != 24.04 || ( $host != amd64 && $host != arm64 ) ]]; then
+  echo 'Build on Ubuntu 24.04 amd64 or arm64' >&2
   exit 1
 fi
+target=${2:-$host}
+case "$target" in
+  amd64) cpu=x86_64 ;;
+  arm64) cpu=aarch64 ;;
+  *) echo "Unsupported architecture: $target" >&2; exit 2 ;;
+esac
 mkdir -p -- "$1"
 out=$(cd -- "$1" && pwd)
 tools="$out/tools"
@@ -35,33 +42,40 @@ cat > "$tools/bin/curl" <<'EOF'
 #!/bin/sh
 lib="$(CDPATH= cd -- "$(dirname -- "$0")/../lib" && pwd)" || exit 1
 export CURL_CA_BUNDLE="${CURL_CA_BUNDLE:-$lib/ca-certificates.crt}"
-exec "$lib/ld-musl-x86_64.so.1" --library-path "$lib" "$lib/curl.bin" "$@"
+exec "$lib/ld-musl.so.1" --library-path "$lib" "$lib/curl.bin" "$@"
 EOF
 cat > "$tools/bin/file" <<'EOF'
 #!/bin/sh
 lib="$(CDPATH= cd -- "$(dirname -- "$0")/../lib" && pwd)" || exit 1
 export MAGIC="$lib/magic.mgc"
-exec "$lib/ld-musl-x86_64.so.1" --library-path "$lib" "$lib/file.bin" "$@"
+exec "$lib/ld-musl.so.1" --library-path "$lib" "$lib/file.bin" "$@"
 EOF
 chmod 755 "$tools"/bin/{curl,file}
 # Use a private musl loader so neither command links to the container's glibc.
-docker run --rm --platform linux/amd64 -v "$out:/out" alpine@sha256:5291449c3df73caf6ed85e649dec1b9e818b39a5d8c871e97afc13e9cd5e8fa8 sh -ec '
-    apk add --no-cache curl=8.14.1-r4 file=5.46-r2
-    apk info -v | sort > /out/NOTICES/alpine-packages.txt
-    apk info --license > /out/NOTICES/alpine-licenses.txt
+# Run apk on the build host CPU. Resolve the target's signed packages into
+# an empty filesystem without executing any target binaries or install scripts.
+docker run --rm --platform "linux/$host" --network "${LLMPOD_BUILD_NETWORK:-bridge}" -v "$out:/out" \
+    alpine@sha256:5291449c3df73caf6ed85e649dec1b9e818b39a5d8c871e97afc13e9cd5e8fa8 sh -ec '
+    mkdir -p /target/etc/apk/keys
+    cp /usr/share/apk/keys/"$1"/* /target/etc/apk/keys/
+    grep /main /etc/apk/repositories > /target/etc/apk/repositories
+    apk --root /target --arch "$1" --initdb --no-scripts --no-cache add curl=8.14.1-r4 file=5.46-r2
+    : > /target/etc/apk/repositories
+    apk --root /target info -v | sort > /out/NOTICES/alpine-packages.txt
+    apk --root /target info --license > /out/NOTICES/alpine-licenses.txt
     cd /out/tools/lib
-    cp /lib/ld-musl-x86_64.so.1 .
-    cp /usr/bin/curl curl.bin
-    cp /usr/bin/file file.bin
-    cp /usr/share/misc/magic.mgc .
-    ldd /usr/bin/file > /tmp/libraries
-    ldd /usr/bin/curl >> /tmp/libraries
-    awk "\$3 ~ /^\\/usr\\/lib/ {print \$3}" /tmp/libraries | sort -u | while read -r lib; do cp -L "$lib" .; done
-'
+    cp /target/lib/ld-musl-"$1".so.1 ld-musl.so.1
+    cp /target/usr/bin/curl curl.bin
+    cp /target/usr/bin/file file.bin
+    cp /target/usr/share/misc/magic.mgc .
+    cp -a /target/usr/lib/*.so.* .
+' sh "$cpu"
 cat /usr/share/ca-certificates/mozilla/*.crt > "$tools/lib/ca-certificates.crt"
 cp /usr/share/doc/ca-certificates/copyright "$notices/ubuntu/ca-certificates.copyright"
-"$tools/bin/curl" --version
-"$tools/bin/file" "$tools/lib/curl.bin" | grep ELF
+if [[ $target == "$host" ]]; then
+    "$tools/bin/curl" --version
+    "$tools/bin/file" "$tools/lib/curl.bin" | grep ELF
+fi
 (cd "$tools" && sha256sum bin/* lib/* *.tar.gz) > "$notices/SHA256SUMS"
 cat > "$notices/README.md" <<'EOF'
 # 工具包来源与授权文件

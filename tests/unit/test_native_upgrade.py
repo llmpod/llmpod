@@ -6,6 +6,7 @@ import hashlib
 import io
 import os
 from pathlib import Path
+import platform
 import shutil
 import sqlite3
 import subprocess
@@ -202,7 +203,12 @@ def test_invalid_or_existing_target(install, value):
 def archive(version, runtime=b"base", path="src/llmpod/apps/node/app.py"):
     stream = io.BytesIO()
     with tarfile.open(fileobj=stream, mode="w:gz") as out:
-        for path, content in [("src/VERSION", version.encode()), ("src/RUNTIME", runtime), (path, b"#")]:
+        for path, content in [
+            ("src/VERSION", version.encode()),
+            ("src/RUNTIME", runtime),
+            ("src/RUNTIME.arm64", runtime),
+            (path, b"#"),
+        ]:
             item = tarfile.TarInfo(path)
             item.size = len(content)
             item.mode = 0o755
@@ -241,6 +247,42 @@ def test_verify_download_before_extraction(install, monkeypatch, fault):
         upgrade.stage_release(*args)
         assert (install.stage / "src/llmpod/apps/node/app.py").is_file()
     assert (install.src / "VERSION").read_text() == OLD
+
+
+@pytest.mark.parametrize(
+    ("machine", "arch", "marker"),
+    [("x86_64", "amd64", "RUNTIME"), ("aarch64", "arm64", "RUNTIME.arm64"), ("arm64", "arm64", "RUNTIME.arm64")],
+)
+def test_runtime_download_uses_only_the_local_architecture(install, monkeypatch, machine, arch, marker):
+    monkeypatch.setattr(platform, "machine", lambda: machine)
+    digest = "a" * 64
+    (install.src / marker).write_text(digest)
+    assert upgrade.required_runtime(install.src) == digest
+    other = "RUNTIME.arm64" if arch == "amd64" else "RUNTIME"
+    (install.src / other).write_text("b" * 64)
+    assert upgrade.required_runtime(install.src) == digest
+    install.stage.mkdir(parents=True)
+    monkeypatch.setattr(upgrade, "check_idle", lambda home: None)
+    requests = []
+
+    def handle(request):
+        requests.append(str(request.url))
+        return httpx.Response(404)
+
+    client = httpx.Client(transport=httpx.MockTransport(handle))
+    monkeypatch.setattr(upgrade.httpx, "Client", lambda **kwargs: client)
+    with pytest.raises(httpx.HTTPStatusError):
+        upgrade.stage_runtime(install, digest, "https://updates.example.org/", "")
+    assert requests == [f"https://updates.example.org/llmpod-runtime-{digest}-linux-{arch}.tar.gz"]
+    (install.src / marker).unlink()
+    with pytest.raises(ValueError, match=arch):
+        upgrade.required_runtime(install.src)
+
+
+def test_unknown_architecture_is_rejected(install, monkeypatch):
+    monkeypatch.setattr(platform, "machine", lambda: "armv7l")
+    with pytest.raises(ValueError, match="armv7l"):
+        upgrade.required_runtime(install.src)
 
 
 def test_no_http_download(install):
@@ -388,8 +430,12 @@ async def test_auto_proposal_rechecks_manager_before_cutover(install, monkeypatc
         link.resume.assert_awaited_once()
 
 
-def test_auto_probe_falls_back_if_p1_did_not_accelerate(install, monkeypatch):
+@pytest.mark.parametrize(("machine", "proot"), [("x86_64", "x86_64"), ("aarch64", "arm64"), ("arm64", "arm64")])
+def test_auto_probe_falls_back_if_p1_did_not_accelerate(install, monkeypatch, machine, proot):
+    monkeypatch.setattr(platform, "machine", lambda: machine)
+
     def run(cmd, **kwargs):
+        assert cmd[0] == install.home / f"bin/proot-{proot}-4_8_0"
         return SimpleNamespace(returncode=0, stdout="Seccomp_filters: 0", stderr="")
 
     monkeypatch.setattr(subprocess, "run", run)

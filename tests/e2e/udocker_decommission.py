@@ -12,6 +12,7 @@ import tarfile
 import websockets
 
 from llmpod.apps.node.deployers.udocker import UDockerDeployer
+from llmpod.apps.node.native_state import runtime_arch
 from llmpod.tunnel.schemas import DeploySpec
 from llmpod.utils.docker_naming import LABEL_MANAGED, LABEL_NODE_ID
 
@@ -30,17 +31,19 @@ def local_image(repo):
         (image / digest).symlink_to(path)
         return {"digest": digest, "size": len(content)}
 
+    arch = runtime_arch()
+    cpu = "aarch64" if arch == "arm64" else "x86_64"
     layer = io.BytesIO()
     with tarfile.open(fileobj=layer, mode="w:gz", dereference=True) as archive:
         for path in (
             "bin/cat",
-            "lib64/ld-linux-x86-64.so.2",
-            "lib/x86_64-linux-gnu/libc.so.6",
+            "lib/ld-linux-aarch64.so.1" if arch == "arm64" else "lib64/ld-linux-x86-64.so.2",
+            f"lib/{cpu}-linux-gnu/libc.so.6",
             "etc/passwd",
             "etc/group",
         ):
             archive.add("/" + path, arcname=path)
-    config = {"os": "linux", "architecture": "amd64", "config": {"WorkingDir": "/", "Entrypoint": ["/bin/cat"]}}
+    config = {"os": "linux", "architecture": arch, "config": {"WorkingDir": "/", "Entrypoint": ["/bin/cat"]}}
     manifest = {"config": blob(json.dumps(config).encode()), "layers": [blob(layer.getvalue())]}
     (image / "manifest").write_text(json.dumps(manifest))
 

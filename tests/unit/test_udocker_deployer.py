@@ -268,7 +268,9 @@ async def test_udocker_setup_distinguishes_optional_graphics_dirs_from_cuda_erro
         await deployer._cli("setup", "driver-missing")
 
 
-def test_udocker_p2_binds_the_prepared_root_at_its_proc_maps_path(tmp_path):
+@pytest.mark.parametrize("cpu", ["x86_64", "aarch64"])
+def test_udocker_p2_binds_the_prepared_root_at_its_proc_maps_path(tmp_path, monkeypatch, cpu):
+    monkeypatch.setattr(platform, "machine", lambda: cpu)
     deployer = UDockerDeployer(repo_dir=tmp_path / "repo", exec_mode="P2")
     instance_id = "f0014bab-7834-39a0-872b-5d8c382cc70a"
     instance = deployer.repo / "containers" / instance_id
@@ -277,7 +279,7 @@ def test_udocker_p2_binds_the_prepared_root_at_its_proc_maps_path(tmp_path):
     (instance / "container.json").write_text("{}")
     (instance / "execmode").write_text("P2")
 
-    driver_dir = root / "usr/lib/x86_64-linux-gnu"
+    driver_dir = root / f"usr/lib/{cpu}-linux-gnu"
     driver_dir.mkdir(parents=True)
     (driver_dir / "libcuda.so.1").touch()
     (instance / "nvidia").touch()
@@ -288,7 +290,7 @@ def test_udocker_p2_binds_the_prepared_root_at_its_proc_maps_path(tmp_path):
 
     assert deployer._instance_ready(instance_id, nvidia=True)
     assert f"--volume={root}:{root}" in command
-    assert env["LD_LIBRARY_PATH"] == "/usr/local/cuda/lib64:/usr/lib/x86_64-linux-gnu"
+    assert env["LD_LIBRARY_PATH"] == f"/usr/local/cuda/lib64:/usr/lib/{cpu}-linux-gnu"
 
 
 async def test_image_exists_is_not_blocked_by_pull_or_image_locks(tmp_path, udocker_cli):

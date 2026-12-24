@@ -5,6 +5,25 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 from pathlib import Path
+import platform
+
+
+def runtime_arch() -> str:
+    machine = platform.machine()
+    if machine == "x86_64":
+        return "amd64"
+    if machine in ("aarch64", "arm64"):
+        return "arm64"
+    raise ValueError(f"不支持的节点架构 {machine}")
+
+
+def required_runtime(src: Path) -> str:
+    # Preserve the original amd64 marker so existing launchers can still upgrade.
+    arch = runtime_arch()
+    path = src / ("RUNTIME" if arch == "amd64" else "RUNTIME.arm64")
+    if not path.is_file():
+        raise ValueError(f"此版本缺少 Linux {arch} 运行环境")
+    return path.read_text().strip()
 
 
 def _write(path: Path, text: str) -> None:

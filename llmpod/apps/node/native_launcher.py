@@ -53,7 +53,8 @@ def _filters(status):
 
 
 def probe_mode(repo: Path, data: Path):
-    proot = repo / "bin/proot-x86_64-4_8_0"
+    arch = "arm64" if _state.runtime_arch() == "arm64" else "x86_64"
+    proot = repo / f"bin/proot-{arch}-4_8_0"
     reasons = []
     with tempfile.TemporaryDirectory(dir=data) as folder:
         Path(folder, "probe").write_text("ok")
@@ -250,7 +251,7 @@ class Installation:
         except SystemExit as error:
             raise ValueError("升级前检查失败，程序目录中存在挂载点或数据目录") from error
         for folder, allowed in {
-            "src": {"VERSION", "RUNTIME", "llmpod", ".lock"},
+            "src": {"VERSION", "RUNTIME", "RUNTIME.arm64", "llmpod", ".lock"},
             "runtime": {"python", "tools", "NOTICES", "BUILD", "ID"} | ({"bin"} if "bin" not in names else set()),
             "runtime/bin" if "bin" not in names else "bin": {
                 "llmpod-node",

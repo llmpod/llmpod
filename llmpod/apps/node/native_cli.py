@@ -173,7 +173,7 @@ def _doctor(install):
             "Node 和 udocker 可加载",
             udocker is not None and llmpod.__version__ == (install.src / "VERSION").read_text().strip(),
         )
-        check("运行环境与源码匹配", install.runtime_id == (install.src / "RUNTIME").read_text().strip())
+        check("运行环境与源码匹配", install.runtime_id == _state.required_runtime(install.src))
         token = install.data / "node_token"
         check(
             "管理端地址、集群和节点凭据",
@@ -233,7 +233,7 @@ def _uninstall(install, lock, confirmed):
             raise SystemExit("bin 中有其他文件，请移出后重试。")
         names.append("bin")
     _check_program_paths(home, names)
-    if install.runtime_id != (install.src / "RUNTIME").read_text().strip():
+    if install.runtime_id != _state.required_runtime(install.src):
         raise SystemExit("运行环境与源码不匹配，取消卸载。")
     try:
         from llmpod.apps.node.deployers.udocker import _Run, _running
@@ -285,5 +285,5 @@ def manage(install, argv):
             if args.command == "uninstall":
                 return _uninstall(install, lock, args.yes)
             return _control(install, lock, args.command)
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         raise SystemExit(f"操作失败，{exc}") from None
