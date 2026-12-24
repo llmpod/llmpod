@@ -7,10 +7,12 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 vi.mock('vue-router', () => ({ useRouter: () => routerMock }))
 vi.mock('@/api/model', () => ({ listTenantModels: vi.fn() }))
 vi.mock('@/api/proxy-endpoint', () => ({ getProxyEndpoint: vi.fn() }))
+vi.mock('@/views/model-mark/ModelApiAccessDialog.vue', () => ({ default: { name: 'ModelApiAccessDialogStub' } }))
 vi.mock('@repo/hooks', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@repo/hooks')>()
   return {
     ...actual,
+    useDialog: vi.fn(),
     copyToClipboard: vi.fn().mockResolvedValue(undefined),
     message: { error: vi.fn(), success: vi.fn() },
   }
@@ -18,9 +20,18 @@ vi.mock('@repo/hooks', async (importOriginal) => {
 
 const routerMock = { push: vi.fn() }
 
-import { copyToClipboard, engineBrandIcon, gpuBrandIcon, message, protocolBrandIcon } from '@repo/hooks'
+import {
+  copyToClipboard,
+  engineBrandIcon,
+  gpuBrandIcon,
+  message,
+  protocolBrandIcon,
+  useDialog,
+} from '@repo/hooks'
 import { listTenantModels, type RouteData } from '@/api/model'
 import { getProxyEndpoint } from '@/api/proxy-endpoint'
+import ModelApiAccessDialog from '@/views/model-mark/ModelApiAccessDialog.vue'
+import ModelApiAccessPanel from '@/views/model-mark/ModelApiAccessPanel.vue'
 import {
   useStore,
   MODEL_TYPE_ORDER,
@@ -34,6 +45,7 @@ import {
   formatSttPriceSummary,
   priceSummaryOf,
   modelApiEndpoints,
+  buildModelApiGuides,
   type RouteData as StoreRouteData,
 } from '@/views/model-mark/useStore'
 import { useController } from '@/views/model-mark/useController'
@@ -267,6 +279,68 @@ describe('model-mark useStore', () => {
       modelApiEndpoints(makeRoute({ model_type: 'rerank' })).map((item) => item.path),
     ).toEqual(['POST /v1/rerank'])
   })
+
+  it('buildModelApiGuides: 按模型类型与协议生成 Base URL(OpenAI 含 /v1, Anthropic 去 /v1)与三语言接入示例', () => {
+    const llmGuides = buildModelApiGuides(
+      makeRoute({ name: 'deepseek-v4-flash', model_type: 'llm' }),
+      'https://api.example.com/',
+    )
+    expect(llmGuides.map((item) => item.key)).toEqual([
+      'openai-chat',
+      'openai-responses',
+      'anthropic-messages',
+    ])
+    expect(llmGuides[0]).toMatchObject({
+      title: 'OpenAI Chat Completions',
+      baseUrl: 'https://api.example.com/v1',
+      displayBaseUrl: 'https://api.example.com/v1',
+      endpoint: 'POST /v1/chat/completions',
+    })
+    expect(llmGuides[0].snippets.curl).toContain("curl 'https://api.example.com/v1/chat/completions'")
+    expect(llmGuides[0].snippets.curl).toContain('$LLMPOD_API_KEY')
+    expect(llmGuides[0].snippets.curl).toContain('"deepseek-v4-flash"')
+    expect(llmGuides[0].snippets.python).toContain('base_url="https://api.example.com/v1"')
+    expect(llmGuides[0].snippets.nodejs).toContain('baseURL: "https://api.example.com/v1"')
+
+    expect(llmGuides[2]).toMatchObject({
+      title: 'Anthropic Messages',
+      baseUrl: 'https://api.example.com',
+      displayBaseUrl: 'https://api.example.com',
+      endpoint: 'POST /v1/messages',
+    })
+    expect(llmGuides[2].snippets.curl).toContain("curl 'https://api.example.com/v1/messages'")
+    expect(llmGuides[2].snippets.python).toContain('base_url="https://api.example.com"')
+    expect(llmGuides[2].snippets.nodejs).toContain('baseURL: "https://api.example.com"')
+
+    // 未获取到网关地址时展示加载占位,代码示例回落 https://your-gateway
+    const pendingGuides = buildModelApiGuides(
+      makeRoute({ name: 'bge-m3', model_type: 'embedding' }),
+      null,
+    )
+    expect(pendingGuides).toHaveLength(1)
+    expect(pendingGuides[0].baseUrl).toBe('')
+    expect(pendingGuides[0].displayBaseUrl).toBe('接入地址加载中…')
+    expect(pendingGuides[0].snippets.curl).toContain('https://your-gateway/v1/embeddings')
+
+    // 图像 / TTS / STT / Rerank 各协议齐全
+    expect(
+      buildModelApiGuides(makeRoute({ model_type: 'image' }), 'https://api.example.com').map(
+        (item) => item.key,
+      ),
+    ).toEqual(['images-generations', 'images-edits'])
+    expect(
+      buildModelApiGuides(makeRoute({ model_type: 'tts' }), 'https://api.example.com')[0].endpoint,
+    ).toBe('POST /v1/audio/speech')
+    expect(
+      buildModelApiGuides(makeRoute({ model_type: 'stt' }), 'https://api.example.com').map(
+        (item) => item.key,
+      ),
+    ).toEqual(['audio-transcriptions', 'audio-translations'])
+    expect(
+      buildModelApiGuides(makeRoute({ model_type: 'rerank' }), 'https://api.example.com')[0]
+        .endpoint,
+    ).toBe('POST /v1/rerank')
+  })
 })
 
 function mountController() {
@@ -357,6 +431,31 @@ describe('model-mark useController', () => {
     wrapper.unmount()
   })
 
+  it('openApiAccess 通过 useDialog 打开接入示例弹窗且标题支持快捷复制模型名', async () => {
+    const { controller, wrapper } = mountController()
+    await vi.waitFor(() => expect(controller.loading.value).toBe(false))
+    const model = controller.filtered.value[0] as RouteData
+
+    controller.openApiAccess(model)
+    expect(useDialog).toHaveBeenCalledTimes(1)
+    const dialogOpts = vi.mocked(useDialog).mock.calls[0][0]
+    expect(dialogOpts).toMatchObject({
+      component: ModelApiAccessDialog,
+      props: { model },
+      area: 56,
+      btn: false,
+      dialogProps: { maskClosable: true },
+    })
+    expect(typeof dialogOpts.title).toBe('function')
+
+    const titleWrapper = mount({ render: dialogOpts.title as () => ReturnType<typeof h> })
+    expect(titleWrapper.text()).toContain(model.name)
+    await titleWrapper.find('button').trigger('click')
+    expect(copyToClipboard).toHaveBeenCalledWith(model.name)
+    titleWrapper.unmount()
+    wrapper.unmount()
+  })
+
   it('goPlayground 跳转带模型名,embedding / rerank 携带对应 tab', async () => {
     const { controller, wrapper } = mountController()
     await nextTick()
@@ -375,6 +474,46 @@ describe('model-mark useController', () => {
       name: 'playground',
       query: { model: 'bge-reranker-v2-m3', tab: 'rerank' },
     })
+    wrapper.unmount()
+  })
+
+  it('ModelApiAccessPanel 支持切换 cURL / Python / Node.js 与复制 Base URL / 接入示例', async () => {
+    vi.mocked(getProxyEndpoint).mockResolvedValue({
+      base_url: 'https://api.example.com/',
+      proxy_host: '0.0.0.0',
+      proxy_port: 8090,
+      advertise_url_configured: true,
+    })
+    await store.fetchProxyEndpoint()
+
+    const model = makeRoute({ name: 'deepseek-v3', model_type: 'llm' })
+    const wrapper = mount(ModelApiAccessPanel, { props: { model } })
+    await nextTick()
+
+    expect(wrapper.text()).toContain('OpenAI Chat Completions')
+    expect(wrapper.text()).toContain("curl 'https://api.example.com/v1/chat/completions'")
+    expect(wrapper.text()).toContain('LLMPOD_API_KEY')
+    expect(wrapper.find('pre.api-code-pre').classes()).toContain('h-[28rem]')
+
+    // 切换 Python 与 Node.js 标签
+    const tabs = wrapper.findAll('[role="tab"]')
+    expect(tabs.map((tab) => tab.text())).toEqual(['cURL', 'Python', 'Node.js'])
+    await tabs[1].trigger('click')
+    expect(wrapper.text()).toContain('from openai import OpenAI')
+    await tabs[2].trigger('click')
+    expect(wrapper.text()).toContain("import OpenAI from 'openai'")
+
+    // 复制 Base URL 与接入示例
+    const copyBtns = wrapper
+      .findAll('button')
+      .filter((btn) => btn.text().includes('复制'))
+    await copyBtns[0].trigger('click')
+    expect(copyToClipboard).toHaveBeenCalledWith('https://api.example.com/v1')
+    await copyBtns[1].trigger('click')
+    expect(copyToClipboard).toHaveBeenCalledWith(
+      expect.stringContaining('client.chat.completions.create'),
+    )
+
     wrapper.unmount()
   })
 })

@@ -261,6 +261,599 @@ export function billingRowsOf(model: RouteData): ModelBillingRow[] {
   ]
 }
 
+/** 接入示例支持的代码语言 */
+export type ApiGuideLang = 'curl' | 'python' | 'nodejs'
+
+/** 单条协议/接口的 Base URL 与多语言接入示例 */
+export interface ModelApiGuide {
+  key: string
+  protocol: 'openai' | 'anthropic'
+  /** 下拉框右侧紧凑协议标签 */
+  shortLabel: string
+  /** 接入示例副标题（如 OpenAI Chat Completions） */
+  title: string
+  /** 接口路径（如 POST /v1/chat/completions） */
+  endpoint: string
+  /** 可直贴 SDK 的真实 Base URL（未加载完成时为空串） */
+  baseUrl: string
+  /** Base URL 展示文案（未加载完成时展示占位） */
+  displayBaseUrl: string
+  /** cURL / Python / Node.js 三种接入示例代码 */
+  snippets: Record<ApiGuideLang, string>
+}
+
+/** bash 单引号字符串内部转义（将 ' 转为 '\''） */
+function escapeBashSingleQuote(text: string): string {
+  return text.replace(/'/g, "'\\''")
+}
+
+/** 按模型类型与网关基址生成可选协议的 Base URL 与多语言接入示例 */
+export function buildModelApiGuides(
+  model: Pick<RouteData, 'name' | 'model_type'> | null | undefined,
+  baseUrl: string | null | undefined,
+): ModelApiGuide[] {
+  const trimmedBase = (baseUrl ?? '').trim().replace(/\/+$/, '')
+  const codeOrigin = trimmedBase || 'https://your-gateway'
+  const openaiSdkBase = `${codeOrigin}/v1`
+  const anthropicSdkBase = codeOrigin
+  const realOpenaiBase = trimmedBase ? `${trimmedBase}/v1` : ''
+  const realAnthropicBase = trimmedBase || ''
+  const displayOpenaiBase = realOpenaiBase || '接入地址加载中…'
+  const displayAnthropicBase = realAnthropicBase || '接入地址加载中…'
+
+  const modelName = model?.name?.trim() || 'your-model'
+  const modelJson = JSON.stringify(modelName)
+  const modelType = model?.model_type
+
+  if (modelType === 'image') {
+    const genUrl = escapeBashSingleQuote(`${openaiSdkBase}/images/generations`)
+    const editUrl = escapeBashSingleQuote(`${openaiSdkBase}/images/edits`)
+    const genBody = escapeBashSingleQuote(
+      `{\n    "model": ${modelJson},\n    "prompt": "一只戴着宇航员头盔的橘猫，赛博朋克霓虹风格",\n    "size": "1024x1024"\n  }`,
+    )
+    return [
+      {
+        key: 'images-generations',
+        protocol: 'openai',
+        shortLabel: 'Images',
+        title: 'OpenAI Images Generations',
+        endpoint: 'POST /v1/images/generations',
+        baseUrl: realOpenaiBase,
+        displayBaseUrl: displayOpenaiBase,
+        snippets: {
+          curl: [
+            `curl '${genUrl}' \\`,
+            `  -H "Authorization: Bearer $LLMPOD_API_KEY" \\`,
+            `  -H "Content-Type: application/json" \\`,
+            `  -d '${genBody}'`,
+          ].join('\n'),
+          python: [
+            `import os`,
+            `from openai import OpenAI`,
+            ``,
+            `client = OpenAI(`,
+            `    base_url=${JSON.stringify(openaiSdkBase)},`,
+            `    api_key=os.environ.get("LLMPOD_API_KEY"),`,
+            `)`,
+            ``,
+            `response = client.images.generate(`,
+            `    model=${modelJson},`,
+            `    prompt="一只戴着宇航员头盔的橘猫，赛博朋克霓虹风格",`,
+            `    size="1024x1024",`,
+            `)`,
+            `print(response.data[0])`,
+          ].join('\n'),
+          nodejs: [
+            `import OpenAI from 'openai'`,
+            ``,
+            `const client = new OpenAI({`,
+            `  baseURL: ${JSON.stringify(openaiSdkBase)},`,
+            `  apiKey: process.env.LLMPOD_API_KEY,`,
+            `})`,
+            ``,
+            `const response = await client.images.generate({`,
+            `  model: ${modelJson},`,
+            `  prompt: '一只戴着宇航员头盔的橘猫，赛博朋克霓虹风格',`,
+            `  size: '1024x1024',`,
+            `})`,
+            `console.log(response.data[0])`,
+          ].join('\n'),
+        },
+      },
+      {
+        key: 'images-edits',
+        protocol: 'openai',
+        shortLabel: 'Images Edits',
+        title: 'OpenAI Images Edits',
+        endpoint: 'POST /v1/images/edits',
+        baseUrl: realOpenaiBase,
+        displayBaseUrl: displayOpenaiBase,
+        snippets: {
+          curl: [
+            `curl '${editUrl}' \\`,
+            `  -H "Authorization: Bearer $LLMPOD_API_KEY" \\`,
+            `  -F 'model=${escapeBashSingleQuote(modelName)}' \\`,
+            `  -F "image=@reference.png" \\`,
+            `  -F "prompt=将背景替换为星空下的雪山"`,
+          ].join('\n'),
+          python: [
+            `import os`,
+            `from openai import OpenAI`,
+            ``,
+            `client = OpenAI(`,
+            `    base_url=${JSON.stringify(openaiSdkBase)},`,
+            `    api_key=os.environ.get("LLMPOD_API_KEY"),`,
+            `)`,
+            ``,
+            `with open("reference.png", "rb") as image_file:`,
+            `    response = client.images.edit(`,
+            `        model=${modelJson},`,
+            `        image=image_file,`,
+            `        prompt="将背景替换为星空下的雪山",`,
+            `    )`,
+            `print(response.data[0])`,
+          ].join('\n'),
+          nodejs: [
+            `import fs from 'node:fs'`,
+            `import OpenAI from 'openai'`,
+            ``,
+            `const client = new OpenAI({`,
+            `  baseURL: ${JSON.stringify(openaiSdkBase)},`,
+            `  apiKey: process.env.LLMPOD_API_KEY,`,
+            `})`,
+            ``,
+            `const response = await client.images.edit({`,
+            `  model: ${modelJson},`,
+            `  image: fs.createReadStream('reference.png'),`,
+            `  prompt: '将背景替换为星空下的雪山',`,
+            `})`,
+            `console.log(response.data[0])`,
+          ].join('\n'),
+        },
+      },
+    ]
+  }
+
+  if (modelType === 'tts') {
+    const speechUrl = escapeBashSingleQuote(`${openaiSdkBase}/audio/speech`)
+    const speechBody = escapeBashSingleQuote(
+      `{\n    "model": ${modelJson},\n    "input": "你好，欢迎使用语音合成服务。",\n    "voice": "alloy"\n  }`,
+    )
+    return [
+      {
+        key: 'audio-speech',
+        protocol: 'openai',
+        shortLabel: 'Audio Speech',
+        title: 'OpenAI Audio Speech',
+        endpoint: 'POST /v1/audio/speech',
+        baseUrl: realOpenaiBase,
+        displayBaseUrl: displayOpenaiBase,
+        snippets: {
+          curl: [
+            `curl '${speechUrl}' \\`,
+            `  -H "Authorization: Bearer $LLMPOD_API_KEY" \\`,
+            `  -H "Content-Type: application/json" \\`,
+            `  -d '${speechBody}' \\`,
+            `  --output speech.mp3`,
+          ].join('\n'),
+          python: [
+            `import os`,
+            `from openai import OpenAI`,
+            ``,
+            `client = OpenAI(`,
+            `    base_url=${JSON.stringify(openaiSdkBase)},`,
+            `    api_key=os.environ.get("LLMPOD_API_KEY"),`,
+            `)`,
+            ``,
+            `with client.audio.speech.with_streaming_response.create(`,
+            `    model=${modelJson},`,
+            `    voice="alloy",`,
+            `    input="你好，欢迎使用语音合成服务。",`,
+            `) as response:`,
+            `    response.stream_to_file("speech.mp3")`,
+          ].join('\n'),
+          nodejs: [
+            `import fs from 'node:fs'`,
+            `import OpenAI from 'openai'`,
+            ``,
+            `const client = new OpenAI({`,
+            `  baseURL: ${JSON.stringify(openaiSdkBase)},`,
+            `  apiKey: process.env.LLMPOD_API_KEY,`,
+            `})`,
+            ``,
+            `const mp3 = await client.audio.speech.create({`,
+            `  model: ${modelJson},`,
+            `  voice: 'alloy',`,
+            `  input: '你好，欢迎使用语音合成服务。',`,
+            `})`,
+            `await fs.promises.writeFile('speech.mp3', Buffer.from(await mp3.arrayBuffer()))`,
+          ].join('\n'),
+        },
+      },
+    ]
+  }
+
+  if (modelType === 'stt') {
+    const transcribeUrl = escapeBashSingleQuote(`${openaiSdkBase}/audio/transcriptions`)
+    const translateUrl = escapeBashSingleQuote(`${openaiSdkBase}/audio/translations`)
+    return [
+      {
+        key: 'audio-transcriptions',
+        protocol: 'openai',
+        shortLabel: 'Transcriptions',
+        title: 'OpenAI Audio Transcriptions',
+        endpoint: 'POST /v1/audio/transcriptions',
+        baseUrl: realOpenaiBase,
+        displayBaseUrl: displayOpenaiBase,
+        snippets: {
+          curl: [
+            `curl '${transcribeUrl}' \\`,
+            `  -H "Authorization: Bearer $LLMPOD_API_KEY" \\`,
+            `  -F 'model=${escapeBashSingleQuote(modelName)}' \\`,
+            `  -F "file=@sample.wav"`,
+          ].join('\n'),
+          python: [
+            `import os`,
+            `from openai import OpenAI`,
+            ``,
+            `client = OpenAI(`,
+            `    base_url=${JSON.stringify(openaiSdkBase)},`,
+            `    api_key=os.environ.get("LLMPOD_API_KEY"),`,
+            `)`,
+            ``,
+            `with open("sample.wav", "rb") as audio_file:`,
+            `    transcript = client.audio.transcriptions.create(`,
+            `        model=${modelJson},`,
+            `        file=audio_file,`,
+            `    )`,
+            `print(transcript.text)`,
+          ].join('\n'),
+          nodejs: [
+            `import fs from 'node:fs'`,
+            `import OpenAI from 'openai'`,
+            ``,
+            `const client = new OpenAI({`,
+            `  baseURL: ${JSON.stringify(openaiSdkBase)},`,
+            `  apiKey: process.env.LLMPOD_API_KEY,`,
+            `})`,
+            ``,
+            `const transcript = await client.audio.transcriptions.create({`,
+            `  model: ${modelJson},`,
+            `  file: fs.createReadStream('sample.wav'),`,
+            `})`,
+            `console.log(transcript.text)`,
+          ].join('\n'),
+        },
+      },
+      {
+        key: 'audio-translations',
+        protocol: 'openai',
+        shortLabel: 'Translations',
+        title: 'OpenAI Audio Translations',
+        endpoint: 'POST /v1/audio/translations',
+        baseUrl: realOpenaiBase,
+        displayBaseUrl: displayOpenaiBase,
+        snippets: {
+          curl: [
+            `curl '${translateUrl}' \\`,
+            `  -H "Authorization: Bearer $LLMPOD_API_KEY" \\`,
+            `  -F 'model=${escapeBashSingleQuote(modelName)}' \\`,
+            `  -F "file=@sample.wav"`,
+          ].join('\n'),
+          python: [
+            `import os`,
+            `from openai import OpenAI`,
+            ``,
+            `client = OpenAI(`,
+            `    base_url=${JSON.stringify(openaiSdkBase)},`,
+            `    api_key=os.environ.get("LLMPOD_API_KEY"),`,
+            `)`,
+            ``,
+            `with open("sample.wav", "rb") as audio_file:`,
+            `    translation = client.audio.translations.create(`,
+            `        model=${modelJson},`,
+            `        file=audio_file,`,
+            `    )`,
+            `print(translation.text)`,
+          ].join('\n'),
+          nodejs: [
+            `import fs from 'node:fs'`,
+            `import OpenAI from 'openai'`,
+            ``,
+            `const client = new OpenAI({`,
+            `  baseURL: ${JSON.stringify(openaiSdkBase)},`,
+            `  apiKey: process.env.LLMPOD_API_KEY,`,
+            `})`,
+            ``,
+            `const translation = await client.audio.translations.create({`,
+            `  model: ${modelJson},`,
+            `  file: fs.createReadStream('sample.wav'),`,
+            `})`,
+            `console.log(translation.text)`,
+          ].join('\n'),
+        },
+      },
+    ]
+  }
+
+  if (modelType === 'embedding') {
+    const embUrl = escapeBashSingleQuote(`${openaiSdkBase}/embeddings`)
+    const embBody = escapeBashSingleQuote(
+      `{\n    "model": ${modelJson},\n    "input": "今天天气怎么样"\n  }`,
+    )
+    return [
+      {
+        key: 'embeddings',
+        protocol: 'openai',
+        shortLabel: 'Embeddings',
+        title: 'OpenAI Embeddings',
+        endpoint: 'POST /v1/embeddings',
+        baseUrl: realOpenaiBase,
+        displayBaseUrl: displayOpenaiBase,
+        snippets: {
+          curl: [
+            `curl '${embUrl}' \\`,
+            `  -H "Authorization: Bearer $LLMPOD_API_KEY" \\`,
+            `  -H "Content-Type: application/json" \\`,
+            `  -d '${embBody}'`,
+          ].join('\n'),
+          python: [
+            `import os`,
+            `from openai import OpenAI`,
+            ``,
+            `client = OpenAI(`,
+            `    base_url=${JSON.stringify(openaiSdkBase)},`,
+            `    api_key=os.environ.get("LLMPOD_API_KEY"),`,
+            `)`,
+            ``,
+            `response = client.embeddings.create(`,
+            `    model=${modelJson},`,
+            `    input="今天天气怎么样",`,
+            `)`,
+            `print(response.data[0].embedding[:5])`,
+          ].join('\n'),
+          nodejs: [
+            `import OpenAI from 'openai'`,
+            ``,
+            `const client = new OpenAI({`,
+            `  baseURL: ${JSON.stringify(openaiSdkBase)},`,
+            `  apiKey: process.env.LLMPOD_API_KEY,`,
+            `})`,
+            ``,
+            `const response = await client.embeddings.create({`,
+            `  model: ${modelJson},`,
+            `  input: '今天天气怎么样',`,
+            `})`,
+            `console.log(response.data[0]?.embedding.slice(0, 5))`,
+          ].join('\n'),
+        },
+      },
+    ]
+  }
+
+  if (modelType === 'rerank') {
+    const rerankUrl = `${openaiSdkBase}/rerank`
+    const rerankCurlUrl = escapeBashSingleQuote(rerankUrl)
+    const rerankBody = escapeBashSingleQuote(
+      `{\n    "model": ${modelJson},\n    "query": "什么是大语言模型？",\n    "documents": ["大语言模型是基于深度学习的自然语言处理模型。", "今天下午有阵雨。"]\n  }`,
+    )
+    return [
+      {
+        key: 'rerank',
+        protocol: 'openai',
+        shortLabel: 'Rerank',
+        title: 'OpenAI Rerank',
+        endpoint: 'POST /v1/rerank',
+        baseUrl: realOpenaiBase,
+        displayBaseUrl: displayOpenaiBase,
+        snippets: {
+          curl: [
+            `curl '${rerankCurlUrl}' \\`,
+            `  -H "Authorization: Bearer $LLMPOD_API_KEY" \\`,
+            `  -H "Content-Type: application/json" \\`,
+            `  -d '${rerankBody}'`,
+          ].join('\n'),
+          python: [
+            `import os`,
+            `import requests`,
+            ``,
+            `response = requests.post(`,
+            `    ${JSON.stringify(rerankUrl)},`,
+            `    headers={"Authorization": f"Bearer {os.environ.get('LLMPOD_API_KEY')}"},`,
+            `    json={`,
+            `        "model": ${modelJson},`,
+            `        "query": "什么是大语言模型？",`,
+            `        "documents": [`,
+            `            "大语言模型是基于深度学习的自然语言处理模型。",`,
+            `            "今天下午有阵雨。",`,
+            `        ],`,
+            `    },`,
+            `    timeout=60,`,
+            `)`,
+            `print(response.json()["results"])`,
+          ].join('\n'),
+          nodejs: [
+            `const response = await fetch(${JSON.stringify(rerankUrl)}, {`,
+            `  method: 'POST',`,
+            `  headers: {`,
+            `    'Content-Type': 'application/json',`,
+            `    Authorization: \`Bearer \${process.env.LLMPOD_API_KEY}\`,`,
+            `  },`,
+            `  body: JSON.stringify({`,
+            `    model: ${modelJson},`,
+            `    query: '什么是大语言模型？',`,
+            `    documents: [`,
+            `      '大语言模型是基于深度学习的自然语言处理模型。',`,
+            `      '今天下午有阵雨。',`,
+            `    ],`,
+            `  }),`,
+            `})`,
+            `const data = await response.json()`,
+            `console.log(data.results)`,
+          ].join('\n'),
+        },
+      },
+    ]
+  }
+
+  const chatUrl = escapeBashSingleQuote(`${openaiSdkBase}/chat/completions`)
+  const responsesUrl = escapeBashSingleQuote(`${openaiSdkBase}/responses`)
+  const messagesUrl = escapeBashSingleQuote(`${anthropicSdkBase}/v1/messages`)
+  const chatBody = escapeBashSingleQuote(
+    `{\n    "model": ${modelJson},\n    "messages": [{"role":"user","content":"你好，请介绍一下自己。"}]\n  }`,
+  )
+  const responsesBody = escapeBashSingleQuote(
+    `{\n    "model": ${modelJson},\n    "input": "你好，请介绍一下自己。"\n  }`,
+  )
+  const anthropicBody = escapeBashSingleQuote(
+    `{\n    "model": ${modelJson},\n    "max_tokens": 1024,\n    "messages": [{"role":"user","content":"你好，请介绍一下自己。"}]\n  }`,
+  )
+
+  return [
+    {
+      key: 'openai-chat',
+      protocol: 'openai',
+      shortLabel: 'OpenAI Chat',
+      title: 'OpenAI Chat Completions',
+      endpoint: 'POST /v1/chat/completions',
+      baseUrl: realOpenaiBase,
+      displayBaseUrl: displayOpenaiBase,
+      snippets: {
+        curl: [
+          `curl '${chatUrl}' \\`,
+          `  -H "Authorization: Bearer $LLMPOD_API_KEY" \\`,
+          `  -H "Content-Type: application/json" \\`,
+          `  -d '${chatBody}'`,
+        ].join('\n'),
+        python: [
+          `import os`,
+          `from openai import OpenAI`,
+          ``,
+          `client = OpenAI(`,
+          `    base_url=${JSON.stringify(openaiSdkBase)},`,
+          `    api_key=os.environ.get("LLMPOD_API_KEY"),`,
+          `)`,
+          ``,
+          `completion = client.chat.completions.create(`,
+          `    model=${modelJson},`,
+          `    messages=[{"role": "user", "content": "你好，请介绍一下自己。"}],`,
+          `)`,
+          `print(completion.choices[0].message.content)`,
+        ].join('\n'),
+        nodejs: [
+          `import OpenAI from 'openai'`,
+          ``,
+          `const client = new OpenAI({`,
+          `  baseURL: ${JSON.stringify(openaiSdkBase)},`,
+          `  apiKey: process.env.LLMPOD_API_KEY,`,
+          `})`,
+          ``,
+          `const completion = await client.chat.completions.create({`,
+          `  model: ${modelJson},`,
+          `  messages: [{ role: 'user', content: '你好，请介绍一下自己。' }],`,
+          `})`,
+          `console.log(completion.choices[0]?.message?.content)`,
+        ].join('\n'),
+      },
+    },
+    {
+      key: 'openai-responses',
+      protocol: 'openai',
+      shortLabel: 'Responses',
+      title: 'OpenAI Responses',
+      endpoint: 'POST /v1/responses',
+      baseUrl: realOpenaiBase,
+      displayBaseUrl: displayOpenaiBase,
+      snippets: {
+        curl: [
+          `curl '${responsesUrl}' \\`,
+          `  -H "Authorization: Bearer $LLMPOD_API_KEY" \\`,
+          `  -H "Content-Type: application/json" \\`,
+          `  -d '${responsesBody}'`,
+        ].join('\n'),
+        python: [
+          `import os`,
+          `from openai import OpenAI`,
+          ``,
+          `client = OpenAI(`,
+          `    base_url=${JSON.stringify(openaiSdkBase)},`,
+          `    api_key=os.environ.get("LLMPOD_API_KEY"),`,
+          `)`,
+          ``,
+          `response = client.responses.create(`,
+          `    model=${modelJson},`,
+          `    input="你好，请介绍一下自己。",`,
+          `)`,
+          `print(response.output_text)`,
+        ].join('\n'),
+        nodejs: [
+          `import OpenAI from 'openai'`,
+          ``,
+          `const client = new OpenAI({`,
+          `  baseURL: ${JSON.stringify(openaiSdkBase)},`,
+          `  apiKey: process.env.LLMPOD_API_KEY,`,
+          `})`,
+          ``,
+          `const response = await client.responses.create({`,
+          `  model: ${modelJson},`,
+          `  input: '你好，请介绍一下自己。',`,
+          `})`,
+          `console.log(response.output_text)`,
+        ].join('\n'),
+      },
+    },
+    {
+      key: 'anthropic-messages',
+      protocol: 'anthropic',
+      shortLabel: 'Anthropic',
+      title: 'Anthropic Messages',
+      endpoint: 'POST /v1/messages',
+      baseUrl: realAnthropicBase,
+      displayBaseUrl: displayAnthropicBase,
+      snippets: {
+        curl: [
+          `curl '${messagesUrl}' \\`,
+          `  -H "x-api-key: $LLMPOD_API_KEY" \\`,
+          `  -H "anthropic-version: 2023-06-01" \\`,
+          `  -H "Content-Type: application/json" \\`,
+          `  -d '${anthropicBody}'`,
+        ].join('\n'),
+        python: [
+          `import os`,
+          `from anthropic import Anthropic`,
+          ``,
+          `client = Anthropic(`,
+          `    base_url=${JSON.stringify(anthropicSdkBase)},`,
+          `    api_key=os.environ.get("LLMPOD_API_KEY"),`,
+          `)`,
+          ``,
+          `message = client.messages.create(`,
+          `    model=${modelJson},`,
+          `    max_tokens=1024,`,
+          `    messages=[{"role": "user", "content": "你好，请介绍一下自己。"}],`,
+          `)`,
+          `print(message.content)`,
+        ].join('\n'),
+        nodejs: [
+          `import Anthropic from '@anthropic-ai/sdk'`,
+          ``,
+          `const client = new Anthropic({`,
+          `  baseURL: ${JSON.stringify(anthropicSdkBase)},`,
+          `  apiKey: process.env.LLMPOD_API_KEY,`,
+          `})`,
+          ``,
+          `const message = await client.messages.create({`,
+          `  model: ${modelJson},`,
+          `  max_tokens: 1024,`,
+          `  messages: [{ role: 'user', content: '你好，请介绍一下自己。' }],`,
+          `})`,
+          `console.log(message.content)`,
+        ].join('\n'),
+      },
+    },
+  ]
+}
+
 /** 模型支持接口列表（按模型类型动态映射） */
 export interface ModelApiEndpoint {
   key: string

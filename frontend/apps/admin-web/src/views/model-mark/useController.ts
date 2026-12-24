@@ -1,6 +1,9 @@
-import { onBeforeUnmount, onMounted } from 'vue'
-import { copyToClipboard, message } from '@repo/hooks'
+import { h, onBeforeUnmount, onMounted } from 'vue'
+import { CheckmarkOutline, CopyOutline } from '@vicons/ionicons5'
+import { NIcon } from 'naive-ui'
+import { copyToClipboard, message, useDialog } from '@repo/hooks'
 import { resolvePlaygroundMode } from '@repo/naive-ui'
+import ModelApiAccessDialog from './ModelApiAccessDialog.vue'
 import {
   MODEL_TYPE_ORDER,
   modelTypeMap,
@@ -178,6 +181,45 @@ export function useController() {
     detailDrawerShow.value = true
   }
 
+  /** 点击卡片「接入」按钮:弹窗打开该模型的 API 接入示例 */
+  function openApiAccess(model: RouteData) {
+    useDialog({
+      title: () =>
+        h('div', { class: 'flex min-w-0 items-center gap-[.5rem] pr-[.8rem]' }, [
+          h(
+            'span',
+            {
+              class: 'min-w-0 truncate font-mono text-base font-semibold text-strong',
+              title: model.name,
+            },
+            model.name,
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              class:
+                'inline-flex h-[2.4rem] w-[2.4rem] shrink-0 cursor-pointer items-center justify-center rounded-[.5rem] border-none bg-transparent text-icon transition-colors hover:bg-fill-4 hover:text-strong',
+              title: copiedModelId.value === model.id ? '已复制' : '复制模型名',
+              'aria-label': `复制模型名称 ${model.name}`,
+              onClick: () => void copyModelName(model),
+            },
+            [
+              h(NIcon, {
+                size: 15,
+                component: copiedModelId.value === model.id ? CheckmarkOutline : CopyOutline,
+              }),
+            ],
+          ),
+        ]),
+      component: ModelApiAccessDialog,
+      props: { model },
+      area: 56,
+      btn: false,
+      dialogProps: { maskClosable: true },
+    })
+  }
+
   /** 在线调试:跳转 Playground,携带模型名;图像/视频类同步附带 ?tab= 一步定位工坊 */
   function goPlayground(model: RouteData) {
     const mode = resolvePlaygroundMode(model.model_type)
@@ -204,6 +246,7 @@ export function useController() {
     unpublishedFiltered,
     shouldGroupByStatus,
     openDetail,
+    openApiAccess,
     goPlayground,
     activeModel,
     detailDrawerShow,

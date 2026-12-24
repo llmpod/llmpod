@@ -7,10 +7,12 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 vi.mock('vue-router', () => ({ useRouter: () => routerMock }))
 vi.mock('@/api/publish', () => ({ listMarketModels: vi.fn() }))
 vi.mock('@/api/proxy-endpoint', () => ({ getProxyEndpoint: vi.fn() }))
+vi.mock('@/views/model-mark/ModelApiAccessDialog.vue', () => ({ default: { name: 'ModelApiAccessDialogStub' } }))
 vi.mock('@repo/hooks', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@repo/hooks')>()
   return {
     ...actual,
+    useDialog: vi.fn(),
     copyToClipboard: vi.fn().mockResolvedValue(undefined),
     message: { error: vi.fn(), success: vi.fn() },
   }
@@ -18,9 +20,10 @@ vi.mock('@repo/hooks', async (importOriginal) => {
 
 const routerMock = { push: vi.fn() }
 
-import { copyToClipboard, message } from '@repo/hooks'
+import { copyToClipboard, message, useDialog } from '@repo/hooks'
 import { listMarketModels, type RouteData } from '@/api/publish'
 import { getProxyEndpoint } from '@/api/proxy-endpoint'
+import ModelApiAccessDialog from '@/views/model-mark/ModelApiAccessDialog.vue'
 import {
   useStore,
   MODEL_TYPE_ORDER,
@@ -36,6 +39,7 @@ import {
   formatSttPriceSummary,
   priceSummaryOf,
   modelApiEndpoints,
+  buildModelApiGuides,
   type RouteData as StoreRouteData,
 } from '@/views/model-mark/useStore'
 import { useController } from '@/views/model-mark/useController'
@@ -287,6 +291,23 @@ describe('model-mark useStore', () => {
       'POST /v1/messages',
     ])
   })
+
+  it('buildModelApiGuides: 按模型类型与协议生成 Base URL 及 cURL/Python/Node.js 示例', () => {
+    const guides = buildModelApiGuides(
+      makeRoute({ name: 'deepseek-v3', model_type: 'multimodal' }),
+      'https://api.example.com/',
+    )
+    expect(guides.map((item) => item.key)).toEqual([
+      'openai-chat',
+      'openai-responses',
+      'anthropic-messages',
+    ])
+    expect(guides[0].baseUrl).toBe('https://api.example.com/v1')
+    expect(guides[2].baseUrl).toBe('https://api.example.com')
+    expect(guides[0].snippets.curl).toContain('$LLMPOD_API_KEY')
+    expect(guides[0].snippets.python).toContain('LLMPOD_API_KEY')
+    expect(guides[0].snippets.nodejs).toContain('LLMPOD_API_KEY')
+  })
 })
 
 function mountController() {
@@ -404,6 +425,30 @@ describe('model-mark useController', () => {
     controller.openDetail(model)
     expect(controller.activeModel.value).toBe(model)
     expect(controller.detailDrawerShow.value).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('openApiAccess 通过 useDialog 打开接入示例弹窗且支持复制模型名', async () => {
+    const { controller, wrapper } = mountController()
+    await vi.waitFor(() => expect(controller.loading.value).toBe(false))
+    const model = controller.filtered.value[0] as RouteData
+
+    controller.openApiAccess(model)
+    expect(useDialog).toHaveBeenCalledTimes(1)
+    const dialogOpts = vi.mocked(useDialog).mock.calls[0][0]
+    expect(dialogOpts).toMatchObject({
+      component: ModelApiAccessDialog,
+      props: { model },
+      area: 56,
+      btn: false,
+      dialogProps: { maskClosable: true },
+    })
+
+    const titleWrapper = mount({ render: dialogOpts.title as () => ReturnType<typeof h> })
+    expect(titleWrapper.text()).toContain(model.name)
+    await titleWrapper.find('button').trigger('click')
+    expect(copyToClipboard).toHaveBeenCalledWith(model.name)
+    titleWrapper.unmount()
     wrapper.unmount()
   })
 

@@ -1,16 +1,15 @@
 <script setup lang="ts">
-import { message, copyToClipboard, protocolTagColor } from '@repo/hooks'
+import { message, copyToClipboard } from '@repo/hooks'
 import { resolvePlaygroundMode } from '@repo/naive-ui'
 import { CheckmarkOutline, CopyOutline, TerminalOutline } from '@vicons/ionicons5'
+import ModelApiAccessPanel from './ModelApiAccessPanel.vue'
 import {
   billingRowsOf,
   formatContextLength,
-  modelApiEndpoints,
   modelIconMetaOf,
   modelTypeMap,
   routeOriginMap,
   routeStatusMap,
-  useStore,
   type RouteData,
 } from './useStore'
 
@@ -19,9 +18,6 @@ const props = defineProps<{
   model: RouteData | null
 }>()
 const emit = defineEmits<{ 'update:show': [value: boolean] }>()
-
-/** 数据面接入基址(与模型列表并行拉取;未加载或失败为 null) */
-const { proxyBaseUrl } = useStore()
 
 const innerShow = computed({
   get: () => props.show,
@@ -32,35 +28,6 @@ const router = useRouter()
 
 /** 图标元数据(品牌 Logo 或类型语义图标) */
 const iconMeta = computed(() => (props.model ? modelIconMetaOf(props.model) : null))
-
-/** API Base URL:按协议分行——OpenAI SDK 的 baseURL 需含版本根 /v1(SDK 只拼 /chat/completions 或 /responses),
- *  Anthropic SDK 的 baseURL 不含 /v1(SDK 自拼 /v1/messages),二者不同,分行展示各自可直贴 SDK 的地址 */
-const apiBaseUrls = computed(() => {
-  const base = proxyBaseUrl.value
-  return [
-    {
-      key: 'baseUrlOpenai',
-      label: 'OpenAI',
-      value: base ? `${base}/v1` : '接入地址加载中…',
-      // 协议品牌色(品牌固定色,不走主题 token)
-      tagColor: protocolTagColor('openai'),
-    },
-    {
-      key: 'baseUrlAnthropic',
-      label: 'Anthropic',
-      value: base ?? '接入地址加载中…',
-      tagColor: protocolTagColor('anthropic'),
-    },
-  ]
-})
-
-/** 支持的接口(辅助信息:完整路径从域名根算起,与 SDK 实际请求一致;按模型类型动态展示) */
-const apiEndpoints = computed(() =>
-  modelApiEndpoints(props.model).map((item) => ({
-    ...item,
-    tagColor: protocolTagColor(item.protocol),
-  })),
-)
 
 /** 复制成功后短暂显示对勾的标识 */
 const copiedKey = ref('')
@@ -271,7 +238,7 @@ const billingRows = computed(() => {
 
         <!-- API 接入 -->
         <section>
-          <div class="mb-[.5rem] flex items-center justify-between gap-[.5rem]">
+          <div class="mb-[.6rem] flex items-center justify-between gap-[.5rem]">
             <span class="text-sm font-semibold text-strong">API 接入</span>
             <n-button
               type="primary"
@@ -281,65 +248,7 @@ const billingRows = computed(() => {
               获取 API Key
             </n-button>
           </div>
-          <div class="flex flex-col gap-[.75rem]">
-            <!-- API Base URL -->
-            <div class="flex flex-col gap-[.35rem]">
-              <span class="text-xs font-medium text-default">API Base URL</span>
-              <div class="flex flex-col gap-[.5rem]">
-                <div
-                  v-for="item in apiBaseUrls"
-                  :key="item.key"
-                  class="flex items-center gap-[.5rem] rounded-md border border-line-strong bg-fill-4 px-[.75rem] py-[.5rem] dark:bg-fill-1"
-                >
-                  <n-tag
-                    size="small"
-                    :bordered="false"
-                    :color="item.tagColor"
-                    class="shrink-0"
-                  >
-                    {{ item.label }}
-                  </n-tag>
-                  <code class="min-w-0 flex-1 truncate text-xs font-semibold text-strong">{{ item.value }}</code>
-                  <n-button
-                    type="primary"
-                    size="small"
-                    class="shrink-0"
-                    :disabled="!proxyBaseUrl"
-                    @click="copyText(item.value, item.key)"
-                  >
-                    <template #icon>
-                      <n-icon :component="copiedKey === item.key ? CheckmarkOutline : CopyOutline" />
-                    </template>
-                    {{ copiedKey === item.key ? '已复制' : '复制' }}
-                  </n-button>
-                </div>
-              </div>
-              <span class="text-xs text-default">
-                配置 OpenAI / Anthropic SDK 时，复制对应协议地址填入 baseURL，SDK 会自动拼接接口路径。
-              </span>
-            </div>
-            <!-- 支持的接口 -->
-            <div class="flex flex-col gap-[.35rem]">
-              <span class="text-xs font-medium text-default">支持的接口</span>
-              <div class="flex flex-col gap-[.5rem]">
-                <div
-                  v-for="item in apiEndpoints"
-                  :key="item.key"
-                  class="flex items-center gap-[.5rem] rounded-md border border-line-strong bg-fill-4 px-[.75rem] py-[.5rem] dark:bg-fill-1"
-                >
-                  <n-tag
-                    size="small"
-                    :bordered="false"
-                    :color="item.tagColor"
-                    class="shrink-0"
-                  >
-                    {{ item.label }}
-                  </n-tag>
-                  <code class="min-w-0 flex-1 break-all text-xs text-default">{{ item.path }}</code>
-                </div>
-              </div>
-            </div>
-          </div>
+          <ModelApiAccessPanel :model="model" />
         </section>
       </div>
     </n-drawer-content>

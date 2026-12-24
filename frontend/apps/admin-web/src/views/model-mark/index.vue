@@ -3,6 +3,7 @@ import {
   CheckmarkOutline,
   ChevronDownOutline,
   ChevronForwardOutline,
+  CodeSlashOutline,
   CopyOutline,
   TerminalOutline,
 } from '@vicons/ionicons5'
@@ -35,6 +36,7 @@ const {
   unpublishedFiltered,
   shouldGroupByStatus,
   openDetail,
+  openApiAccess,
   goPlayground,
   activeModel,
   detailDrawerShow,
@@ -350,17 +352,31 @@ const sections = computed<ModelSection[]>(() => {
                   </span>
                 </div>
 
-                <button
+                <div
                   v-if="model.status === 'published'"
-                  type="button"
-                  class="market-debug-btn shrink-0 text-xs"
-                  @click.stop="goPlayground(model)"
+                  class="flex shrink-0 items-center gap-[.5rem]"
                 >
-                  <n-icon :size="14">
-                    <TerminalOutline />
-                  </n-icon>
-                  <span>调试</span>
-                </button>
+                  <button
+                    type="button"
+                    class="market-access-btn shrink-0 text-xs"
+                    @click.stop="openApiAccess(model)"
+                  >
+                    <n-icon :size="14">
+                      <CodeSlashOutline />
+                    </n-icon>
+                    <span>接入</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="market-debug-btn shrink-0 text-xs"
+                    @click.stop="goPlayground(model)"
+                  >
+                    <n-icon :size="14">
+                      <TerminalOutline />
+                    </n-icon>
+                    <span>调试</span>
+                  </button>
+                </div>
                 <button
                   v-else
                   type="button"
@@ -684,13 +700,38 @@ const sections = computed<ModelSection[]>(() => {
   color: var(--c-success-text);
 }
 
+/* 接入次操作按钮:与调试按钮等高并排,悬停轻亮主题色 */
+.market-access-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  height: 2.8rem;
+  padding: 0 1rem;
+  border: 1px solid var(--c-line-strong);
+  border-radius: 0.5rem;
+  background-color: var(--c-fill-4);
+  color: var(--c-strong);
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    background-color 0.16s ease,
+    border-color 0.16s ease,
+    color 0.16s ease;
+}
+
+.market-access-btn:hover {
+  border-color: var(--c-primary-edge);
+  background-color: rgba(var(--n-primary-color), 0.1);
+  color: var(--c-primary-text);
+}
+
 /* 调试主操作按钮:消费 --c-primary-text 保证暗黑与换肤均达 WCAG 4.5:1 */
 .market-debug-btn {
   display: inline-flex;
   align-items: center;
-  gap: 0.45rem;
+  gap: 0.4rem;
   height: 2.8rem;
-  padding: 0 1.1rem;
+  padding: 0 1rem;
   border: 1px solid rgba(var(--n-primary-color), 0.22);
   border-radius: 0.5rem;
   background-color: rgba(var(--n-primary-color), 0.12);
