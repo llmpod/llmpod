@@ -13,6 +13,7 @@ cat > "$work/curl" <<'SH'
 #!/bin/bash
 set -eu
 (( EUID != 0 ))
+if [[ -e /tmp/fail-fetch ]]; then exit 22; fi
 while [[ $1 != -o ]]; do url=$1; shift; done
 cp -- "/dist/${url##*/}" "$2"
 SH
@@ -71,6 +72,19 @@ if (( EUID != 0 )); then
     grep -q '已有 LLMPod 安装' /tmp/error
     grep -q important /tmp/project/src/user-code
 fi
+mkdir -p /tmp/unrelated/{data,tmp/install/new,tmp/install/old,src}
+touch /tmp/unrelated/{data/launcher.lock,tmp/install/.llmpod}
+echo important > /tmp/unrelated/src/user-file
+if LLMPOD_HOME=/tmp/unrelated bash < /fixture/install > /tmp/error 2>&1; then exit 1; fi
+grep -q '目录冲突' /tmp/error
+grep -q important /tmp/unrelated/src/user-file
+touch /tmp/fail-fetch
+for attempt in 1 2; do
+    result=0
+    bash < /fixture/install > /tmp/install.log 2>&1 || result=$?
+    [[ $result == 22 ]] || { cat /tmp/install.log; exit 1; }
+done
+rm /tmp/fail-fetch
 bash < /fixture/install > /tmp/install.log
 dir=/opt/llmpod
 case $EUID in
@@ -123,6 +137,13 @@ for _ in {1..80}; do
 done
 test "$new" != None && test "$old" != "$new"
 llmpod-node status | grep -F '重启次数 1'
+kill -KILL "$pid"
+for _ in {1..50}; do
+    if llmpod-node status >/dev/null 2>&1; then continue; elif [[ $? == 3 ]]; then break; fi
+    sleep .1
+done
+expect_error 3 llmpod-node status
+llmpod-node start
 alive
 llmpod-node restart
 llmpod-node status > /tmp/status
@@ -135,6 +156,13 @@ expect_error 1 llmpod-node uninstall --yes
 grep -q '托管推理' /tmp/error
 alive
 probe stop
+LLMPOD_UDOCKER_EXEC_MODE=invalid llmpod-node start
+for _ in {1..50}; do
+    if grep -q '退出码 78' logs/node.log; then break; fi
+    sleep .1
+done
+grep -q 'LLMPOD_UDOCKER_EXEC_MODE' logs/node.log
+expect_error 3 llmpod-node status
 refresh() { LLMPOD_HOME="$dir" LLMPOD_REFRESH_RUNTIME=1 bash < /fixture/install; }
 LLMPOD_MODEL_STORE_DIR="$dir/src/models" expect_error 1 refresh
 grep -q '数据目录' /tmp/error
@@ -182,6 +210,28 @@ expect_error 3 llmpod-node status
 if (( EUID == 1000 )); then
     PATH="$dir/runtime/tools/bin:$PATH" LLMPOD_DEPLOYER_TYPE=udocker LLMPOD_MODEL_STORE_DIR="$dir/models" \
         runtime/python/bin/python3 -I -B /fixture/udocker_decommission.py || { tail -60 logs/node.log; exit 1; }
+fi
+if (( EUID == 0 )); then
+    cd /
+    export LLMPOD_HOME=/tmp/persist/app/node
+    export LLMPOD_UDOCKER_REPO_DIR=/tmp/persist/cache/images LLMPOD_MODEL_STORE_DIR=/tmp/persist/weights/models
+    bash < /fixture/install
+    cd "$LLMPOD_HOME"
+    bin/llmpod-node stop
+    echo registered > data/node_id
+    sed -i -e '/^LLMPOD_UDOCKER_.*DIR=/d' -e '/^LLMPOD_MODEL_STORE_DIR=/d' -e '/^LLMPOD_UDOCKER_MODEL_ROOT=/d' \
+        -e 's/BOOTSTRAP_TOKEN=test-only/BOOTSTRAP_TOKEN=keep-me/' .env
+    chown llmpod:llmpod .env data/node_id
+    bash < /fixture/install
+    bin/llmpod-node stop
+    grep -Fx LLMPOD_NODE_BOOTSTRAP_TOKEN=keep-me .env
+    grep -Fx LLMPOD_UDOCKER_MODEL_ROOT=/data/models .env
+    grep -Fx LLMPOD_UDOCKER_REPO_DIR="$LLMPOD_UDOCKER_REPO_DIR" .env
+    grep -Fx LLMPOD_MODEL_STORE_DIR="$LLMPOD_MODEL_STORE_DIR" .env
+    unset LLMPOD_MODEL_STORE_DIR LLMPOD_UDOCKER_REPO_DIR
+    bin/llmpod-node start
+    bin/llmpod-node stop
+    test ! -e udocker && test ! -e models
 fi
 echo "CLI lifecycle OK ($EUID)"
 SH

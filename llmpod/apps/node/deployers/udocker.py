@@ -28,6 +28,7 @@ from llmpod.apps.node.deployers.base import Deployer
 from llmpod.apps.node.exceptions import ContainerGone, TaskCancelled, TaskExecutionError
 from llmpod.apps.node.ops.model_dir import model_host_path
 from llmpod.config.settings import settings
+from llmpod.core.exceptions import ConfigError
 from llmpod.tunnel.schemas import ContainerState, ContainerSummary, DeployResult, DeploySpec, RemoveResult, StopResult
 
 _progress = ContextVar("udocker_progress", default=None)
@@ -208,7 +209,7 @@ class UDockerDeployer(Deployer):
         self.executable = executable
         self.exec_mode = exec_mode.upper()
         if self.exec_mode not in {"F1", "F2", "F3", "F4", "P1", "P2"}:
-            raise ValueError("LLMPod udocker 支持 F1/F2/F3/F4/P1/P2 执行模式")
+            raise ConfigError("LLMPOD_UDOCKER_EXEC_MODE 仅支持 F1/F2/F3/F4/P1/P2")
         self.state_dir = self.repo / ".llmpod"
         self.runtime_dir = self.state_dir / "workloads"
         self.runtime_dir.mkdir(mode=0o700, parents=True, exist_ok=True)

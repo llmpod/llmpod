@@ -5,7 +5,8 @@ fail() { echo "$*" >&2; exit 1; }
 platform=${container:-}
 container=0
 if [[ -f /.dockerenv || -f /run/.containerenv || -n ${KUBERNETES_SERVICE_HOST:-} || -n $platform ]] ||
-   grep -Eq 'docker|kubepods|containerd|lxc' /proc/1/cgroup /proc/1/mountinfo ||
+   grep -Eq '/(docker|kubepods|cri-containerd|lxc)([./:-]|$)' /proc/1/cgroup ||
+   awk '$5 == "/" && /\/(docker|containerd|io.containerd.snapshotter.v1.overlayfs)\// { found=1 } END { exit !found }' /proc/1/mountinfo ||
    timeout 2 systemd-detect-virt --container --quiet 2>/dev/null; then
     container=1
 fi

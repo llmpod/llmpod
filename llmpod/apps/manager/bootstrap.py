@@ -72,6 +72,11 @@ def setup_callbacks(channel: RpcChannel, hub: NodeHub, lifespan):
     """将 LLMPod 特定的回调绑定到 RpcChannel 上。"""
     settings = lifespan.settings
 
+    async def reject_recovery(node_id):
+        log.warning("节点 %s 仍在线，拒绝复用身份", node_id)
+        await channel.send_notification("$register_nack", {"reason": "原节点仍在线，请先停止原节点"})
+        await channel.close()
+
     async def on_hello(params: dict):
         """Node $hello：校验共享令牌、首次引导令牌，再完成注册。"""
         if getattr(channel, "_hello_complete", False):
@@ -114,9 +119,7 @@ def setup_callbacks(channel: RpcChannel, hub: NodeHub, lifespan):
             return
 
         if node_id and params.get("recover") and hub.get(node_id) is not None:
-            log.warning("节点 %s 仍在线，拒绝复用身份", node_id)
-            await channel.send_notification("$register_nack", {"reason": "原节点仍在线，请先停止原节点"})
-            await channel.close()
+            await reject_recovery(node_id)
             return
 
         # 2. 验证 cluster_id 必填且存在
@@ -148,12 +151,16 @@ def setup_callbacks(channel: RpcChannel, hub: NodeHub, lifespan):
         # 同一连接只暴露绑定了鉴权节点的服务；在 node_id 放行入站调用前完成。
         from llmpod.apps.manager.services.task_ingest import ManagerTaskServiceImpl
 
+        # 数据库操作期间另一条连接可能已完成恢复。检查到注册之间不能 await。
+        old = hub.get(node_id)
+        if old is not None and params.get("recover"):
+            await reject_recovery(node_id)
+            return
         registry = ServiceRegistry()
         registry.register(ManagerTaskServiceImpl(actor_node_id=node_id), "ManagerTaskService")
         channel.registry = registry
         channel.node_id = node_id
         channel._hello_complete = True
-        old = hub.get(node_id)
         hub.register(node_id, channel, info)
         if old is not None and old.channel is not channel:
             log.warning("node_id=%s duplicate connection, kicking old", node_id)

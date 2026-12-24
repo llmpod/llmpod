@@ -307,7 +307,8 @@ async def project_instance_preparation(db: AsyncSession, task: Task, evt: TaskEv
     if evt.status in TASK_TERMINAL_STATUSES:
         _LOG_THROTTLE.pop(task.id, None)
         return
-    if evt.stage not in {"unpack", "setup", "gpu", "launch", "waiting_ready"} or not evt.message:
+    # waiting_ready 随 RUNNING 一起上报，由实例状态变更写入时间线。
+    if evt.stage not in {"unpack", "setup", "gpu", "launch"} or not evt.message:
         return
     deployment_id = (task.payload or {}).get("deployment_id")
     if not deployment_id:

@@ -81,12 +81,15 @@ async def verify_upgrade(ws, connected):
         simulate.terminate()
         simulate.wait()
     await propose(ws, "9998.1.1", True)
+    confirmations = 0
     async with asyncio.timeout(75):
         async for msg in ws:
             data = json.loads(msg)
             if data.get("method") == "$node_upgrade_confirm":
                 await notification(ws, "$node_upgrade_confirm", request=data["params"]["request"], allowed=True)
-                break
+                confirmations += 1
+                if confirmations == 2:
+                    break
             if data.get("method") == "$node_upgrade_result":
                 raise AssertionError(data)
     ws = await asyncio.wait_for(connected.get(), 50)
@@ -168,6 +171,7 @@ asyncio.run(main())
             assert not ws.close_code
             print("HTTPS, registration, file, udocker and custom model mount OK", flush=True)
             if upgrades:
+                subprocess.run(["runtime/python/bin/python3", "-IB", "/fixture/udocker_whiteouts.py"], check=True)
                 await verify_upgrade(ws, connected)
         finally:
             if __import__("sys").exc_info()[0] and Path("logs/node.log").exists():

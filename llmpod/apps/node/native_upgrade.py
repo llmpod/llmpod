@@ -223,6 +223,14 @@ class NativeUpgrader:
         finally:
             await self.data_link.resume()
 
+    async def _check_cutover(self, target: str, auto: bool, runtime: bool):
+        if auto:
+            await self.recheck(target)
+            if self.agent.has_inflight_tasks:
+                raise RuntimeError("节点任务仍在执行，自动升级将在空闲后重试。")
+        if runtime:
+            await asyncio.to_thread(check_idle, self.install.home)
+
     async def _prepare(self, target: str, auto=False):
         stage = self.install.stage
         phase = "pull_failed"
@@ -232,17 +240,16 @@ class NativeUpgrader:
                 stage_release, self.install, target, self.settings.node_release_url, self.settings.node_release_ca
             )
             phase = "create_failed"
-            # Keep inference available through download and verification. Drain
-            # before closing SQLite, which can still be used for engine lookup.
+            runtime = (stage / "runtime").is_dir()
+            # The download and the tunnel drain can each take minutes. Recheck
+            # before draining and again before cancelling tasks/closing SQLite.
+            await self._check_cutover(target, auto, runtime)
             try:
                 await self.data_link.suspend()
+                await self._check_cutover(target, auto, runtime)
                 await finish_cleanup(self.agent.suspend_for_upgrade())
-                if (stage / "runtime").is_dir():
+                if runtime:
                     await asyncio.to_thread(check_idle, self.install.home)
-                if auto:
-                    await self.recheck(target)
-                    if (stage / "runtime").is_dir():
-                        await asyncio.to_thread(check_idle, self.install.home)
                 self.install.propose(target, self.node_id)
             except (Exception, asyncio.CancelledError):
                 await finish_cleanup(self._resume())

@@ -440,6 +440,7 @@ async def test_udocker_layer_counts_are_not_byte_percentages():
         await tp.project_instance_preparation(
             session, task, _evt(stage="unpack", message=f"解压镜像 {n}/2", extra={"layers_done": n, "layers_total": 2})
         )
+    await tp.project_instance_preparation(session, task, _evt(stage="waiting_ready", message="等待推理就绪"))
     logs = session.all(DeployLog)
     assert [row.message for row in logs] == ["解压镜像 0/2", "解压镜像 2/2"]
     assert logs[1].extra["layers_done"] == 2 and "progress" not in logs[1].extra

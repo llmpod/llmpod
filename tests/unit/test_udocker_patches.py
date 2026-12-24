@@ -188,3 +188,37 @@ def test_reflink_references_and_fallback(tmp_path, monkeypatch):
     root.mkdir(parents=True)
     assert cache.unpack([layer], root, extract)
     assert count == 2 and not (tmp_path / "base" / digest).exists()
+
+
+@pytest.mark.parametrize("error", ["Invalid cross-device link", "No space left on device"])
+@pytest.mark.parametrize("existing", [False, True])
+def test_clone_failure_only_reclaims_unreferenced_cache(tmp_path, monkeypatch, error, existing):
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("UDOCKER_DIR", str(tmp_path))
+    monkeypatch.setattr(cache, "supported", lambda folder: True)
+    layer = tmp_path / "layer"
+    layer.write_text("layer")
+
+    def extract(layers, path):
+        assert Path(path).is_relative_to(tmp_path / "containers")
+        (Path(path) / "file").write_text("file")
+        return True
+
+    if existing:
+        first = tmp_path / "containers/first/ROOT"
+        first.mkdir(parents=True)
+        monkeypatch.setattr(cache.subprocess, "run", lambda *a, **kw: SimpleNamespace(returncode=0))
+        assert cache.unpack([layer], first, extract)
+    root = tmp_path / "containers/second/ROOT"
+    root.mkdir(parents=True)
+    monkeypatch.setattr(cache.subprocess, "run", lambda *a, **kw: SimpleNamespace(returncode=1, stderr=error))
+    if error.startswith("Invalid"):
+        assert cache.unpack([layer], root, extract)
+        assert (root / "file").exists()
+    else:
+        with pytest.raises(OSError, match=error):
+            cache.unpack([layer], root, extract)
+    assert not (root.parent / ".llmpod-base").exists()
+    assert len([p for p in (tmp_path / "base").iterdir() if p.is_dir()]) == int(existing)
+    assert layer.is_file()

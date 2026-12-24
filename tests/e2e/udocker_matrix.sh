@@ -12,7 +12,7 @@ tar -C "$work" -xzf "$dist/llmpod-runtime-$id-linux-amd64.tar.gz" runtime
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost -addext subjectAltName=IP:127.0.0.1 \
     -keyout "$work/key.pem" -out "$work/cert.pem" 2>/dev/null
 chmod 644 "$work/key.pem"
-install -m644 tests/e2e/{udocker_matrix.py,udocker_decommission.py} "$work/"
+install -m644 tests/e2e/{udocker_matrix.py,udocker_decommission.py,udocker_whiteouts.py} "$work/"
 python3 - "$version" "$work" <<'PY'
 import sys
 from pathlib import Path

@@ -12,6 +12,25 @@ fi
 repo=${LLMPOD_UDOCKER_REPO_DIR:-}
 models=${LLMPOD_MODEL_STORE_DIR:-}
 saved() { sed -n "s/^$1=//p" "$root/.env" | tail -1; }
+# A first download can fail before .env is written. Only trust the
+# installer's private staging area together with its unregistered data.
+unfinished_install() {
+    local item
+    [[ ! -e $root/data/node_id && -f $root/data/launcher.lock && -f $root/tmp/install/.llmpod &&
+       -d $root/tmp/install/new && -d $root/tmp/install/old ]] || return 1
+    for item in data data/launcher.lock tmp tmp/install tmp/install/{.llmpod,new,old}; do
+        [[ ! -L $root/$item ]] || return 1
+    done
+    for item in "$root"/{.[!.]*,..?*,*}; do
+        [[ -e $item || -L $item ]] || continue
+        [[ -d $item && ! -L $item ]] || return 1
+        case "$item" in
+            "$root"/data|"$root"/tmp|"$root"/logs|"$root"/lost+found) ;;
+            "$root"/bin) [[ -f $item/.dedicated ]] || return 1 ;;
+            *) [[ $store/ == "$item/"* || $model/ == "$item/"* ]] || return 1 ;;
+        esac
+    done
+}
 paths() {
     [[ $root == /* && $root != / && ! -L $root ]] || return 1
     store=${repo:-$root/udocker}
@@ -25,9 +44,13 @@ paths() {
         model=${models:-${old_models:-$root/models}}
         echo "检测到已有节点，将核对身份并复用 $root。"
     elif [[ -d $root && ! -f $root/tmp/install/pending && ${LLMPOD_REFRESH_RUNTIME:-0} != 1 ]]; then
-        for item in "$root"/{.[!.]*,..?*,*}; do
-            [[ ! -e $item && ! -L $item || $item == "$root/models" || $item == "$root/lost+found" ]] || return 1
-        done
+        if unfinished_install; then
+            echo "检测到未完成的安装，将在 $root 重新下载安装包。"
+        else
+            for item in "$root"/{.[!.]*,..?*,*}; do
+                [[ ! -e $item && ! -L $item || $item == "$root/models" || $item == "$root/lost+found" ]] || return 1
+            done
+        fi
     fi
     local path parent
     for path in "$root" "$store" "$model"; do
@@ -84,7 +107,13 @@ done
 if (( interactive )); then exec 3>&-; fi
 export LLMPOD_UDOCKER_REPO_DIR="$store" LLMPOD_MODEL_STORE_DIR="$model"
 [[ $root == /* && ! -L $root ]] || fail '请使用绝对路径且不要将安装目录设为符号链接。'
-mkdir -p -- "$root" && cd -P -- "$root" || fail '请用 LLMPOD_HOME 指定可写、可执行的持久目录。'
+# New intermediate directories must be traversable after dropping root.
+# Keep the leaf private and leave every existing parent untouched.
+make_path() (
+    if (( EUID == 0 )); then umask 066; fi
+    mkdir -p -m700 -- "$1"
+)
+make_path "$root" && cd -P -- "$root" || fail '请用 LLMPOD_HOME 指定可写、可执行的持久目录。'
 export LLMPOD_HOME="$PWD"
 [[ $PWD != / ]] || fail '请使用独立安装目录。'
 for item in src runtime bin tmp tmp/install data .env; do
@@ -156,7 +185,7 @@ if (( EUID == 0 )); then
     fi
     for path in "$store" "$model"; do
         if [[ ! -e $path && $path != "$PWD/"* ]]; then
-            mkdir -p -m700 -- "$path"
+            make_path "$path"
             chown llmpod:llmpod -- "$path" || fail "无法设置目录属主 $path"
         fi
     done
@@ -257,7 +286,8 @@ restore_install() {
     unlink tmp/install/pending
 }
 if [[ -e tmp/install ]]; then
-    [[ -d tmp/install && -O tmp/install && -f tmp/install/.llmpod && ! -L tmp/install/old ]] ||
+    [[ -d tmp/install && -O tmp/install && -f tmp/install/.llmpod && -O tmp/install/.llmpod &&
+       ! -L tmp/install/.llmpod && ! -L tmp/install/old ]] ||
         fail '暂存目录不属于 LLMPod，取消安装。'
     restore_install
 fi
@@ -287,12 +317,28 @@ check_install() {
     shopt -u dotglob nullglob
 }
 write_config() {
+    local config
     if [[ -f data/decommissioned && ! -s data/node_id ]]; then
         echo '已注销，将使用新引导命令重新登记。'
     elif [[ -s data/node_id ]]; then
+        # Keep credentials and tuning intact when upgrading an old installation.
+        local var LLMPOD_UDOCKER_MODEL_ROOT
+        local missing=()
+        for var in LLMPOD_UDOCKER_MODEL_ROOT LLMPOD_MODEL_STORE_DIR LLMPOD_UDOCKER_REPO_DIR; do
+            if ! grep -q "^$var=." .env; then missing+=("$var"); fi
+        done
+        (( ${#missing[@]} )) || return 0
+        IFS= read -r LLMPOD_UDOCKER_MODEL_ROOT <<'LLMPOD_MODEL_ROOT'
+{{model_dir}}
+LLMPOD_MODEL_ROOT
+        config=$(mktemp data/.node-env.XXXXXXXX)
+        sed -E '/^(LLMPOD_UDOCKER_MODEL_ROOT|LLMPOD_MODEL_STORE_DIR|LLMPOD_UDOCKER_REPO_DIR)=$/d' .env > "$config"
+        for var in "${missing[@]}"; do
+            printf '\n%s=%s\n' "$var" "${!var}" >> "$config"
+        done
+        mv -T "$config" .env
         return
     fi
-    local config
     config=$(mktemp data/.node-env.XXXXXXXX)
     cat > "$config" <<'LLMPOD_CONFIG'
 LLMPOD_NODE_MANAGER_URL={{manager_ws_url}}

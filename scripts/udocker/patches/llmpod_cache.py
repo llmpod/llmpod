@@ -49,7 +49,8 @@ def unpack(layers, root, extract):
     base.mkdir(exist_ok=True)
     if not supported(base):
         return extract(layers, str(root))
-    digest = hashlib.sha256()
+    # Earlier caches could retain files removed by upper layers.
+    digest = hashlib.sha256(b"llmpod-rootfs-v2\0")
     for path in layers:
         with open(path, "rb") as stream:
             sha = hashlib.file_digest(stream, "sha256")
@@ -60,30 +61,44 @@ def unpack(layers, root, extract):
     cache = base / key
     with locked(base, key):
         if not cache.is_dir():
-            with tempfile.TemporaryDirectory(dir=base) as tmp:
-                tree = Path(tmp) / "ROOT"
-                tree.mkdir()
-                if not extract(layers, str(tree)):
-                    return False
-                tree.rename(cache)
-        # Never share writable inodes. Preserve symlinks and fail on ENOSPC.
-        result = subprocess.run(
-            ["cp", "-a", "--reflink=always", str(cache) + "/.", root],
-            env=dict(os.environ, LC_ALL="C"),
-            capture_output=True,
-            text=True,
-        )
-        if result.returncode:
-            if any(
+            # LocalRepository registers the container tree for whiteout
+            # removal. Extract in the new container's own empty ROOT, then
+            # publish that tree atomically. A separate mount needs no copy.
+            if not extract(layers, str(root)):
+                return False
+            try:
+                root.rename(cache)
+            except OSError as exc:
+                if exc.errno == errno.EXDEV:
+                    return True
+                raise
+        referenced = False
+        try:
+            root.mkdir(exist_ok=True)
+            # Never share writable inodes. Preserve symlinks and fail on ENOSPC.
+            result = subprocess.run(
+                ["cp", "-a", "--reflink=always", str(cache) + "/.", root],
+                env=dict(os.environ, LC_ALL="C"),
+                capture_output=True,
+                text=True,
+            )
+            if not result.returncode:
+                (root.parent / ".llmpod-base").write_text(key)
+                referenced = True
+                return True
+            if not any(
                 msg in result.stderr
                 for msg in ("Operation not supported", "Invalid cross-device link", "Invalid argument")
             ):
-                shutil.rmtree(root)
-                root.mkdir()
-                return extract(layers, str(root))
-            raise OSError(result.stderr[-500:])
-        (root.parent / ".llmpod-base").write_text(key)
-        return True
+                raise OSError(result.stderr[-500:])
+        finally:
+            if not referenced:
+                _release_locked(base.parent, key)
+    # A partial copy must not survive fallback. Free unreferenced cache
+    # space and release the digest lock before the second extraction.
+    shutil.rmtree(root)
+    root.mkdir()
+    return extract(layers, str(root))
 
 
 def release(key):
@@ -92,18 +107,24 @@ def release(key):
     repo = Path(os.environ["UDOCKER_DIR"])
     base = repo / "base"
     with locked(base, key):
-        for parent in (repo / "containers", repo / ".llmpod/tmp"):
-            if not parent.is_dir():
+        _release_locked(repo, key)
+
+
+def _release_locked(repo, key):
+    base = repo / "base"
+    # A completed create moves from staging into containers in that order.
+    for parent in (repo / ".llmpod/tmp", repo / "containers"):
+        if not parent.is_dir():
+            continue
+        for directory in parent.iterdir():
+            if directory.is_symlink() or not directory.is_dir():
                 continue
-            for directory in parent.iterdir():
-                if directory.is_symlink() or not directory.is_dir():
-                    continue
-                if parent.name == "tmp" and directory.name.startswith("create-"):
-                    if any(marker.read_text() == key for marker in directory.glob("*/.llmpod-base")):
-                        return
-                    continue
-                marker = directory / ".llmpod-base"
-                if marker.exists() and marker.read_text() == key:
+            if parent.name == "tmp" and directory.name.startswith("create-"):
+                if any(marker.read_text() == key for marker in directory.glob("*/.llmpod-base")):
                     return
-        if (base / key).is_dir():
-            shutil.rmtree(base / key)
+                continue
+            marker = directory / ".llmpod-base"
+            if marker.exists() and marker.read_text() == key:
+                return
+    if (base / key).is_dir():
+        shutil.rmtree(base / key)

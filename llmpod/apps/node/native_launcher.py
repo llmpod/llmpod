@@ -115,7 +115,9 @@ def guard(install, fd):
         try:
             while not stopping:
                 started = time.monotonic()
-                child = subprocess.Popen([sys.executable, "-I", "-B", __file__, "worker", str(fd)], pass_fds=(fd,))
+                child = subprocess.Popen(
+                    [sys.executable, "-I", "-B", __file__, "worker", str(fd), str(os.getpid())], pass_fds=(fd,)
+                )
 
                 def report(pid, delay=0):
                     _write(
@@ -318,6 +320,19 @@ class Installation:
 def main():
     install = Installation(Path(os.environ["LLMPOD_HOME"]))
     mode = sys.argv[1] if len(sys.argv) > 1 else "boot"
+    if mode == "worker" or (mode in {"trial", "restored", "failed", "timeout"} and os.getenv("LLMPOD_GUARDED")):
+        # During a runtime upgrade the guardian may still run an older
+        # launcher that only recorded its PID in the inherited lock.
+        import ctypes
+
+        guardian = int(sys.argv[3]) if len(sys.argv) > 3 else json.loads(install.lock.read_text())["pid"]
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.prctl(1, signal.SIGKILL, 0, 0, 0):  # PR_SET_PDEATHSIG
+            print("无法绑定 Node 与守护进程的生命周期，请使用前台模式", file=sys.stderr)
+            raise SystemExit(78)
+        if os.getppid() != guardian:  # Guardian died before prctl.
+            return
+        os.environ["LLMPOD_GUARDED"] = "1"
     if mode == "cli":
         # Isolated Python excludes the script directory. Load only our bundled CLI.
         sys.path.insert(0, str(Path(__file__).parent))
@@ -360,8 +375,6 @@ def main():
 
     if mode == "background":
         return guard(install, fd)
-    if mode == "worker":
-        os.environ["LLMPOD_GUARDED"] = "1"
 
     def restart(next_mode):
         signal.alarm(0)
@@ -451,6 +464,8 @@ def main():
     except BaseException as exc:
         if not install.pending.exists() and type(exc).__name__ in {"ValidationError", "ConfigError", "SettingsError"}:
             print("Node 配置错误，请检查 .env 后重新启动", file=sys.stderr)
+            if type(exc).__name__ == "ConfigError":
+                print(str(exc), file=sys.stderr)
             raise SystemExit(78) from None
         if not install.pending.exists():
             raise

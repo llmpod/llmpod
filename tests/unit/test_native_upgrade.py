@@ -308,26 +308,48 @@ def test_runtime_swaps_recover_identity_and_block_only_failed_target(install, de
     assert reboot.registered(NEW, "node-1")["target_version"] == NEW
 
 
-async def test_auto_proposal_rechecks_manager_before_cutover(install, monkeypatch):
+@pytest.mark.parametrize("fault", ["denied", "busy", "task", "revoked", "late_busy", "late_task", None])
+async def test_auto_proposal_rechecks_manager_before_cutover(install, monkeypatch, fault):
     monkeypatch.setenv("LLMPOD_HOME", str(install.home))
     monkeypatch.setattr(llmpod, "__version__", OLD)
-    monkeypatch.setattr(upgrade, "stage_release", Mock())
+    monkeypatch.setattr(upgrade, "stage_release", lambda *_: (install.stage / "runtime").mkdir(parents=True))
     report, switch = AsyncMock(), Mock()
     settings = SimpleNamespace(node_release_url="https://updates.example.org", node_release_ca="")
-    agent = SimpleNamespace(maintenance=False, suspend_for_upgrade=AsyncMock(), resume_after_upgrade=AsyncMock())
+    agent = SimpleNamespace(
+        maintenance=False, has_inflight_tasks=False, suspend_for_upgrade=AsyncMock(), resume_after_upgrade=AsyncMock()
+    )
     link = SimpleNamespace(paused=False, suspend=AsyncMock(), resume=AsyncMock())
     native = upgrade.NativeUpgrader(settings, agent, report, switch, data_link=link)
 
-    async def deny(params):
-        await native.confirm({"request": params["request"], "allowed": False})
+    async def confirm(params):
+        late = bool(link.suspend.await_count)
+        agent.has_inflight_tasks = fault == "task" or (late and fault == "late_task")
+        allowed = fault != "denied" and not (late and fault == "revoked")
+        await native.confirm({"request": params["request"], "allowed": allowed})
 
-    native.ask_manager = deny
+    def check_idle(home):
+        if fault == "busy" or (fault == "late_busy" and link.suspend.await_count):
+            raise RuntimeError("busy")
+
+    monkeypatch.setattr(upgrade, "check_idle", check_idle)
+    native.ask_manager = confirm
     await native.registered("node-1")
     await native.handle_upgrade({"target_version": NEW, "auto": True})
     await native.task
+    if not fault:
+        switch.assert_called_once()
+        agent.suspend_for_upgrade.assert_awaited_once()
+        report.assert_not_awaited()
+        return
+    agent.suspend_for_upgrade.assert_not_awaited()
     switch.assert_not_called()
-    link.resume.assert_awaited_once()
-    assert "Manager" in report.await_args.args[0].detail
+    assert not install.stage.exists() and not install.request.exists()
+    assert report.await_args.args[0].result == "create_failed"
+    if fault in {"denied", "busy", "task"}:
+        link.suspend.assert_not_awaited()
+        link.resume.assert_not_awaited()
+    else:
+        link.resume.assert_awaited_once()
 
 
 def test_auto_probe_falls_back_if_p1_did_not_accelerate(install, monkeypatch):

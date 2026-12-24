@@ -6,6 +6,7 @@ on_close 触碰 DB 的部分通过 monkeypatch get_db_context 屏蔽。
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
 
 import pytest
@@ -176,6 +177,31 @@ class TestHelloIpPinning:
         monkeypatch.setattr(bootstrap_mod, "touch_node_heartbeat", _touch)
         monkeypatch.setattr(bootstrap_mod, "sync_gpus", _sync)
         return registered
+
+    async def test_concurrent_recovery_cannot_replace_the_winner(self, wired_hub, monkeypatch):
+        from llmpod.apps.manager import bootstrap as bootstrap_mod
+
+        hub, _, _ = wired_hub
+        hub.remove("node-x")
+        await self._patch_hello_deps(monkeypatch, hub, "192.0.2.1")
+        barrier = asyncio.Barrier(2)
+
+        async def touch(*args):
+            await asyncio.wait_for(barrier.wait(), 3)
+
+        monkeypatch.setattr(bootstrap_mod, "touch_node_heartbeat", touch)
+        lifespan = _FakeLifespan()
+        lifespan.node_token = "t"
+        channels = [_FakeChannel(""), _FakeChannel("")]
+        for channel in channels:
+            bootstrap_mod.setup_callbacks(channel, hub, lifespan)
+        params = dict(node_id="node-x", token="t", cluster_id=1, recover=True)
+        await asyncio.gather(*(ch.on_hello(params) for ch in channels))
+        winner = hub.get("node-x").channel
+        (loser,) = (ch for ch in channels if ch is not winner)
+        assert not winner.closed and winner.sent[0][0] == "$register_ack"
+        assert loser.closed and loser.sent[0][0] == "$register_nack"
+        assert not loser.node_id
 
     async def _hello(
         self, wired_hub, monkeypatch, *, info_extra: dict, resolved_ip: str | None, node_id: str | None = "node-x"

@@ -96,6 +96,11 @@ class NodeAgent:
     def maintenance(self) -> bool:
         return self._maintenance
 
+    @property
+    def has_inflight_tasks(self) -> bool:
+        # Includes tasks still being persisted before executor dispatch.
+        return bool(self._inflight)
+
     # ---- TaskService 委托入口 ----
 
     async def handle_ensure(self, task: TaskPayload, secrets: dict | None = None) -> Ack:
