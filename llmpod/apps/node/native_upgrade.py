@@ -60,15 +60,25 @@ def stage_runtime(install, digest, base, ca):
     name = f"llmpod-runtime-{digest}-linux-{runtime_arch()}.tar.gz"
     stage = install.stage
     archive = stage / name
-    sha = hashlib.sha256()
-    with httpx.Client(verify=ssl.create_default_context(cafile=ca or None), timeout=60) as client:
-        with client.stream("GET", base.rstrip("/") + "/" + name) as response, archive.open("wb") as dest:
-            response.raise_for_status()
-            for chunk in response.iter_bytes(1024**2):
-                if dest.tell() + len(chunk) > 1024**3:
-                    raise ValueError("运行环境包过大")
-                dest.write(chunk)
-                sha.update(chunk)
+    if base.rstrip("/") == "https://llmpod.ai/src/download/node":
+        downloader = Path(__file__).with_name("runtime_download.sh")
+        subprocess.run(
+            ["bash", downloader, name, digest, archive],
+            env={**os.environ, "LLMPOD_NODE_RELEASE_CA": ca or ""},
+            check=True,
+        )
+        with archive.open("rb") as stream:
+            sha = hashlib.file_digest(stream, "sha256")
+    else:
+        sha = hashlib.sha256()
+        with httpx.Client(verify=ssl.create_default_context(cafile=ca or None), timeout=60) as client:
+            with client.stream("GET", base.rstrip("/") + "/" + name) as response, archive.open("wb") as dest:
+                response.raise_for_status()
+                for chunk in response.iter_bytes(1024**2):
+                    if dest.tell() + len(chunk) > 1024**3:
+                        raise ValueError("运行环境包过大")
+                    dest.write(chunk)
+                    sha.update(chunk)
     if sha.hexdigest() != digest:
         raise ValueError("运行环境包校验失败")
     with tarfile.open(archive, "r:gz") as package:

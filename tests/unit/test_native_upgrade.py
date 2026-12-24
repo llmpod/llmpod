@@ -442,3 +442,20 @@ def test_auto_probe_falls_back_if_p1_did_not_accelerate(install, monkeypatch, ma
     mode, reasons = native_launcher.probe_mode(install.home, install.data)
     assert mode == "P2"
     assert "P1 失败" in reasons[0]
+
+
+def test_official_runtime_uses_shared_mirrors_and_rechecks_digest(install, monkeypatch):
+    install.stage.mkdir(parents=True)
+    monkeypatch.setattr(upgrade, "check_idle", lambda home: None)
+    digest = "a" * 64
+    name = f"llmpod-runtime-{digest}-linux-{upgrade.runtime_arch()}.tar.gz"
+
+    def run(command, *, env, check):
+        helper = Path(upgrade.__file__).with_name("runtime_download.sh")
+        assert command == ["bash", helper, name, digest, install.stage / name]
+        assert helper.is_file() and env["LLMPOD_NODE_RELEASE_CA"] == "custom.pem" and check
+        command[-1].write_bytes(b"invalid")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(ValueError, match="校验失败"):
+        upgrade.stage_runtime(install, digest, "https://llmpod.ai/src/download/node/", "custom.pem")

@@ -450,7 +450,14 @@ runtime_id=$(<tmp/install/new/src/$LLMPOD_RUNTIME_MARKER)
 [[ $runtime_id =~ ^[0-9a-f]{64}$ ]] || fail '无效的运行环境版本'
 runtime_file="llmpod-runtime-$runtime_id-linux-$LLMPOD_RUNTIME_ARCH.tar.gz"
 step 3 "下载 Linux $LLMPOD_RUNTIME_ARCH 运行环境"
-fetch "$runtime_file"
+downloader=tmp/install/new/src/llmpod/apps/node/runtime_download.sh
+if [[ $base == https://llmpod.ai/src/download/node && -f $downloader ]]; then
+    source "$downloader"
+    download_runtime "$runtime_file" "$runtime_id" "tmp/install/$runtime_file"
+else
+    # Private releases and older source packages keep their original URL.
+    fetch "$runtime_file"
+fi
 step 4 "校验并解压运行环境，检查 Python 和 udocker"
 unpack "$runtime_file" "$runtime_id"
 printf '%s\n' "$runtime_id" > tmp/install/new/runtime/ID
