@@ -1,6 +1,8 @@
 #!/bin/bash
 # 本机构建源码包，按目标架构组装一个或两个 Linux 运行环境。
 set -euo pipefail
+# Keep glob order in build fingerprints independent of the caller's locale.
+export LC_ALL=C
 umask 022
 host=$(dpkg --print-architecture)
 target=$host

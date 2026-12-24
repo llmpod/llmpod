@@ -29,12 +29,35 @@ name=udocker-englib-1.2.11.tar.gz
 sha256=2a4804ba82e087ca3e99305fce9887227925d2b56aaefcad6474c4cb86b7a157
 primary="https://download.a.incd.pt/udocker/$name"
 mirror="https://raw.githubusercontent.com/jorge-lip/udocker-builds/master/tarballs/$name"
+valid_englib() {
+  [[ -f $1 ]] && [[ $(sha256sum < "$1" | cut -d' ' -f1) == "$sha256" ]]
+}
 if [[ -n ${ENG_LIB:-} ]]; then
   cp -L -- "$ENG_LIB" "$tools/$name"
 else
-  /usr/bin/curl --proto '=https' -fsSL --retry 2 -o "$tools/$name" "$primary" ||
-    /usr/bin/curl --proto '=https' -fsSL --retry 2 -o "$tools/$name" "$mirror"
+  # Both architectures ship the same archive. Publish only verified downloads
+  # and keep them across builds even if a subsequent step fails.
+  cache=${XDG_CACHE_HOME:-$HOME/.cache}/llmpod/englib
+  mkdir -p -- "$cache"
+  if valid_englib "$cache/$name"; then
+    echo "Using cached $name"
+  else
+    partial=$(mktemp "$cache/$name.XXXXXXXX")
+    trap 'rm -- "$partial"' EXIT
+    for url in "$primary" "$mirror"; do
+      if /usr/bin/curl --proto '=https' -fsSL --connect-timeout 15 --max-time 300 \
+          --retry 2 --retry-all-errors -o "$partial" "$url" && valid_englib "$partial"; then
+        mv -T -- "$partial" "$cache/$name"
+        trap - EXIT
+        break
+      fi
+      echo "Failed to download or verify $url" >&2
+    done
+    valid_englib "$cache/$name" || exit 1
+  fi
+  cp -- "$cache/$name" "$tools/$name"
 fi
+chmod 644 "$tools/$name"
 (cd "$tools" && echo "$sha256  $name" | sha256sum -c -)
 [[ "$(tar -xOf "$tools/$name" udocker_dir/lib/VERSION)" == 1.2.11 ]]
 tar --no-same-owner --no-same-permissions -xzf "$tools/$name" -C "$notices/englib" --strip-components=2 udocker_dir/doc
@@ -52,14 +75,27 @@ exec "$lib/ld-musl.so.1" --library-path "$lib" "$lib/file.bin" "$@"
 EOF
 chmod 755 "$tools"/bin/{curl,file}
 # Use a private musl loader so neither command links to the container's glibc.
+# This is a separate docker run, so BuildKit's proxy build args do not apply.
+# Pass only variable names in argv. apk also expects lowercase proxy names.
+proxy_args=()
+for var in http_proxy https_proxy no_proxy; do
+    upper=${var^^}
+    if [[ -z ${!var:-} && -n ${!upper:-} ]]; then export "$var=${!upper}"; fi
+    if [[ -n ${!var:-} ]]; then proxy_args+=(--env "$var"); fi
+done
 # Run apk on the build host CPU. Resolve the target's signed packages into
 # an empty filesystem without executing any target binaries or install scripts.
-docker run --rm --platform "linux/$host" --network "${LLMPOD_BUILD_NETWORK:-bridge}" -v "$out:/out" \
+docker run --rm --platform "linux/$host" --network "${LLMPOD_BUILD_NETWORK:-bridge}" "${proxy_args[@]}" -v "$out:/out" \
     alpine@sha256:5291449c3df73caf6ed85e649dec1b9e818b39a5d8c871e97afc13e9cd5e8fa8 sh -ec '
     mkdir -p /target/etc/apk/keys
     cp /usr/share/apk/keys/"$1"/* /target/etc/apk/keys/
     grep /main /etc/apk/repositories > /target/etc/apk/repositories
-    apk --root /target --arch "$1" --initdb --no-scripts --no-cache add curl=8.14.1-r4 file=5.46-r2
+    for attempt in 1 2 3; do
+        apk --root /target --arch "$1" --initdb --no-scripts --no-cache add curl=8.14.1-r4 file=5.46-r2 && break
+        [ "$attempt" -lt 3 ] || { echo "Alpine $1 package installation failed after 3 attempts" >&2; exit 1; }
+        echo "Retrying Alpine $1 package installation (attempt $((attempt + 1))/3)" >&2
+        sleep "$((attempt * 3))"
+    done
     : > /target/etc/apk/repositories
     apk --root /target info -v | sort > /out/NOTICES/alpine-packages.txt
     apk --root /target info --license > /out/NOTICES/alpine-licenses.txt

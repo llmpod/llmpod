@@ -1,6 +1,8 @@
 # 构建和验证 udocker Node
 
-在 Ubuntu 24.04 amd64 或 arm64 构建机上安装 Bash、uv、Docker、patch、openssl、系统 curl 和 ca-certificates。构建过程使用 Python 3.12.13、uv.lock 的 Node 依赖、udocker 1.3.17 和引擎工具 1.2.11。可用 `ENG_LIB` 指定已下载的引擎工具压缩包，构建脚本会检查其 SHA-256。
+在 Ubuntu 24.04 amd64 或 arm64 构建机上安装 Bash、uv、Docker、patch、openssl、系统 curl 和 ca-certificates。构建过程使用 Python 3.12.13、uv.lock 的 Node 依赖、udocker 1.3.17 和引擎工具 1.2.11。
+
+两种架构共用 `${XDG_CACHE_HOME:-$HOME/.cache}/llmpod/englib/` 中的引擎工具压缩包。下载中断会自动重试，每次复用前都会核对 SHA-256。也可用 `ENG_LIB` 显式指定本地文件。组装工具的 Alpine 容器会继承构建环境的 HTTP、HTTPS 和 NO_PROXY 代理设置。
 
 ```bash
 bash scripts/udocker/build.sh /tmp/node-dist                 # 仅构建本机架构

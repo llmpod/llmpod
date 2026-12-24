@@ -48,8 +48,13 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
         build-essential curl ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-# 固定版本 uv
-RUN pip install --no-cache-dir uv==${UV_VERSION}
+# pip 下载途中断开时重新下载，保留索引提供的摘要校验。
+RUN for attempt in 1 2 3; do \
+        pip install --no-cache-dir uv==${UV_VERSION} && exit 0; \
+        [ "$attempt" -lt 3 ] || exit 1; \
+        echo "uv 安装失败，稍后重试（已尝试 $attempt/3）" >&2; \
+        sleep "$((attempt * 5))"; \
+    done
 
 WORKDIR /app
 
