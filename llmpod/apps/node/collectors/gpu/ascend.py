@@ -1,7 +1,7 @@
-"""华为 Ascend NPU 采集器：走 DCMI 结构化接口（见 ``dcmi.py``）。
+"""华为 Ascend NPU 采集器。udocker 读取平台的 npu-smi，Docker 走 DCMI。
 
-DCMI 是驱动自带的 C 接口，``npu-smi`` 本身也是它的封装，所以直接调它拿的是
-结构化字段，不必解析命令行输出的文本表格；也不再需要每次采集 fork 子进程。
+udocker 与推理进程共享平台容器，按可见的 Phy-ID 分别上报芯片。
+以下板卡聚合和特权要求仅适用于独立的 Docker 节点容器。
 
 采集单元是一块卡（DCMI 的 ``card_id``，与 ``npu-smi`` 的 NPU ID 一致）。卡内
 多颗芯片（die）的显存按总量求和，利用率/温度取峰值——与本系统 GPU 表「一行
@@ -25,10 +25,13 @@ from __future__ import annotations
 import logging
 import os
 import re
+import socket
+import subprocess
 
 from llmpod.apps.node.collectors.gpu import dcmi
 from llmpod.apps.node.collectors.gpu.base import GpuCollectorBase
 from llmpod.apps.node.collectors.gpu.probe import device_nodes
+from llmpod.config.settings import settings
 from llmpod.tunnel.schemas.system import GpuInfo
 
 log = logging.getLogger("llmpod.apps.node.collectors.gpu.ascend")
@@ -110,10 +113,96 @@ def _normalize_soc(name: str) -> str:
     return name.strip().split()[0].lower()
 
 
-class AscendCollector(GpuCollectorBase):
-    """华为 Ascend NPU 采集器（基于 DCMI）。
+def _visible_devices(nodes: list[str]) -> list[int]:
+    """只使用平台直通且本用户能读写的设备，保持平台声明顺序。"""
+    allowed = {
+        int(match[1])
+        for path in nodes
+        if (match := re.fullmatch(r"/dev/davinci(\d+)", path)) and os.access(path, os.R_OK | os.W_OK)
+    }
+    visible = os.getenv("ASCEND_VISIBLE_DEVICES", "all").strip()
+    if visible.lower() == "all":
+        ids = sorted(allowed)
+    else:
+        ids = [int(item) for item in visible.split(",")]
+    if len(set(ids)) != len(ids) or not allowed.issuperset(ids):
+        raise ValueError("ASCEND_VISIBLE_DEVICES 与可读写的 /dev/davinci 设备不匹配")
+    rt = os.getenv("ASCEND_RT_VISIBLE_DEVICES", "").strip()
+    if rt:
+        indices = [int(item) for item in rt.split(",")]
+        if len(set(indices)) != len(indices) or not all(0 <= i < len(ids) for i in indices):
+            raise ValueError("ASCEND_RT_VISIBLE_DEVICES 超出可见设备范围或重复")
+        ids = [ids[i] for i in indices]
+    return ids
 
-    ``probe_available()`` 逐层确认：有 davinci 设备节点（容器做了设备直通）
+
+def _parse_smi(output: str, visible: list[int]) -> list[GpuInfo]:
+    """解析 npu-smi info 的板卡行及紧随其后的芯片行。板卡 ID 可重复。"""
+    version = re.search(r"\bVersion:\s*(\S+)", output)
+    devices = {}
+    rows = [line.strip().strip("|").split("|") for line in output.splitlines() if line.lstrip().startswith("|")]
+    for board, chip in zip(rows, rows[1:]):
+        if len(board) != 3 or len(chip) != 3:
+            continue
+        card = re.fullmatch(r"\s*\d+\s+(\S+)\s*", board[0])
+        device = re.fullmatch(r"\s*\d+\s+(\d+)\s*", chip[0])
+        if not card or card[1].isdigit() or not device:
+            continue
+        phy_id = int(device[1])
+        if phy_id not in visible:
+            continue
+        if phy_id in devices:
+            raise ValueError(f"npu-smi 返回重复的 Phy-ID {phy_id}")
+        # 910 的 Memory-Usage 为 0 / 0，设备显存在最后一列 HBM-Usage。
+        memory = re.findall(r"(\d+)\s*/\s*(\d+)", chip[2])
+        if not memory:
+            continue
+        used, total = map(int, memory[-1])
+        if total <= 0 or used > total:
+            continue
+        power, temp, *_ = board[2].split()
+        core = chip[2].split()[0]
+        name = card[1]
+        devices[phy_id] = GpuInfo(
+            uuid=f"ascend-{socket.gethostname()}-{phy_id}",
+            index=visible.index(phy_id),
+            name=name,
+            vendor="ascend",
+            arch="cann",
+            soc_model=_normalize_soc(name),
+            used_vram_gb=round(used / _MB_PER_GB, 2),
+            total_vram_gb=round(total / _MB_PER_GB, 2),
+            memory_utilization=round(used * 100 / total, 1),
+            utilization=float(core) if core.isdigit() else 0,
+            temperature=int(temp) if temp.isdigit() else 0,
+            power_draw_w=float(power) if re.fullmatch(r"\d+(?:\.\d+)?", power) else 0,
+            driver_version=version[1] if version else "",
+        )
+    # 分发器会将索引重排为 0..N-1，缺失一行时不能让其他芯片顶替它。
+    if devices.keys() != set(visible):
+        raise ValueError(f"npu-smi 未提供完整的可见设备显存信息，期望 Phy-ID {visible}，读到 {sorted(devices)}")
+    return [devices[i] for i in visible]
+
+
+def _collect_udocker(nodes: list[str]) -> list[GpuInfo]:
+    try:
+        visible = _visible_devices(nodes)
+        if not visible:
+            log.warning("udocker 没有可读写的 /dev/davinci 数字设备")
+            return []
+        result = subprocess.run(
+            ["npu-smi", "info"], capture_output=True, text=True, errors="replace", timeout=8, check=True
+        )
+        return _parse_smi(result.stdout, visible)
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        log.warning("udocker 昇腾采集失败，请用节点账号检查 npu-smi info 和可见设备配置：%s", exc)
+        return []
+
+
+class AscendCollector(GpuCollectorBase):
+    """华为 Ascend NPU 采集器。
+
+    Docker 的 ``probe_available()`` 逐层确认：有 davinci 设备节点（容器做了设备直通）
     → 本进程在驱动眼里不是普通容器（节点容器必须带 ``--privileged``）→ DCMI
     能初始化成功（驱动真的在响应）。只看 ``/dev`` 不够——节点可能挂载了设备
     节点但驱动侧不可用；而特权这一条更不能省，缺了它会连带弄坏同机的推理
@@ -122,13 +211,19 @@ class AscendCollector(GpuCollectorBase):
 
     vendor = "ascend"
     arch = "cann"  # 软件栈名（Ascend 的软件栈叫 CANN）
+    _first_sample: list[GpuInfo] | None = None
 
     def probe_available(self) -> bool:
-        if not device_nodes(_DAVINCI_NODE_PATTERNS):
+        nodes = device_nodes(_DAVINCI_NODE_PATTERNS)
+        if not nodes:
             # 机器上没有昇腾卡是常态（多数节点只有一家 GPU 厂商），降为 debug
             # 不刷日志；真配错（有卡但没直通）由锁定前的探测链路可见
             log.debug("no davinci device nodes under /dev, Ascend NPU collection disabled")
             return False
+
+        if settings.deployer_type.strip().lower() == "udocker":
+            self._first_sample = _collect_udocker(nodes)
+            return bool(self._first_sample)
 
         reason = check_admin_container()
         if reason:
@@ -144,6 +239,10 @@ class AscendCollector(GpuCollectorBase):
 
     def collect(self) -> list[GpuInfo]:
         """采集所有在位的 Ascend 卡；一块都取不到时返回空列表。"""
+        if settings.deployer_type.strip().lower() == "udocker":
+            sample, self._first_sample = self._first_sample, None
+            return sample if sample is not None else _collect_udocker(device_nodes(_DAVINCI_NODE_PATTERNS))
+
         reason = check_admin_container()
         if reason:
             _log_missing_privilege(reason)
