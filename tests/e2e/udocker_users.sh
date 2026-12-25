@@ -63,6 +63,7 @@ if (( EUID == 1000 )) && ! id -un >/dev/null 2>&1; then
     export HOME=/tmp/home
     mkdir -p "$HOME"
 fi
+if (( EUID == 1000 )); then export PATH="$HOME/.local/bin:$PATH"; fi
 if LLMPOD_HOME=/tmp/protected LLMPOD_REFRESH_RUNTIME=1 bash < /fixture/install > /tmp/error 2>&1; then exit 1; fi
 grep -q '挂载点' /tmp/error
 if (( EUID != 0 )); then
@@ -88,6 +89,7 @@ for attempt in 1 2; do
     if grep -Fq '[3/5]' /tmp/install.log; then exit 1; fi
 done
 rm /tmp/fail-fetch
+if (( EUID == 0 )); then test ! -L /usr/local/bin/llmpod-node; fi
 bash < /fixture/install > /tmp/install.log
 for step in {1..5}; do grep -Fq "[$step/5]" /tmp/install.log; done
 if grep -Eq $'\r|test-only' /tmp/install.log; then exit 1; fi
@@ -100,6 +102,13 @@ esac
 test "$(stat -c %u:%a "$dir/.env")" = "$uid:600"
 test "$(stat -c %u "$dir/udocker/lib/VERSION")" = "$uid"
 test -x "$dir/bin/llmpod-node"
+if (( EUID == 0 || EUID == 1000 )); then
+    shortcut=/usr/local/bin/llmpod-node
+    if (( EUID == 1000 )); then shortcut="$HOME/.local/bin/llmpod-node"; fi
+    test "$(command -v llmpod-node)" = "$shortcut"
+    test "$(readlink "$shortcut")" = "$dir/bin/llmpod-node"
+    (cd / && llmpod-node version && llmpod-node status)
+fi
 if "$dir/bin/llmpod-node" start > /tmp/duplicate.log 2>&1; then exit 1; fi
 grep -q 'already running' /tmp/duplicate.log
 pid=$(sed -nE 's/.*PID ([0-9]+).*/\1/p' /tmp/install.log)
@@ -193,9 +202,11 @@ expect_error 1 llmpod-node uninstall < /dev/null
 grep -q -- '--yes' /tmp/error
 llmpod-node uninstall --yes
 test ! -e src && test ! -e runtime
+if (( EUID == 1000 )); then test ! -L "$shortcut"; fi
 sha256sum -c /tmp/keep
 cd /
 bash < /fixture/install > /tmp/reinstall.log
+if (( EUID == 1000 )); then test -L "$shortcut"; fi
 cd "$dir"
 llmpod-node status
 sha256sum -c /tmp/keep

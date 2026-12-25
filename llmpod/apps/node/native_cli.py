@@ -268,6 +268,15 @@ def _remove_programs(home, names):
         (home / name).rename(stage / "old" / name)
     pending.unlink()
     shutil.rmtree(stage)
+    if "bin" in names:
+        # 用户可能已经把命令切到了另一套安装，不能跟随链接删除目标。
+        for directory in (".local/bin", "bin"):
+            link = Path.home() / directory / "llmpod-node"
+            try:
+                if link.is_symlink() and link.readlink() == home / "bin/llmpod-node":
+                    link.unlink()
+            except OSError as exc:
+                print(f"无法清理命令链接 {link}，请手动检查：{exc}", file=sys.stderr)
     return 0
 
 

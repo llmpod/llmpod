@@ -2,7 +2,8 @@
 set -euo pipefail
 umask 077
 (( EUID != 0 )) || { echo '请使用原安装用户启动普通用户安装的节点。' >&2; exit 1; }
-entry=$(cd -- "$(dirname -- "$0")" && pwd -P)
+launcher=$(realpath -e -- "$0")
+entry=${launcher%/*}
 [[ $entry == */bin ]] || { echo '请从安装目录的 bin 或 runtime/bin 启动。' >&2; exit 1; }
 installed_home=${entry%/bin}
 # 普通用户也可以把安装目录命名为 runtime。只有专用账号布局才需要再上移一级。

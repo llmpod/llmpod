@@ -54,10 +54,14 @@ udocker 节点用运行账号执行平台提供的 `npu-smi info`，无需为采
 
 ## 用 llmpod-node 管理节点
 
-安装目录下的 `bin/llmpod-node` 是统一入口。用原安装账号操作，root 安装的节点会自动切换到运行账号。安装脚本不会修改 shell 配置。可直接使用绝对路径，也可在当前终端把安装目录的 `bin` 加到 PATH。安装在主目录时将下例中的 `/opt/llmpod/bin` 改成 `$HOME/llmpod/bin`。
+安装成功后，使用原安装账号在任意目录运行 `llmpod-node`。安装脚本会尝试为安装目录下的 `bin/llmpod-node` 创建软链接。
+
+- root 安装使用 `/usr/local/bin/llmpod-node`，启动时仍会切换到专用运行账号。其他用户可以替换安装路径时，脚本会跳过全局链接。
+- 普通用户安装使用 `~/.local/bin/llmpod-node`。如果 `~/bin` 已在 PATH 中而 `~/.local/bin` 不在，则使用 `~/bin`。若两者都不在 PATH 中，按安装提示执行 `export PATH="$HOME/.local/bin:$PATH"`，即可在当前终端使用。安装脚本不会修改 shell 配置。
+
+已有同名命令、目录不可写或旧版启动程序不支持软链接时，使用安装日志中的绝对路径，例如 `/opt/llmpod/bin/llmpod-node status`。同一台机器有多个安装时，用各自的绝对路径管理。普通用户卸载或在线注销时会清理指向本次安装的个人命令链接。root 安装的全局链接随受保护的入口保留。
 
 ```bash
-export PATH="/opt/llmpod/bin:$PATH"
 llmpod-node --help
 llmpod-node status
 llmpod-node doctor

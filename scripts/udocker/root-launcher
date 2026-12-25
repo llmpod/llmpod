@@ -3,7 +3,8 @@
 set -euo pipefail
 umask 077
 fail() { echo "$*" >&2; exit 1; }
-cd -P -- "$(dirname -- "$0")/.."
+launcher=$(realpath -e -- "$0")
+cd -P -- "${launcher%/*}/.."
 export LLMPOD_HOME="$PWD"
 uid=$(id -u llmpod) || fail '缺少 llmpod 账号，请使用 root 重新执行引导命令。'
 gid=$(id -g llmpod)

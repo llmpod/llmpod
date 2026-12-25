@@ -224,7 +224,10 @@ fi
 
 # The bootstrap command itself is delivered on stdin. Supply the remaining
 # script on a new stdin, keeping all tokens out of argv and the environment.
-exec "${installer[@]}" <<'LLMPOD_INSTALL'
+# PID 1 must still become the foreground node. Otherwise the original installer
+# can publish the command after the unprivileged installation succeeds.
+if (( $$ == 1 )); then installer=(exec "${installer[@]}"); fi
+"${installer[@]}" <<'LLMPOD_INSTALL'
 set -euo pipefail
 umask 077
 fail() { echo "$*" >&2; exit 1; }
@@ -526,3 +529,43 @@ echo "LLMPod Node $version 已安装到 $LLMPOD_HOME"
 step 5 "启动节点并连接管理端"
 start_node
 LLMPOD_INSTALL
+
+install_command() {
+    local target="$LLMPOD_HOME/bin/llmpod-node" dir link existing parent mode
+    # 老版本按 $0 定位运行环境，不能通过软链接启动。
+    grep -Fq 'realpath -e -- "$0"' "$target" || return 1
+    if (( EUID == 0 )); then
+        dir=/usr/local/bin
+        # 不把其他用户能替换的目录发布到系统 PATH。
+        parent=${LLMPOD_HOME%/*}
+        while [[ $parent ]]; do
+            [[ -O $parent ]] || return 1
+            mode=$(stat -c %a -- "$parent") || return 1
+            (( (8#$mode & 0022) == 0 )) || return 1
+            parent=${parent%/*}
+        done
+    else
+        [[ ${HOME:-} == /* && $HOME != / && -w $HOME ]] || return 1
+        dir="$HOME/.local/bin"
+        if [[ :$PATH: != *":$dir:"* && :$PATH: == *":$HOME/bin:"* ]]; then dir="$HOME/bin"; fi
+    fi
+    link=$dir/llmpod-node
+    existing=$(type -P llmpod-node || :)
+    if [[ $existing && ! $existing -ef $target ]]; then
+        printf '已存在其他命令 %q，保留原命令。\n' "$existing"
+        return 1
+    fi
+    if [[ ! $link -ef $target ]]; then
+        if [[ -e $link || -L $link ]]; then
+            printf '保留已有文件 %q。\n' "$link"
+            return 1
+        fi
+        (umask 022; mkdir -p -- "$dir") || return 1
+        ln -sT -- "$target" "$link" || return 1
+    fi
+    if [[ :$PATH: != *":$dir:"* && ! $existing ]]; then
+        printf '命令已安装到 %q，当前终端请执行 export PATH=%q:"$PATH"\n' "$link" "$dir"
+    fi
+    echo '查看节点状态  llmpod-node status'
+}
+install_command || printf '请使用 %q status 查看节点状态。\n' "$LLMPOD_HOME/bin/llmpod-node"
