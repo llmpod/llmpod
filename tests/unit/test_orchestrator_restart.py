@@ -695,3 +695,17 @@ class TestRestartConvergeRace:
             await orch.restart("dep-1", trigger="user:1", force=False)
         dep = await session.get(ModelDeployment, "dep-1")
         assert dep.status == "stopped"  # 回滚到原终态
+
+
+async def test_restart_ascend_refreshes_assignment_by_uuid(orch, patched_db):
+    _seed(patched_db)
+    gpu = patched_db.all(Gpu)[0]
+    gpu.arch, gpu.name, gpu.index, gpu.driver_version = "cann", "Ascend910_9362", 1, "25.5.5"
+    gpu.spec = {"ascend_phy_id": 9}
+    inst = patched_db.all(Instance)[0]
+    inst.spec = {**inst.spec, "gpu_arch": "cann"}
+    await orch.restart("dep-1", trigger="user:1")
+    assert inst.spec["assigned_gpus"] == [1]
+    assert inst.spec["ascend_phy_ids"] == [9]
+    assert inst.spec["target_gpu_model"] == gpu.name
+    assert inst.spec["target_driver_version"] == gpu.driver_version

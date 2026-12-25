@@ -29,7 +29,7 @@ test_inspect_issues_attribution.py 的顺序锁定。
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 from sqlalchemy import select
@@ -169,6 +169,7 @@ class InspectState:
     arch_candidates: list = field(default_factory=list)
     target_gpu_model: str | None = None
     target_driver: str | None = None
+    preview_variants: list[tuple[str, str | None]] = field(default_factory=list)
     cpu_only: bool = False
     manual: bool = False
 
@@ -1059,8 +1060,30 @@ def _resolve_target_arch(c: InspectState) -> None:
         and (not c.sel_uuids or gpu.uuid in c.sel_uuids)
         and (c.node_scope is None or gpu.node_id in c.node_scope)
     }
+    c.preview_variants = []
     if len(targets) == 1:
         c.target_gpu_model, c.target_driver = next(iter(targets))
+    elif c.arch == "cann" and targets:
+        # 驱动版本不同仍可能选中同一构建。按实际可用的镜像归并，不能把型号丢掉
+        # 或拿任意一张卡的模板覆盖其它型号的副本。
+        variants = {}
+        for name, driver in sorted(targets, key=lambda pair: (pair[0] or "", pair[1] or "")):
+            image = c.request.image or image_catalog.pick_image(
+                engine=c.engine,
+                arch=c.arch,
+                model_type=c.model.model_type,
+                gpu_model=name,
+                driver_version=driver,
+                engine_version=c.request.image_tag,
+            )
+            if image:
+                # 私有镜像也可能为不同型号生成不同的引导脚本。
+                variants.setdefault((image, name if c.request.image else None), (name, driver))
+        if len(variants) == 1:
+            c.target_gpu_model, c.target_driver = next(iter(variants.values()))
+        elif len(variants) > 1:
+            c.target_gpu_model = c.target_driver = None
+            c.preview_variants = list(variants.values())
     images = set()
     for name, driver in targets or {(None, None)}:
         image = image_catalog.pick_image(
@@ -1098,6 +1121,30 @@ def _dry_run_resolve(c: InspectState) -> None:
     """
     if not (c.request.engine and c.request.topology):
         return
+    if not c.preview_variants:
+        _resolve_one_preview(c)
+        return
+
+    # 多构建仍逐个校验启动参数和自定义命令，只省略无法跨实例共享的预览。
+    for name, driver in c.preview_variants:
+        variant = replace(c, target_gpu_model=name, target_driver=driver, issues=[], warnings=[])
+        _resolve_one_preview(variant)
+        for issue in variant.issues:
+            if issue not in c.issues:
+                c.fail(issue)
+        for warning in variant.warnings:
+            if warning not in c.warnings:
+                c.warn(warning)
+    c.warn("候选昇腾设备使用不同的启动配置，调度后将按实例生成参数。指定同一类设备可预览完整命令。")
+    c.resolved = ResolvedSpec(
+        image=c.request.image,
+        command=c.request.command,
+        env=dict((c.request.engine_params or {}).get("env") or {}),
+        gpu_memory_utilization=c.util,
+    )
+
+
+def _resolve_one_preview(c: InspectState) -> None:
     request, adapter, topo = c.request, c.adapter, c.topo
     # 占位 InstanceSpec：不落库、不调度，仅供 assemble_args/assemble_env 三层合并
     unit_nnodes = topo.nnodes_values()

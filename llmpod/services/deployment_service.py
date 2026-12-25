@@ -136,8 +136,8 @@ async def load_online_gpus(db: AsyncSession) -> list[GpuCandidate]:
             status=g.status,
             name=g.name,
             driver_version=g.driver_version,
-            # 扩展槽里的架构专属键（AMD 的渲染节点；其它厂商无该键）。HIP 序号键不再
-            # 投影：可见性不注入变量（见 rocm_device_config）
+            # 昇腾 Docker 物理设备号和 AMD 渲染节点按 UUID 传给调度器。
+            ascend_phy_id=(g.spec or {}).get("ascend_phy_id"),
             render_node=(g.spec or {}).get("render_node"),
             used_vram_gb=used.get(g.uuid),
             cpu_arch=node_archs.get(g.node_id, ""),

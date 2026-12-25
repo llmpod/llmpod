@@ -1004,14 +1004,47 @@ class TestAscendCollector:
         assert abs(gpu.memory_utilization - round(1857 / 21527 * 100, 1)) < 0.1
         assert gpu.driver_version == "25.2.3"
 
-    def test_collect_multi_chip_card_merges_to_one_gpu(self, monkeypatch):
-        """多芯片卡：显存求和、利用率与温度取峰值、功耗求和，归并成一块卡。"""
+    @pytest.mark.parametrize("mode", ["api", "smi", "single", "ambiguous"])
+    def test_docker_physical_mapping_fallback(self, monkeypatch, mode):
+        from llmpod.apps.node.collectors.gpu import ascend
+
+        _stub_dcmi(
+            monkeypatch,
+            cards=[8],
+            devices={8: 1},
+            names={(8, 0): "310P3"},
+            physical={(8, 0): 7},
+            memory={(8, 0): (21527, 1857)},
+            utilization={(8, 0): 42},
+            temperature={(8, 0): 67},
+            power={(8, 0): None},
+            serials={8: "BOARD"},
+            driver_version="25.2.3",
+        )
+
+        def unsupported(*args):
+            raise dcmi.DcmiError(dcmi.DCMI_ERR_FUNCTION_NOT_FOUND, "dcmi_get_device_logic_id")
+
+        if mode != "api":
+            monkeypatch.setattr(ascend.dcmi, "get_physical_id", unsupported)
+        monkeypatch.setattr(ascend, "_smi", lambda *args: "| 8 0 0 7 310P3 |" if mode == "smi" else "")
+        nodes = ["/dev/davinci7"] if mode == "single" else ["/dev/davinci6", "/dev/davinci7"]
+        monkeypatch.setattr(ascend, "device_nodes", lambda patterns: nodes)
+        gpus = ascend.AscendCollector().collect()
+        if mode == "ambiguous":
+            assert not gpus
+        else:
+            assert [(g.uuid, g.index, g.ascend_phy_id) for g in gpus] == [("BOARD", 0, 7)]
+
+    def test_collect_multi_chip_card_keeps_each_device(self, monkeypatch):
+        """多芯片卡的显存与负载必须跟实际直通的物理设备一致。"""
         from llmpod.apps.node.collectors.gpu.ascend import AscendCollector
 
         _stub_dcmi(
             monkeypatch,
             cards=[0],
             devices={0: 2},
+            physical={(0, 0): 8, (0, 1): 9},
             names={(0, 0): "910B4", (0, 1): "910B4"},
             memory={(0, 0): (16384, 1024), (0, 1): (16384, 2048)},
             utilization={(0, 0): 10, (0, 1): 80},
@@ -1022,14 +1055,13 @@ class TestAscendCollector:
         )
 
         gpus = AscendCollector().collect()
-        assert len(gpus) == 1
-        gpu = gpus[0]
-        assert gpu.name == "910B4"
-        assert gpu.total_vram_gb == round(32768 / 1024.0, 2)
-        assert gpu.used_vram_gb == round(3072 / 1024.0, 2)
-        assert gpu.utilization == 80.0  # 取最忙的芯片
-        assert gpu.temperature == 61
-        assert gpu.power_draw_w == 300.0
+        assert [g.uuid for g in gpus] == ["BOARD-SERIAL-0-chip0", "BOARD-SERIAL-0-chip1"]
+        assert [g.ascend_phy_id for g in gpus] == [8, 9]
+        assert [g.total_vram_gb for g in gpus] == [16, 16]
+        assert [g.used_vram_gb for g in gpus] == [1, 2]
+        assert [g.utilization for g in gpus] == [10, 80]
+        assert [g.temperature for g in gpus] == [55, 61]
+        assert [g.power_draw_w for g in gpus] == [150, 150]
 
     def test_collect_multi_card(self, monkeypatch):
         """多卡：逐卡产出 GpuInfo，index 按卡序。"""
@@ -1167,6 +1199,9 @@ class _StubDcmi:
         if card_id in self.plan.get("failing_cards", ()):
             raise dcmi.DcmiError(dcmi.DCMI_ERR_NOT_SUPPORT, "dcmi_get_device_num_in_card")
         return self.plan["devices"][card_id]
+
+    def get_physical_id(self, card_id: int, device_id: int) -> int:
+        return self.plan.get("physical", {}).get((card_id, device_id), self.plan["cards"].index(card_id))
 
     def get_chip_name(self, card_id: int, device_id: int) -> str:
         return self.plan["names"][(card_id, device_id)]

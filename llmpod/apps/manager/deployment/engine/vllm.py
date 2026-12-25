@@ -19,6 +19,7 @@ from llmpod.apps.manager.deployment.command import command_needs_shell
 from llmpod.apps.manager.deployment.engine.vllm_base import VLLMBaseAdapter
 from llmpod.apps.manager.deployment.image_catalog import engine_vocab, version_key
 from llmpod.apps.manager.deployment.schemas import DeviceConfig, EngineConfig, InstanceSpec, Topology
+from llmpod.config.ascend import ASCEND_DRIVER_MOUNTS, ascend_devices
 from llmpod.config.enums import ModelType
 from llmpod.config.operations import (
     OPENAI_CHAT,
@@ -380,25 +381,12 @@ class VLLMAdapter(VLLMBaseAdapter):
         if gpu_arch == "cann":
             # Ascend：ascend-docker-runtime + /dev/davinci* + 宿主 driver/dcmi 挂载。
             # gpus=None（不走 nvidia device_requests）；NPU 由 runtime + extra_devices 注入。
-            npu_ids = list(instance.assigned_gpus or [0])
+            npu_ids = list(instance.ascend_phy_ids or instance.assigned_gpus or [0])
             return DeviceConfig(
                 runtime="ascend",
                 gpus=None,
-                driver_mounts=[
-                    "/usr/local/Ascend/driver/lib64:/usr/local/Ascend/driver/lib64:ro",
-                    "/usr/local/Ascend/driver/version.info:/usr/local/Ascend/driver/version.info:ro",
-                    "/usr/local/dcmi:/usr/local/dcmi:ro",
-                    "/usr/local/bin/npu-smi:/usr/local/bin/npu-smi:ro",
-                    "/etc/ascend_install.info:/etc/ascend_install.info:ro",
-                ],
-                extra_devices=(
-                    [f"/dev/davinci{i}:/dev/davinci{i}:rwm" for i in npu_ids]
-                    + [
-                        "/dev/davinci_manager:/dev/davinci_manager:rwm",
-                        "/dev/devmm_svm:/dev/devmm_svm:rwm",
-                        "/dev/hisi_hdc:/dev/hisi_hdc:rwm",
-                    ]
-                ),
+                driver_mounts=ASCEND_DRIVER_MOUNTS,
+                extra_devices=ascend_devices(npu_ids),
                 privileged=False,
                 cap_add=[],
             )

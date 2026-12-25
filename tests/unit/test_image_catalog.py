@@ -126,6 +126,44 @@ class TestResolve:
             engine="vllm", arch="cann", gpu_model="Atlas A5 950DT", driver_version="26.0.0"
         ).endswith("-950dt")
 
+    @pytest.mark.parametrize(
+        ("version", "release"),
+        [
+            ("0.26.0", "0.26.0rc2"),
+            ("0.27.1", "0.27.1rc1"),
+            ("0.30.0", "0.30.0"),
+            ("0.32.0", "0.32.0rc1"),
+            ("0.34.0", "0.34.0rc1"),
+            ("0.35.0", "0.35.0rc1"),
+        ],
+    )
+    @pytest.mark.parametrize(
+        ("model", "driver", "suffix"),
+        [
+            ("Ascend 910B", "25.5.5", ""),
+            ("Ascend910_9362", "25.5.5", "-a3"),
+            ("Ascend910_9391", "25.5.5", "-a3"),
+            ("Atlas A5 950DT", "26.0", "-a5"),
+        ],
+    )
+    def test_vllm_ascend_variants(self, version, release, model, driver, suffix):
+        filters = dict(engine="vllm", arch="cann", gpu_model=model, driver_version=driver, engine_version=version)
+        entries = resolve_images(**filters)
+        expected = f"quay.io/ascend/vllm-ascend:v{release}{suffix}-openeuler"
+        assert [entry.image for entry in entries] == [expected]
+        assert list_entries(**filters) == entries
+        assert "--enforce-eager" not in entries[0].params.get("args", [])
+
+    def test_vllm_ascend_driver_and_soc_boundaries(self):
+        hw = dict(engine="vllm", arch="cann", gpu_model="Ascend910_9362")
+        assert image_catalog.pick_image(**hw, driver_version="25.5.5").endswith(":v0.30.0-a3-openeuler")
+        assert image_catalog.pick_image(**hw, driver_version="25.5.4").endswith(":v0.23.0rc1-a3")
+        assert not resolve_images(**hw, driver_version="25.5.4", engine_version="0.30.0")
+        for model in ("310P3", "300I"):
+            entries = resolve_images(engine="vllm", arch="cann", gpu_model=model, driver_version="25.5.5")
+            assert [entry.id for entry in entries] == ["vllm-ascend-310p-0300"]
+            assert "--enforce-eager" in entries[0].params["args"]
+
     def test_specificity_gpu_specific_ranks_higher(self):
         # cann 910b/910c gpu_model 具体；default 910b 排在前面
         items = resolve_images(engine="vllm", arch="cann", gpu_model="Ascend 910B")
@@ -1084,6 +1122,13 @@ class TestRealCatalogCategoryResolution:
 class TestExplainUnresolved:
     """resolve_image_ref 未命中时的人读诊断（inspect 降级提示用）。"""
 
+    def test_ascend_distinguishes_missing_build_from_old_driver(self):
+        query = dict(engine="vllm", arch="cann", engine_version="0.35.0")
+        msg = image_catalog.explain_unresolved(**query, gpu_model="310P3", driver_version="25.5.5")
+        assert "310P3" in msg and "0.30.0" in msg and "升级驱动" not in msg
+        msg = image_catalog.explain_unresolved(**query, gpu_model="Ascend910_9362", driver_version="25.1")
+        assert "0.35.0rc1-a3" in msg and ">=25.5.5" in msg and "25.1" in msg and "-a5" not in msg
+
     def test_states_target_driver_and_current(self):
         """驱动不满足 → 提示含真实镜像 + 目标驱动约束 + 当前驱动 + 行动建议。"""
         msg = image_catalog.explain_unresolved(
@@ -1421,3 +1466,27 @@ def test_custom_mirror_keeps_declared_version_without_matching_hardware():
     assert ref == "private.registry/mindie:custom"
     assert entry.engine_version == "2.3.1"
     assert entry.params == {}
+
+
+def test_ascend_variant_required():
+    for engine in ("mindie", "vllm"):
+        hw = dict(engine=engine, arch="cann", gpu_model="Ascend910", driver_version="25.5.5")
+        assert not resolve_images(**hw)
+        msg = image_catalog.explain_unresolved(**hw)
+        assert "NPU Name" in msg and "升级驱动" not in msg
+    assert not resolve_images(engine="mindie", arch="cann", gpu_model="Ascend910_9362", driver_version="25.1")
+    assert not resolve_images(engine="mindie", arch="cann", gpu_model="Ascend910_9362", engine_version="2.3.1")
+
+
+def test_ascend_catalog_unknown_hardware_is_not_a_chip_choice():
+    for engine in ("vllm", "mindie"):
+        query = dict(engine=engine, arch="cann")
+        assert image_catalog.list_entries(**query)
+        assert not image_catalog.resolve_images(**query)
+    query = dict(engine="vllm", arch="cann")
+    assert not image_catalog.pick_image(**query, engine_version="0.35.0", driver_version="26.0")
+    assert not image_catalog.pick_image(**query, engine_version="0.35.0", gpu_model="910C")
+    assert image_catalog.pick_image(**query, gpu_model="910C").endswith("v0.23.0rc1-a3")
+    assert "驱动" in image_catalog.explain_unresolved(
+        **query, engine_version="0.35.0", gpu_model="910C", driver_version=None
+    )

@@ -23,6 +23,8 @@ import logging
 import threading
 from ctypes import c_char, c_int, c_uint, c_ulong, c_ulonglong
 
+from llmpod.config.ascend import ascend_chip_name
+
 log = logging.getLogger("llmpod.apps.node.collectors.gpu.dcmi")
 
 # ---- 常量（取自 dcmi_interface_api.h）----
@@ -244,7 +246,22 @@ def get_chip_name(card_id: int, device_id: int) -> str:
     name = "dcmi_get_device_chip_info_v2"
     info = _ChipInfoV2()
     _check(_func(name)(card_id, device_id, ctypes.byref(info)), name)
-    return _text(info.chip_name)
+    return ascend_chip_name(_text(info.chip_name), _text(info.npu_name))
+
+
+def get_physical_id(card_id: int, device_id: int) -> int:
+    """DCMI 板卡和芯片编号 → 驱动逻辑编号 → /dev/davinciN 物理编号。"""
+    logic = c_int(-1)
+    name = "dcmi_get_device_logic_id"
+    _check(_func(name)(ctypes.byref(logic), card_id, device_id), name)
+    if logic.value < 0:
+        raise DcmiError(DCMI_ERR_NOT_SUPPORT, name)
+    phy = c_uint(-1)
+    name = "dcmi_get_device_phyid_from_logicid"
+    _check(_func(name)(logic.value, ctypes.byref(phy)), name)
+    if phy.value == c_uint(-1).value:
+        raise DcmiError(DCMI_ERR_NOT_SUPPORT, name)
+    return phy.value
 
 
 def get_memory_mb(card_id: int, device_id: int) -> tuple[int, int]:

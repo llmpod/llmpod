@@ -10,6 +10,7 @@ import json
 import os
 import platform
 import re
+import shutil
 import signal
 import stat
 import subprocess
@@ -24,9 +25,12 @@ from typing import TypeVar
 
 from pydantic import BaseModel, Field, ValidationError
 
+from llmpod.apps.node.collectors.gpu.ascend import udocker_ascend_env
+from llmpod.apps.node.deployers.ascend import assigned_uuids
 from llmpod.apps.node.deployers.base import Deployer
 from llmpod.apps.node.exceptions import ContainerGone, TaskCancelled, TaskExecutionError
 from llmpod.apps.node.ops.model_dir import model_host_path
+from llmpod.config.ascend import ASCEND_DRIVER, ASCEND_DRIVER_MOUNTS, ASCEND_TOOLS, ascend_devices
 from llmpod.config.constants import InstanceStage, PullImageStage
 from llmpod.config.settings import settings
 from llmpod.core.exceptions import ConfigError
@@ -123,28 +127,34 @@ def _service_running(run: _Run) -> bool:
     return leader is not None and leader[0] not in ("Z", "X") and leader[1:] == (run.pid, run.pid, run.start)
 
 
-def _running(run: _Run) -> bool:
-    """Process group still needs cleanup, including orphaned workers."""
+def _workload_groups(run: _Run) -> set[int]:
+    """独立会话中的全部进程组。MindIE 会用 setpgid 把后端移出启动器的进程组。"""
     if run.boot != _boot_id():
-        return False
+        return set()
     leader = _proc_identity(run.pid)
-    if leader is not None:
-        state, group, session, start = leader
-        if (group, session, start) != (run.pid, run.pid, run.start):
-            return False
-        if state not in ("Z", "X") and run.exit_code is None:
-            return True
-    # 运行器退出后仍有同会话的推理 worker 时，停止操作仍须回收它们。
+    if leader is not None and leader[1:] != (run.pid, run.pid, run.start):
+        return set()
+    groups = set()
     for entry in Path("/proc").iterdir():
         if not entry.name.isdecimal():
             continue
         process = _proc_identity(int(entry.name))
         if process is not None:
             state, group, session, start = process
-            if (group, session) == (run.pid, run.pid) and start >= run.start and state not in ("Z", "X"):
-                if int(entry.name) != run.pid:
-                    return True
-    return False
+            if session == run.pid and start >= run.start and state not in ("Z", "X"):
+                if int(entry.name) != run.pid or run.exit_code is None:
+                    groups.add(group)
+    return groups
+
+
+def _running(run: _Run) -> bool:
+    return _service_running(run) or bool(_workload_groups(run))
+
+
+def _signal_workload(run: _Run, sig: signal.Signals) -> None:
+    for group in _workload_groups(run):
+        with suppress(ProcessLookupError):
+            os.killpg(group, sig)
 
 
 def _supervise(lock_fd: int, run_path: str, *argv: str) -> None:
@@ -227,8 +237,17 @@ class UDockerDeployer(Deployer):
         self._verified_blobs: dict[Path, tuple[int, ...]] = {}
         self._verified_lock = threading.Lock()
 
-    def _env(self) -> dict[str, str]:
-        return os.environ | {
+    def _env(self, *, pull: bool = False) -> dict[str, str]:
+        # CANNLab 预加载的 glibc libgomp 会导致随包 musl curl 在拉镜像前退出。
+        env = os.environ.copy()
+        if pull and env.get("LD_PRELOAD"):
+            libs = re.split(r"[ :]+", env["LD_PRELOAD"])
+            keep = [lib for lib in libs if not re.fullmatch(r"libgomp\.so(?:\.\d+)*", Path(lib).name)]
+            if not keep:
+                env.pop("LD_PRELOAD")
+            elif len(keep) != len(libs):
+                env["LD_PRELOAD"] = ":".join(keep)
+        return env | {
             "UDOCKER_DIR": str(self.repo),
             "UDOCKER_REPOS": str(self.repo / "repos"),
             "UDOCKER_LAYERS": str(self.repo / "layers"),
@@ -244,7 +263,7 @@ class UDockerDeployer(Deployer):
 
     async def _cli(self, *args: str, cancel_event: asyncio.Event | None = None, containers: Path | None = None) -> str:
         _cancelled(cancel_event)
-        env = self._env()
+        env = self._env(pull=args[0] == "pull")
         if containers is not None:
             env["UDOCKER_CONTAINERS"] = str(containers)
         try:
@@ -434,24 +453,42 @@ class UDockerDeployer(Deployer):
                         raise TaskExecutionError(f"udocker 镜像 {image} 缺少完整的镜像配置或内容失败校验")
                 _cancelled(cancel_event)
 
-    @staticmethod
-    def _validate_spec(spec: DeploySpec) -> None:
+    def _validate_spec(self, spec: DeploySpec) -> list[int]:
+        indices = []
+        if spec.runtime == "ascend":
+            if self.exec_mode not in _PROOT_MODES:
+                raise TaskExecutionError("udocker 昇腾推理需要 P1 或 P2 模式")
+            # 选卡只认调度器下发的设备列表，镜像和自定义 env 均不能改变分配。
+            indices = [
+                int(m[1])
+                for device in spec.extra_devices or []
+                if (m := re.fullmatch(r"/dev/davinci(\d+):/dev/davinci\1:rwm", device))
+            ]
+            if (
+                not indices
+                or len(set(indices)) != len(indices)
+                or spec.gpus is not None
+                or spec.extra_devices != ascend_devices(indices)
+                or spec.driver_mounts != ASCEND_DRIVER_MOUNTS
+            ):
+                raise TaskExecutionError("udocker 昇腾设备或驱动挂载与标准部署规格不符")
         if (
             spec.network_mode not in (None, "host")
             or any(str(container) != host for host, container in (spec.ports or {}).items())
             or spec.ipc not in (None, "host")
             or (spec.shm_size and spec.ipc != "host")
             or spec.restart_policy not in (None, "no")
-            or spec.runtime not in (None, "nvidia")
+            or spec.runtime not in (None, "nvidia", "ascend")
             or spec.privileged
             or spec.cap_add
-            or spec.extra_devices
-            or spec.driver_mounts
+            or (not indices and (spec.extra_devices or spec.driver_mounts))
         ):
             raise TaskExecutionError("udocker 要求外层网络、IPC 和设备权限，部署规格包含无法映射的 Docker 选项")
         for index in spec.gpus or []:
             if index < 0:
                 raise TaskExecutionError("无效的 udocker GPU 索引")
+
+        return indices
 
     def _run_command(
         self,
@@ -489,6 +526,13 @@ class UDockerDeployer(Deployer):
             # FlashInfer reopens CUDA libraries at the absolute paths reported by /proc/self/maps.
             root = self.repo / "containers" / instance_id / "ROOT"
             options.append(f"--volume={root}:{root}")
+            if spec.runtime == "ascend":
+                # 已由平台直通 /dev，PRoot 只需映射平台上的驱动文件。
+                for path in (ASCEND_DRIVER, *ASCEND_TOOLS):
+                    if Path(path).exists():
+                        options.append(f"--volume={path}:{path}")
+                # 平台容器的 /dev/shm 常只有 64 MiB，PRoot 无权扩大 tmpfs。
+                options.append(f"--volume={workdir / 'shm'}:/dev/shm")
             if spec.gpus is not None:
                 # NVIDIA setup copies driver libraries without adding them to the image's ldconfig cache.
                 cpu = "aarch64" if platform.machine() in ("aarch64", "arm64") else "x86_64"
@@ -643,15 +687,13 @@ class UDockerDeployer(Deployer):
         run = _read_record(workdir / "run.json", _Run)
         if run is None or not _running(run):
             return
-        with suppress(ProcessLookupError):
-            os.killpg(run.pid, signal.SIGTERM)
+        _signal_workload(run, signal.SIGTERM)
         loop = asyncio.get_running_loop()
         deadline = loop.time() + max(timeout, 0)
         while _running(run) and loop.time() < deadline:
             await asyncio.sleep(0.05)
         if _running(run):
-            with suppress(ProcessLookupError):
-                os.killpg(run.pid, signal.SIGKILL)
+            _signal_workload(run, signal.SIGKILL)
             for _ in range(100):
                 if not _running(run):
                     return
@@ -659,16 +701,16 @@ class UDockerDeployer(Deployer):
             raise TaskExecutionError(f"udocker 进程组 {run.pid} 未停止")
 
     async def _deploy(self, spec: DeploySpec, event: asyncio.Event) -> DeployResult:
-        self._validate_spec(spec)
+        indices = self._validate_spec(spec)
+        if indices:
+            if not Path(ASCEND_DRIVER, "lib64").is_dir():
+                raise TaskExecutionError("平台缺少 /usr/local/Ascend/driver/lib64")
         workdir = self._workdir(spec.name)
         workdir.mkdir(mode=0o700, exist_ok=True)
         state_path = workdir / "workload.json"
         async with _locked(workdir / "lock", event) as lock:
             _cancelled(event)
             state = _read_record(state_path, _Workload) or _Workload(labels=spec.labels or {})
-            spec_hash = hashlib.sha256(
-                json.dumps(spec.model_dump(), sort_keys=True, separators=(",", ":")).encode()
-            ).hexdigest()
             async with _locked(self._image_lock_path(spec.image), event, shared=True):
                 _cancelled(event)
                 image = await asyncio.to_thread(self._read_image, spec.image)
@@ -702,12 +744,26 @@ class UDockerDeployer(Deployer):
                         raise
                     state.instances[key] = instance_id
                     _write_json(state_path, state)
+            if indices:
+                try:
+                    selection = await asyncio.to_thread(udocker_ascend_env, indices, assigned_uuids(spec))
+                except (OSError, subprocess.SubprocessError, ValueError) as exc:
+                    raise TaskExecutionError(f"无法映射昇腾设备，请检查 npu-smi info -m：{exc}") from exc
+                spec = spec.model_copy(update={"env": {**(spec.env or {}), **selection}})
+            spec_hash = hashlib.sha256(
+                json.dumps(spec.model_dump(), sort_keys=True, separators=(",", ":")).encode()
+            ).hexdigest()
             run = _read_record(workdir / "run.json", _Run)
             if run is not None and _service_running(run) and state.active == key and state.spec_hash == spec_hash:
                 return DeployResult(success=True, container_name=spec.name)
             command, env = self._run_command(spec, config, workdir, instance_id)
             await self._stop(workdir, 10)
             _cancelled(event)
+            if indices:
+                shm = workdir / "shm"
+                if shm.exists():
+                    shutil.rmtree(shm)
+                shm.mkdir(mode=0o700)
             with os.fdopen(os.open(workdir / "env", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as stream:
                 for env_key, value in env.items():
                     stream.write(f"{env_key}={value}\n")
@@ -772,6 +828,8 @@ class UDockerDeployer(Deployer):
             await self._stop(directory, 10)
             for key, instance_id in state.instances.items():
                 await self._remove_instance(self._alias(name, key), instance_id)
+            if (directory / "shm").exists():
+                shutil.rmtree(directory / "shm")
             for filename in ("run.json", "run.log", "env"):
                 (directory / filename).unlink(missing_ok=True)
             state_path.unlink()

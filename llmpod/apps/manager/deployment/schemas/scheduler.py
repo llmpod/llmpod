@@ -18,6 +18,7 @@ class GpuCandidate(BaseModel):
     status: str
     name: str = ""  # GPU 型号（catalog 匹配用）
     driver_version: str | None = None  # 驱动/CANN 版本（catalog 匹配用）
+    ascend_phy_id: int | None = None  # 昇腾 Docker 物理设备号
     # AMD 专用：渲染设备节点（从 Gpu.spec 扩展槽读出）。rocm 部署靠它逐卡注入设备
     # 节点，缺则引擎侧 fail-closed 拒绝创建。可见性不注入变量（vLLM 会对其 int() 崩），
     # 收窄靠设备直通。

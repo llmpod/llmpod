@@ -4,8 +4,8 @@
 按 spec 做 spec 字段→SDK kwargs 映射（非全直传）。逻辑从原 ``apps/node/ops/docker.py``
 整体搬入，零行为改动；``_get_client`` 保留模块级单例。
 
-Node 侧不做任何 arch/引擎分支——所有差异由 Manager 适配器 ``build_device_config`` 在 spec
-里组装好。本类只认字段→SDK 映射。
+设备选择由 Manager 适配器 ``build_device_config`` 在 spec
+里组装好。节点在创建前校验昇腾 UUID 与物理设备的对应关系。
 """
 
 from __future__ import annotations
@@ -24,6 +24,7 @@ from docker.auth import resolve_repository_name
 from docker.errors import APIError, ImageNotFound, NotFound, StreamParseError
 from docker.types import DeviceRequest
 
+from llmpod.apps.node.deployers.ascend import check_docker_devices
 from llmpod.apps.node.deployers.base import Deployer
 from llmpod.apps.node.deployers.image_size import probe_image_layers
 from llmpod.apps.node.exceptions import ContainerGone, TaskCancelled, TaskExecutionError
@@ -563,6 +564,8 @@ class DockerDeployer(Deployer):
         cancel_event = cancel_event if cancel_event is not None else asyncio.Event()
 
         def _do() -> Any:
+            if spec.runtime == "ascend":
+                check_docker_devices(spec)
             client = _get_client()
             return self._create_or_replace(client, kwargs, cancel_event)
 

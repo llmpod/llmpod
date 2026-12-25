@@ -1136,6 +1136,7 @@
         "*310P*",
         "*300I*"
       ],
+      "gpu_model_required": true,
       "driver": ">=25.2",
       "engine_version": "0.30.0",
       "image": "quay.io/ascend/vllm-ascend:v0.30.0-310p-openeuler",
@@ -1160,6 +1161,7 @@
         "*910B*",
         "*A2*"
       ],
+      "gpu_model_required": true,
       "driver": ">=24.1",
       "engine_version": "0.23.0",
       "image": "quay.io/ascend/vllm-ascend:v0.23.0rc1",
@@ -1178,8 +1180,10 @@
       "gpu_model": [
         "*910C*",
         "*A3*",
-        "*9391*"
+        "*9391*",
+        "*9362*"
       ],
+      "gpu_model_required": true,
       "driver": ">=24.1",
       "engine_version": "0.23.0",
       "image": "quay.io/ascend/vllm-ascend:v0.23.0rc1-a3",
@@ -1198,6 +1202,7 @@
         "*950*",
         "*A5*"
       ],
+      "gpu_model_required": true,
       "driver": ">=26.0",
       "engine_version": "0.23.0",
       "image": "quay.io/ascend/vllm-ascend:v0.23.0rc1-950dt",
@@ -1208,6 +1213,379 @@
         }
       },
       "notes": "驱动 ≥26.0"
+    },
+    {
+      "id": "vllm-ascend-a2-0300",
+      "engine": "vllm",
+      "arch": "cann",
+      "gpu_model": [
+        "*910B*",
+        "*A2*"
+      ],
+      "gpu_model_required": true,
+      "driver_required": true,
+      "driver": ">=25.5.5",
+      "engine_version": "0.30.0",
+      "image": "quay.io/ascend/vllm-ascend:v0.30.0-openeuler",
+      "params": {
+        "env": {
+          "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True"
+        }
+      },
+      "notes": "Atlas A2 · CANN 9.2.1 · v0.30.0"
+    },
+    {
+      "id": "vllm-ascend-a3-0300",
+      "engine": "vllm",
+      "arch": "cann",
+      "gpu_model": [
+        "*910C*",
+        "*A3*",
+        "*9391*",
+        "*9362*"
+      ],
+      "gpu_model_required": true,
+      "driver_required": true,
+      "driver": ">=25.5.5",
+      "engine_version": "0.30.0",
+      "image": "quay.io/ascend/vllm-ascend:v0.30.0-a3-openeuler",
+      "default": true,
+      "params": {
+        "env": {
+          "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True"
+        }
+      },
+      "notes": "Atlas A3 · CANN 9.2.1 · v0.30.0"
+    },
+    {
+      "id": "vllm-ascend-a5-0300",
+      "engine": "vllm",
+      "arch": "cann",
+      "gpu_model": [
+        "*950*",
+        "*A5*"
+      ],
+      "gpu_model_required": true,
+      "driver_required": true,
+      "driver": ">=26.0",
+      "engine_version": "0.30.0",
+      "image": "quay.io/ascend/vllm-ascend:v0.30.0-a5-openeuler",
+      "params": {
+        "env": {
+          "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True"
+        }
+      },
+      "notes": "Atlas A5 · CANN 9.2.1 · v0.30.0"
+    },
+    {
+      "id": "vllm-ascend-a2-0260",
+      "engine": "vllm",
+      "arch": "cann",
+      "gpu_model": [
+        "*910B*",
+        "*A2*"
+      ],
+      "gpu_model_required": true,
+      "driver_required": true,
+      "driver": ">=25.5.5",
+      "engine_version": "0.26.0",
+      "image": "quay.io/ascend/vllm-ascend:v0.26.0rc2-openeuler",
+      "params": {
+        "env": {
+          "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True"
+        }
+      },
+      "notes": "Atlas A2 · CANN 9.1.0 · v0.26.0rc2"
+    },
+    {
+      "id": "vllm-ascend-a3-0260",
+      "engine": "vllm",
+      "arch": "cann",
+      "gpu_model": [
+        "*910C*",
+        "*A3*",
+        "*9391*",
+        "*9362*"
+      ],
+      "gpu_model_required": true,
+      "driver_required": true,
+      "driver": ">=25.5.5",
+      "engine_version": "0.26.0",
+      "image": "quay.io/ascend/vllm-ascend:v0.26.0rc2-a3-openeuler",
+      "params": {
+        "env": {
+          "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True"
+        }
+      },
+      "notes": "Atlas A3 · CANN 9.1.0 · v0.26.0rc2"
+    },
+    {
+      "id": "vllm-ascend-a5-0260",
+      "engine": "vllm",
+      "arch": "cann",
+      "gpu_model": [
+        "*950*",
+        "*A5*"
+      ],
+      "gpu_model_required": true,
+      "driver_required": true,
+      "driver": ">=26.0",
+      "engine_version": "0.26.0",
+      "image": "quay.io/ascend/vllm-ascend:v0.26.0rc2-a5-openeuler",
+      "params": {
+        "env": {
+          "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True"
+        }
+      },
+      "notes": "Atlas A5 · CANN 9.1.0 · v0.26.0rc2"
+    },
+    {
+      "id": "vllm-ascend-a2-0271",
+      "engine": "vllm",
+      "arch": "cann",
+      "gpu_model": [
+        "*910B*",
+        "*A2*"
+      ],
+      "gpu_model_required": true,
+      "driver_required": true,
+      "driver": ">=25.5.5",
+      "engine_version": "0.27.1",
+      "image": "quay.io/ascend/vllm-ascend:v0.27.1rc1-openeuler",
+      "params": {
+        "env": {
+          "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True"
+        }
+      },
+      "notes": "Atlas A2 · CANN 9.1.0 · v0.27.1rc1"
+    },
+    {
+      "id": "vllm-ascend-a3-0271",
+      "engine": "vllm",
+      "arch": "cann",
+      "gpu_model": [
+        "*910C*",
+        "*A3*",
+        "*9391*",
+        "*9362*"
+      ],
+      "gpu_model_required": true,
+      "driver_required": true,
+      "driver": ">=25.5.5",
+      "engine_version": "0.27.1",
+      "image": "quay.io/ascend/vllm-ascend:v0.27.1rc1-a3-openeuler",
+      "params": {
+        "env": {
+          "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True"
+        }
+      },
+      "notes": "Atlas A3 · CANN 9.1.0 · v0.27.1rc1"
+    },
+    {
+      "id": "vllm-ascend-a5-0271",
+      "engine": "vllm",
+      "arch": "cann",
+      "gpu_model": [
+        "*950*",
+        "*A5*"
+      ],
+      "gpu_model_required": true,
+      "driver_required": true,
+      "driver": ">=26.0",
+      "engine_version": "0.27.1",
+      "image": "quay.io/ascend/vllm-ascend:v0.27.1rc1-a5-openeuler",
+      "params": {
+        "env": {
+          "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True"
+        }
+      },
+      "notes": "Atlas A5 · CANN 9.1.0 · v0.27.1rc1"
+    },
+    {
+      "id": "vllm-ascend-a2-0320",
+      "engine": "vllm",
+      "arch": "cann",
+      "gpu_model": [
+        "*910B*",
+        "*A2*"
+      ],
+      "gpu_model_required": true,
+      "driver_required": true,
+      "driver": ">=25.5.5",
+      "engine_version": "0.32.0",
+      "image": "quay.io/ascend/vllm-ascend:v0.32.0rc1-openeuler",
+      "params": {
+        "env": {
+          "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True"
+        }
+      },
+      "notes": "Atlas A2 · CANN 9.2.1 · v0.32.0rc1"
+    },
+    {
+      "id": "vllm-ascend-a3-0320",
+      "engine": "vllm",
+      "arch": "cann",
+      "gpu_model": [
+        "*910C*",
+        "*A3*",
+        "*9391*",
+        "*9362*"
+      ],
+      "gpu_model_required": true,
+      "driver_required": true,
+      "driver": ">=25.5.5",
+      "engine_version": "0.32.0",
+      "image": "quay.io/ascend/vllm-ascend:v0.32.0rc1-a3-openeuler",
+      "params": {
+        "env": {
+          "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True"
+        }
+      },
+      "notes": "Atlas A3 · CANN 9.2.1 · v0.32.0rc1"
+    },
+    {
+      "id": "vllm-ascend-a5-0320",
+      "engine": "vllm",
+      "arch": "cann",
+      "gpu_model": [
+        "*950*",
+        "*A5*"
+      ],
+      "gpu_model_required": true,
+      "driver_required": true,
+      "driver": ">=26.0",
+      "engine_version": "0.32.0",
+      "image": "quay.io/ascend/vllm-ascend:v0.32.0rc1-a5-openeuler",
+      "params": {
+        "env": {
+          "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True"
+        }
+      },
+      "notes": "Atlas A5 · CANN 9.2.1 · v0.32.0rc1"
+    },
+    {
+      "id": "vllm-ascend-a2-0340",
+      "engine": "vllm",
+      "arch": "cann",
+      "gpu_model": [
+        "*910B*",
+        "*A2*"
+      ],
+      "gpu_model_required": true,
+      "driver_required": true,
+      "driver": ">=25.5.5",
+      "engine_version": "0.34.0",
+      "image": "quay.io/ascend/vllm-ascend:v0.34.0rc1-openeuler",
+      "params": {
+        "env": {
+          "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True"
+        }
+      },
+      "notes": "Atlas A2 · CANN 9.3.0 · v0.34.0rc1"
+    },
+    {
+      "id": "vllm-ascend-a3-0340",
+      "engine": "vllm",
+      "arch": "cann",
+      "gpu_model": [
+        "*910C*",
+        "*A3*",
+        "*9391*",
+        "*9362*"
+      ],
+      "gpu_model_required": true,
+      "driver_required": true,
+      "driver": ">=25.5.5",
+      "engine_version": "0.34.0",
+      "image": "quay.io/ascend/vllm-ascend:v0.34.0rc1-a3-openeuler",
+      "params": {
+        "env": {
+          "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True"
+        }
+      },
+      "notes": "Atlas A3 · CANN 9.3.0 · v0.34.0rc1"
+    },
+    {
+      "id": "vllm-ascend-a5-0340",
+      "engine": "vllm",
+      "arch": "cann",
+      "gpu_model": [
+        "*950*",
+        "*A5*"
+      ],
+      "gpu_model_required": true,
+      "driver_required": true,
+      "driver": ">=26.0",
+      "engine_version": "0.34.0",
+      "image": "quay.io/ascend/vllm-ascend:v0.34.0rc1-a5-openeuler",
+      "params": {
+        "env": {
+          "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True"
+        }
+      },
+      "notes": "Atlas A5 · CANN 9.3.0 · v0.34.0rc1"
+    },
+    {
+      "id": "vllm-ascend-a2-0350",
+      "engine": "vllm",
+      "arch": "cann",
+      "gpu_model": [
+        "*910B*",
+        "*A2*"
+      ],
+      "gpu_model_required": true,
+      "driver_required": true,
+      "driver": ">=25.5.5",
+      "engine_version": "0.35.0",
+      "image": "quay.io/ascend/vllm-ascend:v0.35.0rc1-openeuler",
+      "params": {
+        "env": {
+          "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True"
+        }
+      },
+      "notes": "Atlas A2 · CANN 9.3.0 · v0.35.0rc1"
+    },
+    {
+      "id": "vllm-ascend-a3-0350",
+      "engine": "vllm",
+      "arch": "cann",
+      "gpu_model": [
+        "*910C*",
+        "*A3*",
+        "*9391*",
+        "*9362*"
+      ],
+      "gpu_model_required": true,
+      "driver_required": true,
+      "driver": ">=25.5.5",
+      "engine_version": "0.35.0",
+      "image": "quay.io/ascend/vllm-ascend:v0.35.0rc1-a3-openeuler",
+      "params": {
+        "env": {
+          "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True"
+        }
+      },
+      "notes": "Atlas A3 · CANN 9.3.0 · v0.35.0rc1"
+    },
+    {
+      "id": "vllm-ascend-a5-0350",
+      "engine": "vllm",
+      "arch": "cann",
+      "gpu_model": [
+        "*950*",
+        "*A5*"
+      ],
+      "gpu_model_required": true,
+      "driver_required": true,
+      "driver": ">=26.0",
+      "engine_version": "0.35.0",
+      "image": "quay.io/ascend/vllm-ascend:v0.35.0rc1-a5-openeuler",
+      "params": {
+        "env": {
+          "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True"
+        }
+      },
+      "notes": "Atlas A5 · CANN 9.3.0 · v0.35.0rc1"
     },
     {
       "id": "vllm-rocm-rdna4",
@@ -7063,12 +7441,48 @@
       "notes": "驱动 ≥525"
     },
     {
+      "id": "mindie-ascend-a3",
+      "engine": "mindie",
+      "arch": "cann",
+      "gpu_model": [
+        "*910C*",
+        "*A3*",
+        "*9391*",
+        "*9362*"
+      ],
+      "gpu_model_required": true,
+      "driver": ">=25.2",
+      "engine_version": "3.1.0",
+      "image": "swr.cn-south-1.myhuaweicloud.com/ascendhub/mindie:3.1.0-cann9.0.1-torch_npu2.9.0.post4-a3-openeuler24.03_lts-py3.11",
+      "default": true,
+      "params": {},
+      "notes": "Atlas A3，驱动 ≥25.2"
+    },
+    {
+      "id": "mindie-ascend-a3-0300",
+      "engine": "mindie",
+      "arch": "cann",
+      "gpu_model": [
+        "*910C*",
+        "*A3*",
+        "*9391*",
+        "*9362*"
+      ],
+      "gpu_model_required": true,
+      "driver": ">=25.2",
+      "engine_version": "3.0.0",
+      "image": "quay.io/ascend/mindie:3.0.0-800I-A3-py311-openeuler24.03-lts",
+      "params": {},
+      "notes": "Atlas A3，驱动 ≥25.2"
+    },
+    {
       "id": "mindie-ascend-310p",
       "engine": "mindie",
       "arch": "cann",
       "gpu_model": [
         "*310P*"
       ],
+      "gpu_model_required": true,
       "driver": ">=25.2",
       "engine_version": "3.1.0",
       "image": "swr.cn-south-1.myhuaweicloud.com/ascendhub/mindie:3.1.0-cann9.0.1-torch_npu2.9.0.post4-310p-openeuler24.03_lts-py3.11",
@@ -7083,6 +7497,7 @@
       "gpu_model": [
         "*310P*"
       ],
+      "gpu_model_required": true,
       "driver": ">=25.2",
       "engine_version": "3.0.0",
       "image": "quay.io/ascend/mindie:3.0.0-300I-Duo-py311-openeuler24.03-lts",
@@ -7096,6 +7511,7 @@
       "gpu_model": [
         "*310P*"
       ],
+      "gpu_model_required": true,
       "driver": ">=25.0",
       "engine_version": "2.3.1",
       "image": "quay.io/ascend/mindie:2.3.1-300I-Duo-py311-openeuler24.03-lts",

@@ -194,7 +194,8 @@ async def test_locked_workload_does_not_block_tunnel_or_monitor(tmp_path, udocke
         await deployer.remove(spec.name, force=True)
 
 
-async def test_exited_engine_with_orphan_worker_is_not_live(tmp_path):
+@pytest.mark.parametrize("new_group", [False, True])
+async def test_exited_engine_with_orphan_worker_is_not_live(tmp_path, new_group):
     deployer = UDockerDeployer(repo_dir=tmp_path)
     work = deployer.runtime_dir / "exited"
     work.mkdir()
@@ -204,7 +205,12 @@ async def test_exited_engine_with_orphan_worker_is_not_live(tmp_path):
             await deployer._launch(
                 work,
                 lock,
-                [sys.executable, "-c", "import subprocess; subprocess.Popen(['sleep','60']); raise SystemExit(7)"],
+                [
+                    sys.executable,
+                    "-c",
+                    f"import subprocess; subprocess.Popen(['sleep','60'], process_group={0 if new_group else -1}); "
+                    "raise SystemExit(7)",
+                ],
             )
         async with asyncio.timeout(3):
             while (run := _Run.model_validate_json((work / "run.json").read_bytes())).exit_code is None:
@@ -322,3 +328,60 @@ async def test_rebuild_reclaims_lost_alias_instance(tmp_path, udocker_cli):
         assert directories == [second]
     finally:
         await deployer.remove(spec.name, force=True)
+
+
+async def test_ascend_proot_uses_platform_driver_and_runtime_mapping(tmp_path, udocker_cli, monkeypatch):
+    from pathlib import Path
+
+    from llmpod.apps.node.deployers import udocker
+    from llmpod.config.ascend import ASCEND_DRIVER_MOUNTS, ascend_devices
+
+    d = UDockerDeployer(repo_dir=tmp_path / "repo", executable=udocker_cli, exec_mode="P1")
+    _image(d.repo, "v1", b"first")
+    spec = DeploySpec(
+        image="test/service:v1",
+        name="llmpod-cann",
+        labels={"llmpod.ascend-uuids": '["ascend-host-9"]'},
+        runtime="ascend",
+        extra_devices=ascend_devices([0]),
+        driver_mounts=ASCEND_DRIVER_MOUNTS,
+        env={"ASCEND_VISIBLE_DEVICES": "0", "ASCEND_RT_VISIBLE_DEVICES": "0"},
+    )
+    exists, is_dir = Path.exists, Path.is_dir
+    monkeypatch.setattr(Path, "is_dir", lambda p: str(p) == "/usr/local/Ascend/driver/lib64" or is_dir(p))
+    monkeypatch.setattr(Path, "exists", lambda p: str(p) == "/usr/local/Ascend/driver" or exists(p))
+    monkeypatch.setenv("LD_PRELOAD", "/platform/libgomp.so.1")
+
+    def selection(indices, uuids):
+        assert uuids == ["ascend-host-9"]
+        assert indices == [0]
+        return {"ASCEND_VISIBLE_DEVICES": "9,8", "ASCEND_RT_VISIBLE_DEVICES": "1"}
+
+    monkeypatch.setattr(udocker, "udocker_ascend_env", selection)
+    assert d._env()["LD_PRELOAD"] == "/platform/libgomp.so.1"
+    assert "LD_PRELOAD" not in d._env(pull=True)
+    monkeypatch.setenv("LD_PRELOAD", "/other/preload.so:/platform/libgomp.so.1")
+    assert d._env(pull=True)["LD_PRELOAD"] == "/other/preload.so"
+    monkeypatch.delenv("LD_PRELOAD")
+    assert spec.env["ASCEND_RT_VISIBLE_DEVICES"] == "0"
+    work = d.runtime_dir / spec.name
+    try:
+        await d.deploy(spec)
+        assert (work / "shm").is_dir()
+        assert "ASCEND_RT_VISIBLE_DEVICES=1" in (work / "env").read_text()
+        argv, _ = d._run_command(spec, {"Entrypoint": ["bash"]}, work, "id")
+        assert "--volume=/usr/local/Ascend/driver:/usr/local/Ascend/driver" in argv
+        assert f"--volume={work}/shm:/dev/shm" in argv
+        assert "--nvidia" not in argv
+    finally:
+        await d.remove(spec.name, force=True)
+    assert not (work / "shm").exists()
+    for override in (
+        {"extra_devices": []},
+        {"extra_devices": ascend_devices([0]) + ["/dev/other:/dev/other:rwm"]},
+        {"gpus": [0]},
+        {"privileged": True},
+        {"driver_mounts": ["/tmp:/tmp:ro"]},
+    ):
+        with pytest.raises(TaskExecutionError):
+            d._validate_spec(spec.model_copy(update=override))

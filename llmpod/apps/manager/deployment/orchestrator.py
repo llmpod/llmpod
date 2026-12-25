@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from pathlib import PurePosixPath
 from collections import defaultdict
@@ -85,6 +86,7 @@ from llmpod.services.publish_service import ensure_binding, ensure_route, republ
 from llmpod.tunnel.schemas import DeploySpec
 from llmpod.utils.crypto import generate_uuid
 from llmpod.utils.docker_naming import (
+    LABEL_ASCEND_UUIDS,
     LABEL_DEPLOYMENT_ID,
     LABEL_ENGINE_PORT,
     LABEL_ENGINE_TYPE,
@@ -163,6 +165,30 @@ def _build_topology_rows(
     return replicas, engines
 
 
+def _stamp_ascend_devices(inst: InstanceSpec, pool_by_uuid: dict) -> None:
+    """按原 UUID 顺序刷新展示索引和 Docker 物理编号，重启时禁止借用其它设备。"""
+    uuids = inst.assigned_gpu_uuids or []
+    if not uuids or len(set(uuids)) != len(uuids):
+        raise LLMPodValidationError("昇腾设备 UUID 缺失或重复")
+    cards = [pool_by_uuid.get(u) for u in uuids]
+    if any(c is None or c.node_id != inst.assigned_node or c.arch != "cann" for c in cards):
+        raise LLMPodValidationError("分配的昇腾设备已不在目标节点，请重新选卡")
+    indices = [c.index for c in cards]
+    if len(set(indices)) != len(indices):
+        raise LLMPodValidationError("昇腾设备索引重复，请刷新节点后重新选卡")
+    inst.assigned_gpus = indices
+    inst.target_gpu_model = cards[0].name
+    inst.target_driver_version = cards[0].driver_version
+    ids = [c.ascend_phy_id for c in cards]
+    # udocker 与旧节点均未上报物理号，沿用展示索引。
+    if all(i is None for i in ids):
+        inst.ascend_phy_ids = None
+    elif any(i is None or i < 0 for i in ids) or len(set(ids)) != len(ids):
+        raise LLMPodValidationError("昇腾设备物理编号缺失或重复，请刷新节点后重新选卡")
+    else:
+        inst.ascend_phy_ids = ids
+
+
 async def _stamp_assigned_instances(
     db,
     instances: list[InstanceSpec],
@@ -219,6 +245,8 @@ async def _stamp_assigned_instances(
         if tgt is not None:
             inst.target_gpu_model = tgt.name
             inst.target_driver_version = tgt.driver_version
+        if inst.gpu_arch == "cann":
+            _stamp_ascend_devices(inst, pool_by_uuid)
         # AMD：按分配到的卡 UUID 取渲染节点（顺序与 assigned_gpu_uuids 一致；可见性
         # 不注入变量，收窄靠设备直通，见 rocm_device_config）。任一卡缺渲染节点就整体
         # 留 None——按卡过滤会让列表悄悄变短、与分配卡数错位，而引擎侧的 fail-closed
@@ -717,6 +745,10 @@ class DeploymentOrchestrator:
         ]
         if offline:
             raise Conflict(f"原卡已不可用（离线/架构不符/不存在）：{offline}")
+
+        for inst in instances:
+            if inst.gpu_arch == "cann":
+                _stamp_ascend_devices(inst, pool_by_uuid)
 
         # 冲突：原卡被别的部署占用（复用 resolve_gpu_occupancy 的 status-aware 解析，
         # 只算 active 部署；顺带拿到 deployment_name 归因）
@@ -1524,6 +1556,13 @@ def build_run_spec(
     )
     volumes = model_volumes(inst.model_path, inst.mmproj_path) or {}
     adapter.configure_storage(inst, dep.deployment_id, env, volumes)
+    # 复用已有 labels，旧节点的 DeploySpec 禁止未知字段。
+    ascend_labels = {}
+    if device.runtime == "ascend" and inst.assigned_gpu_uuids:
+        uuids = inst.assigned_gpu_uuids
+        if len(uuids) != len(inst.assigned_gpus or []) or len(set(uuids)) != len(uuids):
+            raise LLMPodValidationError("昇腾设备 UUID 数量不匹配或重复")
+        ascend_labels[LABEL_ASCEND_UUIDS] = json.dumps(uuids, separators=(",", ":"))
     return DeploySpec(
         image=image_ref,
         name=deployment_container_name(dep.deployment_id, inst.instance_id),
@@ -1533,6 +1572,7 @@ def build_run_spec(
         gpus=device.gpus,
         volumes=volumes or None,
         labels={
+            **ascend_labels,
             LABEL_MANAGED: "true",
             LABEL_DEPLOYMENT_ID: dep.deployment_id,
             LABEL_INSTANCE_ID: inst.instance_id,

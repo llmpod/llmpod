@@ -35,6 +35,7 @@ class InstanceSpec(BaseModel):
     target_gpu_model: str | None = None  # 目标卡型号（catalog 匹配用）
     target_driver_version: str | None = None  # 目标卡驱动/CANN 版本（catalog 匹配用）
     assigned_gpus: list[int] | None = None
+    ascend_phy_ids: list[int] | None = None  # Docker 昇腾物理设备号，按分配顺序保存
     assigned_gpu_uuids: list[str] | None = None
     # AMD 专用：本次分配到的卡的渲染设备节点（调度盖章时按 assigned_gpu_uuids
     # 从 GPU 池取出）。rocm 的 build_device_config 据此拼 extra_devices，缺则 fail-closed。

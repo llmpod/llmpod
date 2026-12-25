@@ -379,3 +379,14 @@ async def test_sync_gpus_retires_card_that_stopped_reporting():
     await sync_gpus("node-x", [GpuInfo(uuid="card-kept", index=0, name="AMD", vendor="amd", arch="rocm")], db)
 
     assert stale.status == "offline"
+
+
+async def test_sync_ascend_reordered_device_zero():
+    from llmpod.services.node_service import sync_gpus
+
+    gpu = _ExistingGpu("board-chip1", driver_version="25.5.5")
+    gpu.index = 1
+    await sync_gpus(
+        "node-x", [GpuInfo(uuid=gpu.uuid, index=0, arch="cann", name="910C", ascend_phy_id=0)], _FakeSession(rows=[gpu])
+    )
+    assert gpu.index == 0 and gpu.spec["ascend_phy_id"] == 0

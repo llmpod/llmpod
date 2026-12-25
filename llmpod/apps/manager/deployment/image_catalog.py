@@ -377,10 +377,12 @@ def list_entries(
     for e in _category_entries(engine, model_type, include_all=True):
         if arch is not None and e.arch != arch:
             continue
-        if e.gpu_model_required and not gpu_model:
-            continue
-        if e.driver_required and not driver_version:
-            continue
+        # 不带硬件过滤的目录要展示全部昇腾变体，实际部署仍走 resolve_images。
+        if e.arch != "cann" or gpu_model or driver_version:
+            if e.gpu_model_required and not gpu_model:
+                continue
+            if e.driver_required and not driver_version:
+                continue
         if engine_version is not None and e.engine_version != engine_version:
             continue
         ok, _ = _gpu_match(e.gpu_model, gpu_model)
@@ -479,6 +481,33 @@ def explain_unresolved(
     tag = f"@{engine_version}" if engine_version else ""
     if not cands:
         return f"未找到 {engine}/{arch}{tag} 的镜像，请确认 image_tag 是否正确"
+
+    if arch == "cann" and not gpu_model:
+        return f"无法为 {engine}/{arch}{tag} 确定镜像，缺少昇腾芯片型号，请检查节点上报或指定设备。"
+
+    if arch == "cann" and gpu_model == "Ascend910":
+        return (
+            f"无法为 {engine}/{arch}{tag} 确定镜像。节点仅上报 Ascend910，缺少具体芯片型号。"
+            "请检查节点版本和 npu-smi info -t board -i <NPU ID> -c <Chip ID> 的 NPU Name。"
+        )
+
+    if arch == "cann" and gpu_model:
+        # 同版本有多个芯片专用构建。只对当前芯片的构建提示驱动要求。
+        cands = [
+            e
+            for e in cands
+            if _gpu_match(e.gpu_model, gpu_model)[0] and not _gpu_excluded(e.gpu_model_exclude, gpu_model)
+        ]
+        if cands and not driver_version and all(e.driver_required for e in cands):
+            return f"选择 {gpu_model} 的 {engine}/{arch}{tag} 镜像需要驱动版本，请检查节点上报。"
+        if not cands:
+            alternative = pick_entry(
+                engine=engine, arch=arch, gpu_model=gpu_model, driver_version=driver_version, model_type=model_type
+            )
+            msg = f"未找到适配 {gpu_model} 的 {engine}/{arch}{tag} 镜像。"
+            if alternative and alternative.engine_version:
+                return msg + f"可将 image_tag 改为 {alternative.engine_version}。"
+            return msg + "请更换芯片型号或指定兼容的镜像。"
 
     def _fmt_reqs(e: ImageEntry) -> str:
         parts: list[str] = []

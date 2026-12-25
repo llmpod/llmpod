@@ -224,14 +224,14 @@ async def sync_gpus(node_id: str, gpus: list[GpuInfo], db: AsyncSession):
         # 不落键」的原语义；hip_index 为 0 是有效值，照常保留
         spec = {
             key: value
-            for key in ("soc_model", "render_node", "hip_index")
+            for key in ("soc_model", "render_node", "hip_index", "ascend_phy_id")
             if (value := getattr(gpu_info, key)) not in (None, "")
         }
 
         existing = existing_by_uuid.get(gpu_uuid)
 
         if existing:
-            existing.index = gpu_info.index or existing.index
+            existing.index = gpu_info.index
             # 重锚定 node_id 前审计——若原属主是别的节点，告警（uuid 冲突/虚拟化迁移，不再静默过户）
             if existing.node_id != node_id:
                 log.warning("GPU %s re-parenting: node %s -> %s", gpu_uuid, existing.node_id, node_id)

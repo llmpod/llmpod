@@ -1,15 +1,11 @@
 """华为 Ascend NPU 采集器。udocker 读取平台的 npu-smi，Docker 走 DCMI。
 
-udocker 与推理进程共享平台容器，按可见的 Phy-ID 分别上报芯片。
-以下板卡聚合和特权要求仅适用于独立的 Docker 节点容器。
-
-采集单元是一块卡（DCMI 的 ``card_id``，与 ``npu-smi`` 的 NPU ID 一致）。卡内
-多颗芯片（die）的显存按总量求和，利用率/温度取峰值——与本系统 GPU 表「一行
-一块卡」的口径一致。
+两个部署器均按芯片报告独立显存。Docker 还需满足驱动对管理员容器的要求，
+按物理设备号直通，udocker 则在平台已授权的设备中选择 CANN 逻辑编号。
 
 采集指标：
 
-- ``uuid``：板卡出厂序列号（读不到时回退 ``ascend-{card_id}-{name}``）
+- ``uuid``：Docker 单芯片保留序列号，多芯片追加芯片号（读不到时回退 ``ascend-{card_id}-{name}``）
 - ``name`` / ``soc_model``：芯片名（``310P3`` / ``910B4``）
 - ``driver_version``：驱动版本（等同 ``npu-smi`` 的 Software Version）
 - ``temperature`` / ``power_draw_w``
@@ -22,6 +18,7 @@ udocker 与推理进程共享平台容器，按可见的 Phy-ID 分别上报芯�
 
 from __future__ import annotations
 
+from functools import lru_cache
 import logging
 import os
 import re
@@ -31,6 +28,7 @@ import subprocess
 from llmpod.apps.node.collectors.gpu import dcmi
 from llmpod.apps.node.collectors.gpu.base import GpuCollectorBase
 from llmpod.apps.node.collectors.gpu.probe import device_nodes
+from llmpod.config.ascend import ascend_chip_name
 from llmpod.config.settings import settings
 from llmpod.tunnel.schemas.system import GpuInfo
 
@@ -99,7 +97,7 @@ _SOC_NORMALIZE = [
     (re.compile(r"310P\d*", re.IGNORECASE), "310p"),
     (re.compile(r"910B\d*", re.IGNORECASE), "910b"),
     (re.compile(r"910A\d*", re.IGNORECASE), "910a"),
-    (re.compile(r"A3\b", re.IGNORECASE), "a3"),
+    (re.compile(r"(?:910C\d*|A3|9362|9391)\b", re.IGNORECASE), "a3"),
 ]
 
 
@@ -113,7 +111,46 @@ def _normalize_soc(name: str) -> str:
     return name.strip().split()[0].lower()
 
 
-def _visible_devices(nodes: list[str]) -> list[int]:
+def _smi(*args: str) -> str:
+    return subprocess.run(
+        ["npu-smi", "info", *args], capture_output=True, text=True, errors="replace", timeout=8, check=True
+    ).stdout
+
+
+@lru_cache(maxsize=64)
+def _chip_name(board: str, chip: str) -> str:
+    # 25.5.5 的汇总表只写 Ascend910，具体型号在每颗芯片的 NPU Name 里。
+    info = _smi("-t", "board", "-i", board, "-c", chip)
+    match = re.search(r"^\s*NPU Name\s*:\s*(\S+)", info, re.MULTILINE)
+    if not match:
+        raise ValueError("缺少 NPU Name")
+    return ascend_chip_name("Ascend910", match[1])
+
+
+def _smi_mapping() -> dict[tuple[int, int], tuple[int, int]]:
+    """(板卡, 芯片) → (逻辑 ID, 物理 ID)，跳过无编号的 MCU。"""
+    mapping = {}
+    logical_ids, physical_ids = set(), set()
+    for row in _smi("-m").splitlines():
+        fields = row.replace("|", " ").split()
+        if len(fields) < 4 or not all(field.isdecimal() for field in fields[:4]):
+            continue
+        card, chip, logical, physical = map(int, fields[:4])
+        if (card, chip) in mapping or physical in physical_ids or logical in logical_ids:
+            raise ValueError("npu-smi info -m 返回重复的设备映射")
+        mapping[card, chip] = logical, physical
+        logical_ids.add(logical)
+        physical_ids.add(physical)
+    if not mapping:
+        raise ValueError("npu-smi info -m 缺少芯片逻辑编号和物理编号")
+    return mapping
+
+
+def _logical_ids() -> dict[int, int]:
+    return {physical: logical for logical, physical in _smi_mapping().values()}
+
+
+def _visible_devices(nodes: list[str], mapping: dict[int, int] | None = None) -> list[int]:
     """只使用平台直通且本用户能读写的设备，保持平台声明顺序。"""
     allowed = {
         int(match[1])
@@ -130,10 +167,33 @@ def _visible_devices(nodes: list[str]) -> list[int]:
     rt = os.getenv("ASCEND_RT_VISIBLE_DEVICES", "").strip()
     if rt:
         indices = [int(item) for item in rt.split(",")]
-        if len(set(indices)) != len(indices) or not all(0 <= i < len(ids) for i in indices):
+        mapping = mapping or _logical_ids()
+        allowed_logical = {mapping[i]: i for i in ids if i in mapping}
+        if len(set(indices)) != len(indices) or not allowed_logical.keys() >= set(indices):
             raise ValueError("ASCEND_RT_VISIBLE_DEVICES 超出可见设备范围或重复")
-        ids = [ids[i] for i in indices]
+        ids = [allowed_logical[i] for i in indices]
     return ids
+
+
+def _udocker_uuid(physical: int) -> str:
+    return f"ascend-{socket.gethostname()}-{physical}"
+
+
+def udocker_ascend_env(indices: list[int], expected_uuids: list[str] | None = None) -> dict[str, str]:
+    mapping = _logical_ids()
+    visible = _visible_devices(device_nodes(_DAVINCI_NODE_PATTERNS), mapping)
+    if not indices or len(set(indices)) != len(indices) or any(i < 0 or i >= len(visible) for i in indices):
+        raise ValueError("分配的 NPU 索引越界或重复")
+    if expected_uuids is not None and [_udocker_uuid(visible[i]) for i in indices] != expected_uuids:
+        raise ValueError("昇腾设备 UUID 与调度时不一致，请刷新节点后重新选卡")
+    if not mapping.keys() >= set(visible):
+        raise ValueError("npu-smi info -m 未提供全部可见 NPU 的映射")
+    # CANN 要求运行时逻辑 ID 升序（EE2002），平台顺序仍用于选卡和 UUID 校验。
+    logical_ids = sorted(mapping[visible[i]] for i in indices)
+    return {
+        "ASCEND_VISIBLE_DEVICES": ",".join(map(str, visible)),
+        "ASCEND_RT_VISIBLE_DEVICES": ",".join(map(str, logical_ids)),
+    }
 
 
 def _parse_smi(output: str, visible: list[int]) -> list[GpuInfo]:
@@ -144,11 +204,11 @@ def _parse_smi(output: str, visible: list[int]) -> list[GpuInfo]:
     for board, chip in zip(rows, rows[1:]):
         if len(board) != 3 or len(chip) != 3:
             continue
-        card = re.fullmatch(r"\s*\d+\s+(\S+)\s*", board[0])
-        device = re.fullmatch(r"\s*\d+\s+(\d+)\s*", chip[0])
-        if not card or card[1].isdigit() or not device:
+        card = re.fullmatch(r"\s*(\d+)\s+(\S+)\s*", board[0])
+        device = re.fullmatch(r"\s*(\d+)\s+(\d+)\s*", chip[0])
+        if not card or card[2].isdigit() or not device:
             continue
-        phy_id = int(device[1])
+        phy_id = int(device[2])
         if phy_id not in visible:
             continue
         if phy_id in devices:
@@ -162,9 +222,14 @@ def _parse_smi(output: str, visible: list[int]) -> list[GpuInfo]:
             continue
         power, temp, *_ = board[2].split()
         core = chip[2].split()[0]
-        name = card[1]
+        name = card[2]
+        if name == "Ascend910":
+            try:
+                name = _chip_name(card[1], device[1])
+            except (OSError, subprocess.SubprocessError, ValueError) as exc:
+                log.debug("无法查询 NPU %s 芯片 %s 的具体型号：%s", card[1], device[1], exc)
         devices[phy_id] = GpuInfo(
-            uuid=f"ascend-{socket.gethostname()}-{phy_id}",
+            uuid=_udocker_uuid(phy_id),
             index=visible.index(phy_id),
             name=name,
             vendor="ascend",
@@ -190,10 +255,7 @@ def _collect_udocker(nodes: list[str]) -> list[GpuInfo]:
         if not visible:
             log.warning("udocker 没有可读写的 /dev/davinci 数字设备")
             return []
-        result = subprocess.run(
-            ["npu-smi", "info"], capture_output=True, text=True, errors="replace", timeout=8, check=True
-        )
-        return _parse_smi(result.stdout, visible)
+        return _parse_smi(_smi(), visible)
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
         log.warning("udocker 昇腾采集失败，请用节点账号检查 npu-smi info 和可见设备配置：%s", exc)
         return []
@@ -256,59 +318,70 @@ class AscendCollector(GpuCollectorBase):
             log.warning("Ascend NPU collection failed: %s", error)
             return []
 
-        gpus: list[GpuInfo] = []
-        for index, card_id in enumerate(card_ids):
+        # 只在驱动不支持映射 API 时运行一次 npu-smi。下一轮重新查询，不缓存旧卡序。
+        @lru_cache(maxsize=1)
+        def fallback_mapping():
             try:
-                gpus.append(self._collect_card(card_id, index, driver_version))
+                return _smi_mapping()
+            except (OSError, subprocess.SubprocessError, ValueError) as error:
+                log.warning("无法读取昇腾物理设备映射：%s", error)
+                return {}
+
+        def resolve_physical(card: int, chip: int, count: int) -> int:
+            try:
+                return dcmi.get_physical_id(card, chip)
+            except dcmi.DcmiError as exc:
+                if not dcmi.is_degradable(exc):
+                    raise
+                mapping = fallback_mapping()
+                if (card, chip) in mapping:
+                    return mapping[card, chip][1]
+                if not mapping and len(card_ids) == count == 1:
+                    nodes = device_nodes(_DAVINCI_NODE_PATTERNS)
+                    if len(nodes) == 1 and (single := re.fullmatch(r"/dev/davinci(\d+)", nodes[0])):
+                        return int(single[1])
+                raise
+
+        gpus: list[GpuInfo] = []
+        for card_id in card_ids:
+            try:
+                count = dcmi.get_device_count(card_id)
             except dcmi.DcmiError as error:
-                # 单卡失败不影响同机其它卡——驱动偶发单卡异常时仍能上报其余卡
                 log.warning("Ascend card %s collection failed: %s", card_id, error)
+                continue
+            for chip in range(count):
+                try:
+                    physical = resolve_physical(card_id, chip, count)
+                    gpus.append(self._collect_chip(card_id, chip, count, physical, len(gpus), driver_version))
+                except dcmi.DcmiError as error:
+                    log.warning("Ascend card %s chip %s collection failed: %s", card_id, chip, error)
+        if len({g.ascend_phy_id for g in gpus}) != len(gpus) or len({g.uuid for g in gpus}) != len(gpus):
+            log.warning("DCMI 返回重复的物理设备或 UUID，跳过本轮采集")
+            return []
         return gpus
 
-    # ---- 内部辅助 ----
-
-    def _collect_card(self, card_id: int, index: int, driver_version: str) -> GpuInfo:
-        """采集一块卡：卡内各芯片的显存求和、利用率与温度取峰值、功耗求和。"""
-        device_count = dcmi.get_device_count(card_id)
-
-        name = ""
-        used_mb = 0
-        total_mb = 0
-        aicore_pct = 0
-        temperature = 0
-        power_draw_w = 0.0
-
-        for device_id in range(device_count):
-            chip_name = dcmi.get_chip_name(card_id, device_id)
-            if not name:
-                name = chip_name
-
-            device_total_mb, device_used_mb = dcmi.get_memory_mb(card_id, device_id)
-            total_mb += device_total_mb
-            used_mb += device_used_mb
-
-            aicore_pct = max(aicore_pct, self._read_utilization(card_id, device_id))
-            temperature = max(temperature, self._read_temperature(card_id, device_id))
-            power_draw_w += self._read_power_draw_w(card_id, device_id)
-
-        memory_utilization = (used_mb / total_mb * 100) if total_mb > 0 else 0.0
-
+    def _collect_chip(
+        self, card_id: int, chip: int, count: int, physical: int, index: int, driver_version: str
+    ) -> GpuInfo:
+        name = dcmi.get_chip_name(card_id, chip)
+        uuid = self._read_card_uuid(card_id, name)
+        if count > 1:
+            uuid = f"{uuid}-chip{chip}"
+        total_mb, used_mb = dcmi.get_memory_mb(card_id, chip)
         return GpuInfo(
-            uuid=self._read_card_uuid(card_id, name),
+            uuid=uuid,
             index=index,
+            ascend_phy_id=physical,
             name=name,
             vendor=self.vendor,
             arch=self.arch,
-            soc_model=_normalize_soc(name),  # SoC（310P3→310p），写库进 spec jsonb
-            # 显存
+            soc_model=_normalize_soc(name),
             used_vram_gb=round(used_mb / _MB_PER_GB, 2),
             total_vram_gb=round(total_mb / _MB_PER_GB, 2),
-            memory_utilization=round(memory_utilization, 1),
-            # 计算
-            utilization=round(aicore_pct, 1),
-            # 散热/功耗
-            temperature=temperature,
-            power_draw_w=round(power_draw_w, 1),
+            memory_utilization=round(used_mb * 100 / total_mb, 1) if total_mb else 0.0,
+            utilization=round(self._read_utilization(card_id, chip), 1),
+            temperature=self._read_temperature(card_id, chip),
+            power_draw_w=round(self._read_power_draw_w(card_id, chip), 1),
             driver_version=driver_version,
         )
 

@@ -8,6 +8,7 @@ arch_summary / unit_plans / cards 快照 / headroom）、推荐层镜像按实�
 
 from __future__ import annotations
 
+import pytest
 
 from llmpod.apps.manager.deployment.schemas import GpuSelector, Topology
 from llmpod.apps.webserver.routes.admin import deployment as route_mod
@@ -495,3 +496,26 @@ class TestRecommendationImageArch:
         s = _seed(_M, _node("n1"), _amd_card(1, "a1"))
         result = await _inspect(s, engine="sglang")
         assert result["data"]["recommendation"]["image"] == "lmsysorg/sglang:v1.0.0"
+
+
+@pytest.mark.parametrize("engine", ["vllm", "mindie"])
+async def test_cann_preview_resolves_multiple_drivers_by_actual_images(engine):
+    a = _gpu(1, "a", "n1", arch="cann", name="Ascend910_9362", total=64)
+    b = _gpu(2, "b", "n2", arch="cann", name="Ascend910_9362", total=64)
+    a.driver_version, b.driver_version = "25.5.5", "25.5.6"
+    s = _seed(_M, _node("n1"), _node("n2"), a, b)
+    data = (await _inspect(s, engine=engine))["data"]
+    result = data["resolved"]
+    assert result["image"] == data["recommendation"]["image"]
+    assert "-a3-" in result["image"]
+    assert "--enforce-eager" not in result["args"]
+    assert "torch_dtype" not in result["command"]
+
+    b.name = "310P3"
+    data = (await _inspect(s, engine=engine))["data"]
+    assert not data["issues"]
+    result = data["resolved"]
+    assert result["image"] is None and result["command"] is None
+    assert not result["args"]
+    data = (await _inspect(s, engine=engine, gpu_selector=GpuSelector(gpu_uuids=["b"])))["data"]
+    assert "310p" in data["resolved"]["image"]

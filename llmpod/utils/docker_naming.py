@@ -6,6 +6,7 @@ LLMPOD_CONTAINER_PREFIX = "llmpod"
 
 # 容器 label keys：producer（orchestrator 的 build_run_spec）与 cleanup label-filter
 # （orchestrator cleanup_deployment_containers）共享唯一定义处，避免一侧改名另一侧静默失配。
+LABEL_ASCEND_UUIDS = f"{LLMPOD_CONTAINER_PREFIX}.ascend-uuids"
 LABEL_MANAGED = f"{LLMPOD_CONTAINER_PREFIX}.managed"
 LABEL_DEPLOYMENT_ID = f"{LLMPOD_CONTAINER_PREFIX}.deployment-id"
 LABEL_INSTANCE_ID = f"{LLMPOD_CONTAINER_PREFIX}.instance-id"

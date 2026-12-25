@@ -38,6 +38,7 @@ from typing import Any, Callable
 from llmpod.tunnel.schemas.engine import engine_health_path
 from llmpod.apps.manager.deployment.engine.base import EngineAdapter
 from llmpod.apps.manager.deployment.schemas import DeviceConfig, EngineConfig, InstanceSpec, Topology
+from llmpod.config.ascend import ASCEND_DRIVER_MOUNTS, ascend_devices
 from llmpod.config.enums import ModelType
 from llmpod.config.operations import OPENAI_CHAT
 from llmpod.core.exceptions import LLMPodValidationError
@@ -241,19 +242,37 @@ def _env_sources(engine_version: str | None) -> tuple[str, ...]:
 _TORCH_INSTALL_PATH = "/usr/local/lib64/python3.11/site-packages/torch"
 
 
-def _bootstrap_script(conf: dict, model_path: str, engine_version: str | None = None) -> str:
+def _needs_fp16_patch(instance: InstanceSpec) -> bool:
+    model = (instance.target_gpu_model or "").upper()
+    return not model or "310P" in model or "300I" in model
+
+
+def _bootstrap_script(conf: dict, instance: InstanceSpec, engine_version: str | None = None) -> str:
     """渲染落盘 config.json 并拉起 daemon 的 bash 脚本（``bash -c`` 的脚本体）。"""
     payload = json.dumps(conf, indent=2, ensure_ascii=False)
+    # 310P / 300I 需要改写 bf16。无型号的旧部署保持原模板，A3 保留模型原始配置。
+    if _needs_fp16_patch(instance):
+        platform_setup = (
+            f'sed -i \'s/"torch_dtype": *"bfloat16"/"torch_dtype": "float16"/\' '
+            f"{shlex.quote(str(instance.model_path) + '/config.json')} 2>/dev/null || true\n"
+        )
+    elif re.search(r"910C|(?:A3|9362|9391)\b", instance.target_gpu_model or "", re.IGNORECASE):
+        # A3 在 PRoot 下初始化八个分词进程耗时过长。默认 1000 连接还会创建约 3000 个
+        # RunEP 线程，频繁系统调用挤占 PRoot 跟踪进程，导致生成请求超时。
+        platform_setup = (
+            'if [[ "$container_execmode" == P[12] ]]; then\n'
+            """  sed -i -e 's/"tokenizerProcessNumber": 8,/"tokenizerProcessNumber": 1,/' """
+            f"""-e 's/"maxLinkNum": 1000,/"maxLinkNum": 32,/' {_CONF_PATH}\n"""
+            "fi\n"
+        )
+    else:
+        platform_setup = ""
     script = (
         "set -e\n"
         "mkdir -p /tmp/llmpod-mindie\n"
         f"cat > {_CONF_PATH} <<'{_HEREDOC_TAG}'\n{payload}\n{_HEREDOC_TAG}\n"
         f"chmod 640 {_CONF_PATH}\n"
-        # 310P 不支持 bfloat16（真机实测：daemon 在模型加载期 NotImplementedError 崩溃），
-        # Qwen 系官方权重 bf16 落盘——幂等改写模型 config.json 为 fp16（已是 fp16 则无操作）。
-        # 模型卷 rw 挂载可写；意外只读时 || true 吸收，daemon 会以原始报错暴露
-        f'sed -i \'s/"torch_dtype": *"bfloat16"/"torch_dtype": "float16"/\' '
-        f"{shlex.quote(model_path + '/config.json')} 2>/dev/null || true\n"
+        + platform_setup
         + "".join(f"{s}\n" for s in _env_sources(engine_version))
         # source 链会把 PYTORCH_INSTALL_PATH 覆盖成多行脏值（见 _TORCH_INSTALL_PATH
         # 注释），空值兜底拦不住非空的脏值——不信任探测结果，直接覆写并把 torch/lib
@@ -285,7 +304,7 @@ def _json_escape(value: str | None) -> str:
 
 
 class MindIEAdapter(EngineAdapter):
-    """MindIE 适配器（昇腾 NPU，310P 家族验收）。"""
+    """MindIE 适配器（昇腾 NPU，310P / Atlas A3）。"""
 
     supported_formats = ["safetensors"]
     supported_gpu_archs = ["cann"]
@@ -358,25 +377,12 @@ class MindIEAdapter(EngineAdapter):
         if gpu_arch == "cann":
             # 与 VLLMAdapter 的 cann 分支同构：ascend runtime + /dev/davinci* 直通 +
             # 宿主 driver/dcmi 只读挂载（gpus=None，不走 nvidia device_requests）
-            npu_ids = list(instance.assigned_gpus or [0])
+            npu_ids = list(instance.ascend_phy_ids or instance.assigned_gpus or [0])
             return DeviceConfig(
                 runtime="ascend",
                 gpus=None,
-                driver_mounts=[
-                    "/usr/local/Ascend/driver/lib64:/usr/local/Ascend/driver/lib64:ro",
-                    "/usr/local/Ascend/driver/version.info:/usr/local/Ascend/driver/version.info:ro",
-                    "/usr/local/dcmi:/usr/local/dcmi:ro",
-                    "/usr/local/bin/npu-smi:/usr/local/bin/npu-smi:ro",
-                    "/etc/ascend_install.info:/etc/ascend_install.info:ro",
-                ],
-                extra_devices=(
-                    [f"/dev/davinci{i}:/dev/davinci{i}:rwm" for i in npu_ids]
-                    + [
-                        "/dev/davinci_manager:/dev/davinci_manager:rwm",
-                        "/dev/devmm_svm:/dev/devmm_svm:rwm",
-                        "/dev/hisi_hdc:/dev/hisi_hdc:rwm",
-                    ]
-                ),
+                driver_mounts=ASCEND_DRIVER_MOUNTS,
+                extra_devices=ascend_devices(npu_ids),
                 privileged=False,
                 cap_add=[],
             )
@@ -438,7 +444,7 @@ class MindIEAdapter(EngineAdapter):
         # 2.x 与 3.x 出厂模板键集差异过大，各以自己的模板为基线（见 _CONF_2XX_VERSIONS）
         if engine_version in _CONF_2XX_VERSIONS:
             conf = _conf_2xx(instance, port, world, served)
-            return [_bootstrap_script(conf, str(instance.model_path), engine_version), "bash"]
+            return [_bootstrap_script(conf, instance, engine_version), "bash"]
         # 出厂模板**全量键集**，只覆写平台管控项（真机核验教训：ConfigManager 按
         # 模板逐键取值，省略的键内部合并成 null，读到布尔键直接 type_error.302 崩溃，
         # 故 TLS 证书路径等惰性键也原样保留——TLS 三开关关闭时它们不被使用）。
@@ -563,7 +569,7 @@ class MindIEAdapter(EngineAdapter):
             },
             "EnableDynamicAdjustTimeoutConfig": False,
         }
-        return [_bootstrap_script(conf, str(instance.model_path), engine_version), "bash"]
+        return [_bootstrap_script(conf, instance, engine_version), "bash"]
 
     def command_run_argv(
         self,
@@ -593,8 +599,9 @@ class MindIEAdapter(EngineAdapter):
             (f'"worldSize": {len(inst.assigned_gpus or [0])},', '"worldSize": {tp},'),
             (f'"modelName": {served},', '"modelName": "{served_model_name_json}",'),
             (f'"modelWeightPath": {json.dumps(path, ensure_ascii=False)},', '"modelWeightPath": "{model_path_json}",'),
-            (shlex.quote(path + "/config.json"), "{model_path}/config.json"),
         ]
+        if _needs_fp16_patch(inst):
+            subs.append((shlex.quote(path + "/config.json"), "{model_path}/config.json"))
         for old, new in subs:
             if script.count(old) != 1:
                 raise LLMPodValidationError(f"MindIE 引导脚本形态变化，无法反推完整启动命令：{old!r}")
@@ -638,4 +645,9 @@ def _platform_templates() -> frozenset[str]:
         templates.add(template.replace('source "$f" 2>/dev/null || true', 'source "$f"'))
         if version == "3.1.0":
             templates.add(template.replace(_ASCENDNPU_IR_ENV + "\n", ""))
+        # 识别新旧配置的三种脚本形态，跨型号/版本重调度时按实际硬件重新生成。
+        for model in ("Ascend910_9362", "910B4"):
+            target = inst.model_copy(update={"target_gpu_model": model})
+            args = adapter.generate_start_args(target, Topology(), {}, engine_version=version)
+            templates.add(adapter.command_template(args, target).strip())
     return frozenset(templates)

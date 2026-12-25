@@ -227,7 +227,9 @@ class TestPlatformGeneratedCommandIgnored:
     def test_edited_mindie_template_is_preserved(self):
         template = self._stale_3x_template().replace('"maxBatchSize": 200', '"maxBatchSize": 16')
         dep = self._dep(template, image=None, image_tag="3.1.0")
-        spec = orch_mod.build_run_spec(dep, SimpleNamespace(), self._inst())
+        inst = self._inst()
+        inst.target_gpu_model = "310P3"
+        spec = orch_mod.build_run_spec(dep, SimpleNamespace(), inst)
         assert _conf_from_script(spec.args[0])["BackendConfig"]["ScheduleConfig"]["maxBatchSize"] == 16
 
     def test_explicit_mindie_image_selects_its_own_config(self):
@@ -281,6 +283,7 @@ class TestPlatformGeneratedCommandIgnored:
 
 class TestModelVolumes:
     """模型卷口径：单文件权重挂所在目录（配套件 mmproj/分片随目录进容器）。"""
+
     def test_dir_mounts_itself(self):
         assert orch_mod.model_volumes("/data/models/m-abc") == {"/data/models/m-abc": "/data/models/m-abc"}
 
@@ -345,3 +348,111 @@ def test_custom_command_preserves_version_when_selecting_entrypoint():
     entrypoint, args = VersionedAdapter().command_run_argv("fake-serve --serve", "nvidia", engine_version="1.0")
     assert entrypoint == ["serve-legacy"]
     assert args == ["--serve"]
+
+
+@pytest.mark.parametrize(
+    ("engine", "tag", "image_part"),
+    [
+        ("mindie", "3.1.0", "post4-a3-openeuler"),
+        ("mindie", "3.0.0", "3.0.0-800I-A3"),
+        ("vllm", "0.23.0", "v0.23.0rc1-a3"),
+        ("vllm", "0.30.0", "v0.30.0-a3-openeuler"),
+        ("vllm", "0.35.0", "v0.35.0rc1-a3-openeuler"),
+    ],
+)
+def test_a3_udocker_spec(tmp_path, engine, tag, image_part):
+    from llmpod.apps.node.deployers.udocker import UDockerDeployer
+
+    dep = SimpleNamespace(deployment_id="dep-a3", engine=engine, spec={"image_tag": tag})
+    inst = InstanceSpec(
+        instance_id="i1",
+        assigned_node="lab",
+        assigned_gpus=[1],
+        model_path="/model",
+        gpu_arch="cann",
+        target_gpu_model="Ascend910_9362",
+        target_driver_version="25.5.5",
+    )
+    spec = orch_mod.build_run_spec(dep, SimpleNamespace(), inst)
+    assert image_part in spec.image and "310p" not in spec.image
+    assert spec.gpus is None and spec.runtime == "ascend"
+    assert UDockerDeployer(repo_dir=tmp_path, exec_mode="P1")._validate_spec(spec) == [1]
+    if engine == "mindie":
+        assert "torch_dtype" not in spec.args[0]
+        assert "container_execmode" in spec.args[0]
+        adapter = orch_mod.get_adapter(engine)
+        assert adapter.is_platform_generated_command(adapter.command_template(spec.args, inst))
+
+
+@pytest.mark.parametrize("engine", ["mindie", "vllm"])
+async def test_ascend_docker_maps_chips_and_rechecks_before_create(engine, monkeypatch):
+    from unittest.mock import AsyncMock, Mock
+    from llmpod.apps.node.deployers import ascend, docker
+    from llmpod.apps.node.exceptions import TaskExecutionError
+    from llmpod.apps.manager.deployment.schemas import DeploymentConfig, GpuCandidate
+    from llmpod.config.ascend import ascend_devices
+
+    cards = [
+        GpuCandidate(
+            uuid=f"board-chip{i}",
+            node_id="lab",
+            index=i,
+            ascend_phy_id=8 + i,
+            arch="cann",
+            name="Ascend910_9362",
+            driver_version="25.5.5",
+            total_vram_gb=64,
+            status="online",
+        )
+        for i in range(2)
+    ]
+    monkeypatch.setattr(orch_mod.deployment_service, "allocate_unique_port", AsyncMock(return_value=8000))
+    inst = InstanceSpec(
+        instance_id="i1",
+        assigned_node="lab",
+        assigned_gpus=[1, 0],
+        tp=2,
+        assigned_gpu_uuids=["board-chip1", "board-chip0"],
+    )
+    model = SimpleNamespace(model_type="llm", name="m", architecture=None, source="huggingface", mmproj_file=None)
+    config = DeploymentConfig(topology={"tp": 2})
+    await orch_mod._stamp_assigned_instances(
+        None,
+        [inst],
+        adapter=orch_mod.get_adapter(engine),
+        model=model,
+        config=config,
+        gpu_pool=cards,
+        arch="cann",
+        util=0.9,
+        local_taken={},
+    )
+    dep = SimpleNamespace(deployment_id="dep", engine=engine, spec=config.model_dump())
+    spec = orch_mod.build_run_spec(dep, model, inst)
+    assert spec.extra_devices == ascend_devices([9, 8])
+    assert ascend.assigned_uuids(spec) == inst.assigned_gpu_uuids
+    monkeypatch.setattr(ascend.AscendCollector, "collect", lambda self: cards)
+    monkeypatch.setattr(docker, "_get_client", Mock())
+    deployer = docker.DockerDeployer()
+    create = Mock()
+    monkeypatch.setattr(deployer, "_create_or_replace", create)
+    await deployer.deploy(spec)
+    assert create.call_args.args[1]["devices"] == ascend_devices([9, 8])
+    cards[0].ascend_phy_id = 7
+    with pytest.raises(TaskExecutionError, match="UUID"):
+        await deployer.deploy(spec)
+    assert create.call_count == 1
+
+
+def test_ascend_label_legacy_and_invalid_identity():
+    from llmpod.apps.node.deployers.ascend import assigned_uuids
+    from llmpod.apps.node.exceptions import TaskExecutionError
+    from llmpod.tunnel.schemas import DeploySpec
+    from llmpod.utils.docker_naming import LABEL_ASCEND_UUIDS
+
+    spec = DeploySpec(name="legacy", image="test", runtime="ascend")
+    assert assigned_uuids(spec) is None
+    for raw in ("invalid", "null", "[]", '[""]', '["a","a"]', '[1]'):
+        spec.labels = {LABEL_ASCEND_UUIDS: raw}
+        with pytest.raises(TaskExecutionError, match="UUID"):
+            assigned_uuids(spec)

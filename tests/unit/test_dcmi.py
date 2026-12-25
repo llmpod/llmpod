@@ -294,3 +294,26 @@ def test_query_raises_on_driver_error(fake_functions):
     with pytest.raises(dcmi.DcmiError) as excinfo:
         dcmi.get_temperature(8, 0)
     assert excinfo.value.code == -8006
+
+
+def test_ascend_chip_and_phy_id(fake_functions):
+    def info(card, chip, out):
+        out._obj.chip_name = b"Ascend910"
+        out._obj.npu_name = b"9362"
+        return 0
+
+    def logic(out, card, chip):
+        assert (card, chip) == (4, 1)
+        out._obj.value = 1
+        return 0
+
+    def phy(logical, out):
+        assert logical == 1
+        out._obj.value = 9
+        return 0
+
+    fake_functions.update(
+        dcmi_get_device_chip_info_v2=info, dcmi_get_device_logic_id=logic, dcmi_get_device_phyid_from_logicid=phy
+    )
+    assert dcmi.get_chip_name(4, 1) == "Ascend910_9362"
+    assert dcmi.get_physical_id(4, 1) == 9

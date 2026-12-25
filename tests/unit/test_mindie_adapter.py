@@ -630,3 +630,53 @@ class TestCapabilityExposure:
         assert MindIEAdapter.protected_flags == ["--config-file"]
         assert MindIEAdapter.param_suggestions == []
         assert MindIEAdapter.memory_utilization_flag == ""
+
+
+@pytest.mark.parametrize(("mode", "count"), [("P1", 1), ("P2", 1), ("", 8)])
+def test_a3_bootstrap_keeps_model_config_and_limits_proot_tokenizers(adapter, tmp_path, mode, count):
+    import os
+    import subprocess
+
+    from llmpod.apps.manager.deployment.engine.mindie import _TOOLKIT_ENV
+
+    model = tmp_path / "model"
+    model.mkdir()
+    weights_config = model / "config.json"
+    weights_config.write_text('{"torch_dtype": "bfloat16"}')
+    inst = InstanceSpec(model_path=str(model), target_gpu_model="Ascend910_9362", gpu_arch="cann")
+    script, _ = adapter.generate_start_args(inst, Topology(), {}, engine_version="3.1.0")
+    prepare, separator, _ = script.partition(_TOOLKIT_ENV)
+    assert separator
+    work = tmp_path / "mindie"
+    subprocess.run(
+        ["bash", "-c", prepare.replace("/tmp/llmpod-mindie", str(work))],
+        check=True,
+        env={**os.environ, "container_execmode": mode},
+    )
+    config = json.loads((work / "config.json").read_text())
+    assert config["BackendConfig"]["tokenizerProcessNumber"] == count
+    assert config["ServerConfig"]["maxLinkNum"] == (32 if mode else 1000)
+    assert weights_config.read_text() == '{"torch_dtype": "bfloat16"}'
+
+
+@pytest.mark.parametrize("version", ["2.3.1", "3.0.0", "3.1.0"])
+@pytest.mark.parametrize(
+    ("model", "fp16", "limit"),
+    [
+        ("310P3", True, False),
+        ("Atlas 300I Duo", True, False),
+        ("910B4", False, False),
+        ("950DT", False, False),
+        ("Ascend910_9391", False, True),
+        ("910C", False, True),
+        ("Atlas 800I A3", False, True),
+    ],
+)
+def test_bootstrap_by_family(adapter, version, model, fp16, limit):
+    inst = InstanceSpec(model_path="/model", target_gpu_model=model, gpu_arch="cann")
+    args = adapter.generate_start_args(inst, Topology(), {}, engine_version=version)
+    assert ("torch_dtype" in args[0]) == fp16
+    assert ("container_execmode" in args[0]) == limit
+    template = adapter.command_template(args, inst)
+    assert adapter.is_platform_generated_command(template)
+    assert not adapter.is_platform_generated_command(template + "\necho user")
