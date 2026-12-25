@@ -83,6 +83,10 @@ def collect_gpu_info() -> list[GpuInfo]:
     """
     global _gpu_cache, _gpu_cache_ts
 
+    from llmpod.config.settings import settings
+
+    if settings.node_cpu_only:
+        return []
     now = time.time()
     # 注意：用 _gpu_cache_ts > 0 而非 _gpu_cache 真值判断命中，
     # 否则空结果（无 GPU）会让缓存永远失效，每次 heartbeat 都重新采集。

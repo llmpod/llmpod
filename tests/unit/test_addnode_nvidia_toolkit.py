@@ -145,6 +145,10 @@ def _run_bootstrap(
         'printf "%s\\n" "$*" >> "$MOCK_LOG"\nexit 0\n',
     )
     values = {
+        "addnode_ui": TEMPLATE.with_name("addnode_ui.sh").read_text(),
+        "network_mode": "direct",
+        "alternate_token": "alternate-test-token",
+        "bootstrap_token": "bootstrap-test-token",
         "node_token": "test-token",
         "manager_ws_url": "ws://manager.example:8080",
         "manager_ws_candidates": "'ws://manager.example.example:8080/ws/node' 'ws://10.0.0.5:8080/ws/node'",
@@ -276,9 +280,10 @@ def test_invalid_node_name_stops_before_container_actions(tmp_path):
 def test_interactive_node_name_accepts_default_or_edit(tmp_path, answer, expected):
     if not shutil.which("script"):
         pytest.skip("需要 script 命令模拟终端")
-    result, calls = _run_bootstrap(tmp_path, gpu_works=True, prompt_input=answer + "\n" * 7)
+    keys = "u\x1b[H\x0b" + answer + "\n" if answer else ""
+    result, calls = _run_bootstrap(tmp_path, gpu_works=True, prompt_input=keys + "\n\n\n")
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "节点名称（默认值: cloned-host，回车确认）" in result.stdout
+    assert "节点名称" in result.stdout and "cloned-host" in result.stdout
     assert any(call.startswith("run -d") and f"-e LLMPOD_NODE_NAME={expected}" in call for call in calls)
 
 
@@ -316,3 +321,15 @@ def test_cdi_specs_generated_and_cached(tmp_path):
     subprocess.run(["/bin/bash", "-c", script], env=env, capture_output=True, text=True, timeout=10)
     assert calls.read_text().count("cdi generate") == 2
     assert (cdi / ".driver-version").read_text().strip() == "580.200.00"
+
+
+def test_switch_to_tunnel_in_terminal(tmp_path):
+    if not shutil.which("script"):
+        pytest.skip("需要 script 命令模拟终端")
+    result, calls = _run_bootstrap(tmp_path, gpu_works=True, prompt_input="\x1b[Bu\x1b[C\n\n\n\n")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "多机 PP" in result.stdout and "4/4  安装节点" in result.stdout
+    assert "\x1b[?1049h" not in result.stdout
+    run = next(call for call in calls if call.startswith("run -d"))
+    assert "LLMPOD_NODE_NETWORK_MODE=tunnel" in run
+    assert "LLMPOD_NODE_BOOTSTRAP_TOKEN=alternate-test-token" in run

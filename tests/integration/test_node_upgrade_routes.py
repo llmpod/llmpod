@@ -7,6 +7,7 @@ dispatch monkeypatch 路由模块命名空间符号）。
 from __future__ import annotations
 
 from httpx import AsyncClient
+import pytest
 
 import llmpod
 from llmpod.app import app
@@ -19,6 +20,7 @@ from llmpod.db import get_db
 from llmpod.models.gpu import Gpu
 from llmpod.models.instance import Instance
 from llmpod.models.node import Node
+from llmpod.models.model_deployment import ModelDeployment
 
 _admin = admin_session()
 
@@ -177,6 +179,47 @@ class TestUpgradeBatch:
 
 
 class TestDeleteEndpoint:
+    @pytest.mark.parametrize("selector", [None, {"node_id": "n1"}, {"node_ids": ["n2", "n1"]}, {"gpu_uuids": ["gpu1"]}])
+    async def test_udocker_deployment_blocks_delete(self, client, monkeypatch, selector):
+        session = FakeSession()
+        node = _node()
+        node.capabilities = ["udocker", "udocker_uninstall"]
+        session.preload(node)
+        session.preload(Gpu(uuid="gpu1", node_id="n1"))
+        session.preload(ModelDeployment(deployment_id="d1", cluster_id=1, name="Qwen", spec={"gpu_selector": selector}))
+        if selector is None:
+            session.preload(_instance(status=InstanceStatus.STOPPED))
+        _setup(client, session, monkeypatch)
+        response = await client.post("/api/v1/admin/nodes/n1/delete")
+        assert response.status_code == 409 and "Qwen" in response.text
+        assert session.all(Node) == [node]
+
+    @pytest.mark.parametrize("outcome", ["offline", "legacy", "timeout", "failure", "success"])
+    async def test_udocker_delete_requires_ack(self, client, monkeypatch, outcome):
+        from unittest.mock import AsyncMock
+        from llmpod.apps.manager import dispatch
+        from llmpod.services import node_service
+
+        session = FakeSession()
+        node = _node()
+        node.capabilities = ["udocker"] if outcome == "legacy" else ["udocker", "udocker_uninstall"]
+        session.preload(node)
+        _setup(client, session, monkeypatch)
+        send = AsyncMock(return_value=outcome == "success", side_effect=TimeoutError if outcome == "timeout" else None)
+        tombstone = AsyncMock()
+        monkeypatch.setattr(dispatch, "node_online", lambda nid: outcome != "offline")
+        monkeypatch.setattr(dispatch, "uninstall_udocker_node", send)
+        monkeypatch.setattr(node_service, "set_node_tombstone", tombstone)
+        response = await client.post("/api/v1/admin/nodes/n1/delete")
+        if outcome == "success":
+            assert response.status_code == 200 and response.json()["data"]["cleaned"]
+            tombstone.assert_awaited_once_with("n1")
+        else:
+            assert response.status_code == 409
+            assert session.all(Node) == [node]
+            tombstone.assert_not_awaited()
+        assert send.await_count == int(outcome not in {"offline", "legacy"})
+
     async def test_delete_not_found(self, client: AsyncClient):
         session = FakeSession()
         _setup(client, session, None)

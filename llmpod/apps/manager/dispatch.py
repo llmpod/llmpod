@@ -17,7 +17,9 @@ webserver 自有 OUT 模型（``apps/webserver/schemas/orchestration.py``）仍�
 
 from __future__ import annotations
 
+import asyncio
 import logging
+from uuid import uuid4
 
 import llmpod
 from pydantic import BaseModel, Field
@@ -120,6 +122,29 @@ async def send_node_upgrade(
     except (NodeOffline, RemoteError) as e:
         return False, f"下发失败: {_wrap_rpc_error(e, node_id)}"
     return True, None
+
+
+async def uninstall_udocker_node(node_id: str, timeout: float) -> bool:
+    """只接受本次请求在原控制连接上返回的卸载结果。断连不能替代回执。"""
+    _, node = _require_node(node_id)
+    channel = node.channel
+    method = "$node_decommission_ack"
+    if method in channel.notification_handlers:
+        raise LLMPodError("节点正在注销")
+    request = uuid4().hex
+    result = asyncio.get_running_loop().create_future()
+
+    async def received(params):
+        if params.get("request") == request and not result.done():
+            result.set_result(params.get("cleaned") is True)
+
+    channel.on_notification(method, received)
+    try:
+        async with asyncio.timeout(timeout):
+            await channel.send_notification("$node_decommission", {"request": request})
+            return await result
+    finally:
+        channel.notification_handlers.pop(method, None)
 
 
 async def send_node_decommission(node_id: str) -> None:

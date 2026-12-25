@@ -50,7 +50,11 @@ paths() {
         old_models=$(saved LLMPOD_MODEL_STORE_DIR)
         store=${repo:-${old_repo:-$root/udocker}}
         model=${models:-${old_models:-$root/models}}
-        echo "检测到已有节点，将核对身份并复用 $root。"
+        if [[ -s $root/data/node_id ]]; then
+            echo "检测到已有节点，将核对身份并复用 $root。"
+        else
+            echo "保留模型和镜像，重新下载节点程序。"
+        fi
     elif [[ -d $root && ! -f $root/tmp/install/pending && ${LLMPOD_REFRESH_RUNTIME:-0} != 1 ]]; then
         if unfinished_install; then
             echo "检测到未完成的安装，将在 $root 重新下载安装包。"
@@ -85,34 +89,43 @@ paths() {
     done
     [[ $root/ != "$store/"* && $root/ != "$model/"* && $store/ != "$model/"* && $model/ != "$store/"* ]]
 }
-interactive=0
+NODE_NAME=${LLMPOD_NODE_NAME:-$(hostname)}
+NODE_IP='{{node_ip}}'
+NODE_IP=${NODE_IP:-${LLMPOD_NODE_ADVERTISE_IP:-}}
+CLUSTER_ID='{{cluster_id}}'
+NETWORK_MODE='{{network_mode}}'
+ALTERNATE_TOKEN='{{alternate_token}}'
+CPU_ONLY=0
 if [[ -t 1 && -z ${LLMPOD_BOOTSTRAP_ASSUME_YES:-} ]] && { exec 3<>/dev/tty; } 2>/dev/null; then
-    interactive=1
+{{addnode_ui}}
     echo '请选择可持久保存的目录。'
-    bind '"\e":"\C-u\C-m"' 2>/dev/null || true
+    store=${repo:-$root/udocker}
+    model=${models:-$root/models}
+    paths || echo "请检查目录 $root 和安装身份。" >&2
+    while :; do
+        recovering=0
+        if [[ -s $root/data/node_id && -f $root/.env && ! -L $root/.env ]]; then
+            echo '已有节点沿用登记时的身份和接入配置。'
+            recovering=1
+            NETWORK_MODE=$(saved LLMPOD_NODE_NETWORK_MODE)
+            NETWORK_MODE=${NETWORK_MODE:-direct}
+            NODE_NAME=$(saved LLMPOD_NODE_NAME)
+            NODE_NAME=${NODE_NAME:-$(hostname)}
+            NODE_IP=$(saved LLMPOD_NODE_ADVERTISE_IP)
+        fi
+        ui_run udocker "$recovering" <&3
+        repo=$store models=$model
+        if paths; then break; fi
+        echo "目录冲突或不可用，请检查绝对路径和安装身份 $root。" >&2
+    done
+    exec 3>&-
+else
+    paths || fail "目录冲突或不可用，请检查绝对路径和安装身份 $root。"
 fi
-while :; do
-    valid=1
-    paths || { valid=0; echo "目录冲突或不可用，请检查绝对路径和安装身份 $root。" >&2; }
-    if (( !interactive )); then (( valid )) || exit 1; break; fi
-    printf '\n╭─ ◇ 安装配置 ──────────────────────────╮\n│  1 安装目录  %s\n│  2 镜像目录  %s\n│  3 模型目录  %s\n╰──────────────────────────────────────╯\n' "$root" "${store:-$root/udocker}" "${model:-$root/models}"
-    read -rsn1 -p '[↵] 回车开始安装  [u] 修改  [^C] 退出 ' key <&3
-    echo
-    if [[ -z $key && $valid == 1 ]]; then break; fi
-    [[ $key == [uU] ]] || continue
-    read -rsn1 -p '选择目录 [1/2/3] ' key <&3
-    echo
-    case $key in
-        1) field=root; value=$root ;;
-        2) field=repo; value=${store:-$root/udocker} ;;
-        3) field=models; value=${model:-$root/models} ;;
-        *) continue ;;
-    esac
-    read -er -i "$value" -p '完整路径 [Esc 取消] ' answer <&3
-    if [[ $answer == / ]]; then echo '请使用独立目录。'; continue; fi
-    if [[ $answer ]]; then printf -v "$field" '%s' "${answer%/}"; fi
-done
-if (( interactive )); then exec 3>&-; fi
+[[ $NODE_NAME =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,254}$ ]] || fail '节点名称格式无效。'
+[[ $NODE_IP != *[$'\n\r']* ]] || fail '节点 IP 不能包含换行。'
+export LLMPOD_INSTALL_NAME=$NODE_NAME LLMPOD_INSTALL_IP=$NODE_IP
+export LLMPOD_INSTALL_MODE=$NETWORK_MODE LLMPOD_INSTALL_CPU=$CPU_ONLY
 export LLMPOD_UDOCKER_REPO_DIR="$store" LLMPOD_MODEL_STORE_DIR="$model"
 [[ $root == /* && ! -L $root ]] || fail '请使用绝对路径且不要将安装目录设为符号链接。'
 # New intermediate directories must be traversable after dropping root.
@@ -230,6 +243,8 @@ echo "LLMPod 安装目录 $LLMPOD_HOME，运行 UID $EUID"
 version='{{node_version}}'
 base='{{release_url}}'
 refresh=${LLMPOD_REFRESH_RUNTIME:-0}
+# 未登记或旧版本已注销的节点始终拉取当前发布，即使版本号相同。
+if [[ -x $entry && ! -s data/node_id ]]; then refresh=1; fi
 step() { printf '[%s/5] %s\n' "$1" "$2"; }
 if [[ -x $entry && $refresh != 1 || -f tmp/install/pending ]]; then
     echo "检查已有安装和运行权限"
@@ -248,6 +263,7 @@ if ! flock -n 9; then
     fail '节点正在运行。日常升级请使用管理端的升级按钮。'
 fi
 repo=$LLMPOD_UDOCKER_REPO_DIR
+[[ ! -e data/decommission-pending ]] || fail "节点注销尚未完成，请先恢复原节点完成清理。"
 if [[ -s data/node_id ]]; then
     grep -Fxq 'LLMPOD_NODE_CLUSTER_ID={{cluster_id}}' .env &&
         grep -Fxq 'LLMPOD_NODE_MANAGER_URL={{manager_ws_url}}' .env || fail '原节点属于其他 Manager 或集群。'
@@ -282,6 +298,12 @@ export LLMPOD_REPROBE=1
 start_node() {
     printf '管理命令 %q --help\n' "$LLMPOD_HOME/bin/llmpod-node"
     exec 9>&-
+    # 新登记的配置由 .env 统一提供，避免调用者的旧环境覆盖终端选择。
+    unset LLMPOD_INSTALL_MODE LLMPOD_INSTALL_NAME LLMPOD_INSTALL_IP LLMPOD_INSTALL_CPU
+    unset LLMPOD_AUTO_MENU LLMPOD_MENU_CPU_REASON
+    if [[ ! -s data/node_id ]]; then
+        unset LLMPOD_NODE_NAME LLMPOD_NODE_ADVERTISE_IP LLMPOD_NODE_NETWORK_MODE LLMPOD_NODE_CPU_ONLY
+    fi
     exec "$LLMPOD_HOME/bin/llmpod-node" start
 }
 
@@ -332,9 +354,7 @@ check_install() {
 }
 write_config() {
     local config
-    if [[ -f data/decommissioned && ! -s data/node_id ]]; then
-        echo '已注销，将使用新引导命令重新登记。'
-    elif [[ -s data/node_id ]]; then
+    if [[ -s data/node_id ]]; then
         # Keep credentials and tuning intact when upgrading an old installation.
         local var LLMPOD_UDOCKER_MODEL_ROOT
         local missing=()
@@ -360,18 +380,24 @@ LLMPOD_NODE_NETWORK_MODE={{network_mode}}
 LLMPOD_NODE_CLUSTER_ID={{cluster_id}}
 LLMPOD_NODE_TOKEN={{node_token}}
 LLMPOD_NODE_BOOTSTRAP_TOKEN={{bootstrap_token}}
-LLMPOD_NODE_ADVERTISE_IP={{node_ip}}
 LLMPOD_NODE_RELEASE_URL={{release_url}}
 LLMPOD_UDOCKER_MODEL_ROOT={{model_dir}}
 LLMPOD_CONFIG
+    if [[ $LLMPOD_INSTALL_MODE != '{{network_mode}}' ]]; then
+        [[ -n '{{alternate_token}}' ]] || fail '此命令的接入模式已固定'
+        sed -i '/^LLMPOD_NODE_\(NETWORK_MODE\|BOOTSTRAP_TOKEN\)=/d' "$config"
+        printf 'LLMPOD_NODE_NETWORK_MODE=%s\nLLMPOD_NODE_BOOTSTRAP_TOKEN=%s\n' "$LLMPOD_INSTALL_MODE" '{{alternate_token}}' >> "$config"
+    fi
+    printf 'LLMPOD_NODE_NAME=%s\nLLMPOD_NODE_ADVERTISE_IP=%s\nLLMPOD_NODE_CPU_ONLY=%s\n' \
+        "$LLMPOD_INSTALL_NAME" "$LLMPOD_INSTALL_IP" "$LLMPOD_INSTALL_CPU" >> "$config"
     if [[ -f .env ]]; then
-        sed -E '/^(LLMPOD_NODE_(MANAGER_URL|NETWORK_MODE|CLUSTER_ID|TOKEN|BOOTSTRAP_TOKEN|ADVERTISE_IP|RELEASE_URL|ID)|LLMPOD_UDOCKER_MODEL_ROOT|LLMPOD_UDOCKER_REPO_DIR|LLMPOD_MODEL_STORE_DIR)=/d' .env >> "$config"
+        sed -E '/^(LLMPOD_NODE_(MANAGER_URL|NETWORK_MODE|CLUSTER_ID|TOKEN|BOOTSTRAP_TOKEN|ADVERTISE_IP|RELEASE_URL|ID|CPU_ONLY|NAME)|LLMPOD_UDOCKER_MODEL_ROOT|LLMPOD_UDOCKER_REPO_DIR|LLMPOD_MODEL_STORE_DIR)=/d' .env >> "$config"
     fi
     printf 'LLMPOD_MODEL_STORE_DIR=%s\nLLMPOD_UDOCKER_REPO_DIR=%s\n' "$model_store_dir" "$repo" >> "$config"
     mv -T "$config" .env
     if [[ -f data/decommissioned ]]; then unlink data/decommissioned; fi
 }
-if [[ -x $entry && $refresh != 1 ]]; then
+if [[ -x $entry && $refresh != 1 && -s data/node_id ]]; then
     check_install
     write_config
     echo "复用已有安装，启动节点并连接管理端"

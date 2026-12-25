@@ -168,9 +168,9 @@ class TestIpCleaning:
         import re
         import subprocess
 
-        template = Path(__file__).resolve().parents[2] / "scripts" / "addnode_template.sh"
+        template = Path(__file__).resolve().parents[2] / "scripts" / "addnode_ui.sh"
         func = re.search(r"^valid_ipv4\(\).*?^\}$", template.read_text(), re.M | re.S)
-        assert func, "addnode_template.sh 里找不到 valid_ipv4 函数"
+        assert func, "addnode_ui.sh 里找不到 valid_ipv4 函数"
         script = tmp_path / "valid_ipv4.sh"
         script.write_text(func.group(0) + '\nfor ip in "$@"; do valid_ipv4 "$ip" && echo ok || echo rej; done\n')
         result = subprocess.run(

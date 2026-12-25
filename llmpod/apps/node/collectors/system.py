@@ -92,10 +92,13 @@ def collect_node_info() -> NodeReport:
 
     sys_info = collect_system_info()
     gpu_info = collect_gpu_info()
+    capabilities = [settings.deployer_type.strip().lower() or "docker", "shell", "inference"]
+    if capabilities[0] == "udocker" and os.environ.get("LLMPOD_NATIVE_LAUNCHER") == "1":
+        capabilities.append("udocker_uninstall")
     return NodeReport(
         **sys_info.model_dump(),
         gpus=gpu_info,
-        capabilities=[settings.deployer_type.strip().lower() or "docker", "shell", "inference"],
+        capabilities=capabilities,
         version=llmpod.__version__,
     )
 

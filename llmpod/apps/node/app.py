@@ -42,7 +42,16 @@ async def _finish_decommission(deployer: UDockerDeployer, store, id_path: Path) 
         await store.forget_node(node_id)
     finally:
         await store.close()
-    pending.replace(id_path.with_name("decommissioned"))
+    if os.environ.get("LLMPOD_NATIVE_LAUNCHER") == "1":
+        from llmpod.apps.node.native_launcher import Installation
+        from llmpod.apps.node.native_retire import uninstall_programs
+
+        install = Installation(Path(os.environ["LLMPOD_HOME"]))
+        if id_path != install.data / "node_id" or Path(__file__).resolve() != install.src / "llmpod/apps/node/app.py":
+            raise RuntimeError("节点身份或源码不属于当前安装目录")
+        await asyncio.to_thread(uninstall_programs, install)
+    completed = pending.replace(id_path.with_name("decommissioned"))
+    completed.write_text("")
     log.info("已注销节点 %s，保留模型和镜像层。请使用新添加节点命令重新登记。", node_id)
 
 
@@ -147,6 +156,8 @@ async def main():
         native = NativeUpgrader(settings, node_agent, _report_upgrade_result, _switch, data_link=data_link)
 
     async def _on_upgrade(params: dict) -> None:
+        if decommissioned:
+            return
         if upgrader is not None:
             await upgrader.handle_upgrade(params)
         elif native is not None:
@@ -170,14 +181,38 @@ async def main():
             return
         if decommissioned:
             return
-        # Persist intent before closing the channel. The Manager can reject
-        # every subsequent connection once the node record has been deleted.
+        channel = client.channel
+        request = params.get("request")
+
+        async def acknowledge(ok: bool) -> None:
+            if request and channel is not None and not channel.closed:
+                await channel.send_notification("$node_decommission_ack", {"request": request, "cleaned": ok})
+
+        if native is not None:
+            from llmpod.apps.node.native_retire import check_installation
+
+            try:
+                check_installation(native.install)
+            except Exception:
+                log.exception("卸载前检查失败，保留节点")
+                await acknowledge(False)
+                return
         id_path.parent.mkdir(parents=True, exist_ok=True)
         id_path.with_name("decommission-pending").write_text(client.node_id)
         decommissioned = True
-        main_task.cancel()
+        try:
+            # 保持控制连接直到程序清理完成。断连时也要完成已接受的本地注销。
+            await finish_cleanup(_retire_native())
+            await acknowledge(True)
+        except Exception:
+            log.exception("udocker 注销清理未完成")
+            await acknowledge(False)
+        finally:
+            main_task.cancel()
 
     async def _retire_native() -> None:
+        await data_link.stop()
+        await background_tasks.stop()
         if native is not None:
             if native.task is not None:
                 native.task.cancel()
@@ -293,9 +328,7 @@ async def main():
         await data_link.stop()
         await engine_proxy.aclose()
         await background_tasks.stop()
-        if decommissioned:
-            await finish_cleanup(_retire_native())
-        elif native is not None:
+        if not decommissioned and native is not None:
             await task_store.close()
     if switching and not decommissioned:
         from llmpod.apps.node.native_launcher import SWITCH

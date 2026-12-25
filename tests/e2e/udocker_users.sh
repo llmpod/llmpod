@@ -211,9 +211,19 @@ expect_error 1 llmpod-node restart
 llmpod-node stop
 wait "$foreground" || test "$?" = 143
 expect_error 3 llmpod-node status
-if (( EUID == 1000 )); then
+if (( EUID == 1000 || EUID == 0 )); then
     PATH="$dir/runtime/tools/bin:$PATH" LLMPOD_DEPLOYER_TYPE=udocker LLMPOD_MODEL_STORE_DIR="$dir/models" \
-        runtime/python/bin/python3 -I -B /fixture/udocker_decommission.py || { tail -60 logs/node.log; exit 1; }
+        "${worker[@]}" runtime/python/bin/python3 -I -B /fixture/udocker_decommission.py || { tail -60 logs/node.log; exit 1; }
+fi
+if (( EUID == 1000 )); then
+    # 旧版在线注销只清身份。即使 VERSION 与本次发布相同，也应替换残留的旧源码。
+    mv data/node_id data/decommissioned
+    touch src/llmpod/old-source
+    LLMPOD_HOME="$dir" bash < /fixture/install > /tmp/fresh.log
+    grep -Fq '[2/5] 下载节点源码' /tmp/fresh.log
+    test ! -e src/llmpod/old-source && test ! -e data/decommissioned
+    grep -Fx model models/test
+    llmpod-node stop
 fi
 if (( EUID == 0 )); then
     cd /

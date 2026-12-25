@@ -23,12 +23,6 @@ MODEL_DIR="{{model_dir}}"
 MODEL_HOST_DIR="${LLMPOD_MODEL_HOST_DIR:-{{model_host_dir}}}"
 EXTRA_MOUNTS_SPEC="{{extra_mounts}}"
 
-prompt_default() {
-    local label="$1" name="$2" answer value="${!2}"
-    IFS= read -r -p "$label（默认值: ${value:-留空}，回车确认）: " -t 120 -u 3 answer || answer=""
-    if [ -n "$answer" ]; then printf -v "$name" '%s' "$answer"; fi
-}
-
 valid_host_path() {
     local value="$1"
     if [[ "$value" == /* ]]; then
@@ -274,45 +268,12 @@ fi
 
 
 # 前置依赖就绪，进入参数确认与安装展示。
-# 互联 IP 不在此确认：后面有专门的网卡选择菜单（可手动输入），这里问了只会重复。
-if [ -z "${LLMPOD_BOOTSTRAP_ASSUME_YES:-}" ] && { [ -t 1 ] && { exec 3<>/dev/tty; } 2>/dev/null; }; then
-    echo "确认安装参数；直接回车使用当前默认值。"
-    prompt_default "节点名称" NODE_NAME
-    prompt_default "节点镜像" IMAGE
-    prompt_default "容器名" CONTAINER_NAME
-    prompt_default "数据卷" DATA_VOLUME
-    prompt_default "宿主机模型目录" MODEL_HOST_DIR
-    prompt_default "额外挂载（空格分隔）" EXTRA_MOUNTS_SPEC
-fi
 
-if ! [[ "$NODE_NAME" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$ ]]; then
-    echo "错误: 节点名称格式无效，须以字母或数字开头，且仅含字母、数字、点、下划线或连字符（最多 255 字符）。"
+# 无人值守时应在改动 Docker 运行时前拒绝无效的节点名称。
+if [[ -n ${LLMPOD_BOOTSTRAP_ASSUME_YES:-} || ! -t 1 ]] && ! [[ "$NODE_NAME" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$ ]]; then
+    echo "错误: 节点名称格式无效。"
     exit 1
 fi
-if ! [[ "$IMAGE" =~ ^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,255}$ ]] \
-    || ! [[ "$CONTAINER_NAME" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] \
-    || ! valid_host_path "$DATA_VOLUME" || ! valid_abs_path "$MODEL_HOST_DIR"; then
-    echo "错误: 安装参数格式无效。"
-    exit 1
-fi
-if [ -n "$EXTRA_MOUNTS_SPEC" ]; then
-    read -r -a _mounts_to_validate <<< "$EXTRA_MOUNTS_SPEC"
-    if [ "${#_mounts_to_validate[@]}" -gt 16 ]; then
-        echo "错误: 额外挂载不能超过 16 项。"
-        exit 1
-    fi
-    for _mount_to_validate in "${_mounts_to_validate[@]}"; do
-        if ! valid_mount "$_mount_to_validate"; then
-            echo "错误: 额外挂载格式无效: $_mount_to_validate"
-            exit 1
-        fi
-    done
-fi
-
-echo "LLMPod 节点引导"
-echo "集群 $CLUSTER_ID · 节点 $NODE_NAME · 容器 $CONTAINER_NAME"
-echo "镜像 $IMAGE"
-echo ""
 
 # NVIDIA 官方仓库：仅在驱动正常、Docker 缺少 nvidia 运行时时安装。
 install_nvidia_toolkit() {
@@ -505,7 +466,7 @@ else
     echo "警告: 找不到 curl，使用 $MANAGER_URL"
 fi
 echo "管理端: $MANAGER_URL"
-echo "推理接入模式: $NETWORK_MODE"
+
 
 # 设备与容器参数。
 RUN_FLAGS=()
@@ -601,145 +562,49 @@ if amd_devices_present; then
     esac
 fi
 
-# 互联 IP 由参数、环境变量或菜单指定；自动化安装必须传入地址。
-# 虚拟接口前缀与 collectors/system.py 保持一致。
-VIRTUAL_IFACE_PREFIXES="docker br- veth virbr kube cni flannel calico tunl cbr0"
-# Docker 自建网卡（docker0 / br-<id> / veth*）不进候选清单：管理端跑在容器里，
-# 这些地址即便同机也多半不可达，列出来只会让人配一个打不通的互联 IP。
-HIDDEN_IFACE_PREFIXES="docker br- veth"
-
-iface_has_prefix() {
-    local prefixes="$1" iface="$2" p
-    for p in $prefixes; do
-        case "$iface" in "$p"*) return 0 ;; esac
-    done
-    return 1
-}
-
-valid_ipv4() {
-    local ip="$1" o x
-    [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
-    IFS='.' read -r -a o <<< "$ip"
-    for x in "${o[@]}"; do
-        # 前导零在不同解析器中的含义不一致。
-        [[ "$x" =~ ^0[0-9]+$ ]] && return 1
-        [ "$x" -gt 255 ] && return 1
-    done
-    # 地址范围须与 node_addr.py 和 bootstrap_params.py 的校验一致。
-    [ "${o[0]}" -eq 0 ] && return 1
-    [ "${o[0]}" -eq 127 ] && return 1
-    [ "${o[0]}" -eq 169 ] && [ "${o[1]}" -eq 254 ] && return 1
-    [ "${o[0]}" -ge 224 ] && return 1
-    return 0
-}
-
-# 网卡地址与虚拟接口分开显示。
-REAL_IFACES=(); REAL_IPS=()
-VIRT_IFACES=(); VIRT_IPS=()
-if command -v ip &> /dev/null; then
-    while read -r iface addr; do
-        if [ "$iface" = "lo" ] || [ -z "$addr" ] || ! valid_ipv4 "$addr"; then continue; fi
-        if iface_has_prefix "$HIDDEN_IFACE_PREFIXES" "$iface"; then continue; fi
-        if iface_has_prefix "$VIRTUAL_IFACE_PREFIXES" "$iface"; then
-            VIRT_IFACES+=("$iface"); VIRT_IPS+=("$addr")
-        else
-            REAL_IFACES+=("$iface"); REAL_IPS+=("$addr")
-        fi
-    done < <(ip -o -4 addr show scope global 2>/dev/null | awk '{split($4, a, "/"); print $2, a[1]}')
-else
-    # 没有 ip 命令时从 hostname -I 获取地址（拿不到网卡名，无法按前缀过滤）。
-    while read -r addr; do
-        if [ -n "$addr" ] && valid_ipv4 "$addr"; then REAL_IFACES+=("?"); REAL_IPS+=("$addr"); fi
-    done < <(hostname -I 2>/dev/null | tr ' ' '\n')
+{{addnode_ui}}
+CPU_ONLY=0
+ALTERNATE_TOKEN="{{alternate_token}}"
+if [[ -t 1 && -z ${LLMPOD_BOOTSTRAP_ASSUME_YES:-} ]] && { exec 3<>/dev/tty; } 2>/dev/null; then
+    ui_run docker <&3
+    exec 3>&-
+    if [[ $NETWORK_MODE != "{{network_mode}}" ]]; then
+        [[ -n $ALTERNATE_TOKEN ]] || exit 1
+        BOOTSTRAP_TOKEN=$ALTERNATE_TOKEN
+    fi
 fi
-
-# 交互菜单。超时不选地址。
-menu_select() {
-    local labels=("$@")
-    local n=$# sel=0 i key rest
-    trap 'printf "\033[?25h" > /dev/tty 2>/dev/null || true' EXIT
-    _menu_draw() {
-        for i in "${!labels[@]}"; do
-            if [ "$i" -eq "$sel" ]; then
-                printf '  \033[36m❯ %d) %s\033[0m\033[K\n' "$((i + 1))" "${labels[$i]}"
-            else
-                printf '    %d) %s\033[K\n' "$((i + 1))" "${labels[$i]}"
-            fi
-        done
-    }
-    _menu_draw
-    while :; do
-        IFS= read -rsn1 -u 3 -t 60 key || { MENU_SEL=""; break; }
-        case "$key" in
-            $'\x1b')
-                IFS= read -rsn2 -u 3 -t 0.05 rest || rest=""
-                case "$rest" in
-                    '[A') sel=$(((sel - 1 + n) % n)) ;;
-                    '[B') sel=$(((sel + 1) % n)) ;;
-                esac
-                ;;
-            j|J) sel=$(((sel + 1) % n)) ;;
-            k|K) sel=$(((sel - 1 + n) % n)) ;;
-            [1-9])
-                if [ "$key" -le "$n" ]; then sel=$((key - 1)); MENU_SEL=$sel; break; fi
-                ;;
-            '') MENU_SEL=$sel; break ;;
-        esac
-        printf '\033[%dA' "$n"
-        _menu_draw
-    done
-    printf '\033[%dA\033[J\033[?25h' "$n"
-}
-
-# IP 必须经过校验；无终端时不自动选择。
-die_ip_required() {
-    echo "错误: $1"
-    echo "请在引导命令中传入 node_ip=<本机互联IP>，或在菜单中选择。"
+if ! [[ "$NODE_NAME" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$ ]]; then
+    echo "错误: 节点名称格式无效，须以字母或数字开头，且仅含字母、数字、点、下划线或连字符（最多 255 字符）。"
     exit 1
-}
-if [ -n "$NODE_IP" ]; then
-    if ! valid_ipv4 "$NODE_IP"; then
-        echo "错误: 互联 IP $NODE_IP 无效，请检查 node_ip 或 LLMPOD_NODE_ADVERTISE_IP。"
+fi
+if ! [[ "$IMAGE" =~ ^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,255}$ ]] \
+    || ! [[ "$CONTAINER_NAME" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] \
+    || ! valid_host_path "$DATA_VOLUME" || ! valid_abs_path "$MODEL_HOST_DIR"; then
+    echo "错误: 安装参数格式无效。"
+    exit 1
+fi
+if [ -n "$EXTRA_MOUNTS_SPEC" ]; then
+    read -r -a _mounts_to_validate <<< "$EXTRA_MOUNTS_SPEC"
+    if [ "${#_mounts_to_validate[@]}" -gt 16 ]; then
+        echo "错误: 额外挂载不能超过 16 项。"
         exit 1
     fi
-elif [ -n "${LLMPOD_BOOTSTRAP_ASSUME_YES:-}" ] || ! { [ -t 1 ] && { exec 3<>/dev/tty; } 2>/dev/null; }; then
-    die_ip_required "未指定节点互联 IP。"
-else
-    IP_LABELS=()
-    IP_VALUES=()
-    for i in "${!REAL_IPS[@]}"; do
-        IP_LABELS+=("网卡 ${REAL_IFACES[$i]}  ${REAL_IPS[$i]}")
-        IP_VALUES+=("${REAL_IPS[$i]}")
+    for _mount_to_validate in "${_mounts_to_validate[@]}"; do
+        if ! valid_mount "$_mount_to_validate"; then
+            echo "错误: 额外挂载格式无效: $_mount_to_validate"
+            exit 1
+        fi
     done
-    for i in "${!VIRT_IPS[@]}"; do
-        IP_LABELS+=("${VIRT_IFACES[$i]}  ${VIRT_IPS[$i]}  (虚拟接口)")
-        IP_VALUES+=("${VIRT_IPS[$i]}")
-    done
-    IP_LABELS+=("手动输入 IP…")
-    IP_VALUES+=("__MANUAL__")
-
-    echo "选择其他节点可访问的本机 IP（方向键、数字或手动输入；回车确认）:"
-    menu_select "${IP_LABELS[@]}"
-    [ -n "$MENU_SEL" ] || die_ip_required "未选择互联 IP。"
-    choice="${IP_VALUES[$MENU_SEL]}"
-
-    if [ "$choice" = "__MANUAL__" ]; then
-        while :; do
-            IFS= read -r -p "  输入互联 IPv4: " -t 60 -u 3 ip || ip=""
-            if [ -n "$ip" ]; then
-                if valid_ipv4 "$ip"; then choice="$ip"; break; fi
-                echo "  IP 无效: $ip，请重输。"
-                continue
-            fi
-            die_ip_required "未输入互联 IP。"
-        done
-    fi
-    NODE_IP="$choice"
 fi
-echo "互联 IP: $NODE_IP"
+
+if ! valid_ipv4 "$NODE_IP"; then
+    echo "请在引导命令中传入有效的 node_ip=<本机互联IP>，或在菜单中选择。"
+    exit 1
+fi
+ENV_FLAGS+=(-e "LLMPOD_NODE_CPU_ONLY=$CPU_ONLY")
 
 # 每次检查远端更新；离线环境可使用本地镜像。
-echo "拉取镜像: $IMAGE"
+echo "[1/3] 拉取节点镜像 $IMAGE"
 if ! docker pull "$IMAGE"; then
     if docker image inspect "$IMAGE" > /dev/null 2>&1; then
         echo "警告: 拉取失败，使用本地镜像 $IMAGE。"
@@ -751,6 +616,7 @@ if ! docker pull "$IMAGE"; then
     fi
 fi
 
+echo "[2/3] 检查设备和挂载目录"
 # 使用节点镜像验证 GPU 注入，避免注册了运行时却无法启动容器。
 if [ "$NVIDIA_DRIVER_OK" = "1" ]; then
     if ! docker run --rm --runtime=nvidia --gpus all --entrypoint nvidia-smi "$IMAGE" -L > /dev/null; then
@@ -789,7 +655,7 @@ if docker ps -a --format '{{.Names}}' | grep -qxF "${CONTAINER_NAME}"; then
 fi
 
 # 节点使用 host 网络；自身容器名和镜像用于后续升级。
-echo "启动容器: $CONTAINER_NAME"
+echo "[3/3] 启动容器并连接管理端 $CONTAINER_NAME"
 docker run -d \
   --name "$CONTAINER_NAME" \
   --restart unless-stopped \

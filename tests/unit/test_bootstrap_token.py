@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from llmpod.apps.webserver.utils.bootstrap_token import (
+    alternate_bootstrap_token,
     mint_bootstrap_token,
     verify_bootstrap_token,
 )
@@ -55,3 +56,20 @@ def test_token_is_reusable_within_its_cluster():
     assert verify_bootstrap_token("k", token, 1)
     assert verify_bootstrap_token("k", token, 1)
     assert not verify_bootstrap_token("k", token, 2)
+
+
+def test_switch_requires_explicit_permission_and_does_not_extend_ttl(monkeypatch):
+    import time
+
+    monkeypatch.setattr(time, "time", lambda: 100)
+    fixed, _ = mint_bootstrap_token("k", 1, 60)
+    assert not alternate_bootstrap_token("k", fixed, 1, "direct")
+    token, _ = mint_bootstrap_token("k", 1, 60, allow_mode_switch=True)
+    monkeypatch.setattr(time, "time", lambda: 150)
+    assert not alternate_bootstrap_token("k", token, 2, "direct")
+    assert not alternate_bootstrap_token("k", token, 1, "tunnel")
+    alternate = alternate_bootstrap_token("k", token, 1, "direct")
+    assert verify_bootstrap_token("k", alternate, 1, "tunnel")
+    assert not verify_bootstrap_token("k", alternate, 1, "direct")
+    monkeypatch.setattr(time, "time", lambda: 161)
+    assert not verify_bootstrap_token("k", alternate, 1, "tunnel")

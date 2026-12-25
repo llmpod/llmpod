@@ -536,8 +536,9 @@ _ACTIVE_INSTANCE_STATUSES = (
     InstanceStatus.STOPPING,
 )
 
-# 通知自清理后等 WS 断开的上限（秒）；超时也继续删（cleaned=false）
+# Docker 等待控制连接断开，udocker 必须收到卸载完成回执。
 _DECOMMISSION_WAIT_SECONDS = 10.0
+_UDOCKER_UNINSTALL_WAIT_SECONDS = 45.0
 
 # 强制移除时等在途部署协程退出的上限（秒）：取消事件已置位，deploy 在 staging 循环
 # 里下一个检查点就会退出；节点离线时 RPC 也不会真发包，等不到就继续删。
@@ -572,6 +573,29 @@ async def set_node_tombstone(node_id: str) -> None:
         log.warning("注销标记写入失败（Redis 不可用）：node %s 重连可能复活", node_id)
 
 
+async def udocker_deployments(node: Node, db: AsyncSession) -> list[str]:
+    """停止的实例、多机分片和未调度的显式选卡均保留节点引用。"""
+    if "udocker" not in (node.capabilities or []):
+        return []
+    assigned = select(Instance.deployment_id).where(Instance.assigned_node == node.id)
+    ids = set((await db.execute(assigned)).scalars())
+    gpus = set((await db.execute(select(Gpu.uuid).where(Gpu.node_id == node.id))).scalars())
+    deployments = select(ModelDeployment.deployment_id, ModelDeployment.name, ModelDeployment.spec).where(
+        ModelDeployment.cluster_id == node.cluster_id
+    )
+    names = []
+    for deployment_id, name, spec in (await db.execute(deployments)).all():
+        selector = (spec or {}).get("gpu_selector") or {}
+        if (
+            deployment_id in ids
+            or selector.get("node_id") == node.id
+            or node.id in (selector.get("node_ids") or ())
+            or gpus.intersection(selector.get("gpu_uuids") or ())
+        ):
+            names.append(name)
+    return sorted(names)
+
+
 async def decommission_node(node_id: str, db: AsyncSession, *, force: bool = False) -> DecommissionResult:
     """注销节点：守卫 → 通知在线节点自清理（等 WS 断）→ 注销标记 → 级联删节点/GPU。
 
@@ -580,13 +604,14 @@ async def decommission_node(node_id: str, db: AsyncSession, *, force: bool = Fal
       CRASHED/FAILED，即除 STOPPED 外全部）时抛 Conflict——节点带着负载或还在
       自愈循环里时不允许注销，先停止或迁移部署；已停实例不拦，其推理容器随节点
       自清理一并删除（配置在 manager 库，可重建）。
-    - 在线节点：发 ``$node_decommission``，node 侧自清理 = 起一次性旁路清理
+    - udocker 还需解除已停止部署及选卡引用。仅在在线节点返回本次卸载成功回执后删除。
+    - 在线 Docker 节点：发 ``$node_decommission``，node 侧自清理 = 起一次性旁路清理
       容器后 rm -f 自己；旁路等容器消失后收尾：删本节点推理容器（label
       node-id 圈定）+ 删具名数据卷（整卷；bind 挂载的宿主路径与模型目录
       一律不碰）。重活放旁路是为了让 WS 尽快断开（本端等待窗只有 10s），
       也因为容器 rm 自己后进程即被杀、死后的语句不可靠。等 WS 断开确认
       （≤10s，超时也继续删）。
-    - 离线节点：无法触达，容器/卷留在机器上需手动清理（docker rm +
+    - 离线 Docker 节点：无法触达，容器/卷留在机器上需手动清理（docker rm +
       docker volume rm）。
     - 注销标记（7 天）：拦住残活旧身份的 $hello，防「删了又自动注册回来」；被
       拦的节点同样执行自清理并作废身份，同机重装以全新 node_id 注册不受误伤。
@@ -604,6 +629,11 @@ async def decommission_node(node_id: str, db: AsyncSession, *, force: bool = Fal
     if force:
         return await _force_remove_node(node, db)
 
+    is_native = "udocker" in (node.capabilities or [])
+    deployments = await udocker_deployments(node, db)
+    if deployments:
+        raise Conflict(f"节点仍关联部署「{'、'.join(deployments)}」，请先删除或迁移部署后再注销")
+
     active_count = (
         await db.execute(
             select(func.count())
@@ -617,12 +647,26 @@ async def decommission_node(node_id: str, db: AsyncSession, *, force: bool = Fal
     if active_count > 0:
         raise Conflict(f"节点存在 {active_count} 个未停止的推理实例（含运行中/崩溃/失败），请先停止或迁移部署后再注销")
 
-    # 守卫读到此为止：先结束事务释放连接，再进入 ≤10s 的等待
+    supports_uninstall = "udocker_uninstall" in (node.capabilities or [])
+    # 等待远端回执前释放连接。
     await db.commit()
 
     # 在线 → 通知自清理，等 WS 断开（on_close 会把节点标 offline 并移出 hub）
     notified = cleaned = False
-    if dispatch.node_online(node_id):
+    if is_native:
+        if not dispatch.node_online(node_id):
+            raise Conflict("节点已离线，无法下发卸载指令，请恢复连接后再注销")
+        if not supports_uninstall:
+            raise Conflict("当前 udocker 节点不支持自动卸载，请先升级节点")
+        try:
+            cleaned = await dispatch.uninstall_udocker_node(node_id, _UDOCKER_UNINSTALL_WAIT_SECONDS)
+        except Exception as exc:
+            log.warning("未收到节点 %s 的卸载回执", node_id, exc_info=True)
+            raise Conflict("未收到卸载完成回执，已保留节点记录，请核实机器上的程序目录") from exc
+        if not cleaned:
+            raise Conflict("节点卸载失败，已保留节点记录，请检查节点日志和程序目录")
+        notified = True
+    elif dispatch.node_online(node_id):
         try:
             await dispatch.send_node_decommission(node_id)
             notified = True

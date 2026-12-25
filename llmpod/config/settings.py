@@ -268,6 +268,7 @@ class Settings(BaseSettings):
 
     # ===== Node 节点 =====
     node_id: str = ""
+    node_cpu_only: bool = False  # 引导时明确选择仅使用 CPU，禁止后续心跳自动纳入 GPU
     node_name: str = ""  # 上报给 Manager 的节点名称；留空使用本机 hostname
     node_id_file: str = "data/node_id"
     node_token: str = ""

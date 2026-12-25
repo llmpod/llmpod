@@ -371,6 +371,7 @@ class NodeDetailOut(NodeOut):
     """
 
     cluster_name: str | None = Field(default=None, description="所属集群名称（关联 cluster 表装配，可空）")
+    udocker_deployments: list[str] | None = Field(None, description="节点详情中的 udocker 关联部署，含已停止部署")
     control_online: bool | None = Field(default=None, description="节点控制 WebSocket 是否已连接")
     upgrade_message: str | None = Field(default=None, description="最近一次升级结果（当前连接由升级结果回传装配）")
     tunnel_error: str | None = Field(default=None, description="数据隧道协议协商错误")

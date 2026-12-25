@@ -332,7 +332,8 @@ async def test_udocker_registration_command(client, monkeypatch, tmp_path, mode,
     app.dependency_overrides[get_current_user] = _admin_user
     try:
         response = await client.post(
-            "/api/v1/admin/nodes/bootstrap-token", json={"cluster_id": 1, "deployer": deployer, "network_mode": mode}
+            "/api/v1/admin/nodes/bootstrap-token",
+            json={"cluster_id": 1, "deployer": deployer, "network_mode": mode, "allow_mode_switch": deployer == "auto"},
         )
     finally:
         app.dependency_overrides.pop(get_current_user, None)
@@ -348,6 +349,12 @@ async def test_udocker_registration_command(client, monkeypatch, tmp_path, mode,
     body = result.text
     subprocess.run(["bash", "-n"], input=body, text=True, check=True)
     if deployer == "auto":
+        from llmpod.apps.webserver.utils.bootstrap_token import verify_bootstrap_token
+
+        other = "direct" if mode == "tunnel" else "tunnel"
+        alt = re.search(r'ALTERNATE_TOKEN="([^"]+)"', body).group(1)
+        assert verify_bootstrap_token(bootstrap_signing_key(settings), alt, 1, other)
+        assert f"ALTERNATE_TOKEN='{alt}'" in body
         assert "标准 Docker 环境安装" in body and "udocker 环境安装" in body
         assert "docker run" in body
         body = body.split("<<'LLMPOD_NATIVE_INSTALLER'\n")[1].split("\nLLMPOD_NATIVE_INSTALLER\n")[0]

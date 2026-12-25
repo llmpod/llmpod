@@ -69,7 +69,13 @@ while (( ${#pids[@]} )); do
         fi
     done
     if (( ${#pids[@]} && SECONDS >= next_report )); then
-        printf '  源码包下载中，已等待 %s 秒，剩余 %s 个下载源\n' "$SECONDS" "${#pids[@]}" >&2
+        # 各镜像的响应长度未必已知，展示各自实收字节，避免把重复下载相加。
+        progress=''
+        for i in "${!pids[@]}"; do
+            size=$(stat -c %s "$tmp/$i" 2>/dev/null || echo 0)
+            progress+="  ${labels[i]} $((size / 1024)) KiB"
+        done
+        printf '  源码包下载中，已用 %s 秒%s\n' "$SECONDS" "$progress" >&2
         next_report=$((SECONDS + 5))
     fi
     if (( ${#pids[@]} )); then sleep 0.1; fi

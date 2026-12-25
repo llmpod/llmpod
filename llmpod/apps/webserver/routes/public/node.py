@@ -17,7 +17,11 @@ from fastapi import APIRouter, Query, Response
 import llmpod
 from llmpod.apps.webserver.app import get_settings
 from llmpod.apps.webserver.utils.bootstrap_params import BootstrapNodeParams
-from llmpod.apps.webserver.utils.bootstrap_token import verify_bootstrap_token, bootstrap_signing_key
+from llmpod.apps.webserver.utils.bootstrap_token import (
+    verify_bootstrap_token,
+    bootstrap_signing_key,
+    alternate_bootstrap_token,
+)
 from llmpod.core.advertise import manager_ws_candidates, manager_ws_url
 from llmpod.core.exceptions import AuthError, ConfigError, LLMPodValidationError, NotFound
 from llmpod.core.node_auth import read_node_token
@@ -108,6 +112,7 @@ async def get_bootstrap_script(
     #    manager_ws_candidates 是它的多地址版（内网直连候选在前、主地址兜底压轴），
     #    渲染成单引号空格串直接落进 bash 数组，节点机逐个探活自选回连路径。
     replacements = {
+        "alternate_token": alternate_bootstrap_token(signing_key, token, cluster_id, network_mode),
         "network_mode": network_mode,
         "node_token": node_token,
         "bootstrap_token": token,
@@ -145,7 +150,7 @@ async def get_bootstrap_script(
         replacements.update(node_version=llmpod.__version__, release_url=url)
         if any("\n" in value or "\r" in value for value in replacements.values()):
             raise ConfigError("节点配置包含非法换行")
-    script = template
+    script = template.replace("{{addnode_ui}}", Path("scripts/addnode_ui.sh").read_text())
     for key, value in replacements.items():
         script = script.replace("{{" + key + "}}", value)
 

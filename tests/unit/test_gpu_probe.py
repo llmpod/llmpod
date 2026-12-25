@@ -104,3 +104,12 @@ def test_device_nodes_empty(monkeypatch, tmp_path: Path):
     monkeypatch.setattr(probe, "_DEV_DIR", dev)
 
     assert probe.device_nodes(("davinci[0-9]*",)) == []
+
+
+def test_cpu_only_skips_cached_and_new_gpu_detection(monkeypatch):
+    from llmpod.apps.node.collectors import gpu
+    from llmpod.config.settings import settings
+
+    monkeypatch.setattr(settings, "node_cpu_only", True)
+    monkeypatch.setattr(gpu, "_collect_gpu_info_uncached", lambda: pytest.fail("CPU 模式不应探测 GPU"))
+    assert gpu.collect_gpu_info() == []

@@ -57,26 +57,35 @@ label() {
     if (( !$2 )); then echo '（当前不可用）'
     elif [[ $recommended == "$1" ]]; then echo '（推荐）'; fi
 }
-echo "[1] 标准 Docker 环境安装$(label 1 "$docker_ok")"
-echo "[2] udocker 环境安装$(label 2 "$native_ok")"
-choice=''
+interactive=0
 if [[ -t 1 && -z ${LLMPOD_BOOTSTRAP_ASSUME_YES:-} ]] && { exec 3<>/dev/tty; } 2>/dev/null; then
-    read -r -p "请选择安装方式 ${recommended:+[默认 $recommended]} " choice <&3
-    exec 3>&-
+    interactive=1
+    export LLMPOD_AUTO_MENU=1
+    unset LLMPOD_MENU_CPU_REASON
+    docker_label="标准 Docker 环境安装$(label 1 "$docker_ok")"
+    native_label="udocker 环境安装$(label 2 "$native_ok")"
+{{addnode_ui}}
 elif (( old_docker || remote )); then
     fail '请核对已有容器或远程 Docker，显式指定 deployer=docker 或 udocker。'
 fi
-choice=${choice:-$recommended}
-if [[ $choice == 1 && $docker_ok == 1 ]]; then
-    exec bash -s <<'LLMPOD_DOCKER_INSTALLER'
+while :; do
+    choice=$recommended
+    if (( interactive )); then ui_run auto <&3; fi
+    rc=0
+    if [[ $choice == 1 && $docker_ok == 1 ]]; then
+        if bash -s <<'LLMPOD_DOCKER_INSTALLER'
 {{docker_script}}
 LLMPOD_DOCKER_INSTALLER
-elif [[ $choice == 2 && $native_ok == 1 ]]; then
-    ignored='{{ignored}}'
-    if [[ $ignored ]]; then echo "已选择 udocker，Docker 的 $ignored 设置将被忽略。"; fi
-    exec bash -s <<'LLMPOD_NATIVE_INSTALLER'
+        then exit 0; else rc=$?; fi
+    elif [[ $choice == 2 && $native_ok == 1 ]]; then
+        ignored='{{ignored}}'
+        if [[ $ignored ]]; then echo "已选择 udocker，Docker 的 $ignored 设置将被忽略。"; fi
+        if bash -s <<'LLMPOD_NATIVE_INSTALLER'
 {{native_script}}
 LLMPOD_NATIVE_INSTALLER
-else
-    fail '请明确选择可用方式，或通过 API 指定 deployer=docker 或 udocker。'
-fi
+        then exit 0; else rc=$?; fi
+    else
+        fail '请明确选择可用方式，或通过 API 指定 deployer=docker 或 udocker。'
+    fi
+    if (( !interactive || rc != 83 )); then exit "$rc"; fi
+done

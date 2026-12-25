@@ -45,4 +45,4 @@ bash tests/e2e/udocker_matrix.sh /tmp/node-dist
 bash tests/e2e/udocker_users.sh /tmp/node-dist
 ```
 
-第一条验证跨系统 HTTPS、注册和小镜像运行，并在 Ubuntu 24.04 模拟在线升级与回滚。第二条使用三个无外网容器，分别以 root、ubuntu 和未登记的数字 UID 安装。下载步骤从本地分发目录复制实际构建产物，校验进程身份、配置权限、前后台启停、诊断、日志、卸载保护和重装数据保留。测试用 udocker 部署器的独立进程组运行本地 HTTP 服务，验证 Node 重启后服务可用。脚本还会验证刷新保护，并以普通用户用真实的 udocker 解包本地小镜像、读取映射的模型目录，通过模拟 Manager 的 WebSocket 通知验证注销和重新登记。与真实管理端联调、在线升级和 GPU 推理请按[节点使用说明](../../docs/usage/udocker-node.md)验证。
+第一条验证跨系统 HTTPS、注册和小镜像运行，并在 Ubuntu 24.04 模拟在线升级与回滚。第二条使用三个无外网容器，分别以 root、ubuntu 和未登记的数字 UID 安装。下载步骤从本地分发目录复制实际构建产物，校验进程身份、配置权限、前后台启停、诊断、日志、卸载保护和重装数据保留。测试用 udocker 部署器的独立进程组运行本地 HTTP 服务，验证 Node 重启后服务可用。脚本还会验证刷新保护，并在 root 专用账号和普通用户两种安装方式下用 udocker 解包本地小镜像、读取映射的模型目录，通过模拟 Manager 的 WebSocket 通知验证卸载回执、凭据清除、程序删除、数据保留和重新登记。与真实管理端联调、在线升级和 GPU 推理请按[节点使用说明](../../docs/usage/udocker-node.md)验证。

@@ -453,3 +453,23 @@ class TestRpcLinkIntegrity:
         stub, *_ = stub_node
         info_calls = [c for c in stub.calls if c[0] == "info"]
         assert len(info_calls) == n
+
+
+async def test_native_uninstall_ack_is_scoped_to_one_request(stub_node):
+    from llmpod.apps.manager import dispatch
+
+    _, manager, worker, _ = stub_node
+    requests = []
+
+    async def receive(params):
+        requests.append(params["request"])
+        await worker.send_notification("$node_decommission_ack", {"request": "stale", "cleaned": True})
+        await worker.send_notification(
+            "$node_decommission_ack", {"request": params["request"], "cleaned": len(requests) > 1}
+        )
+
+    worker.on_notification("$node_decommission", receive)
+    assert not await dispatch.uninstall_udocker_node(NODE_ID, 1)
+    assert await dispatch.uninstall_udocker_node(NODE_ID, 1)
+    assert len(set(requests)) == 2
+    assert "$node_decommission_ack" not in manager.notification_handlers

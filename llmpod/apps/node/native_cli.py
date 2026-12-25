@@ -252,6 +252,11 @@ def _uninstall(install, lock, confirmed):
             raise SystemExit("非交互卸载需要 --yes。")
         if input("确认卸载？[y/N] ").lower() not in ("y", "yes"):
             raise SystemExit("已取消卸载。")
+    _remove_programs(home, names)
+    print("Node 已卸载。使用原账号和原目录重新执行添加节点命令即可复用数据。")
+
+
+def _remove_programs(home, names):
     # Reuse the offline installer's interrupted-rename recovery protocol.
     stage = home / "tmp/install"
     stage.mkdir(mode=0o700)
@@ -263,7 +268,6 @@ def _uninstall(install, lock, confirmed):
         (home / name).rename(stage / "old" / name)
     pending.unlink()
     shutil.rmtree(stage)
-    print("Node 已卸载。使用原账号和原目录重新执行添加节点命令即可复用数据。")
     return 0
 
 

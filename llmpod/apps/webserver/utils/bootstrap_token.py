@@ -28,7 +28,12 @@ def _b64u_decode(s: str) -> bytes:
 
 
 def mint_bootstrap_token(
-    node_token: str, cluster_id: int, ttl: int, *, network_mode: Literal["direct", "tunnel"] = "direct"
+    node_token: str,
+    cluster_id: int,
+    ttl: int,
+    *,
+    network_mode: Literal["direct", "tunnel"] = "direct",
+    allow_mode_switch: bool = False,
 ) -> tuple[str, int]:
     """签发引导令牌。
 
@@ -38,15 +43,34 @@ def mint_bootstrap_token(
         ttl: 有效期（秒）。
         network_mode: 首次接入模式，防止旧镜像忽略引导脚本中的隧道配置。
 
+        allow_mode_switch: 允许引导端点同时提供另一种模式的独立令牌。
+
     Returns:
         ``(token, expires_at_unix)``。
     """
     exp = int(time.time()) + int(ttl)
     payload = {"cid": int(cluster_id), "exp": exp, "network_mode": network_mode}
+    if allow_mode_switch:
+        payload["switch"] = True
+    return _sign(node_token, payload), exp
+
+
+def _sign(node_token: str, payload: dict) -> str:
     payload_raw = json.dumps(payload, separators=(",", ":")).encode()
     payload_b64 = _b64u(payload_raw)
     sig = _b64u(hmac.new(node_token.encode(), payload_b64.encode(), sha256).digest())
-    return f"{payload_b64}.{sig}", exp
+    return f"{payload_b64}.{sig}"
+
+
+def alternate_bootstrap_token(key: str, token: str, cluster_id: int, network_mode: str) -> str:
+    """仅凭显式授权的签名生成另一模式的凭据，沿用原集群和绝对过期时间。"""
+    if not verify_bootstrap_token(key, token, cluster_id, network_mode):
+        return ""
+    payload = json.loads(_b64u_decode(token.split(".", 1)[0]))
+    if payload.get("switch") is not True:
+        return ""
+    other = "direct" if network_mode == "tunnel" else "tunnel"
+    return _sign(key, {"cid": cluster_id, "exp": payload["exp"], "network_mode": other})
 
 
 def verify_bootstrap_token(node_token: str, token: str, cluster_id: int, network_mode: str | None = None) -> bool:
@@ -81,4 +105,4 @@ def verify_bootstrap_token(node_token: str, token: str, cluster_id: int, network
     return True
 
 
-__all__ = ["mint_bootstrap_token", "verify_bootstrap_token", "bootstrap_signing_key"]
+__all__ = ["alternate_bootstrap_token", "mint_bootstrap_token", "verify_bootstrap_token", "bootstrap_signing_key"]

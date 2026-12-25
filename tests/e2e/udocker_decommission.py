@@ -1,4 +1,4 @@
-"""Offline check, invoked inside the ordinary-user container by udocker_users.sh."""
+"""Offline check, invoked inside the test container by udocker_users.sh."""
 
 import asyncio
 import hashlib
@@ -54,6 +54,7 @@ async def wait_for(predicate):
 
 
 async def main():
+    dedicated = Path("bin/.dedicated").exists()
     deployer = UDockerDeployer(repo_dir="udocker", exec_mode="P2")
     local_image(deployer.repo)
     identity = Path("data/node_id")
@@ -74,6 +75,7 @@ async def main():
     print("udocker create, setup, run and model mount OK", flush=True)
 
     registered = asyncio.Event()
+    uninstalled = asyncio.Event()
 
     async def manager(ws):
         hello = json.loads(await ws.recv())
@@ -82,7 +84,14 @@ async def main():
         if "node_id" in params:
             assert params["node_id"] == old
             await ws.send(json.dumps({"method": "$register_ack", "params": {"node_id": old}}))
-            await ws.send(json.dumps({"method": "$node_decommission", "params": {}}))
+            assert "udocker_uninstall" in params["info"]["capabilities"]
+            await ws.send(json.dumps({"method": "$node_decommission", "params": {"request": "test-retire"}}))
+            async for frame in ws:
+                message = json.loads(frame)
+                if message.get("method") == "$node_decommission_ack":
+                    assert message["params"] == {"request": "test-retire", "cleaned": True}
+                    uninstalled.set()
+                    break
         else:
             assert params["bootstrap_token"] == "new-test-token"
             await ws.send(json.dumps({"method": "$register_ack", "params": {"node_id": "new"}}))
@@ -94,12 +103,19 @@ async def main():
         env = Path(".env")
         env.write_text(env.read_text().replace("ws://127.0.0.1:1/ws/node", url) + "LLMPOD_LOG_LEVEL=INFO\n")
         subprocess.run(["llmpod-node", "start"], check=True)
-        await wait_for(lambda: Path("data/decommissioned").exists())
+        await uninstalled.wait()
+        assert Path("data/decommissioned").exists()
+        assert not Path("src").exists() and not Path("runtime").exists()
+        if dedicated:
+            assert Path("bin/llmpod-node").stat().st_uid == 0
+        else:
+            assert not Path("bin").exists()
+        assert "LLMPOD_NODE_TOKEN=" not in env.read_text() and "BOOTSTRAP_TOKEN=" not in env.read_text()
         assert not identity.exists() and not await deployer.list()
         assert not list((deployer.repo / "containers").iterdir())
         assert await deployer.image_exists(spec.image)
         assert Path("models/test").read_text().strip() == "model"
-        await asyncio.to_thread(subprocess.run, ["llmpod-node", "stop"], check=True)
+        await asyncio.to_thread(subprocess.run, ["flock", "-w", "5", "data/launcher.lock", "true"], check=True)
         script = Path("/fixture/install").read_text().replace("ws://127.0.0.1:1/ws/node", url)
         script = script.replace("BOOTSTRAP_TOKEN=test-only", "BOOTSTRAP_TOKEN=new-test-token")
         subprocess.run(["bash"], input=script, text=True, check=True, env=os.environ | {"LLMPOD_HOME": os.getcwd()})

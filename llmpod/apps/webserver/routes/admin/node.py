@@ -33,6 +33,7 @@ from llmpod.permission.permissions import NODE_BOOTSTRAP, NODE_DELETE, NODE_READ
 from llmpod.services.audit_service import audit_action
 from llmpod.services.node_service import (
     decommission_node,
+    udocker_deployments,
     enrich_nodes,
     enrich_nodes_runtime,
     enrich_nodes_version_status,
@@ -104,6 +105,7 @@ async def get_node(
     node = result.scalar_one_or_none()
     if not node:
         raise NotFound("Node", node_id)
+    node.udocker_deployments = await udocker_deployments(node, db)
     await enrich_nodes(db, [node])
     enrich_nodes_runtime([node])
     enrich_nodes_version_status([node])
@@ -300,7 +302,8 @@ async def delete_node(
     """注销节点（通知在线节点自清理，然后级联删除节点/GPU 记录）。
 
     守卫与编排见 ``services.node_service.decommission_node``：节点带活跃负载时
-    硬禁删；在线节点发 ``$node_decommission``（node 侧 rm -f 自己 + 删本节点
+    硬禁删。udocker 节点还需先解除所有关联部署，并等待在线卸载成功回执。
+    在线 Docker 节点发 ``$node_decommission``（node 侧 rm -f 自己 + 删本节点
     推理容器 + 回收具名数据卷）等 WS 断开（≤10s）；写 Redis 注销标记拦残活容器
     重连。挂载进来的宿主路径（模型目录、extra_mounts）不连带删。
 
@@ -329,6 +332,7 @@ async def delete_node(
 
 # ===== 节点引导令牌（短期 HMAC）=====
 class BootstrapTokenRequest(BaseModel):
+    allow_mode_switch: bool = Field(False, description="允许在交互安装时选择直连或隧道")
     network_mode: Literal["direct", "tunnel"] = "direct"
     deployer: Literal["docker", "udocker", "auto"] = "docker"
     cluster_id: int = Field(..., description="集群ID")
@@ -397,8 +401,20 @@ async def mint_bootstrap_token_endpoint(
             extra_mounts=request.extra_mounts,
             image=request.image,
         )
+    allow_switch = request.allow_mode_switch
+    if request.network_mode == "tunnel" or allow_switch:
+        try:
+            tunnel_url(settings)
+        except ConfigError:
+            if request.network_mode == "tunnel":
+                raise
+            allow_switch = False
     token, exp = mint_bootstrap_token(
-        bootstrap_signing_key(settings), request.cluster_id, ttl, network_mode=request.network_mode
+        bootstrap_signing_key(settings),
+        request.cluster_id,
+        ttl,
+        network_mode=request.network_mode,
+        allow_mode_switch=allow_switch,
     )
 
     # 6. 构造可直接粘贴的 curl 命令（safe 集合保住 / 与 : 原样可读；不含 +，
@@ -413,7 +429,6 @@ async def mint_bootstrap_token_endpoint(
     origin = manager_http_origin()
     query = [("cluster_id", str(request.cluster_id)), ("token", token)]
     if request.network_mode == "tunnel":
-        tunnel_url(settings)
         query.append(("network_mode", "tunnel"))
     if request.deployer != "docker":
         query.append(("deployer", request.deployer))
