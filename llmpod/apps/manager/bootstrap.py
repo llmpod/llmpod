@@ -16,6 +16,7 @@ from llmpod.core.exceptions import ConfigError
 from llmpod.core.node_auth import NodeAdmission, authenticate_node_headers
 from llmpod.db import get_db_context
 from llmpod.models.node import Node
+from llmpod.services import node_upgrade
 from llmpod.services.node_tunnel import tunnel_url
 from llmpod.services.node_service import (
     node_tombstone_hit,
@@ -33,15 +34,6 @@ from llmpod.tunnel.schemas.system import DATA_TUNNEL_VERSION, REGISTER_NACK_DECO
 from llmpod.apps.webserver.utils.bootstrap_token import bootstrap_signing_key, verify_bootstrap_token
 
 log = logging.getLogger("llmpod.apps.manager.bootstrap")
-
-# 自动升级重提议的冷却表（node_id → 上次实际下发提议的 monotonic 时刻）。
-# hello 对账只在节点重连时发生——在线节点失败一次（pull 超时等）后不重连就
-# 停在旧版无人再管，心跳驱动补上这一程。冷却防失败循环期间每 10s 一跳就重发
-# （提议本身幂等、node 忙时忽略，但省掉无谓的升级重启与日志）。进程内状态：
-# manager 重启即清零，无持久化必要（重启本身会触发全量 hello 对账）；键为在册
-# 节点 id、每键一个 float，量级受集群规模约束。
-_UPGRADE_PROPOSE_AT: dict[str, float] = {}
-_UPGRADE_REPROPOSE_COOLDOWN = 600.0
 
 
 async def authenticate_upgrade(headers: Mapping[str, str], lifespan) -> NodeAdmission | None:
@@ -62,10 +54,16 @@ async def authenticate_upgrade(headers: Mapping[str, str], lifespan) -> NodeAdmi
     return admission
 
 
-def _upgrade_proposal_due(node_id: str) -> bool:
-    """距上次实际下发升级提议是否已过冷却窗。"""
-    last = _UPGRADE_PROPOSE_AT.get(node_id)
-    return last is None or (time.monotonic() - last) >= _UPGRADE_REPROPOSE_COOLDOWN
+async def _propose_upgrade(node_id: str, info: NodeReport) -> None:
+    """注册和心跳共用，数据库或下发故障不阻断节点注册。"""
+    if not info.version:
+        return
+    try:
+        dispatched, _ = await send_node_upgrade(node_id, current_version=info.version)
+        if dispatched:
+            log.info("node %s 版本落后（%s < %s），已发送升级提议", node_id, info.version, llmpod.__version__)
+    except Exception:
+        log.warning("升级提议失败 node=%s", node_id, exc_info=True)
 
 
 def setup_callbacks(channel: RpcChannel, hub: NodeHub, lifespan):
@@ -210,21 +208,14 @@ def setup_callbacks(channel: RpcChannel, hub: NodeHub, lifespan):
                 "$data_tunnel", dict(version=DATA_TUNNEL_VERSION, url=data_url, node_id=node_id)
             )
 
-        # 8. 注册和心跳共用自动提议冷却期，防止旧版本回滚重连后立即重复升级。
-        # 管理端重启时冷却表自然清空；管理员手动升级始终可以重试。
-        if not _upgrade_proposal_due(node_id):
-            return
-        try:
-            dispatched, reason = await send_node_upgrade(node_id, current_version=info.version)
-            if dispatched:
-                _UPGRADE_PROPOSE_AT[node_id] = time.monotonic()
-                log.info(
-                    "node %s 版本落后（%s < %s），已发送升级提议", node_id, info.version or "?", llmpod.__version__
-                )
-            elif reason:
-                log.debug("升级提议未下发 node=%s：%s", node_id, reason)
-        except Exception:
-            log.debug("升级提议发送失败（下次重连 hello 兜底）node=%s", node_id)
+        if "udocker" not in info.capabilities and llmpod.__version__ in info.rollback_versions:
+            try:
+                async with get_db_context() as db:
+                    await node_upgrade.record_rollback(db, node_id, info.version, llmpod.__version__)
+                live.upgrade_rollback_recorded = True
+            except Exception:
+                log.warning("无法记录节点 %s 的回滚版本，将在心跳重试", node_id, exc_info=True)
+        await _propose_upgrade(node_id, info)
 
     async def on_heartbeat(params: dict):
         """Node $heartbeat：更新 hub 信息 + GPU 状态缓冲。
@@ -254,9 +245,21 @@ def setup_callbacks(channel: RpcChannel, hub: NodeHub, lifespan):
 
         # 写 DB last_heartbeat_at（让该索引列活起来，DB 节点列表与内存口径一致）；
         # 心跳顺带落 version——升级追平后即使不重连，列表也立即翻新
+        docker = node is not None and "udocker" not in info.capabilities
+        rollback = docker and not node.upgrade_rollback_recorded and llmpod.__version__ in info.rollback_versions
+        # 只有同一连接在注册后仍上报目标版本才核实成功，每次连接只需核对一次。
+        confirm = docker and info.version and info.version == node.upgrade_check_version
         try:
             async with get_db_context() as db:
                 await touch_node_heartbeat(node_id, db, version=info.version or None)
+                if rollback:
+                    await node_upgrade.record_rollback(db, node_id, info.version, llmpod.__version__)
+                if confirm:
+                    await node_upgrade.confirm_upgrade(db, node_id, info.version)
+            if rollback:
+                node.upgrade_rollback_recorded = True
+            if confirm:
+                node.upgrade_check_version = ""
         except Exception as e:
             log.debug("touch_node_heartbeat failed for %s: %s", node_id, e)
 
@@ -279,24 +282,7 @@ def setup_callbacks(channel: RpcChannel, hub: NodeHub, lifespan):
         if sys_buf is not None:
             sys_buf.update(node_id, info)
 
-        # 升级失败重提议（自动路径）：hello 对账只在重连时发生，在线节点失败一次
-        # （pull 超时等）后就停在旧版无人再管。心跳带着版本——落后且冷却已过即
-        # 再提议。开关闸门与落后判定都在 dispatch.send_node_upgrade（auto 路径受
-        # node_auto_upgrade 闸门）：开关关/版本不落后时在版本比较处即返回，每跳
-        # 只花一次字典查询 + 一次版本比较，无副作用。
-        if info.version and _upgrade_proposal_due(node_id):
-            try:
-                dispatched, _reason = await send_node_upgrade(node_id, current_version=info.version)
-                if dispatched:
-                    _UPGRADE_PROPOSE_AT[node_id] = time.monotonic()
-                    log.info(
-                        "node %s 仍落后（%s < %s），已重发升级提议（心跳对账）",
-                        node_id,
-                        info.version,
-                        llmpod.__version__,
-                    )
-            except Exception:
-                log.debug("心跳升级重提议失败 node=%s", node_id)
+        await _propose_upgrade(node_id, info)
 
     async def on_close():
         """Node 断开连接：从 hub 中移除，标记为离线，清空 GPU 缓冲。
@@ -353,6 +339,17 @@ def setup_callbacks(channel: RpcChannel, hub: NodeHub, lifespan):
         if live is not None and live.channel is channel:
             summary = "已升级并重新注册" if result == "success" else detail.get("detail", result)
             live.upgrade_message = f"{detail['target_version']} · {summary}"
+            attempt = live.upgrade_attempt
+            if attempt and attempt[0] == detail["target_version"]:
+                target, attempt_id = attempt
+                live.upgrade_attempt = None
+                try:
+                    async with get_db_context() as db:
+                        await node_upgrade.record_upgrade_result(
+                            db, node_id, target, attempt_id, result, str(params.get("error_class") or "")
+                        )
+                except Exception:
+                    log.warning("保存升级回执失败，保留自动升级限制 node=%s", node_id, exc_info=True)
         from llmpod.services.audit_service import write_audit
 
         await write_audit(

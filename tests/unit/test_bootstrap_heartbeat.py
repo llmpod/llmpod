@@ -8,6 +8,9 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
+from unittest.mock import AsyncMock
+
+import llmpod
 
 import pytest
 import pytest_asyncio
@@ -62,7 +65,13 @@ async def wired_hub(monkeypatch):
     hub = Hub()
     buf = GpuStatusBuffer()
     # 同一用例的注册和心跳共享冷却时间，其他用例不继承。
-    monkeypatch.setattr(bootstrap_mod, "_UPGRADE_PROPOSE_AT", {})
+    from llmpod.apps.manager import dispatch
+    from llmpod.services import node_upgrade
+
+    monkeypatch.setattr(dispatch, "_UPGRADE_PROPOSE_AT", {})
+    monkeypatch.setattr(dispatch, "get_db_context", _fake_db_ctx)
+    monkeypatch.setattr(node_upgrade, "reserve_upgrade", AsyncMock(return_value="attempt"))
+    monkeypatch.setattr(node_upgrade, "record_rollback", AsyncMock())
     # 注入 gpu_buffer 单例（替代 lifespan.startup 中的实例化）
     monkeypatch.setattr(manager_app_mod, "gpu_buffer", buf)
 
@@ -413,14 +422,17 @@ class TestUpgradeRelayOnHello:
         # image_ref 由官方镜像 + 当前版本推导（无部署配置）
         assert upgrades[0]["image_ref"] == official_image_ref()
 
-    async def test_rollback_reconnect_obeys_cooldown_but_manual_upgrade_can_retry(self, wired_hub, monkeypatch):
-        from llmpod.apps.manager import bootstrap, dispatch
+    async def test_udocker_reconnect_obeys_cooldown_but_manual_upgrade_can_retry(self, wired_hub, monkeypatch):
+        from llmpod.apps.manager import dispatch
+        from llmpod.services import node_upgrade
 
         hub, _, buf = wired_hub
 
         async def reconnect():
             fresh = (hub, _FakeChannel("node-x"), buf)
-            return await self._run_hello(fresh, monkeypatch, info_extra={"version": "0.0.1"})
+            return await self._run_hello(
+                fresh, monkeypatch, info_extra={"version": "0.0.1", "capabilities": ["udocker"]}
+            )
 
         first = await reconnect()
         assert [method for method, _ in first.sent] == ["$register_ack", "$node_upgrade"]
@@ -428,14 +440,15 @@ class TestUpgradeRelayOnHello:
         # 升级失败后旧进程重连，仍能注册，自动提议等待冷却期结束。
         previous = await reconnect()
         assert [method for method, _ in previous.sent] == ["$register_ack"]
-        await previous.on_heartbeat({"info": {"version": "0.0.1"}})
+        await previous.on_heartbeat({"info": {"version": "0.0.1", "capabilities": ["udocker"]}})
         assert [method for method, _ in previous.sent] == ["$register_ack"]
         dispatched, _ = await dispatch.send_node_upgrade("node-x", current_version="0.0.1", auto=False)
         assert dispatched and previous.sent[-1][0] == "$node_upgrade"
 
-        bootstrap._UPGRADE_PROPOSE_AT["node-x"] -= bootstrap._UPGRADE_REPROPOSE_COOLDOWN + 1
+        dispatch._UPGRADE_PROPOSE_AT[("node-x", llmpod.__version__)] -= node_upgrade.REPROPOSE_COOLDOWN + 1
         later = await reconnect()
         assert [method for method, _ in later.sent] == ["$register_ack", "$node_upgrade"]
+        node_upgrade.reserve_upgrade.assert_not_awaited()
 
     async def test_switch_off_no_proposal(self, wired_hub, monkeypatch):
         """node_auto_upgrade 关闭（生产默认）：hello 对账只标落后，不下发提议。"""
@@ -447,6 +460,43 @@ class TestUpgradeRelayOnHello:
 
         channel = await self._run_hello(wired_hub, monkeypatch, info_extra={"version": llmpod.__version__})
         assert not [p for m, p in channel.sent if m == "$node_upgrade"]
+
+    async def test_target_registration_needs_same_channel_heartbeat_once(self, wired_hub, monkeypatch):
+        from llmpod.services import node_upgrade
+
+        confirm = AsyncMock()
+        monkeypatch.setattr(node_upgrade, "confirm_upgrade", confirm)
+        info = {"version": llmpod.__version__, "capabilities": ["docker"]}
+        channel = await self._run_hello(wired_hub, monkeypatch, info_extra=info)
+        confirm.assert_not_awaited()
+        await channel.on_heartbeat({"info": {"version": "26.12.18"}})
+        confirm.assert_not_awaited()
+        await channel.on_heartbeat({"info": info})
+        await channel.on_heartbeat({"info": info})
+        confirm.assert_awaited_once()
+        assert confirm.await_args.args[1:] == ("node-x", llmpod.__version__)
+
+    async def test_late_pull_failure_from_old_channel_cannot_rearm(self, wired_hub, monkeypatch):
+        from llmpod.services import audit_service, node_upgrade
+
+        monkeypatch.setattr(audit_service, "write_audit", AsyncMock())
+        monkeypatch.setattr(node_upgrade, "record_upgrade_result", AsyncMock())
+        hub, _, _ = wired_hub
+        channel = await self._run_hello(wired_hub, monkeypatch, info_extra={"version": "26.12.18"})
+        handler = channel.notification_handlers["$node_upgrade_result"]
+        await handler({"result": "pull_failed", "target_version": "26.12.20"})
+        assert hub.get("node-x").upgrade_attempt == (llmpod.__version__, "attempt")
+        hub.register("node-x", _FakeChannel("node-x"), NodeReport(version="26.12.18"))
+        await handler({"result": "pull_failed", "target_version": llmpod.__version__})
+        node_upgrade.record_upgrade_result.assert_not_awaited()
+
+    async def test_database_failure_does_not_break_registration_or_send_upgrade(self, wired_hub, monkeypatch):
+        from llmpod.services import node_upgrade
+
+        node_upgrade.reserve_upgrade.side_effect = RuntimeError("db failed")
+        channel = await self._run_hello(wired_hub, monkeypatch, info_extra={"version": "26.12.18"})
+        assert [method for method, _ in channel.sent] == ["$register_ack"]
+        assert not channel.closed
 
     async def test_upgrade_result_notification_audited(self, wired_hub, monkeypatch):
         """$node_upgrade_result 落系统审计（write_audit 被调用，参数形状正确）。"""
@@ -579,7 +629,7 @@ class TestHeartbeatRepropose:
 
     async def test_rollback_blocks_manager_reproposal_after_restart(self, wired_hub, monkeypatch, tmp_path):
         import llmpod
-        from llmpod.apps.manager import bootstrap, dispatch
+        from llmpod.apps.manager import dispatch
         from llmpod.apps.node.collectors import system
         from llmpod.apps.node.native_state import RollbackRecord, save_rollbacks
 
@@ -595,9 +645,12 @@ class TestHeartbeatRepropose:
         info = {"hostname": "h", "version": "0.0.1", "rollback_versions": system._rollback_versions()}
         assert info["rollback_versions"] == (llmpod.__version__,)
         for _ in range(2):
-            bootstrap._UPGRADE_PROPOSE_AT.clear()
+            dispatch._UPGRADE_PROPOSE_AT.clear()
             await channel.on_heartbeat({"info": info})
             assert not self._proposals(channel)
+        from llmpod.services import node_upgrade
+
+        node_upgrade.record_rollback.assert_awaited_once()
         sent, _ = await dispatch.send_node_upgrade("node-x", current_version=info["version"], auto=False)
         assert sent
         monkeypatch.setattr(llmpod, "__version__", "9999.1.1")
@@ -612,15 +665,32 @@ class TestHeartbeatRepropose:
         first = self._proposals(channel)
         assert len(first) == 1 and first[0]["target_version"] == llmpod.__version__
 
+        # 只有节点明确在替换前失败，才可在冷却结束后重试。
+        from llmpod.services import audit_service, node_upgrade
+
+        monkeypatch.setattr(audit_service, "write_audit", AsyncMock())
+        monkeypatch.setattr(node_upgrade, "record_upgrade_result", AsyncMock())
+        await channel.notification_handlers["$node_upgrade_result"](
+            {"result": "pull_failed", "target_version": llmpod.__version__}
+        )
+        node_upgrade.record_upgrade_result.assert_awaited_once()
+        assert node_upgrade.record_upgrade_result.await_args.args[1:] == (
+            "node-x",
+            llmpod.__version__,
+            "attempt",
+            "pull_failed",
+            "",
+        )
+
         # 冷却内：下一跳不重发（提议每 10s 一跳只会刷屏，node 忙时也忽略）
         await channel.on_heartbeat({"info": {"hostname": "h", "version": "0.0.1"}})
         assert len(self._proposals(channel)) == 1
 
         # 冷却已过：再发一次
-        from llmpod.apps.manager import bootstrap as bootstrap_mod
+        from llmpod.apps.manager import dispatch
 
-        table = bootstrap_mod._UPGRADE_PROPOSE_AT
-        table["node-x"] -= bootstrap_mod._UPGRADE_REPROPOSE_COOLDOWN + 1
+        table = dispatch._UPGRADE_PROPOSE_AT
+        table[("node-x", llmpod.__version__)] -= node_upgrade.REPROPOSE_COOLDOWN + 1
         await channel.on_heartbeat({"info": {"hostname": "h", "version": "0.0.1"}})
         assert len(self._proposals(channel)) == 2
 

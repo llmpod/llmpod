@@ -69,6 +69,7 @@ class TestModelRegistration:
             # 基础
             "cluster",
             "node",
+            "node_upgrade",
             "gpu",
             "tenant",
             "role",

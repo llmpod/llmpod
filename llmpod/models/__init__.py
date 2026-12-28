@@ -7,6 +7,7 @@
 from llmpod.db.base import Base
 from llmpod.models.cluster import Cluster
 from llmpod.models.node import Node
+from llmpod.models.node_upgrade import NodeUpgrade
 from llmpod.models.gpu import Gpu
 from llmpod.models.tenant import Tenant
 from llmpod.models.role import Role
@@ -58,6 +59,7 @@ __all__ = [
     "Base",
     "Cluster",
     "Node",
+    "NodeUpgrade",
     "Gpu",
     "Tenant",
     "Role",

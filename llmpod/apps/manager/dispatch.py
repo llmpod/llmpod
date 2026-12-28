@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from uuid import uuid4
 
 import llmpod
@@ -26,6 +27,8 @@ from pydantic import BaseModel, Field
 
 from llmpod.config.settings import settings
 from llmpod.core.exceptions import LLMPodError, NotFound
+from llmpod.db import get_db_context
+from llmpod.services import node_upgrade
 from llmpod.services.node_service import version_status_of
 from llmpod.services.version_service import official_image_ref
 from llmpod.tunnel.contract import ContainerService, NodeService, TaskService, EngineService
@@ -90,39 +93,56 @@ def node_has_capability(node_id: str | None, capability: str) -> bool:
     return node is not None and capability in node.info.capabilities
 
 
+# 同一进程只在冷却期结束后才需要查库，跨进程的防重由 Docker 升级记录负责。
+_UPGRADE_PROPOSE_AT: dict[tuple[str, str], float] = {}
+
+
 async def send_node_upgrade(
     node_id: str, current_version: str | None = None, *, auto: bool = True
 ) -> tuple[bool, str | None]:
-    """校验并向节点发 $node_upgrade 升级提议，返回 ``(dispatched, 未下发原因)``。
-
-    在线检查 + 落后判定 + target/image 推导都在这一处（升级提议唯一策略点）：
-    hello 重连补发与 admin 手动端点共用，改策略只改这里。提议语义是 node 自判
-    执行（版本达标/升级中会忽略），manager 不落升级状态机；发送失败 best-effort，
-    提议丢了由下次重连 hello 兜底（对账模式）。
-
-    ``auto=True``（hello 重连对账等自动路径）受 ``node_auto_upgrade`` 开关闸门：
-    未开启只标落后不下发（升级交 admin 手动端点）；``auto=False`` 是 admin 手动
-    端点路径，永不拦截——开关关闭时的唯一升级手段。
-    """
+    """注册、心跳和手动批量升级共用。手动可重试，但不能解禁后续自动升级。"""
     if auto and not settings.node_auto_upgrade:
         return False, "节点自动升级未开启"
     if not node_online(node_id):
         return False, "节点不在线"
     if version_status_of(current_version) != "outdated":
         return False, f"节点版本不落后（version={current_version or '未知'}）"
-    _, node = _require_node(node_id)
-    target_version = llmpod.__version__
-    if auto and node.info and target_version in node.info.rollback_versions:
-        return False, "节点已回滚此版本，请手动重试"
-    image_ref = official_image_ref()
-    log.info("Dispatching $node_upgrade to node=%s target=%s image=%s", node_id, target_version, image_ref)
-    params: dict[str, str | bool] = {"target_version": target_version, "image_ref": image_ref}
+    hub, node = _require_node(node_id)
+    target = llmpod.__version__
+    key = (node_id, target)
+    if auto:
+        if target in node.info.rollback_versions:
+            return False, "节点已回滚此版本，请手动重试"
+        last = _UPGRADE_PROPOSE_AT.get(key)
+        if last is not None and time.monotonic() - last < node_upgrade.REPROPOSE_COOLDOWN:
+            return False, "升级提议冷却中"
+    if node.upgrade_sending:
+        return False, "正在下发升级提议"
+
+    params: dict[str, str | bool] = {"target_version": target, "image_ref": official_image_ref()}
     if auto:
         params["auto"] = True
+    node.upgrade_sending = True
     try:
+        # udocker 会因推理任务未退出而推迟升级，仍由本地启动器管理重试和回滚。
+        if "udocker" not in node.info.capabilities:
+            async with get_db_context() as db:
+                attempt = await node_upgrade.reserve_upgrade(db, node_id, current_version, target, auto=auto)
+            if attempt is None:
+                _UPGRADE_PROPOSE_AT[key] = time.monotonic()
+                return False, "节点版本已变更或上次升级结果未确认，请核实后手动重试"
+            if hub.get(node_id) is not node:
+                return False, "节点连接已更换，请核实后手动重试"
+            node.upgrade_attempt = (target, attempt)
+        log.info("Dispatching $node_upgrade to node=%s target=%s", node_id, target)
         await node.channel.send_notification("$node_upgrade", params)
+        if auto:
+            _UPGRADE_PROPOSE_AT[key] = time.monotonic()
     except (NodeOffline, RemoteError) as e:
+        # 发送失败不代表对端未收到，保留未决记录。
         return False, f"下发失败: {_wrap_rpc_error(e, node_id)}"
+    finally:
+        node.upgrade_sending = False
     return True, None
 
 

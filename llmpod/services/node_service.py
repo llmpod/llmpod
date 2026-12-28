@@ -15,6 +15,7 @@ from llmpod.apps.manager.deployment.constants import DeploymentStatus
 from llmpod.models.instance import Instance
 from llmpod.models.model_deployment import ModelDeployment
 from llmpod.models.node import Node
+from llmpod.models.node_upgrade import NodeUpgrade
 from llmpod.models.cluster import Cluster
 from llmpod.models.gpu import Gpu
 from llmpod.models.node_model import NodeModel
@@ -692,6 +693,7 @@ async def decommission_node(node_id: str, db: AsyncSession, *, force: bool = Fal
 
     # 级联清理该节点的 GPU 记录（逻辑外键，无 DB 级联）
     await db.execute(delete(Gpu).where(Gpu.node_id == node_id))
+    await db.execute(delete(NodeUpgrade).where(NodeUpgrade.node_id == node_id))
     await db.delete(node)
     await db.flush()
     await db.commit()
@@ -766,6 +768,7 @@ async def _force_remove_node(node: Node, db: AsyncSession) -> DecommissionResult
     await db.execute(delete(NodeModel).where(NodeModel.node_id == node_id))
     await db.execute(delete(Task).where(Task.node_id == node_id))
     await db.execute(delete(Gpu).where(Gpu.node_id == node_id))
+    await db.execute(delete(NodeUpgrade).where(NodeUpgrade.node_id == node_id))
     await db.delete(node)
     await db.flush()
     await db.commit()

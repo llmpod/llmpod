@@ -7,6 +7,7 @@ dispatch monkeypatch 路由模块命名空间符号）。
 from __future__ import annotations
 
 import logging
+from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock
 
 from httpx import AsyncClient
@@ -84,14 +85,20 @@ class _FakeUpgradeChannel:
 
 def _fake_hub(monkeypatch, dispatch_mod):
     """把 dispatch._require_node 指到假 channel（send_node_upgrade 的真实策略链可跑通）。"""
+    from llmpod.tunnel.core.hub import Hub
+    from llmpod.tunnel.schemas import NodeReport
+
     channel = _FakeUpgradeChannel()
+    hub = Hub()
+    node = hub.register("n1", channel, NodeReport(version="0.0.1", capabilities=["docker"]))
 
-    class _Node:
-        pass
+    @asynccontextmanager
+    async def upgrade_db():
+        yield object()
 
-    node = _Node()
-    node.channel = channel
-    monkeypatch.setattr(dispatch_mod, "_require_node", lambda node_id: (None, node))
+    monkeypatch.setattr(dispatch_mod, "_require_node", lambda node_id: (hub, node))
+    monkeypatch.setattr(dispatch_mod, "get_db_context", upgrade_db)
+    monkeypatch.setattr(dispatch_mod.node_upgrade, "reserve_upgrade", AsyncMock(return_value="manual"))
     return channel
 
 
@@ -137,6 +144,7 @@ class TestUpgradeEndpoint:
         response = await client.post("/api/v1/admin/nodes/n1/upgrade")
         data = response.json()["data"]
         assert data["dispatched"] is True and data["reason"] is None
+        assert dispatch.node_upgrade.reserve_upgrade.await_args.kwargs == {"auto": False}
         # 真实策略链跑通：官方镜像 + 当前版本推导（无部署配置）
         assert channel.sent == [
             (
@@ -162,6 +170,7 @@ class TestUpgradeBatch:
         response = await client.post("/api/v1/admin/nodes/upgrade-batch", json={})
         data = response.json()["data"]
         assert data["dispatched_count"] == 1
+        assert dispatch.node_upgrade.reserve_upgrade.await_args.kwargs == {"auto": False}
         by_id = {i["id"]: i for i in data["items"]}
         assert by_id["n1"]["dispatched"] is True
         assert by_id["n2"]["dispatched"] is False

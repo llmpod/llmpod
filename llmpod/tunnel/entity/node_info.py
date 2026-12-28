@@ -19,5 +19,10 @@ class NodeInfo:
         self.last_heartbeat: float | None = None
         # 本连接最近一次升级结果摘要（$node_upgrade_result 回传时写入，供节点详情展示）
         self.upgrade_message: str | None = None
+        # 旧版升级回执没有尝试 ID，只能关联本连接下发的目标版本和管理端提议 ID。
+        self.upgrade_attempt: tuple[str, str] | None = None
+        self.upgrade_sending = False
+        self.upgrade_check_version = info.version
+        self.upgrade_rollback_recorded = False
         # 只保留当前控制连接协商时的错误，心跳不会覆盖，重连时重新判断。
         self.tunnel_error: str | None = None
