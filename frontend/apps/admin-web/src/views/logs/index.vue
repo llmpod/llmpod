@@ -41,7 +41,8 @@ const {
           <LmSelect
             :value="param.action"
             :options="actionFilterOptions"
-            class="!w-[10rem]"
+            placeholder="全部操作"
+            class="!w-[11rem]"
             @update:value="onActionChange"
           />
           <LmSelect
@@ -49,16 +50,18 @@ const {
             :options="tenantFilterOptions"
             filterable
             clearable
-            placeholder="选择租户"
-            class="!w-[16rem]"
+            placeholder="全部租户"
+            class="!w-[14rem]"
             @update:value="onTenantChange"
           />
           <n-date-picker
             :value="param.dateRange"
             type="daterange"
             clearable
+            start-placeholder="开始日期"
+            end-placeholder="结束日期"
             :is-date-disabled="disableFutureDate"
-            class="!w-[26rem]"
+            class="!w-[21rem]"
             @update:value="onDateChange"
           />
           <LmSearch field="resource_id" placeholder="按资源 ID 精确搜索" class="!w-[18rem]" />

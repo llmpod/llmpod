@@ -246,6 +246,13 @@ describe('logs useController', () => {
     )
 
     const rows = [...document.body.querySelectorAll('tbody tr')]
+    // 表头列区分「操作类型」(事件动作)与末尾「操作」(行按钮),不出现重复的「操作」列名
+    const headerTitles = [...document.body.querySelectorAll('thead th')].map((th) =>
+      (th.textContent ?? '').trim(),
+    )
+    expect(headerTitles).toContain('操作类型')
+    expect(headerTitles.filter((t) => t === '操作')).toHaveLength(1)
+
     expect(rows[0].textContent).toContain('API Key')
     // 第二行 resource_type/resource_id 均为 null:不出现 '—' 占位标签,仅显示 '--'
     expect(rows[1].textContent).not.toContain('—')

@@ -235,9 +235,9 @@ export function useController() {
             ]),
         },
         {
-          title: '操作',
+          title: '操作类型',
           key: 'action',
-          width: 90,
+          width: 96,
           render: (row) => {
             const conf = actionMap[row.action] ?? { label: row.action, type: 'default' as const }
             return h(

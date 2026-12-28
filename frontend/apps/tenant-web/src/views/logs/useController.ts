@@ -78,9 +78,9 @@ export function useController() {
           ]),
       },
       {
-        title: '操作',
+        title: '操作类型',
         key: 'action',
-        minWidth: 90,
+        minWidth: 96,
         render: (row) => tagRender(actionMap[row.action], row.action),
       },
       {

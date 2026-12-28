@@ -105,8 +105,9 @@ export function useController() {
       {
         title: '来源',
         key: 'source',
+        minWidth: 160,
         render: (row) => (
-          <div class="flex flex-col leading-tight">
+          <div class="flex min-w-0 flex-col leading-tight">
             <span>{row.source ? (SOURCE_LABEL[row.source] ?? row.source) : '—'}</span>
             {row.source_url && (
               <NEllipsis class="text-base text-tertiary">{row.source_url}</NEllipsis>
@@ -117,6 +118,7 @@ export function useController() {
       {
         title: '类别',
         key: 'model_type',
+        width: 120,
         render: (row) => {
           const conf = TYPE_TAG[row.model_type]
           return h(
@@ -133,18 +135,20 @@ export function useController() {
       {
         title: '格式',
         key: 'format',
+        width: 100,
         render: (row) => row.format ?? '—',
       },
       {
         title: '大小',
         key: 'size_gb',
+        width: 100,
         render: (row) => (row.size_gb != null ? `${row.size_gb} GB` : '—'),
       },
       {
         // 已下载节点数:点击展开节点副本列表(可查看目录/状态/大小/校验时间并清理)
         title: '已下载节点',
         key: 'node_count',
-        minWidth: 110,
+        minWidth: 120,
         render: (row) => {
           const count = cachedNodeCount(row)
           return (
@@ -157,6 +161,7 @@ export function useController() {
       {
         title: '更新时间',
         key: 'updated_at',
+        width: 155,
         render: (row) => formatDateTime(row.updated_at),
       },
       useOperate<ModelRecord>(selectActions, { width: 110 }),

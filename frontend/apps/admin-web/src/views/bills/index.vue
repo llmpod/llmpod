@@ -28,6 +28,7 @@ const {
           <LmSelect
             :value="param.status"
             :options="statusFilterOptions"
+            placeholder="全部状态"
             class="!w-[11rem]"
             @update:value="onStatusChange"
           />
@@ -36,8 +37,8 @@ const {
             :options="tenantOptions"
             filterable
             clearable
-            placeholder="选择租户"
-            class="!w-[16rem]"
+            placeholder="全部租户"
+            class="!w-[14rem]"
             @update:value="onTenantIdChange"
           />
           <n-date-picker
@@ -48,13 +49,13 @@ const {
             end-placeholder="结束时间"
             :default-time="['00:00:00', '23:59:59']"
             :is-date-disabled="disableFutureDate"
-            class="!w-[26rem]"
+            class="!w-[23rem]"
             @update:value="onDateRangeChange"
           />
           <LmSearch
             field="model"
             placeholder="搜索模型别名"
-            class="!w-[16rem]"
+            class="!w-[15rem]"
           />
           <LmRefresh />
           <LmColumn />

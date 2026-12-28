@@ -98,11 +98,12 @@ const {
               <n-button @click="openWizard"> 部署向导 </n-button>
             </template>
             <template #header-right>
-              <LmSearch field="keyword" placeholder="搜索部署名、模型名" class="!w-[20rem]" />
+              <LmSearch field="keyword" placeholder="搜索部署名、模型名" class="!w-[18rem]" />
               <LmSelect
                 :value="param.status"
                 :options="statusOptions"
-                class="!w-[16rem]"
+                placeholder="全部状态"
+                class="!w-[12rem]"
                 @update:value="handleStatusChange"
               />
             </template>

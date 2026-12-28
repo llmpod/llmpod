@@ -248,13 +248,18 @@ export function useController() {
         minWidth: 200,
         render: (row) =>
           row.plaintext
-            ? h('div', { class: 'flex items-center gap-[.25rem]' }, [
-                h('span', { class: 'font-mono text-xs', title: row.plaintext }, maskSecret(row.plaintext)),
+            ? h('div', { class: 'flex min-w-0 items-center gap-[.4rem]' }, [
+                h(
+                  'span',
+                  { class: 'min-w-0 truncate font-mono text-xs', title: row.plaintext },
+                  maskSecret(row.plaintext),
+                ),
                 h(
                   NButton,
                   {
                     text: true,
                     size: 'tiny',
+                    class: 'shrink-0',
                     type: copiedId.value === row.id ? 'primary' : 'default',
                     title: '复制',
                     onClick: () => copyPlaintext(row),

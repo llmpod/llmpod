@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { LayoutInst, MenuOption } from 'naive-ui'
+import type { DropdownProps, LayoutInst, MenuOption } from 'naive-ui'
 import type { RouteLocationRaw } from 'vue-router'
 import { computed, h, nextTick, onBeforeUnmount, onMounted, ref, useSlots, watch } from 'vue'
 import { RouterView, useRoute, useRouter, type RouteComponent } from 'vue-router'
@@ -436,16 +436,54 @@ const unregisterFlyGuard = router.beforeEach((to, from) => {
 })
 onBeforeUnmount(unregisterFlyGuard)
 
+/** 折叠态子项 key → 所属顶层分组标题(仅在每个分组的首个可见子项上命中,供折叠浮层顶部渲染分组名提示) */
+const firstChildGroupLabelMap = computed(() => {
+  const map = new Map<string, string>()
+  for (const option of menuOptions.value) {
+    const children = option.children
+    const firstChild = Array.isArray(children) ? children[0] : undefined
+    if (firstChild && firstChild.key != null && typeof option.label === 'string' && option.label) {
+      map.set(String(firstChild.key), option.label)
+    }
+  }
+  return map
+})
+
+/** 折叠态分组悬停下拉配置:即时响应悬停并在浮层首项上方展示所属分组标题 */
+const collapsedDropdownProps = computed<DropdownProps>(() => ({
+  trigger: 'hover',
+  placement: 'right-start',
+  delay: 50,
+  renderOption: ({ node, option }) => {
+    const key = String(option.key ?? '')
+    const groupLabel = firstChildGroupLabelMap.value.get(key)
+    if (!groupLabel) return node
+    return h('div', { class: 'lm-collapsed-dropdown-group' }, [
+      h(
+        'div',
+        {
+          class: 'lm-collapsed-dropdown-header',
+          'aria-hidden': 'true',
+        },
+        groupLabel,
+      ),
+      node,
+    ])
+  },
+}))
+
 /**
- * 菜单项根节点补强:打 data-menu-key(飞入动画定位),并加 tab 停靠点。
+ * 菜单项根节点补强:打 data-menu-key(飞入动画定位),并为未禁用项加 tab 停靠点与折叠态无障碍标签。
  * naive 的 MenuOption 渲染的是 h('div', { role: 'menuitem' }),没有 tabindex,
  * 纯键盘用户根本进不了主导航;naive 的 node-props 类型只接受
  * string|number|undefined,按键处理放到容器上做事件委托(见 handleMenuKeydown)。
  */
 function menuNodeProps(option: MenuOption) {
+  const label = typeof option.label === 'string' ? option.label : undefined
   return {
     'data-menu-key': String(option.key ?? ''),
-    tabindex: 0,
+    ...(option.disabled ? {} : { tabindex: 0 }),
+    ...(siderCollapsed.value && label ? { 'aria-label': label } : {}),
   }
 }
 
@@ -536,18 +574,17 @@ function handleAfterLeave() {
       :style="isMobile ? { transform: drawerOpen ? 'translateX(0)' : 'translateX(-100%)' } : undefined"
       @update:collapsed="onSiderCollapsedChange"
     >
-      <!-- min-h-screen 撑满视口:菜单过短时把收起按钮顶到侧栏最底 -->
+      <!-- h-screen 三段式固定壳层:顶部标识与搜索栏固定、中间菜单区独立滚动并显露轻量滚动条、底部操作栏固定不遮挡末位菜单 -->
       <div
         ref="siderContentRef"
-        class="min-h-screen flex flex-col"
+        class="h-screen flex flex-col overflow-hidden"
         @keydown="handleMenuKeydown"
         @pointerover="handleMenuPrefetchIntent"
         @focusin="handleMenuPrefetchIntent"
       >
-        <!-- sticky 固定头部:菜单项过多滚动时 logo 区域不随菜单滚动;
-             折叠态收起左右内边距,让标识方块在 56px 窄栏内居中 -->
+        <!-- 固定头部:折叠态收起左右内边距,让标识方块在 56px 窄栏内居中 -->
         <div
-          class="h-[6.4rem] flex items-center overflow-hidden sticky top-0 z-10 bg-fill-1"
+          class="h-[6.4rem] shrink-0 flex items-center overflow-hidden bg-fill-1"
           :class="siderCollapsed ? 'justify-center' : 'gap-[1.2rem] px-[1.6rem]'"
         >
           <slot name="logo">
@@ -578,24 +615,27 @@ function handleAfterLeave() {
             :collapsed="siderCollapsed"
           />
         </div>
-        <n-menu
-          class="lm-sider-menu"
-          :options="menuOptions"
-          :value="activeKey"
-          :expanded-keys="expandedKeys"
-          :collapsed="siderCollapsed"
-          :collapsed-width="56"
-          :indent="18"
-          :root-indent="17"
-          :icon-size="16"
-          :collapsed-icon-size="16"
-          :node-props="menuNodeProps"
-          @update:value="handleSelect"
-          @update:expanded-keys="setExpandedKeys"
-        />
-        <!-- sticky 固定底部:菜单过短时 mt-auto 贴底,过长滚动时按钮钉在可视区底部;折叠态 56px 宽放不下并排按钮,改竖排 -->
+        <div class="lm-sider-scroll flex-1 min-h-0 overflow-y-auto overflow-x-hidden pb-[.8rem]">
+          <n-menu
+            class="lm-sider-menu"
+            :options="menuOptions"
+            :value="activeKey"
+            :expanded-keys="expandedKeys"
+            :collapsed="siderCollapsed"
+            :collapsed-width="56"
+            :dropdown-props="collapsedDropdownProps"
+            :indent="18"
+            :root-indent="17"
+            :icon-size="16"
+            :collapsed-icon-size="16"
+            :node-props="menuNodeProps"
+            @update:value="handleSelect"
+            @update:expanded-keys="setExpandedKeys"
+          />
+        </div>
+        <!-- 固定底部栏:独立于菜单滚动区之外,不再压住倒数菜单项;折叠态 56px 宽改竖排 -->
         <div
-          class="sticky bottom-0 z-10 mt-auto flex p-[.8rem] border-t border-line bg-fill-1"
+          class="shrink-0 flex p-[.8rem] border-t border-line bg-fill-1"
           :class="{
             'flex-col': siderCollapsed,
             'items-center': siderCollapsed,
@@ -903,7 +943,25 @@ function handleAfterLeave() {
   color: var(--c-primary);
 }
 
-/* 隐藏侧边栏滚动条轨道:滚动发生在 n-scrollbar-container 上,隐藏轨道不影响滚轮滚动 */
+/* 侧栏独立菜单滚动区:保留轻量窄滚动条(常态弱化、侧栏悬停加深),让 800px 等矮屏清晰感知下方仍有菜单可滚 */
+.lm-sider-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: transparent transparent;
+}
+.lm-sider-scroll:hover {
+  scrollbar-color: var(--c-line-strong) transparent;
+}
+.lm-sider-scroll::-webkit-scrollbar {
+  width: 0.4rem;
+}
+.lm-sider-scroll::-webkit-scrollbar-thumb {
+  background-color: rgba(122, 122, 122, 0.16);
+  border-radius: 99rem;
+}
+.lm-sider-scroll:hover::-webkit-scrollbar-thumb {
+  background-color: rgba(122, 122, 122, 0.38);
+}
+/* 外层 n-layout-sider 已被 h-screen 内层接管高度,禁用外层冗余双轨 */
 .n-layout-sider :deep(.n-scrollbar-rail) {
   display: none;
 }
@@ -937,6 +995,18 @@ function handleAfterLeave() {
 </style>
 
 <style>
+/* 折叠态侧栏悬停子菜单浮层顶部的分组标题提示(浮层 teleport 至 body,须置于非 scoped 样式块) */
+.lm-collapsed-dropdown-header {
+  padding: 0.6rem 1.4rem 0.5rem;
+  margin-bottom: 0.2rem;
+  font-size: 1.2rem;
+  font-weight: 600;
+  color: var(--c-secondary);
+  border-bottom: 1px solid var(--c-line);
+  user-select: none;
+  pointer-events: none;
+}
+
 /* 路由切换过渡:配合内置 RouterView 的 transition name="lm-page" */
 .lm-page-enter-active,
 .lm-page-leave-active {

@@ -144,10 +144,11 @@ const {
           <LmSelect
             :value="param.status"
             :options="statusFilterOptions"
+            placeholder="全部状态"
             class="!w-[11rem]"
             @update:value="onStatusChange"
           />
-          <LmSearch placeholder="搜索名称、Key 明文" class="!w-[18rem]" />
+          <LmSearch placeholder="搜索名称、Key 明文" class="!w-[17rem]" />
           <LmRefresh />
           <LmColumn />
         </template>

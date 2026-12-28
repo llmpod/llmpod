@@ -582,6 +582,32 @@ function toggleCodePreview() {
 .lm-playground__panel-toggle {
   display: none;
 }
+
+/* 中等桌面视口(768px ~ 1360px,含 1280×800):收敛顶栏页签间距与左侧参数栏宽度,防止「重排调试」页签被裁切或右侧对话区被过度挤压 */
+@media (min-width: 768px) and (max-width: 1360px) {
+  .lm-playground__tabs {
+    --n-tab-gap: 1.8rem;
+  }
+  .lm-playground__tabs > :deep(.n-tabs-nav.n-tabs-nav--line-type.n-tabs-nav--top) {
+    padding: 0 1.2rem;
+  }
+  .lm-playground__tabs :deep(.n-tabs-nav__suffix) {
+    padding-left: 1rem;
+  }
+  .lm-playground__key-select {
+    width: 15rem;
+  }
+  .lm-playground__body :deep(.lm-playground__panel) {
+    width: 24.4rem;
+  }
+  .lm-playground__body :deep(.lm-playground__panel-head) {
+    padding: 0 1.4rem;
+  }
+  .lm-playground__body :deep(.lm-playground__panel-body) {
+    padding: 1.4rem;
+  }
+}
+
 @media (max-width: 767px) {
   .lm-playground {
     position: relative;

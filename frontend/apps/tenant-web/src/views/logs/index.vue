@@ -35,21 +35,24 @@ const {
           <LmSelect
             :value="param.action"
             :options="actionFilterOptions"
-            class="!w-[10rem]"
+            placeholder="全部操作"
+            class="!w-[11rem]"
             @update:value="onActionChange"
           />
           <n-date-picker
             :value="param.dateRange"
             type="daterange"
             clearable
+            start-placeholder="开始日期"
+            end-placeholder="结束日期"
             :is-date-disabled="disableFutureDate"
-            class="!w-[26rem]"
+            class="!w-[22rem]"
             @update:value="onDateChange"
           />
           <LmSearch
             field="resource_id"
             placeholder="按资源 ID 精确搜索"
-            class="!w-[18rem]"
+            class="!w-[17rem]"
           />
           <LmRefresh />
         </template>

@@ -89,6 +89,35 @@ describe('LmLayout 菜单置灰(可见性开关下线)', () => {
     const disabledItems = wrapper.findAll('.n-menu-item-content--disabled')
     expect(disabledItems).toHaveLength(1)
     expect(disabledItems[0].text()).toBe('调用统计')
+    // 禁用菜单项根节点不带 tabindex=0,启用项带 tabindex=0
+    expect(wrapper.find('[data-menu-key="page-b"]').attributes('tabindex')).toBeUndefined()
+    expect(wrapper.find('[data-menu-key="page-a"]').attributes('tabindex')).toBe('0')
+    wrapper.unmount()
+  })
+
+  it('侧栏菜单置于独立滚动容器 .lm-sider-scroll 内,折叠态开启即时 hover 浮层并在 DOM 渲染分组标题', async () => {
+    const { wrapper } = mountLayout({ menus: testMenus, collapsed: true })
+    expect(wrapper.find('.lm-sider-scroll').exists()).toBe(true)
+    expect(wrapper.find('[data-menu-key="monitor"]').attributes('aria-label')).toBe('监控')
+
+    const menuComp = wrapper.findComponent({ name: 'Menu' })
+    const dropdownProps = menuComp.props('dropdownProps') as {
+      trigger: string
+      delay: number
+      renderOption: (info: { node: ReturnType<typeof h>; option: { key: string } }) => ReturnType<typeof h>
+    }
+    expect(dropdownProps.trigger).toBe('hover')
+    expect(dropdownProps.delay).toBe(50)
+
+    // 真实悬停折叠态分组容器(.n-submenu 为 NDropdown 触发根节点):验证 teleport 到 body 的浮层顶部包含分组名标题「监控」
+    await wrapper.find('.n-submenu').trigger('mouseenter')
+    await vi.waitFor(
+      () => {
+        const header = document.body.querySelector('.lm-collapsed-dropdown-header')
+        expect(header?.textContent).toBe('监控')
+      },
+      { timeout: 1000 },
+    )
     wrapper.unmount()
   })
 

@@ -72,4 +72,18 @@ describe('LmTableGroup 三段结构', () => {
     expect(row.classes()).toContain('min-w-0')
     wrapper.unmount()
   })
+
+  it('仅传 header-right 时不渲染空左容器,避免窄桌面视口下多余幽灵块挤压换行', () => {
+    const wrapper = mount(LmTableGroup, {
+      slots: {
+        'header-right': () => h('span', { class: 'only-right' }, '筛选项'),
+        content: () => h('div'),
+      },
+    })
+    const headerChildren = wrapper.findAll('header.lm-table-group-header > div')
+    expect(headerChildren).toHaveLength(1)
+    expect(headerChildren[0].classes()).toContain('ml-auto')
+    expect(headerChildren[0].find('.only-right').exists()).toBe(true)
+    wrapper.unmount()
+  })
 })

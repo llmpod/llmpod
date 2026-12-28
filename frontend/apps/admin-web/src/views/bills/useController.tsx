@@ -80,7 +80,7 @@ export function useController() {
     param: { status: '', model: '', api_key_id: null, tenant_id: null, dateRange: null },
     columns: [
       { title: '模型别名', key: 'model_alias', minWidth: 140, hideable: false },
-      { title: '操作', key: 'operation', width: 160 },
+      { title: '调用类型', key: 'operation', width: 160 },
       {
         title: '状态',
         key: 'status',

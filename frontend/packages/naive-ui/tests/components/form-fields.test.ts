@@ -88,13 +88,25 @@ describe('选择类字段', () => {
     expect(updated.at(-1)).toContain('a')
   })
 
-  it('LmSelect 空值归一:value="" 视为未选归一为 null', () => {
-    // 业务约定:''/undefined/null 均为「未选择」,归一为 naive 认可的空值
+  it('LmSelect 空值归一:options 无空串项时 value="" 归一为 null,显式声明空串「全部」选项时保留 ""', () => {
+    // 普通表单下拉:options 不含 value:'' → '' 视为未选择归一为 null
     const wrapper = mount(LmSelect, {
       props: { value: '', options: [{ label: 'A', value: 'a' }] },
     })
     const select = wrapper.findComponent(NSelect)
     expect(select.props('value')).toBeNull()
+
+    // 列表筛选下拉:options 含 { label: '全部状态', value: '' } → 保留 '' 以展示「全部状态」而非「请选择」
+    const filterSelect = mount(LmSelect, {
+      props: {
+        value: '',
+        options: [
+          { label: '全部状态', value: '' },
+          { label: '运行中', value: 'running' },
+        ],
+      },
+    })
+    expect(filterSelect.findComponent(NSelect).props('value')).toBe('')
 
     const multi = mount(LmSelect, {
       props: { value: '', multiple: true, options: [] },
