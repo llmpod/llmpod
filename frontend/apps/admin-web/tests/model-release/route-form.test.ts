@@ -266,15 +266,19 @@ describe('RouteForm 跨 Tab 校验与红点错误提示', () => {
     wrapper.unmount()
   })
 
-  it('场景二：基础信息模型名留空，切到计费定价直接 onConfirm 时基础信息 Tab 标红点', async () => {
+  it('场景二：基础信息模型名留空，切到计费定价直接 onConfirm 时基础信息 Tab 标红点并自动切到基础信息 Tab', async () => {
     const wrapper = await mountForm()
 
     await switchTab(wrapper, '计费定价')
+    expect(tabEl(wrapper, '计费定价').getAttribute('aria-selected')).toBe('true')
     await confirm(wrapper)
 
     expect(createRoute).not.toHaveBeenCalled()
     expect(tabEl(wrapper, '基础信息').querySelector('[data-tab-error="true"]')).toBeTruthy()
     expect(tabEl(wrapper, '计费定价').querySelector('[data-tab-error="true"]')).toBeNull()
+    // 自动聚焦切换到首个含错字段所在的 Tab,避免用户留在无错页看不到报错
+    expect(tabEl(wrapper, '基础信息').getAttribute('aria-selected')).toBe('true')
+    expect(panel(wrapper, 'basic').style.display).toBe('flex')
 
     wrapper.unmount()
   })

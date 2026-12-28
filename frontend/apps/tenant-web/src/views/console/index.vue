@@ -53,7 +53,7 @@ const {
               v-for="action in quickActions"
               :key="action.label"
               class="console-quick-item"
-              @click="goRoute(action.name)"
+              @click="goRoute(action.name, action.query)"
             >
               <n-icon size="16">
                 <component :is="action.icon" />

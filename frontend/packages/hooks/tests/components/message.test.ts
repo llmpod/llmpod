@@ -130,4 +130,25 @@ describe('useMessage 命令式提示', () => {
     const types = store.queue.value.map((item) => item.state.type)
     expect(types).toEqual(['info', 'warning', 'error', 'loading'])
   })
+
+  it('并发相同文案的 error/warning 自动去重,不往屏幕中央重复堆叠相同报错卡片', async () => {
+    const first = message.error('网络连接异常', { duration: null })
+    const second = message.error('网络连接异常', { duration: null })
+    await nextTick()
+
+    const store = (globalThis as unknown as Record<string, { queue: { value: unknown[] } }>)[
+      '__lm_message__'
+    ]
+    expect(store.queue.value).toHaveLength(1)
+
+    // 关闭后再次报错可重新弹出
+    second.close()
+    await nextTick()
+    expect(store.queue.value).toHaveLength(0)
+    first.close()
+
+    message.error('网络连接异常', { duration: null })
+    await nextTick()
+    expect(store.queue.value).toHaveLength(1)
+  })
 })

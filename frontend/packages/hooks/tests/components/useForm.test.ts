@@ -57,6 +57,25 @@ describe('useForm 状态管理', () => {
     expect(api.params().name).toBe('edited')
   })
 
+  it('isDirty:初始为 false,修改标量/嵌套数组后为 true,reset 或 setInitialValues 后回落 false', () => {
+    const api = useForm({
+      data: () => ({ name: 'init', tags: ['a'] }),
+      options: () => [],
+    })
+    expect(api.isDirty.value).toBe(false)
+
+    api.params().tags.push('b')
+    expect(api.isDirty.value).toBe(true)
+
+    api.reset()
+    expect(api.isDirty.value).toBe(false)
+
+    api.params().name = 'next'
+    expect(api.isDirty.value).toBe(true)
+    api.setInitialValues({ name: 'next' })
+    expect(api.isDirty.value).toBe(false)
+  })
+
   it('嵌套值深隔离:表单内原地变更不污染上游数据(UF-02)', () => {
     const upstream = { tags: ['a'], nested: { count: 1 } }
     const api = useForm({ data: () => upstream, options: () => [] })

@@ -9,11 +9,13 @@ import {
 import { NSpin } from 'naive-ui'
 import { LmDialog } from '@repo/naive-ui/components/dialog'
 import { pushDialog, removeDialog } from './imperative'
+import { useConfirm } from './useConfirm'
 import type {
   DialogArea,
   DialogBtn,
   DialogBtnOptions,
   DialogComponent,
+  DialogDirtyChecker,
   DialogHandle,
   DialogTitle,
   UseDialogOptions,
@@ -116,9 +118,58 @@ export function useDialog(options: UseDialogOptions): DialogHandle {
   const hasRenderableTitle = isRenderableTitle(options.title)
 
   const id = Symbol()
+  const dirtyCheckers = new Set<DialogDirtyChecker>()
+  let confirmingDiscard = false
+
+  const registerDirtyChecker = (checker: DialogDirtyChecker) => {
+    dirtyCheckers.add(checker)
+    return () => {
+      dirtyCheckers.delete(checker)
+    }
+  }
+
+  const hasUnsavedChanges = (): boolean => {
+    if (options.confirmUnsaved === false) return false
+    for (const check of dirtyCheckers) {
+      if (check()) return true
+    }
+    return false
+  }
 
   const close = () => {
     removeDialog(id)
+  }
+
+  /** 用户交互触发关闭(点取消 / 右上角 × / Esc):异步提交期间锁定,有未保存草稿时弹二次确认 */
+  const requestDismiss = () => {
+    if (loading.value || resolvedBtn.loading) {
+      show.value = true
+      return
+    }
+    if (!hasUnsavedChanges()) {
+      close()
+      return
+    }
+    show.value = true
+    if (confirmingDiscard) return
+    confirmingDiscard = true
+    void useConfirm({
+      title: '放弃未保存内容',
+      content: '当前表单有未保存的修改,确定放弃并关闭吗?',
+      confirmText: '放弃修改',
+      cancelText: '继续编辑',
+    })
+      .then(
+        () => {
+          close()
+        },
+        () => {
+          // 继续编辑:保留原弹窗与已填草稿
+        },
+      )
+      .finally(() => {
+        confirmingDiscard = false
+      })
   }
 
   const confirm = async () => {
@@ -160,6 +211,9 @@ export function useDialog(options: UseDialogOptions): DialogHandle {
         typeof content === 'function' ? (content as () => VNode)() : content
     }
 
+    const isSubmitting = loading.value || resolvedBtn.loading
+    const extraDialogProps = options.dialogProps ?? {}
+
     return h(
       LmDialog,
       {
@@ -170,29 +224,48 @@ export function useDialog(options: UseDialogOptions): DialogHandle {
         showNegativeButton: resolvedBtn.showCancel,
         positiveText: resolvedBtn.confirmText,
         negativeText: resolvedBtn.cancelText,
-        positiveLoading: loading.value || resolvedBtn.loading,
+        positiveLoading: isSubmitting,
         positiveDisabled: resolvedBtn.disabled,
+        negativeDisabled: isSubmitting,
+        closable: !isSubmitting,
+        closeOnEsc: !isSubmitting,
         style: areaStyle,
         'onUpdate:show': (value: boolean) => {
+          if (!value) {
+            requestDismiss()
+            return
+          }
           show.value = value
-          if (!value) close()
         },
         onPositiveClick: () => {
           void confirm()
         },
         onNegativeClick: () => {
-          close()
+          requestDismiss()
         },
         onClose: () => {
-          close()
+          requestDismiss()
         },
-        ...(options.dialogProps ?? {}),
+        ...extraDialogProps,
+        ...(isSubmitting
+          ? {
+              negativeDisabled: true,
+              closable: false,
+              closeOnEsc: false,
+              maskClosable: false,
+            }
+          : {}),
       },
       slots,
     )
   }
 
-  pushDialog({ id, render: renderDialog, onClose: options.onClose })
+  pushDialog({
+    id,
+    render: renderDialog,
+    onClose: options.onClose,
+    registerDirtyChecker,
+  })
 
   return { close, confirm, setProps }
 }

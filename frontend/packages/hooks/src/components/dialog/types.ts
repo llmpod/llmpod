@@ -49,6 +49,8 @@ export interface UseDialogOptions {
   onConfirm?: (close: () => void) => void | Promise<void>
   /** 关闭后回调 */
   onClose?: () => void
+  /** 弹窗内表单存在未保存修改时,点取消/关闭/按 Esc 是否弹二次确认(默认 true;编程式 close() 不拦截) */
+  confirmUnsaved?: boolean
 }
 
 /** useDialog 返回的控制器 */
@@ -92,6 +94,12 @@ export interface UseConfirmOptions {
  */
 export const DIALOG_CLOSE_KEY: InjectionKey<() => void> = Symbol('lm-dialog-close')
 
+/** 弹窗内表单脏数据检测器注册协议:返回取消注册函数 */
+export type DialogDirtyChecker = () => boolean
+export const DIALOG_DIRTY_GUARD_KEY: InjectionKey<
+  (checker: DialogDirtyChecker) => () => void
+> = Symbol('lm-dialog-dirty-guard')
+
 /** 命令式弹窗队列项:useDialog / useConfirm 共用的最小契约 */
 export interface DialogInstance {
   /** 队列内唯一标识,兼作 v-for key */
@@ -100,4 +108,6 @@ export interface DialogInstance {
   render: () => VNode
   /** 关闭后回调 */
   onClose?: () => void
+  /** 注册内部子组件(如 useForm)的未保存脏数据检测器 */
+  registerDirtyChecker?: (checker: DialogDirtyChecker) => () => void
 }

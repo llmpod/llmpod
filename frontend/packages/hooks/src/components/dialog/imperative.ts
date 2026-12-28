@@ -1,5 +1,5 @@
 import { defineComponent, h, inject, onUnmounted, provide, shallowRef } from 'vue'
-import { DIALOG_CLOSE_KEY, type DialogInstance } from './types'
+import { DIALOG_CLOSE_KEY, DIALOG_DIRTY_GUARD_KEY, type DialogInstance } from './types'
 
 /**
  * 全局响应式队列:记录所有打开的命令式弹窗,由挂在 App 树内的 DialogHost 渲染。
@@ -61,6 +61,9 @@ const DialogItem = defineComponent({
   },
   setup(props) {
     provide(DIALOG_CLOSE_KEY, () => removeDialog(props.instance.id))
+    if (props.instance.registerDirtyChecker) {
+      provide(DIALOG_DIRTY_GUARD_KEY, props.instance.registerDirtyChecker)
+    }
     return () => props.instance.render()
   },
 })

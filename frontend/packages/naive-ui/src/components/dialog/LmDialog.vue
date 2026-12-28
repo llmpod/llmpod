@@ -12,6 +12,9 @@ interface Props {
   negativeLoading?: boolean
   positiveDisabled?: boolean
   negativeDisabled?: boolean
+  maskClosable?: boolean
+  closable?: boolean
+  closeOnEsc?: boolean
 }
 
 withDefaults(defineProps<Props>(), {
@@ -25,6 +28,9 @@ withDefaults(defineProps<Props>(), {
   negativeLoading: false,
   positiveDisabled: false,
   negativeDisabled: false,
+  maskClosable: false,
+  closable: true,
+  closeOnEsc: true,
 })
 
 const emit = defineEmits<{
@@ -40,7 +46,9 @@ const emit = defineEmits<{
     v-bind="$attrs"
     preset="card"
     class="lm-dialog"
-    :mask-closable="false"
+    :mask-closable="maskClosable"
+    :closable="closable"
+    :close-on-esc="closeOnEsc"
     :draggable="$attrs?.draggable ?? true"
     :internal-appear="true"
     @close="emit('close')"

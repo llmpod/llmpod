@@ -1,3 +1,5 @@
+import { getCurrentInstance } from 'vue'
+import type { Router } from 'vue-router'
 import { useConfirm } from '@repo/hooks'
 import type { ModelDeploymentOut } from '@/api/deployment'
 import StepBasic from './steps/StepBasic.vue'
@@ -16,6 +18,8 @@ interface StepExpose {
   canNext?: boolean
   /** 禁用提示:canNext 为 false 时悬浮「下一步」按钮展示的原因(未暴露则禁用无提示) */
   nextDisabledTip?: string
+  /** 当前子步骤内未落入 store 的脏状态(如 StepBasic 内部 useForm) */
+  isDirty?: boolean
 }
 
 /** 向导配置:入口预选模型(模型管理行操作「新建部署」跳入) */
@@ -44,6 +48,57 @@ export function useController(
   // StepBasic 的 useForm 以 data() 快照初始化,晚了预填值会被快照错过(同 quick-setup F-001)
   store.reset()
   if (options.initialModelId != null) store.form.modelId = options.initialModelId
+
+  /** 打开向导时的初始表单基线快照:一字未改且未推进步骤时点返回无需弹二次确认 */
+  const initialFormSnapshot = JSON.stringify(store.form)
+  let stepVisitedBeyondFirst = store.currentStep.value > 1
+  let allowExitWithoutPrompt = false
+
+  watch(
+    () => store.currentStep.value,
+    (step) => {
+      if (step > 1) stepVisitedBeyondFirst = true
+    },
+    { flush: 'sync' },
+  )
+
+  function hasUnsavedChanges(): boolean {
+    if (allowExitWithoutPrompt) return false
+    if (stepVisitedBeyondFirst || store.currentStep.value > 1) return true
+    if (stepRef.value?.isDirty) return true
+    if (JSON.stringify(store.form) !== initialFormSnapshot) return true
+    const manualGpu = (store as { gpuSelectionManual?: { value: boolean } }).gpuSelectionManual
+    if (manualGpu?.value) return true
+    return false
+  }
+
+  function confirmDiscard(): Promise<unknown> {
+    return useConfirm({
+      title: '确认返回',
+      content: '离开后本次填写的内容将不会保存,是否继续?',
+      confirmText: '确认',
+      cancelText: '取消',
+    })
+  }
+
+  // 跨路由离开拦截(点击侧边栏菜单/浏览器后退跳离模块):仅在存在未保存修改时二次确认;
+  // 通过 globalProperties.$router 读取,避免无 vue-router 的裸 createApp 单测触发 inject 告警。
+  const instance = getCurrentInstance()
+  const router = instance?.appContext.config.globalProperties.$router as Router | undefined
+  if (typeof router?.beforeEach === 'function') {
+    const unregisterGuard = router.beforeEach(async (to, from) => {
+      if (to?.path && from?.path && to.path === from.path) return true
+      if (!hasUnsavedChanges()) return true
+      try {
+        await confirmDiscard()
+        allowExitWithoutPrompt = true
+        return true
+      } catch {
+        return false
+      }
+    })
+    onBeforeUnmount(unregisterGuard)
+  }
 
   /** 入口预选了模型(模型管理跳入):StepBasic 的模型 watch 会按模型拉字典/预检,跳过进页面预取 */
   const hasInitialModel = options.initialModelId != null
@@ -76,6 +131,7 @@ export function useController(
       if (!ok || store.currentStep.value !== fromStep) return
       if (fromStep === 3) {
         // Step3 的 validate 内已完成提交与提示;携带创建记录退出,列表层直接打开部署详情
+        allowExitWithoutPrompt = true
         onExit(store.lastCreated.value ?? undefined)
         return
       }
@@ -119,18 +175,16 @@ export function useController(
     store.goToStep(store.currentStep.value - 1)
   }
 
-  /** 返回:二次确认后退出向导,已填写内容不保存(下次打开由 onMounted reset 复位) */
+  /** 返回:未产生任何改动时直接返回;存在已填写/推进内容时二次确认后退出 */
   async function cancel() {
-    try {
-      await useConfirm({
-        title: '确认返回',
-        content: '离开后本次填写的内容将不会保存,是否继续?',
-        confirmText: '确认',
-        cancelText: '取消',
-      })
-    } catch {
-      return
+    if (hasUnsavedChanges()) {
+      try {
+        await confirmDiscard()
+      } catch {
+        return
+      }
     }
+    allowExitWithoutPrompt = true
     onExit()
   }
 

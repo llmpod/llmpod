@@ -909,7 +909,25 @@ export function useController() {
     }, BENCHMARK_POLL_INTERVAL_MS)
   }
 
-  async function openRun(runId: BenchmarkRunId, switchToTestTab = true): Promise<void> {
+  function syncRunIdToUrl(runId: BenchmarkRunId | null, usePush = false): void {
+    const current = route.query.runId
+    const target = runId != null ? String(runId) : undefined
+    if (current === target) return
+    const query = { ...route.query }
+    if (target) query.runId = target
+    else delete query.runId
+    if (usePush && typeof router.push === 'function') {
+      void router.push({ query })
+    } else {
+      void router.replace({ query })
+    }
+  }
+
+  async function openRun(
+    runId: BenchmarkRunId,
+    switchToTestTab = true,
+    syncUrl = true,
+  ): Promise<void> {
     if (loadingRun.value) return
     stopPolling()
     const token = pollToken
@@ -937,8 +955,18 @@ export function useController() {
       })
 
       if (switchToTestTab) {
-        activeTab.value = 'test'
+        const wasHistory = route.query.tab === 'history'
+        const query = { ...route.query }
+        delete query.tab
+        if (syncUrl) query.runId = String(report.run.id)
+        if (wasHistory && syncUrl && typeof router.push === 'function') {
+          void router.push({ query })
+        } else if (route.query.tab !== undefined || (syncUrl && route.query.runId !== String(report.run.id))) {
+          void router.replace({ query })
+        }
         scrollContentToTop()
+      } else if (syncUrl) {
+        syncRunIdToUrl(report.run.id)
       }
 
       if (isActiveStatus(report.run.status)) {
@@ -1062,6 +1090,7 @@ export function useController() {
     setValues({ ...restored, modelId: nextModelId })
     configCollapsed.value = false
     mobilePane.value = 'config'
+    syncRunIdToUrl(null)
     activeTab.value = 'test'
     scrollContentToTop()
 
@@ -1093,6 +1122,7 @@ export function useController() {
         reportIncomplete.value = false
         reportIncompleteReason.value = null
         configCollapsed.value = false
+        syncRunIdToUrl(null)
       }
       message.success('已删除测试记录')
     } catch (error) {
@@ -1128,6 +1158,7 @@ export function useController() {
     advancedOpen.value = false
     configCollapsed.value = false
     mobilePane.value = 'config'
+    syncRunIdToUrl(null)
     activeTab.value = 'test'
     scrollContentToTop()
   }
@@ -1178,17 +1209,44 @@ export function useController() {
     await downloadReportByRunId(currentRun.value.id)
   }
 
+  watch(
+    () => route.query.runId,
+    (rawRunId) => {
+      if (typeof rawRunId === 'string' && rawRunId.trim()) {
+        if (String(currentRun.value?.id ?? '') !== rawRunId.trim() && !loadingRun.value) {
+          const parsed = /^\d+$/.test(rawRunId.trim()) ? Number(rawRunId.trim()) : rawRunId.trim()
+          void openRun(parsed as BenchmarkRunId, false, false)
+        }
+      } else if (currentRun.value && !running.value && !starting.value) {
+        stopPolling()
+        currentRun.value = null
+        rawIntervals.value = []
+        reportDefinitions.value = []
+        reportIncomplete.value = false
+        reportIncompleteReason.value = null
+        configCollapsed.value = false
+      }
+    },
+  )
+
   onMounted(async () => {
     initAbort = new AbortController()
     const signal = initAbort.signal
     await refreshModels(signal)
     if (signal.aborted || hasRun.value) return
+    // 若 URL 携带 ?runId= 参数(刷新页面或链接直达),优先恢复指定测试报告
+    const queryRunId = route.query.runId
+    if (typeof queryRunId === 'string' && queryRunId.trim()) {
+      const parsed = /^\d+$/.test(queryRunId.trim()) ? Number(queryRunId.trim()) : queryRunId.trim()
+      await openRun(parsed as BenchmarkRunId, activeTab.value === 'test', false)
+      return
+    }
     // 若后端存在未结束的 run（刷新页面或他人发起），自动挂载并恢复 2 秒轮询
     try {
       const latest = await fetchLatestRun(signal)
       if (signal.aborted || hasRun.value) return
       if (latest && isActiveStatus(latest.status)) {
-        await openRun(latest.id, activeTab.value === 'test')
+        await openRun(latest.id, activeTab.value === 'test', false)
       }
     } catch {
       // 探测运行中任务失败静默忽略，不影响准备态正常使用

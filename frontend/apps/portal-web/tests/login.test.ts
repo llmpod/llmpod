@@ -8,13 +8,13 @@ vi.mock('@repo/hooks', async (importOriginal) => {
   return {
     ...actual,
     goToPlatform: vi.fn(),
-    message: { success: vi.fn(), error: vi.fn(), info: vi.fn() },
+    message: { success: vi.fn(), error: vi.fn(), info: vi.fn(), warning: vi.fn() },
   }
 })
 
 import { login } from '@/api/auth'
 import { HttpError } from '@repo/http-client'
-import { goToPlatform, message } from '@repo/hooks'
+import { goToPlatform, message, setPortalAuthNotice } from '@repo/hooks'
 import LoginView from '@/views/login/index.vue'
 import { useController } from '@/views/login/useController'
 
@@ -43,6 +43,8 @@ async function fillCredentials(
 beforeEach(() => {
   vi.clearAllMocks()
   localStorage.clear()
+  sessionStorage.clear()
+  window.history.replaceState(null, '', '/login')
   delete window.__LLMPOD_SETTINGS__
 })
 
@@ -127,6 +129,37 @@ describe('portal login 提交流程', () => {
     expect(wrapper.text()).toContain('请输入密码')
     expect(login).not.toHaveBeenCalled()
     wrapper.unmount()
+  })
+
+  it('登录成功:携带同平台 ?redirect= 时回跳目标子路径,跨平台 redirect 自动忽略', async () => {
+    window.history.replaceState(null, '', '/login?redirect=%2Fadmin%2Flogs%3Fpage%3D2')
+    vi.mocked(login).mockResolvedValueOnce({ platform: 'admin', accessToken: 'tok-admin' })
+    const wrapper = mountLoginView()
+    await fillCredentials('admin', 'secret', wrapper)
+    await wrapper.find('form').trigger('submit')
+    await vi.waitFor(() => expect(goToPlatform).toHaveBeenCalledWith('admin', '/logs?page=2'))
+    wrapper.unmount()
+
+    vi.clearAllMocks()
+    window.history.replaceState(null, '', '/login?redirect=%2Fadmin%2Flogs')
+    vi.mocked(login).mockResolvedValueOnce({ platform: 'tenant', accessToken: 'tok-tenant' })
+    const wrapper2 = mountLoginView()
+    await fillCredentials('user', 'secret', wrapper2)
+    await wrapper2.find('form').trigger('submit')
+    await vi.waitFor(() => expect(goToPlatform).toHaveBeenCalledWith('tenant'))
+    wrapper2.unmount()
+  })
+
+  it('消费跨页认证提示:401/无权限跳回登录页后展示一次性 warning 提示', () => {
+    setPortalAuthNotice('登录已失效,请重新登录')
+    const wrapper = mountLoginView()
+    expect(message.warning).toHaveBeenCalledWith('登录已失效,请重新登录')
+    wrapper.unmount()
+
+    vi.clearAllMocks()
+    const wrapper2 = mountLoginView()
+    expect(message.warning).not.toHaveBeenCalled()
+    wrapper2.unmount()
   })
 
   it('忘记密码与 SSO 提示', async () => {

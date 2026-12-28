@@ -240,4 +240,38 @@ describe('createRequest compatibility facade', () => {
     expect(onUnauthorized).not.toHaveBeenCalled()
     expect(onError).toHaveBeenCalledTimes(2)
   })
+
+  it('deduplicates concurrent identical onError messages and bursts of 403 onForbidden within lock window', async () => {
+    const onError = vi.fn()
+    const onForbidden = vi.fn()
+    let status = 500
+    const adapter: HttpAdapter = async () => {
+      if (status === 403) {
+        throw new HttpError({ type: 'http', message: 'Forbidden', status: 403 })
+      }
+      throw new HttpError({ type: 'network', message: 'Network offline', code: 'ERR_NETWORK' })
+    }
+    const { request } = createRequest({
+      baseURL: '/api',
+      getToken: () => '',
+      onError,
+      onForbidden,
+      adapter,
+    })
+
+    await Promise.allSettled([
+      request({ url: '/a', method: 'POST' }),
+      request({ url: '/b', method: 'POST' }),
+      request({ url: '/c', method: 'POST' }),
+    ])
+    expect(onError).toHaveBeenCalledTimes(1)
+    expect(onError).toHaveBeenCalledWith('Network offline')
+
+    status = 403
+    await Promise.allSettled([
+      request({ url: '/d', method: 'POST' }),
+      request({ url: '/e', method: 'POST' }),
+    ])
+    expect(onForbidden).toHaveBeenCalledTimes(1)
+  })
 })

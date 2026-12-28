@@ -19,11 +19,16 @@ export interface ErrorFeedbackOptions {
   onForbidden?(): void
   onError?(message: string): void
   unauthorizedLockMs?: number
+  forbiddenLockMs?: number
+  errorDedupMs?: number
 }
 
 /** 将标准错误路由到应用注入的反馈回调。 */
 export function errorFeedbackMiddleware(options: ErrorFeedbackOptions = {}): HttpMiddleware {
   let unauthorizedLocked = false
+  let forbiddenLocked = false
+  const recentErrorAt = new Map<string, number>()
+
   return async (context, next) => {
     try {
       await next()
@@ -39,9 +44,28 @@ export function errorFeedbackMiddleware(options: ErrorFeedbackOptions = {}): Htt
           }, options.unauthorizedLockMs ?? 2_000)
         }
       } else if (normalized.status === 403 && options.onForbidden) {
-        options.onForbidden()
+        if (!forbiddenLocked) {
+          forbiddenLocked = true
+          options.onForbidden()
+          globalThis.setTimeout(() => {
+            forbiddenLocked = false
+          }, options.forbiddenLockMs ?? 1_500)
+        }
       } else if (context.config.meta?.silentError !== true && normalized.type !== 'cancel') {
-        options.onError?.(normalized.message)
+        const msg = normalized.message
+        const dedupWindow = options.errorDedupMs ?? 1_500
+        const now = Date.now()
+        // 顺带清理已过期记录,防止长会话 Map 累积
+        if (recentErrorAt.size > 32) {
+          for (const [k, ts] of recentErrorAt) {
+            if (now - ts >= dedupWindow) recentErrorAt.delete(k)
+          }
+        }
+        const lastAt = recentErrorAt.get(msg)
+        if (dedupWindow <= 0 || lastAt === undefined || now - lastAt >= dedupWindow) {
+          if (dedupWindow > 0 && msg) recentErrorAt.set(msg, now)
+          options.onError?.(msg)
+        }
       }
       throw normalized
     }

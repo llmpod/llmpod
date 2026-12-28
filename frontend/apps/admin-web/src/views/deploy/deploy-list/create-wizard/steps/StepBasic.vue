@@ -339,6 +339,8 @@ watch(
 )
 
 defineExpose({
+  /** 当前步骤表单是否已产生未写回 store 的用户修改(供向导返回/路由离开脏状态拦截) */
+  isDirty: formApi.isDirty,
   /** 下一步门控:表单校验通过后写回向导 store(集群变化时 store 内清拓扑缓存与已选 GPU) */
   validate: async () => {
     try {

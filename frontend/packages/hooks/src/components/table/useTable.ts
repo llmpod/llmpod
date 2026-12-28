@@ -1,10 +1,23 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
-import { computed, defineComponent, getCurrentInstance, h, onMounted, onUnmounted, reactive, ref, shallowRef, watch } from 'vue'
+import {
+  computed,
+  defineComponent,
+  getCurrentInstance,
+  h,
+  inject,
+  onMounted,
+  onUnmounted,
+  reactive,
+  ref,
+  shallowRef,
+  watch,
+} from 'vue'
 import type { DataTableColumn, DataTableInst } from 'naive-ui'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import {
   LmTable as NaiveLmTable,
   LmTableCard as NaiveLmTableCard,
+  LmTableEmpty,
   LmTablePage as NaiveLmTablePage,
   LmTableRefresh as NaiveLmTableRefresh,
   LmTableColumn as NaiveLmTableColumn,
@@ -13,6 +26,7 @@ import {
   provideLmTableContext,
   type LmTableContext,
 } from '@repo/naive-ui/components/table'
+import { DIALOG_CLOSE_KEY } from '../dialog/types'
 import type { TableConfig, TableExtension, UseTableOptions, UseTableReturn } from './table-types'
 import { useBreakpoint } from '../../breakpoint'
 import { useAutoMaxHeight } from './use-auto-max-height'
@@ -28,6 +42,20 @@ export function buildColumnStorageKey(baseUrl: string, routeName: string): strin
   const platform = /^[a-z0-9][a-z0-9-]*$/i.test(segment) ? segment : ''
   return platform ? `llmpod:columns:${platform}:${routeName}` : `llmpod:columns:${routeName}`
 }
+
+/** 同路由主表格 URL 同步占用表:防止同一页面并发挂载多个表格互相覆盖 query.page */
+const activeUrlSyncRoutes = new WeakSet<object>()
+
+/** 禁止被表格筛选参数覆盖的路由级保留 query 键 */
+const RESERVED_QUERY_KEYS = new Set([
+  'tab',
+  'action',
+  'view',
+  'detail',
+  'topology',
+  'runId',
+  'redirect',
+])
 
 /**
  * 自动生成列偏好 storageKey。仅在组件 setup 上下文且路由有名时生成;
@@ -83,11 +111,14 @@ export function useTable<
   const fetchPageSize = filterConfig.fetchPageSize
 
   // === 状态 ===
-  const page = ref(paginationConfig?.page ?? 1)
-  const pageSize = ref(paginationConfig?.pageSize ?? 20)
+  const initialPage = paginationConfig?.page ?? 1
+  const initialPageSize = paginationConfig?.pageSize ?? 20
+  const page = ref(initialPage)
+  const pageSize = ref(initialPageSize)
   const total = ref(0)
   const data = shallowRef<Row[]>([])
   const loading = ref(false)
+  const error = shallowRef<unknown>(null)
   const other = shallowRef<Other | undefined>(undefined)
   const checkedRowKeys = ref<Array<string | number>>([])
   const checkedRows = shallowRef<Row[]>([])
@@ -137,6 +168,94 @@ export function useTable<
 
   // === local 模式:前端过滤 + 本地分页(remote 模式直接用 data/total) ===
   const filterKeyword = ref('')
+
+  // === URL Query 状态同步(刷新保留页码与标量筛选条件;弹窗内嵌表/无分页从表/单测无路由环境自动跳过) ===
+  const inSetup = Boolean(getCurrentInstance())
+  const inDialog = inSetup && inject(DIALOG_CLOSE_KEY, null) !== null
+  const route = inSetup ? useRoute() : undefined
+  const router = inSetup ? useRouter() : undefined
+  const canAutoUrlSync =
+    Boolean(route && typeof router?.replace === 'function') &&
+    !inDialog &&
+    paginationConfig !== null &&
+    !config.columnSetting?.storageKey &&
+    (config.urlSync === true || (config.urlSync !== false && Boolean(route?.name)))
+  const urlSyncEnabled = Boolean(
+    canAutoUrlSync && route && (config.urlSync === true || !activeUrlSyncRoutes.has(route)),
+  )
+  if (urlSyncEnabled && route) {
+    activeUrlSyncRoutes.add(route)
+  }
+
+  /** 可安全序列化到 URL query 的标量筛选字段列表(仅 string / number 初始值) */
+  const syncableParamKeys = Object.keys(initialParamMerged).filter((key) => {
+    if (key === 'page' || key === 'pageSize' || key === 'q' || RESERVED_QUERY_KEYS.has(key)) {
+      return false
+    }
+    const initVal = initialParamMerged[key]
+    return typeof initVal === 'string' || typeof initVal === 'number'
+  })
+
+  // 初始化从 URL query 恢复页码与筛选条件(在 immediate onMounted 首刷前完成,避免二次请求)
+  if (urlSyncEnabled && route?.query) {
+    const qPage = Number(route.query.page)
+    if (Number.isInteger(qPage) && qPage >= 1) page.value = qPage
+    const qPageSize = Number(route.query.pageSize)
+    if (Number.isInteger(qPageSize) && qPageSize >= 1) pageSize.value = qPageSize
+    if (filterMode === 'local' && typeof route.query.q === 'string' && route.query.q) {
+      filterKeyword.value = route.query.q
+    }
+    for (const key of syncableParamKeys) {
+      const raw = route.query[key]
+      if (typeof raw !== 'string') continue
+      const initVal = initialParamMerged[key]
+      if (typeof initVal === 'number') {
+        const parsed = Number(raw)
+        if (raw.trim() !== '' && Number.isFinite(parsed)) (param as Record<string, any>)[key] = parsed
+      } else {
+        ;(param as Record<string, any>)[key] = raw
+      }
+    }
+  }
+
+  function syncStateToUrl(): void {
+    if (!urlSyncEnabled || !route || typeof router?.replace !== 'function') return
+    // 若当前存在待消费的 ?action 入口参数,等待 useEntryAction 先清理以免竞态覆盖
+    if (typeof route.query.action === 'string') return
+    const currentQuery = route.query ?? {}
+    const nextQuery: Record<string, any> = { ...currentQuery }
+
+    if (page.value !== initialPage) nextQuery.page = String(page.value)
+    else delete nextQuery.page
+
+    if (pageSize.value !== initialPageSize) nextQuery.pageSize = String(pageSize.value)
+    else delete nextQuery.pageSize
+
+    if (filterMode === 'local') {
+      const kw = filterKeyword.value.trim()
+      if (kw) nextQuery.q = kw
+      else delete nextQuery.q
+    }
+
+    for (const key of syncableParamKeys) {
+      const val = (param as Record<string, any>)[key]
+      const initVal = initialParamMerged[key]
+      if (val !== undefined && val !== null && val !== '' && val !== initVal) {
+        nextQuery[key] = String(val)
+      } else {
+        delete nextQuery[key]
+      }
+    }
+
+    const curKeys = Object.keys(currentQuery)
+    const nextKeys = Object.keys(nextQuery)
+    const unchanged =
+      curKeys.length === nextKeys.length &&
+      nextKeys.every((k) => String(currentQuery[k]) === String(nextQuery[k]))
+    if (!unchanged) {
+      void router.replace({ query: nextQuery })
+    }
+  }
   /** 是否存在生效的查询条件;空态据此区分"真无数据"与"筛选无结果" */
   const hasActiveQuery = computed(() =>
     checkActiveQuery({
@@ -212,8 +331,12 @@ export function useTable<
   // === 请求(竞态:仅最新请求生效;新请求默认取消上一次未完成请求) ===
   let requestId = 0
   let abortController: AbortController | null = null
+  let pendingPaginationRollback: { page: number; pageSize: number } | null = null
+
   async function refresh(): Promise<void> {
     const id = ++requestId
+    const rollback = pendingPaginationRollback
+    pendingPaginationRollback = null
     if (requestConfig.cancelPrevious !== false) abortController?.abort('由更新的请求替代')
     abortController = new AbortController()
     const signal = abortController.signal
@@ -231,6 +354,7 @@ export function useTable<
       })
       const result = await request(params, { signal })
       if (id !== requestId) return
+      error.value = null
       data.value = result.data
       total.value = result.total
       other.value = result.other
@@ -246,10 +370,16 @@ export function useTable<
         return
       }
 
+      syncStateToUrl()
       if (config.selection?.clearAfterRequest) clearSelection()
-    } catch (error) {
+    } catch (err) {
       if (id !== requestId) return
-      onError?.(error)
+      error.value = err
+      if (rollback) {
+        page.value = rollback.page
+        pageSize.value = rollback.pageSize
+      }
+      onError?.(err)
     } finally {
       if (id === requestId) loading.value = false
     }
@@ -284,25 +414,36 @@ export function useTable<
   function setFilterKeyword(value: string): void {
     filterKeyword.value = value
     page.value = 1
+    syncStateToUrl()
   }
 
   // === 分页/选择/排序回调 ===
   function onPageChange(p: number): void {
+    const prevPage = page.value
+    const prevPageSize = pageSize.value
     page.value = p
     scrollTableToTop()
-    // local 模式仅本地切片,不发请求;remote 模式数据回来后补一次复位,防新页高度变化残留偏移
+    // local 模式仅本地切片,不发请求;remote 模式数据回来后补一次复位,失败时回滚页码防错位
     if (filterMode !== 'local') {
+      pendingPaginationRollback = { page: prevPage, pageSize: prevPageSize }
       pendingScrollReset = true
       void refresh()
+    } else {
+      syncStateToUrl()
     }
   }
   function onPageSizeChange(ps: number): void {
+    const prevPage = page.value
+    const prevPageSize = pageSize.value
     pageSize.value = ps
     page.value = 1
     scrollTableToTop()
     if (filterMode !== 'local') {
+      pendingPaginationRollback = { page: prevPage, pageSize: prevPageSize }
       pendingScrollReset = true
       void refresh()
+    } else {
+      syncStateToUrl()
     }
   }
   function onCheckedRowKeysChange(keys: Array<string | number>, rows: Row[]): void {
@@ -310,11 +451,32 @@ export function useTable<
     // naive 跨页保留选择时 rows 可能含 undefined(treeMate 只含当前页),过滤对齐卡片分支语义
     checkedRows.value = rows.filter(Boolean)
   }
+
+  // 微任务合并远程排序/列筛选刷新:连续同步 emit 或紧跟显式 refresh() 时自动合并为一次请求
+  let scheduledAutoRefreshToken = 0
+  function scheduleRemoteQueryRefresh(): void {
+    if (filterMode === 'local') return
+    const snapshotRequestId = requestId
+    const token = ++scheduledAutoRefreshToken
+    queueMicrotask(() => {
+      if (token !== scheduledAutoRefreshToken || requestId !== snapshotRequestId) return
+      void refresh()
+    })
+  }
+
   function onUpdateSorter(value: any): void {
     sorter.value = value
+    if (filterMode !== 'local') {
+      page.value = 1
+      scheduleRemoteQueryRefresh()
+    }
   }
   function onUpdateFilters(value: any): void {
     filters.value = value
+    if (filterMode !== 'local') {
+      page.value = 1
+      scheduleRemoteQueryRefresh()
+    }
   }
 
   // === 列配置 ===
@@ -397,7 +559,30 @@ export function useTable<
         },
       })
       const { isMobile } = useBreakpoint()
+      const renderErrorEmpty = () =>
+        h(LmTableEmpty, {
+          description: '加载失败,请稍后重试',
+          actionText: '重新加载',
+          onAction: () => {
+            void refresh()
+          },
+        })
+      const renderFilterEmpty = () =>
+        h(LmTableEmpty, {
+          description: '未找到匹配的结果',
+          actionText: '清空筛选',
+          onAction: () => {
+            void reset()
+          },
+        })
+
       return () => {
+        const showErrorEmpty =
+          error.value !== null && displayData.value.length === 0 && !loading.value
+        const resolvedEmptySlot = showErrorEmpty
+          ? renderErrorEmpty
+          : (slots.empty ?? (hasActiveQuery.value ? renderFilterEmpty : undefined))
+
         // 窄屏卡片形态(≤767px):列定义转 label-value 卡片,数据/分页/选择复用上下文;
         // 卡片自然撑高走页面滚动,不消费 maxHeight;empty 插槽透传
         if (isMobile.value && cardConfig.enabled !== false) {
@@ -420,7 +605,7 @@ export function useTable<
                 density: cardConfig.density ?? 'card',
                 onToggleCheck: onCardToggleCheck,
               } as any,
-              { empty: slots.empty },
+              resolvedEmptySlot ? { empty: resolvedEmptySlot } : {},
             ),
           )
         }
@@ -433,6 +618,7 @@ export function useTable<
         const scrollX =
           (attrs.scrollX ?? attrs['scroll-x'] ?? tableProps.scrollX) ??
           sumColumnWidth(effectiveColumns.value)
+        const tableSlots = resolvedEmptySlot ? { ...slots, empty: resolvedEmptySlot } : slots
         return h(
           'div',
           { ref: rootRef },
@@ -453,7 +639,7 @@ export function useTable<
               'onUpdate:sorter': onUpdateSorter,
               'onUpdate:filters': onUpdateFilters,
             } as any,
-            slots,
+            tableSlots,
           ),
         )
       }
@@ -534,7 +720,11 @@ export function useTable<
   // requestId 递增在前:即便 abort 让 fetch reject,catch 内 `id !== requestId` 也会提前返回,不触发 onError
   onUnmounted(() => {
     requestId += 1
+    scheduledAutoRefreshToken += 1
     abortController?.abort('unmounted')
+    if (urlSyncEnabled && route) {
+      activeUrlSyncRoutes.delete(route)
+    }
   })
 
   return {
@@ -550,6 +740,7 @@ export function useTable<
     data,
     total,
     loading,
+    error,
     hasActiveQuery,
     other,
     selectedKeys: checkedRowKeys,

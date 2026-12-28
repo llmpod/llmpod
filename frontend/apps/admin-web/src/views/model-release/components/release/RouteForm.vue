@@ -93,8 +93,17 @@ function selectTab(tab: RouteFormTab): void {
   activeTab.value = tab
 }
 
+const TAB_ORDER: RouteFormTab[] = ['basic', 'pricing', 'routing']
+
 function hasTabError(tab: RouteFormTab): boolean {
   return TAB_FIELDS[tab].some((field) => invalidFields.value.has(field))
+}
+
+/** 校验失败后若当前 Tab 无错而其他隐藏 Tab 含错,自动切换到首个含错 Tab,避免用户停在当前页无从定位报错 */
+function focusFirstErrorTab(): void {
+  if (hasTabError(activeTab.value)) return
+  const firstErrorTab = TAB_ORDER.find((tab) => hasTabError(tab))
+  if (firstErrorTab) activeTab.value = firstErrorTab
 }
 
 /** 解析 Naive UI validate() 拒绝值（ValidateError[][] / ValidateError[]），提取错误字段 */
@@ -770,6 +779,7 @@ const { LmForm, submit, params, formRef } = useForm<RouteFormValues>({
       invalidFields.value = new Set()
     } catch (errors) {
       syncInvalidFields(errors)
+      focusFirstErrorTab()
       throw errors
     }
     if (isEdit.value) {

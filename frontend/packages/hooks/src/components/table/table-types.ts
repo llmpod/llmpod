@@ -120,6 +120,8 @@ export interface TableConfig {
   filter?: TableFilterConfig
   /** 窄屏卡片模式配置 */
   card?: TableCardConfig
+  /** 是否将分页与标量筛选参数同步至 URL query(刷新不丢失);默认对页面主表自动开启,弹窗内嵌表自动关闭 */
+  urlSync?: boolean
 }
 
 /** 列插件:本质是 DataTableColumn(useCheckbox/useOperate 返回完整列定义) */
@@ -185,6 +187,8 @@ export interface UseTableReturn<
   data: ShallowRef<Row[]>
   total: Ref<number>
   loading: Ref<boolean>
+  /** 最近一次请求失败错误(请求成功后自动清零;无数据时据此展示错误重试态而非「暂无数据」) */
+  error: ShallowRef<unknown>
   /** 是否存在生效的查询条件(搜索关键字/列筛选/param 偏离初始值);用于空态区分 */
   hasActiveQuery: ComputedRef<boolean>
   other: ShallowRef<Other | undefined>

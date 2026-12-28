@@ -8,22 +8,27 @@ import type { LmBatchAction, LmTableBatchSelectPayload } from './types'
 
 defineOptions({ name: 'LmTableBatch', inheritAttrs: false })
 
+type BatchSelectListener = (payload: LmTableBatchSelectPayload) => unknown
+
 interface Props {
   actions: LmBatchAction[]
   /** 批量操作下拉占位文案 */
   placeholder?: string
   /** 确认按钮文案 */
   confirmText?: string
+  /**
+   * 批量确认回调(兼容 @select="handler"):
+   * - 同步/异步正常完成(未返回 false 且未 reject)后自动清空勾选与待选动作;
+   * - 返回 false 或 reject(如用户在二次确认弹窗点「取消」或批量接口失败)时保留原勾选状态。
+   */
+  onSelect?: BatchSelectListener | BatchSelectListener[]
 }
 
 const props = withDefaults(defineProps<Props>(), {
   placeholder: '批量操作',
   confirmText: '确定',
+  onSelect: undefined,
 })
-
-const emit = defineEmits<{
-  select: [payload: LmTableBatchSelectPayload]
-}>()
 
 const ctx = useLmTableContext()
 
@@ -58,6 +63,7 @@ function toggleAll(checked: boolean) {
 }
 
 const selectedAction = ref<string | null>(null)
+const executing = ref(false)
 
 const selectOptions = computed<SelectOption[]>(() =>
   props.actions.map((a) => ({
@@ -68,21 +74,46 @@ const selectOptions = computed<SelectOption[]>(() =>
   })),
 )
 
-const canConfirm = computed(() => hasSelection.value && !!selectedAction.value)
+const canConfirm = computed(() => hasSelection.value && !!selectedAction.value && !executing.value)
 
-function onConfirm() {
+function resetBatchSelection() {
+  ctx?.clearSelection()
+  selectedAction.value = null
+}
+
+async function onConfirm() {
   if (!canConfirm.value || !selectedAction.value) return
   const action = props.actions.find((a) => a.value === selectedAction.value)
   if (!action) return
-  emit('select', {
+  const payload: LmTableBatchSelectPayload = {
     action: action.value,
     selectedKeys: [...selectedKeys.value],
     selectedRows: [...(ctx?.checkedRows.value ?? [])],
     refresh: (opts?: { keepPage?: boolean }) => ctx?.refresh(opts),
-  })
-  // 完成后自动清空选择(后续是否 refresh 由业务方决定)
-  ctx?.clearSelection()
-  selectedAction.value = null
+    clearSelection: resetBatchSelection,
+  }
+  const listeners = props.onSelect
+    ? Array.isArray(props.onSelect)
+      ? props.onSelect
+      : [props.onSelect]
+    : []
+  if (!listeners.length) {
+    resetBatchSelection()
+    return
+  }
+  executing.value = true
+  try {
+    let shouldClear = true
+    for (const listener of listeners) {
+      const res = await listener(payload)
+      if (res === false) shouldClear = false
+    }
+    if (shouldClear) resetBatchSelection()
+  } catch {
+    // 回调抛错或二次确认取消:保留用户已勾选行与当前所选动作
+  } finally {
+    executing.value = false
+  }
 }
 
 // 选中被清空时重置待执行操作,避免残留
@@ -104,11 +135,17 @@ watch(hasSelection, (value) => {
       v-model:value="selectedAction"
       :options="selectOptions"
       :placeholder="placeholder"
-      :disabled="!hasSelection"
+      :disabled="!hasSelection || executing"
       size="small"
       style="width: 160px"
     />
-    <n-button size="small" type="primary" :disabled="!canConfirm" @click="onConfirm">
+    <n-button
+      size="small"
+      type="primary"
+      :loading="executing"
+      :disabled="!canConfirm"
+      @click="onConfirm"
+    >
       {{ confirmText }}
     </n-button>
   </div>

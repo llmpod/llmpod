@@ -1,3 +1,4 @@
+import type { Component } from 'vue'
 import {
   AddOutline,
   BarChartOutline,
@@ -31,18 +32,24 @@ export function useController() {
     return '晚上好'
   })
 
-  /** 快捷操作(跳转对应功能页) */
-  const quickActions = [
-    { label: '创建API Key', icon: AddOutline, name: 'api-key' },
+  /** 快捷操作(跳转对应功能页,动作型入口附带一次性 action 参数直达弹窗) */
+  const quickActions: ReadonlyArray<{
+    label: string
+    icon: Component
+    name: string
+    query?: Record<string, string>
+  }> = [
+    { label: '创建API Key', icon: AddOutline, name: 'api-key', query: { action: 'create' } },
     { label: '在线调试', icon: FlashOutline, name: 'playground' },
     { label: '团队管理', icon: PeopleOutline, name: 'team' },
     { label: '调用统计', icon: BarChartOutline, name: 'statistics' },
     { label: '设置', icon: SettingsOutline, name: 'config' },
-  ] as const
+  ]
 
   /** 跳转指定路由 */
-  function goRoute(name: string) {
-    void router.push({ name })
+  function goRoute(name: string, query?: Record<string, string>) {
+    if (query) void router.push({ name, query })
+    else void router.push({ name })
   }
 
   /** 定时刷新:可见时每 30s 静默拉一轮(失败静默重试);标签页隐藏暂停,回到前台立即刷新 */

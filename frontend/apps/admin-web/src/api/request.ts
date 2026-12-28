@@ -8,9 +8,13 @@ export const { request } = createRequest({
   baseURL: import.meta.env.VITE_ADMIN_API_BASE_URL,
   getToken: () => useAuthStore().token,
   onUnauthorized: () => {
+    const notice = '登录已失效,请重新登录'
     useAuthStore().clearToken()
-    message.warning('登录已失效,请重新登录')
-    goToPortalLogin()
+    message.warning(notice)
+    goToPortalLogin({
+      notice,
+      redirect: `${window.location.pathname}${window.location.search}${window.location.hash}`,
+    })
   },
   onForbidden: () => {
     message.error('无操作权限')

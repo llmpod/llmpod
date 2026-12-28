@@ -1,5 +1,5 @@
 import { reactive, ref, type VNode } from 'vue'
-import { pushMessage, removeMessage } from './imperative'
+import { findActiveMessage, pushMessage, removeMessage } from './imperative'
 import type { MessageHandle, UseMessageOptions } from './types'
 
 /** 长文本阈值:字符串内容超过该长度时默认不自动关闭,显示关闭按钮供用户读完手动关闭 */
@@ -11,6 +11,19 @@ const LONG_CONTENT_THRESHOLD = 50
  * 并显示关闭按钮(显式传参以用户为准)。
  */
 export function useMessage(options: UseMessageOptions): MessageHandle {
+  const resolvedType = options.type ?? 'info'
+  // 并发相同 error/warning 文案去重:若屏幕上已有同一条未关闭报错,直接复用句柄避免居中叠满重复卡片
+  if (
+    (resolvedType === 'error' || resolvedType === 'warning') &&
+    typeof options.content === 'string' &&
+    options.content.length > 0
+  ) {
+    const existing = findActiveMessage(resolvedType, options.content)
+    if (existing) {
+      return { close: () => removeMessage(existing.id) }
+    }
+  }
+
   const id = Symbol()
   let timer: ReturnType<typeof setTimeout> | null = null
 

@@ -11,7 +11,14 @@ import {
   setToken,
 } from '../../src/auth'
 import { getActivePlatform } from '../../src/auth/platform'
-import { buildPlatformUrl, buildPortalLoginUrl } from '../../src/auth/navigate'
+import {
+  buildPlatformUrl,
+  buildPortalLoginUrl,
+  consumePortalAuthNotice,
+  resolvePlatformRedirect,
+  sanitizeRedirectPath,
+  setPortalAuthNotice,
+} from '../../src/auth/navigate'
 
 describe('auth tokens', () => {
   afterEach(() => localStorage.clear())
@@ -130,7 +137,38 @@ describe('navigate url builders', () => {
     expect(buildPlatformUrl('admin', '/users')).toBe('/admin/users')
   })
 
-  it('buildPortalLoginUrl returns the portal login url', () => {
+  it('buildPortalLoginUrl returns the portal login url and appends safe redirect when provided', () => {
     expect(buildPortalLoginUrl('http://localhost:5175')).toBe('http://localhost:5175/login')
+    expect(buildPortalLoginUrl('http://localhost:5175', '/admin/logs?page=2')).toBe(
+      'http://localhost:5175/login?redirect=%2Fadmin%2Flogs%3Fpage%3D2',
+    )
+    // 拒绝外部域名或协议相对路径
+    expect(buildPortalLoginUrl('http://localhost:5175', '//evil.example/phish')).toBe(
+      'http://localhost:5175/login',
+    )
+    expect(buildPortalLoginUrl('http://localhost:5175', 'https://evil.example')).toBe(
+      'http://localhost:5175/login',
+    )
+  })
+
+  it('sanitizeRedirectPath & resolvePlatformRedirect enforce same-platform internal paths', () => {
+    expect(sanitizeRedirectPath('/admin/deploy?tab=list')).toBe('/admin/deploy?tab=list')
+    expect(sanitizeRedirectPath('/tenant/api-key')).toBe('/tenant/api-key')
+    expect(sanitizeRedirectPath('//evil.com')).toBeUndefined()
+    expect(sanitizeRedirectPath('/login')).toBeUndefined()
+
+    expect(resolvePlatformRedirect('admin', '/admin/logs?page=2')).toBe('/logs?page=2')
+    expect(resolvePlatformRedirect('admin', '/admin')).toBeUndefined()
+    // 跨端不回跳:租户账号登录后忽略管理端 redirect
+    expect(resolvePlatformRedirect('tenant', '/admin/logs')).toBeUndefined()
+    expect(resolvePlatformRedirect('tenant', '/tenant/cost')).toBe('/cost')
+  })
+
+  it('setPortalAuthNotice & consumePortalAuthNotice pass one-time auth message across full reload', () => {
+    expect(consumePortalAuthNotice()).toBeNull()
+    setPortalAuthNotice('登录已失效,请重新登录')
+    expect(consumePortalAuthNotice()).toBe('登录已失效,请重新登录')
+    // 一次性消费后自动清除
+    expect(consumePortalAuthNotice()).toBeNull()
   })
 })

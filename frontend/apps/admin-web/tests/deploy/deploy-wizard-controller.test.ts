@@ -299,11 +299,55 @@ describe('其余导航与按钮状态', () => {
     expect(onExit).toHaveBeenCalledTimes(1)
   })
 
-  it('cancel 取消确认时不退出', async () => {
-    confirmMock.mockRejectedValueOnce(new Error('cancel'))
+  it('cancel:未产生任何修改且停留在第 1 步时直接退出,不弹冗余确认框', async () => {
     const { controller } = mountController()
     await controller.cancel()
+    expect(useConfirm).not.toHaveBeenCalled()
+    expect(onExit).toHaveBeenCalledTimes(1)
+  })
+
+  it('cancel:修改表单或推进步骤后触发二次确认,取消时不退出', async () => {
+    confirmMock.mockRejectedValueOnce(new Error('cancel'))
+    const { controller } = mountController()
+    store.form.modelId = 7
+    await controller.cancel()
+    expect(useConfirm).toHaveBeenCalledTimes(1)
     expect(onExit).not.toHaveBeenCalled()
+  })
+
+  it('跨路由离开守卫:向导有未保存修改时切换路由触发二次确认,取消则阻止导航', async () => {
+    let leaveGuard: ((to: { path: string }, from: { path: string }) => Promise<boolean>) | null =
+      null
+    const unregister = vi.fn()
+    let controller!: ReturnType<typeof useController>
+    const app = createApp({
+      setup: () => {
+        controller = useController(onExit)
+        return () => h('div')
+      },
+    })
+    app.config.globalProperties.$router = {
+      beforeEach: (fn: typeof leaveGuard) => {
+        leaveGuard = fn
+        return unregister
+      },
+    }
+    app.mount(document.createElement('div'))
+    void controller
+
+    expect(leaveGuard).toBeTypeOf('function')
+    // 未修改时切路由直接放行
+    await expect(leaveGuard!({ path: '/logs' }, { path: '/deploy' })).resolves.toBe(true)
+    expect(useConfirm).not.toHaveBeenCalled()
+
+    // 修改后切路由:取消确认则阻止导航
+    store.form.name = 'my-deploy'
+    confirmMock.mockRejectedValueOnce(new Error('cancel'))
+    await expect(leaveGuard!({ path: '/logs' }, { path: '/deploy' })).resolves.toBe(false)
+    expect(useConfirm).toHaveBeenCalledTimes(1)
+
+    app.unmount()
+    expect(unregister).toHaveBeenCalledTimes(1)
   })
 
   it('advancing 期间重复点击 next 忽略', async () => {

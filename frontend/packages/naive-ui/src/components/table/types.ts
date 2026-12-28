@@ -44,4 +44,5 @@ export interface LmTableBatchSelectPayload {
   selectedKeys: Array<string | number>
   selectedRows: DataTableRowData[]
   refresh: (options?: { keepPage?: boolean }) => Promise<void> | void
+  clearSelection: () => void
 }

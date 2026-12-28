@@ -37,25 +37,6 @@ export function useController() {
   /** 状态筛选选项 */
   const statusOptions = DEPLOY_STATUS_OPTIONS
 
-  /**
-   * 新建部署:内嵌三步向导覆盖表格区域(基本信息 → 选择算力 → 确认部署)。
-   * initialModelId:入口预选模型(模型管理行操作「新建部署」跳入),向导打开即回填表单。
-   */
-  const wizardOpen = ref(false)
-  const wizardInitialModelId = ref<number | null>(null)
-  function openCreate(initialModelId: number | null = null) {
-    wizardInitialModelId.value = initialModelId
-    wizardOpen.value = true
-  }
-  /**
-   * 向导退出:确认部署成功时携带刚创建的部署记录,关闭向导后直接打开该部署的详情视图
-   * (不回列表);取消/关闭向导时不带参,回到列表。
-   */
-  function onWizardExit(created?: DeployRecord) {
-    wizardOpen.value = false
-    if (created) openDetailView(created)
-  }
-
   /** 部署向导:跳转一键部署向导页 */
   const router = useRouter()
   const route = useRoute()
@@ -63,33 +44,110 @@ export function useController() {
     router.push({ name: 'quick-setup' })
   }
 
+  /**
+   * 新建部署:内嵌三步向导覆盖表格区域(基本信息 → 选择算力 → 确认部署)。
+   * initialModelId:入口预选模型(模型管理行操作「新建部署」跳入),向导打开即回填表单。
+   */
+  const wizardOpen = ref(false)
+  const wizardInitialModelId = ref<number | null>(null)
+  function openCreate(initialModelId: number | null = null, syncUrl = true) {
+    wizardInitialModelId.value = initialModelId
+    wizardOpen.value = true
+    if (syncUrl && !route.query.action && route.query.view !== 'create') {
+      const nextQuery: Record<string, any> = { ...route.query, view: 'create' }
+      delete nextQuery.detail
+      void router.push?.({ query: nextQuery })
+    }
+  }
+  /**
+   * 向导退出:确认部署成功时携带刚创建的部署记录,关闭向导后直接打开该部署的详情视图
+   * (不回列表);取消/关闭向导时不带参,回到列表。
+   */
+  function onWizardExit(created?: DeployRecord) {
+    wizardOpen.value = false
+    if (created) {
+      openDetailView(created)
+      return
+    }
+    if (route.query.view === 'create') {
+      const nextQuery: Record<string, any> = { ...route.query }
+      delete nextQuery.view
+      void router.replace({ query: nextQuery })
+    }
+  }
+
   /** 部署详情:整页拓扑视图覆盖表格区域(与新建向导同一层),退出回到表格;详情抽屉入口在视图头部 */
   const detailViewRecord = ref<DeployRecord | null>(null)
 
-  function openDetailView(row: DeployRecord) {
+  function openDetailView(row: DeployRecord, syncUrl = true) {
     detailViewRecord.value = row
+    if (syncUrl && !route.query.action && route.query.detail !== row.deployment_id) {
+      const nextQuery: Record<string, any> = { ...route.query, detail: row.deployment_id }
+      delete nextQuery.view
+      void router.push?.({ query: nextQuery })
+    }
   }
   function closeDetailView() {
     detailViewRecord.value = null
+    if (route.query.detail) {
+      const nextQuery: Record<string, any> = { ...route.query }
+      delete nextQuery.detail
+      void router.replace({ query: nextQuery })
+    }
   }
 
-  /** 入口详情待定:?action=detail 进入时详情接口在途,以骨架占位替代列表,避免先闪列表再切详情 */
+  /** 入口详情待定:?action=detail 或刷新携带 ?detail= 进入时详情接口在途,以骨架占位替代列表 */
   const detailEntryPending = ref(false)
 
-  /** 入口动作「查看部署详情」:?action=detail&id=<deployment_id>(一键部署完成页/运营大屏跳转),拉取详情后直接进入拓扑视图 */
-  async function openDetailEntry() {
-    const id = route.query.id
-    if (typeof id !== 'string' || !id) return
+  /** 按部署 ID 拉取并打开拓扑详情视图(供 ?action=detail 与刷新恢复 ?detail= 复用) */
+  async function loadAndOpenDetailById(id: string, syncUrl: boolean) {
     detailEntryPending.value = true
     try {
       const detail = await fetchDetail(id)
-      openDetailView(detail.deployment)
+      openDetailView(detail.deployment, syncUrl)
     } catch {
       // 详情接口异常由 HTTP 层统一提示,停留在列表
     } finally {
       detailEntryPending.value = false
     }
   }
+
+  /** 入口动作「查看部署详情」:?action=detail&id=<deployment_id>(一键部署完成页/运营大屏跳转),拉取详情后直接进入拓扑视图 */
+  async function openDetailEntry() {
+    const id = route.query.id
+    if (typeof id !== 'string' || !id) return
+    await loadAndOpenDetailById(id, false)
+  }
+
+  // 刷新恢复与浏览器后退同步:?view=create / ?detail=<id> 在刷新时自动还原,按后退键退回列表而非跳出模块
+  if (!route.query.action) {
+    if (typeof route.query.detail === 'string' && route.query.detail) {
+      void loadAndOpenDetailById(route.query.detail, false)
+    } else if (route.query.view === 'create') {
+      openCreate(null, false)
+    }
+  }
+  watch(
+    () => [route.query.view, route.query.detail, route.query.action] as const,
+    ([view, detail, action]) => {
+      if (typeof action === 'string') return
+      if (typeof detail === 'string' && detail) {
+        if (detailViewRecord.value?.deployment_id !== detail && !detailEntryPending.value) {
+          void loadAndOpenDetailById(detail, false)
+        }
+        wizardOpen.value = false
+        return
+      }
+      if (detailViewRecord.value && route.name) {
+        detailViewRecord.value = null
+      }
+      if (view === 'create') {
+        if (!wizardOpen.value) openCreate(null, false)
+      } else if (wizardOpen.value && route.name) {
+        wizardOpen.value = false
+      }
+    },
+  )
 
   /**
    * 入口动作「按状态筛选」:?action=status&status=running(运营大屏部署概览跳转),校验合法状态后合并筛选。
@@ -178,7 +236,8 @@ export function useController() {
       await removeMany(payload.selectedKeys as string[])
       message.success(`已删除 ${payload.selectedRows.length} 个部署`)
     } catch {
-      // 取消或接口异常(HTTP 层已统一提示),流程已打断
+      // 取消或接口异常(HTTP 层已统一提示):返回 false 通知 LmBatch 保留用户勾选状态
+      return false
     }
   }
 
@@ -382,7 +441,7 @@ export function useController() {
   function applyCreateEntry() {
     const raw = route.query.model
     const modelId = typeof raw === 'string' && raw !== '' && Number.isFinite(Number(raw)) ? Number(raw) : null
-    openCreate(modelId)
+    openCreate(modelId, false)
   }
 
   // 全局搜索入口:?action=create 打开新建向导,?action=wizard 进入部署向导;

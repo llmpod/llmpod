@@ -1,13 +1,27 @@
 import { closeAllDialog, goToPortalLogin, message } from '@repo/hooks'
-import { START_LOCATION, type Router } from 'vue-router'
+import { START_LOCATION, type RouteLocationNormalized, type Router } from 'vue-router'
 import { QUICK_SETUP_DONE_KEY, QUICK_SETUP_PROMPT_KEY, QUICK_SETUP_SKIP_KEY } from '@/api/quick-setup'
 import { useAuthStore } from '@/store/auth'
 
+function resolveAdminRedirect(to: Partial<RouteLocationNormalized>): string | undefined {
+  if (typeof to.fullPath === 'string' && to.fullPath) {
+    return to.fullPath.startsWith('/admin')
+      ? to.fullPath
+      : `/admin${to.fullPath.startsWith('/') ? '' : '/'}${to.fullPath}`
+  }
+  if (typeof window !== 'undefined' && window.location.pathname.startsWith('/admin')) {
+    return `${window.location.pathname}${window.location.search}${window.location.hash}`
+  }
+  return undefined
+}
+
 export function setupGuard(router: Router) {
   // 命令式弹窗宿主 <DialogHost /> 挂在 App.vue,与 RouterView 平级,不随页面卸载:
-  // 路由切换必须主动清场,否则 useConfirm 的 await 永久悬挂,且残留弹窗上的确认
-  // 会把停止/删除等危险操作提交到用户已离开的页面。
-  router.afterEach(() => {
+  // 跨页面路由切换必须主动清场,否则 useConfirm 的 await 永久悬挂,且残留弹窗上的确认
+  // 会把停止/删除等危险操作提交到用户已离开的页面;
+  // 同路径仅 query 变更(如 useEntryAction 清除 ?action、切子 tab、列表分页同步)不误关当前页弹窗。
+  router.afterEach((to, from) => {
+    if (to?.path && from?.path && to.path === from.path) return
     closeAllDialog()
   })
 
@@ -19,7 +33,8 @@ export function setupGuard(router: Router) {
 
     // 受保护页：未登录 → 整页跳 portal 登录页（带当前页 redirect）
     if (!isLogin) {
-      goToPortalLogin()
+      const redirect = resolveAdminRedirect(to)
+      goToPortalLogin(redirect ? { redirect } : undefined)
       return false
     }
 
@@ -53,11 +68,12 @@ export function setupGuard(router: Router) {
       sessionStorage.setItem(QUICK_SETUP_PROMPT_KEY, '1')
     }
 
-    // 一个菜单权限都没有 → 登录态已无意义,清 token 整页回登录页重新登录
+    // 一个菜单权限都没有 → 登录态已无意义,清 token 提示并整页回登录页重新登录
     if (!Object.keys(auth.menus).length) {
+      const notice = '账号无任何菜单权限,请重新登录'
       auth.clearToken()
-      message.warning('账号无任何菜单权限,请重新登录')
-      goToPortalLogin()
+      message.warning(notice)
+      goToPortalLogin({ notice })
       return false
     }
 

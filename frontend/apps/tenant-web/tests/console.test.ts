@@ -173,10 +173,21 @@ describe('console useController', () => {
     w2.unmount()
   })
 
-  it('快捷操作五项,goRoute 按 name 跳转', () => {
+  it('快捷操作五项,创建API Key 携带 ?action=create 直达弹窗,其余按 name 跳转', () => {
     const { controller, wrapper } = mountController()
     expect(controller.quickActions).toHaveLength(5)
-    expect(controller.quickActions[0]).toMatchObject({ label: '创建API Key', name: 'api-key' })
+    const first = controller.quickActions[0]!
+    expect(first).toMatchObject({
+      label: '创建API Key',
+      name: 'api-key',
+      query: { action: 'create' },
+    })
+
+    controller.goRoute(first.name, first.query)
+    expect(routerMock.push).toHaveBeenCalledWith({
+      name: 'api-key',
+      query: { action: 'create' },
+    })
 
     controller.goRoute('playground')
     expect(routerMock.push).toHaveBeenCalledWith({ name: 'playground' })

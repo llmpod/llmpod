@@ -1,5 +1,11 @@
 import { reactive, ref } from 'vue'
-import { goToPlatform, message, setToken } from '@repo/hooks'
+import {
+  consumePortalAuthNotice,
+  goToPlatform,
+  message,
+  resolvePlatformRedirect,
+  setToken,
+} from '@repo/hooks'
 import { isHttpError } from '@repo/http-client'
 import { login } from '@/api/auth'
 
@@ -17,6 +23,12 @@ export type LoginField = 'username' | 'password'
 
 export function useController() {
   const remembered = localStorage.getItem(REMEMBER_KEY) ?? ''
+
+  // 消费被 401/无菜单权限踢回登录页时携带的一次性原因提示,避免整页刷新吞掉原页 toast
+  const pendingNotice = consumePortalAuthNotice()
+  if (pendingNotice) {
+    message.warning?.(pendingNotice)
+  }
 
   // 维护感知(零接口):首屏横幅读服务端注入的设置种子,被拒后由 catch 分支置位刷新文案
   const maintenanceActive = ref(window.__LLMPOD_SETTINGS__?.maintenanceMode === true)
@@ -78,8 +90,11 @@ export function useController() {
       // 记住我:仅本地记忆用户名,登录成功后回填
       if (form.remember) localStorage.setItem(REMEMBER_KEY, form.username)
       else localStorage.removeItem(REMEMBER_KEY)
-      // 登录后直接跳转账号平台首页,不使用 redirect 回跳
-      goToPlatform(result.platform)
+      // 优先回跳同平台的受保护深链接(?redirect=),不匹配或未指定时回账号所属平台默认首页
+      const rawRedirect = new URLSearchParams(window.location.search).get('redirect')
+      const targetPath = resolvePlatformRedirect(result.platform, rawRedirect)
+      if (targetPath) goToPlatform(result.platform, targetPath)
+      else goToPlatform(result.platform)
     } finally {
       submitting.value = false
     }

@@ -36,11 +36,11 @@ const auth = (authModule as unknown as { __auth: {
   clearToken: ReturnType<typeof vi.fn>
 } }).__auth
 
-type GuardTo = { name?: string | null; meta: Record<string, unknown> }
+type GuardTo = { name?: string | null; fullPath?: string; path?: string; meta: Record<string, unknown> }
 type GuardFn = (to: GuardTo) => unknown
 
 /** setupGuard 注册的 afterEach(路由切换清场)回调 */
-let capturedAfterEach: (() => void) | null = null
+let capturedAfterEach: ((to?: { path?: string }, from?: { path?: string }) => void) | null = null
 
 function captureGuard(): GuardFn {
   let guard: GuardFn | null = null
@@ -62,10 +62,13 @@ beforeEach(() => {
 })
 
 describe('tenant router guard', () => {
-  it('路由切换清场:afterEach 关闭命令式弹窗(否则 useConfirm 的 await 永久悬挂)', () => {
+  it('路由切换清场:跨路由关闭命令式弹窗,同路径仅 query 变更保留当前页弹窗', () => {
     captureGuard()
     expect(capturedAfterEach).toBeTypeOf('function')
-    capturedAfterEach!()
+    capturedAfterEach!({ path: '/api-key' }, { path: '/api-key' })
+    expect(closeAllDialog).not.toHaveBeenCalled()
+
+    capturedAfterEach!({ path: '/cost' }, { path: '/api-key' })
     expect(closeAllDialog).toHaveBeenCalledTimes(1)
   })
 
@@ -74,10 +77,10 @@ describe('tenant router guard', () => {
     await expect(guard({ meta: { public: true } })).resolves.toBe(true)
   })
 
-  it('未登录访问受保护页:整页跳 portal 登录并中断', async () => {
+  it('未登录访问受保护页:整页跳 portal 登录(携带站内 redirect)并中断', async () => {
     const guard = captureGuard()
-    await expect(guard({ name: 'console', meta: {} })).resolves.toBe(false)
-    expect(goToPortalLogin).toHaveBeenCalledTimes(1)
+    await expect(guard({ name: 'console', fullPath: '/cost', meta: {} })).resolves.toBe(false)
+    expect(goToPortalLogin).toHaveBeenCalledWith({ redirect: '/tenant/cost' })
     expect(auth.fetchProfile).not.toHaveBeenCalled()
   })
 

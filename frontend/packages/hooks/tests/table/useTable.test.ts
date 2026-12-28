@@ -458,6 +458,82 @@ describe('useTable 查询与参数', () => {
     expect(request.mock.calls[1][0].filters).toEqual({ status: ['active'] })
     wrapper.unmount()
   })
+
+  it('用户交互触发远程 update:sorter 时自动回到第 1 页并触发微任务请求', async () => {
+    const request = vi.fn().mockResolvedValue({ data: [], total: 40 })
+    let api!: TableApi
+    const wrapper = mount(
+      {
+        setup() {
+          api = useTable({
+            request,
+            columns: [],
+            immediate: false,
+            config: { pagination: { page: 3, pageSize: 10 } },
+          }) as TableApi
+          return () => h('div', [h(api.LmTable)])
+        },
+      },
+      { attachTo: document.body },
+    )
+
+    const table = wrapper.findComponent(NaiveLmTable)
+    table.vm.$emit('update:sorter', { columnKey: 'id', order: 'descend' })
+    await flush()
+
+    expect(request).toHaveBeenCalledTimes(1)
+    expect(request.mock.calls[0][0]).toMatchObject({
+      page: 1,
+      sorter: { columnKey: 'id', order: 'descend' },
+    })
+    wrapper.unmount()
+  })
+
+  it('请求失败且无数据时渲染错误重试态,翻页请求失败自动回滚页码防错位', async () => {
+    const request = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('500'))
+      .mockResolvedValueOnce({ data: [{ id: 1, name: 'r1', status: 'ok' }], total: 30 })
+      .mockRejectedValueOnce(new Error('page2-fail'))
+    let api!: TableApi
+    const wrapper = mount(
+      {
+        setup() {
+          api = useTable({
+            request,
+            columns: [{ title: '名称', key: 'name' }],
+            immediate: false,
+            config: { pagination: { page: 1, pageSize: 10 } },
+          }) as TableApi
+          return () => h('div', [h(api.LmTable), h(api.LmPage)])
+        },
+      },
+      { attachTo: document.body },
+    )
+
+    // 首屏失败:记录 error 并展示「加载失败,请稍后重试」与「重新加载」按钮
+    await api.refresh()
+    await flush()
+    expect(api.error.value).toBeInstanceOf(Error)
+    expect(wrapper.text()).toContain('加载失败,请稍后重试')
+    const retryBtn = [...wrapper.element.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('重新加载'),
+    )
+    expect(retryBtn).toBeTruthy()
+
+    // 点击重新加载:请求成功,error 清零,数据渲染
+    retryBtn!.click()
+    await vi.waitFor(() => expect(api.data.value).toHaveLength(1))
+    expect(api.error.value).toBeNull()
+
+    // 翻到第 2 页失败:分页器页码自动回滚至第 1 页,与当前表体数据保持一致
+    const pagination = wrapper.findComponent({ name: 'Pagination' })
+    pagination.vm.$emit('update:page', 2)
+    await flush()
+    expect(pagination.props('page')).toBe(1)
+    expect(api.data.value[0].id).toBe(1)
+    wrapper.unmount()
+  })
 })
 
 describe('useTable 搜索组件与 local 过滤', () => {
@@ -560,6 +636,59 @@ describe('useTable 搜索组件与 local 过滤', () => {
     refreshList.value = true
     await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(1))
     expect(refreshList.value).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('LmBatch:异步回调返回 false(二次确认取消)时保留勾选,正常完成时自动清空勾选', async () => {
+    const rows: Row[] = [
+      { id: 1, name: 'a', status: 'ok' },
+      { id: 2, name: 'b', status: 'ok' },
+    ]
+    const request = vi.fn().mockResolvedValue({ data: rows, total: 2 })
+    let shouldCancel = true
+    const onBatchSelect = vi.fn(async () => (shouldCancel ? false : undefined))
+    let api!: TableApi
+    const wrapper = mount(
+      {
+        setup() {
+          api = useTable({
+            request,
+            columns: [{ type: 'selection', multiple: true }, { title: '名称', key: 'name' }],
+            immediate: false,
+            extension: [{ type: 'batch', actions: [{ label: '批量删除', value: 'delete', danger: true }] }],
+          }) as TableApi
+          return () => h('div', [h(api.LmTable), h(api.LmBatch, { onSelect: onBatchSelect })])
+        },
+      },
+      { attachTo: document.body },
+    )
+
+    await api.refresh()
+    api.selectedKeys.value = [1, 2]
+    api.selectedRows.value = rows
+    await nextTick()
+
+    // 选中批量动作并点击确定(第一次返回 false 模拟用户点取消)
+    const selectComp = wrapper.findComponent({ name: 'LmSelect' })
+    selectComp.vm.$emit('update:value', 'delete')
+    await nextTick()
+
+    const confirmBtn = [...wrapper.element.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('确定'),
+    )!
+    confirmBtn.click()
+    await flush()
+
+    expect(onBatchSelect).toHaveBeenCalledTimes(1)
+    // 二次确认取消 → 勾选完好保留
+    expect(api.selectedKeys.value).toEqual([1, 2])
+
+    // 第二次确认通过 → 自动清空勾选
+    shouldCancel = false
+    confirmBtn.click()
+    await flush()
+    expect(onBatchSelect).toHaveBeenCalledTimes(2)
+    expect(api.selectedKeys.value).toHaveLength(0)
     wrapper.unmount()
   })
 })

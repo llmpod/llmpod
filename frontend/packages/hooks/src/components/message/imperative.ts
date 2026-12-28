@@ -38,6 +38,13 @@ const messageQueue = globalStore.queue
 /** 仅 dev 警告用;源码包由各 app 的 Vite 编译,import.meta.env 由 Vite 注入,cast 以兼容库内 typecheck */
 const isDev = (import.meta as unknown as { env?: { DEV?: boolean } }).env?.DEV ?? false
 
+/** 查找当前活跃队列中是否存在同类型且同字符串文案的提示(用于抑制并发重复报错堆叠) */
+export function findActiveMessage(type: string, content: string): MessageInstance | undefined {
+  return messageQueue.value.find(
+    (item) => item.state.type === type && item.state.content === content,
+  )
+}
+
 /** 压入一个提示实例并立即显示(由 MessageHost 渲染) */
 export function pushMessage(instance: MessageInstance): symbol {
   if (isDev && !globalStore.mounted) {

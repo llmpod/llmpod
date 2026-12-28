@@ -4,9 +4,11 @@ import { mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   ConfirmCancelError,
+  FormInput,
   closeAllDialog,
   useConfirm,
   useDialog,
+  useForm,
 } from '../../src'
 import { resolveArea } from '../../src/components/dialog/useDialog'
 import { mountWithHost } from '../helpers/mount'
@@ -97,6 +99,66 @@ describe('useDialog 命令式弹窗', () => {
     await nextTick()
     await nextTick()
     expect(document.body.textContent).not.toContain('c')
+  })
+
+  it('异步提交期间锁定取消与关闭按钮,防止请求在途强行关窗', async () => {
+    const gate = deferred()
+    useDialog({
+      title: '提交锁测试',
+      content: () => h('div', '在途内容'),
+      onConfirm: (close) => gate.promise.then(() => close()),
+    })
+    await nextTick()
+
+    await clickButton('确定')
+    const cancelBtn = buttons().find((item) => item.textContent?.includes('取消'))!
+    expect(cancelBtn.disabled).toBe(true)
+    // 在途期间点击取消不销毁弹窗
+    cancelBtn.click()
+    await nextTick()
+    expect(document.body.textContent).toContain('在途内容')
+
+    gate.resolve()
+    await nextTick()
+    await nextTick()
+    expect(document.body.textContent).not.toContain('在途内容')
+  })
+
+  it('内部 useForm 存在未保存脏数据时点取消弹出二次确认,编程式 close() 直接关闭', async () => {
+    let formApi!: ReturnType<typeof useForm<{ name: string }>>
+    const DirtyFormComp = {
+      setup() {
+        formApi = useForm({
+          data: () => ({ name: '' }),
+          options: () => [FormInput('名称', 'name')],
+        })
+        return () => h(formApi.LmForm)
+      },
+    }
+    const handle = useDialog({ title: '新建资源', component: DirtyFormComp })
+    await nextTick()
+
+    // 修改字段制造脏数据
+    formApi.params().name = 'draft-key'
+    await nextTick()
+    expect(formApi.isDirty.value).toBe(true)
+
+    // 点击取消 → 原弹窗保留,弹出「放弃未保存内容」确认框
+    await clickButton('取消')
+    expect(document.body.textContent).toContain('放弃未保存内容')
+    expect(document.body.textContent).toContain('新建资源')
+
+    // 点击「继续编辑」→ 确认框关闭,原表单弹窗与草稿保留
+    await clickButton('继续编辑')
+    await nextTick()
+    expect(document.body.textContent).not.toContain('放弃未保存内容')
+    expect(document.body.textContent).toContain('新建资源')
+    expect(formApi.params().name).toBe('draft-key')
+
+    // 编程式 handle.close()(模拟保存成功后主动关窗)不受脏拦截影响,直接关闭
+    handle.close()
+    await nextTick()
+    expect(document.body.textContent).not.toContain('新建资源')
   })
 
   it('btn:false 隐藏底部,自定义按钮文案生效', async () => {

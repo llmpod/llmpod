@@ -20,14 +20,26 @@ export function useController() {
     }
   })()
 
+  const route = useRoute()
+  const router = useRouter()
+
   /** 详情视图:非空时页面由表格切换为拓扑(记录用于定位初始集群) */
   const topologyPool = ref<NodePoolRecord | null>(null)
 
-  function openTopology(row: NodePoolRecord) {
+  function openTopology(row: NodePoolRecord, syncUrl = true) {
     topologyPool.value = row
+    const targetView = `topology:${row.id}`
+    if (syncUrl && !route.query.topology && route.query.view !== targetView) {
+      void router.push?.({ query: { ...route.query, view: targetView } })
+    }
   }
   function closeTopology() {
     topologyPool.value = null
+    if (route.query.view) {
+      const nextQuery = { ...route.query }
+      delete nextQuery.view
+      void router.replace({ query: nextQuery })
+    }
   }
 
   /** 创建集群弹窗 */
@@ -158,25 +170,51 @@ export function useController() {
   onBeforeUnmount(unsubscribe)
 
   // 拓扑直达:?topology=first 展开首行(部署向导「查看集群管理」);?topology=<clusterId> 展开指定
-  // 集群(运营大屏 GPU 集群卡跳转)。首次数据加载后按参数定位,随即摘除 query,避免刷新/后退重复触发
-  const route = useRoute()
-  const router = useRouter()
+  // 集群(运营大屏 GPU 集群卡跳转)。首次数据加载后按参数定位,随即摘除一次性 topology query。
+  // 页内点击进入的 ?view=topology:<id> 保留在 URL 中,支持刷新保持与浏览器后退退回列表。
   const topologyQuery = route.query.topology
-  /** 拓扑直达待定:?topology= 进入时首屏数据在途,以骨架占位替代表格,避免先闪列表再切拓扑 */
-  const entryPending = ref(typeof topologyQuery === 'string' && topologyQuery !== '')
+  const initialViewQuery =
+    typeof route.query.view === 'string' && route.query.view.startsWith('topology:')
+      ? route.query.view.slice('topology:'.length)
+      : ''
+  /** 拓扑直达待定:?topology= 或 ?view=topology:<id> 进入时首屏数据在途,以骨架占位替代表格 */
+  const entryPending = ref(
+    (typeof topologyQuery === 'string' && topologyQuery !== '') || initialViewQuery !== '',
+  )
   if (entryPending.value) {
     const stop = watch(data, (rows) => {
       stop()
-      const target =
-        topologyQuery === 'first' && rows.length
-          ? rows[0]
-          : rows.find((row) => String(row.id) === topologyQuery)
-      if (target) openTopology(target)
+      if (typeof topologyQuery === 'string' && topologyQuery !== '') {
+        const target =
+          topologyQuery === 'first' && rows.length
+            ? rows[0]
+            : rows.find((row) => String(row.id) === topologyQuery)
+        if (target) openTopology(target, false)
+        entryPending.value = false
+        void router.replace({ query: {} })
+        return
+      }
+      const target = rows.find((row) => String(row.id) === initialViewQuery)
+      if (target) openTopology(target, false)
       entryPending.value = false
-      void router.replace({ query: {} })
     })
     onBeforeUnmount(stop)
   }
+
+  watch(
+    () => route.query.view,
+    (view) => {
+      if (typeof view === 'string' && view.startsWith('topology:')) {
+        const id = view.slice('topology:'.length)
+        if (String(topologyPool.value?.id ?? '') !== id) {
+          const target = data.value.find((row) => String(row.id) === id)
+          if (target) topologyPool.value = target
+        }
+      } else if (topologyPool.value && !entryPending.value && route.name) {
+        topologyPool.value = null
+      }
+    },
+  )
 
   // 全局搜索「创建集群」:?action=create 进入时自动打开新建弹窗
   useEntryAction({ create: openCreate })

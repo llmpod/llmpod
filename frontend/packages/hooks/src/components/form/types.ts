@@ -93,6 +93,7 @@ export interface FormRenderContext<T extends object> {
   setValues: (values: Partial<T>) => void
   getValues: () => T
   submitting: Readonly<Ref<boolean>>
+  isDirty: ComputedRef<boolean>
 }
 
 export type FormOptions = MaybeRef<Array<Record<string, any>>>
@@ -124,4 +125,5 @@ export interface UseFormReturn<T extends object> {
   setValues: (values: Partial<T>) => void
   setInitialValues: (values: Partial<T>) => void
   submitting: Ref<boolean>
+  isDirty: ComputedRef<boolean>
 }
