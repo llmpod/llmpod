@@ -25,18 +25,21 @@ attempt 预算），head 容器重建后 workers 重连。
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from collections import defaultdict
 from datetime import datetime, timezone
 from typing import NamedTuple
 
+from pydantic import ValidationError
 from sqlalchemy import select
 
 from llmpod.apps.manager import dispatch
 from llmpod.apps.manager.deployment import image_catalog, task_ops
+from llmpod.apps.manager.deployment.ascend_compat import resolve_legacy_devices
 from llmpod.apps.manager.deployment.engine import get_adapter
 from llmpod.apps.manager.deployment.orchestrator import build_run_spec, get_orchestrator
-from llmpod.apps.manager.deployment.schemas import DeploymentConfig, InstanceSpec
+from llmpod.apps.manager.deployment.schemas import DeploymentConfig, GpuCandidate, InstanceSpec
 from llmpod.apps.manager.deployment.task_ops import (
     instance_key_args as _key_args,
     instance_node_rank as _node_rank,
@@ -61,6 +64,7 @@ from llmpod.apps.manager.deployment.constants import (
     STAGING_PHASES,
     runtime_restart_backoff_sec,
 )
+from llmpod.config.ascend import ascend_devices
 from llmpod.config.constants import (
     TASK_INCOMPLETE_STATUSES,
     InstanceStatus,
@@ -68,7 +72,7 @@ from llmpod.config.constants import (
     TaskStatus,
     TaskType,
 )
-from llmpod.core.exceptions import LLMPodError, LLMPodValidationError, NotFound
+from llmpod.core.exceptions import Conflict, LLMPodError, LLMPodValidationError, NotFound
 from llmpod.db import get_db_context
 from llmpod.models.deployment_gpu_assignment import DeploymentGpuAssignment
 from llmpod.models.instance import Instance
@@ -79,7 +83,7 @@ from llmpod.services import deploy_log_service, deployment_projection, deploymen
 from llmpod.tunnel.schemas import PullImagePayload, ReadinessConfig, StartInstancePayload
 from llmpod.utils import crashlog
 from llmpod.utils.crypto import generate_uuid
-from llmpod.utils.docker_naming import deployment_container_name
+from llmpod.utils.docker_naming import LABEL_ASCEND_UUIDS, deployment_container_name
 
 log = logging.getLogger("llmpod.apps.manager.deployment.reconciler")
 
@@ -579,6 +583,42 @@ async def capture_crash_logs(deployment_id: str, targets: list[tuple[str | None,
         )
 
 
+def _legacy_devices(row: Instance, inst: InstanceSpec, pool: list[GpuCandidate]) -> list[str]:
+    """早期规格缺少身份字段时使用实例列，已有值冲突则不允许启动。"""
+    if (inst.assigned_node and row.assigned_node != inst.assigned_node) or (
+        inst.instance_id and row.instance_id != inst.instance_id
+    ):
+        raise Conflict("旧昇腾实例与原节点不匹配")
+    inst.assigned_node = row.assigned_node
+    inst.instance_id = row.instance_id
+    return resolve_legacy_devices(inst, pool)
+
+
+def _legacy_start_snapshot(task: Task | None, row: Instance, inst: InstanceSpec, actual: list[str]) -> dict | None:
+    """复用本轮原节点的启动快照，只更新设备校验标签。手动重启分配新端口时会清掉旧任务。"""
+    if task is None or task.node_id != row.assigned_node or task.type != TaskType.START_INSTANCE:
+        return None
+    try:
+        previous = StartInstancePayload.model_validate(task.payload)
+    except ValidationError:
+        return None
+    name = deployment_container_name(row.deployment_id, row.instance_id)
+    spec = previous.spec
+    if (
+        previous.deployment_id != row.deployment_id
+        or previous.instance_id != row.instance_id
+        or previous.container_name != name
+        or spec.name != name
+        or spec.runtime != "ascend"
+        or (inst.resolved_image and spec.image != inst.resolved_image)
+        or spec.extra_devices != ascend_devices(inst.assigned_gpus)
+        or (spec.env or {}).get("ASCEND_VISIBLE_DEVICES") != ",".join(map(str, inst.assigned_gpus))
+    ):
+        return None
+    labels = {**(spec.labels or {}), LABEL_ASCEND_UUIDS: json.dumps(actual, separators=(",", ":"))}
+    return {**task.payload, "spec": {**task.payload["spec"], "labels": labels}}
+
+
 async def _ensure_start_tasks(
     dep: ModelDeployment,
     model,
@@ -615,6 +655,7 @@ async def _ensure_start_tasks(
                 await db.execute(select(Instance).where(Instance.instance_id.in_([r.instance_id for r in rows])))
             ).scalars()
         }
+        gpu_pool = None
         for irow in rows:
             if irow.status in (InstanceStatus.READY, InstanceStatus.STOPPED):
                 continue
@@ -630,15 +671,39 @@ async def _ensure_start_tasks(
             # CRASHED/FAILED 意味着容器已死，旧 SUCCESS 不再成立，须重走 attempt 建新 START
             if prev is not None and prev.status == TaskStatus.SUCCESS and irow.status not in INSTANCE_DEAD_STATUSES:
                 continue  # 已启动成功（幂等短路）
-            inst = InstanceSpec.model_validate(irow.spec or {})
-            payload = _start_payload(dep, model, adapter, config, inst)
+            row = rows_by_id.get(irow.instance_id)
+            inst = InstanceSpec.model_validate((row or irow).spec or {})
+            payload = None
+            if inst.legacy_ascend:
+                # 运行期自愈和任务重发不经过 restart；用最新清单核对，不能复用过期设备号。
+                if row is None or row.assigned_node != irow.assigned_node:
+                    continue
+                if prev is not None and prev.status in TASK_INCOMPLETE_STATUSES and prev.node_id != row.assigned_node:
+                    log.warning("旧昇腾实例 %s 的在途任务不在原节点，暂缓下发", row.instance_id)
+                    continue
+                if gpu_pool is None:
+                    gpu_pool = await deployment_service.load_online_gpus(db)
+                try:
+                    actual = _legacy_devices(row, inst, gpu_pool)
+                except Conflict as error:
+                    if dep.status != DeploymentStatus.RUNNING or not fail_on_exhausted:
+                        raise
+                    # 预停之后到下发前节点仍可能掉线，下一轮再核对，不回滚其他副本。
+                    log.warning("旧昇腾实例 %s 暂缓自愈：%s", row.instance_id, error)
+                    continue
+                if any(g.uuid in actual and g.ascend_phy_id is not None for g in gpu_pool):
+                    inst.ascend_chip_uuids = actual
+                payload = _legacy_start_snapshot(prev, row, inst, actual)
+            if payload is None:
+                payload = _start_payload(dep, model, adapter, config, inst).model_dump(mode="json")
+            image = payload["spec"]["image"]
             task, need_dispatch, denial = await task_ops.ensure_task_row(
                 db,
                 resource_type=TaskResourceType.INSTANCE,
                 resource_key=rk,
                 node_id=irow.assigned_node,
                 task_type=TaskType.START_INSTANCE,
-                payload=payload.model_dump(mode="json"),
+                payload=payload,
                 # 看门狗不在此处指定，走任务类型默认值（START 为小时级）：readiness 已改成
                 # 「容器活着就一直等」，按 health_check 推算的上限会在 node 侧还在等的
                 # 时候先把它掐掉
@@ -659,11 +724,16 @@ async def _ensure_start_tasks(
             # 编排期解析出的实际镜像写回 spec（详情页透出口径）：payload 重算即刷新，
             # 不 gated 在 need_dispatch 上（active RUNNING 时不打扰容器，但口径仍要新）；
             # 值未变不重写，避免每个 reconcile tick 白付一次 JSONB 序列化 + UPDATE
-            row = rows_by_id.get(irow.instance_id)
-            if row is not None and inst.resolved_image != payload.spec.image:
-                inst.resolved_image = payload.spec.image
+            if row is not None and (
+                inst.resolved_image != image
+                or (inst.legacy_ascend and (row.spec or {}).get("ascend_chip_uuids") != inst.ascend_chip_uuids)
+            ):
+                inst.resolved_image = image
                 row.spec = inst.model_dump(mode="json")
             if need_dispatch:
+                if inst.legacy_ascend and task.status == TaskStatus.PENDING:
+                    # 升级前遗留的 PENDING 任务还带着板卡 UUID，补齐当前节点的校验标签。
+                    task.payload = payload
                 if row is not None:
                     if task.attempt > 1:
                         # 重试：清上一轮的容器态/错误，回到 PENDING 等本轮 STARTING
@@ -751,6 +821,29 @@ async def _step_start_workers(deployment_id: str) -> None:
 # ---- WAIT（head / workers 共用双门判定）----
 
 
+async def _redrive_legacy_start(task: Task, irow: Instance) -> None:
+    """节点重连会把丢失的 RUNNING 任务置回 PENDING，等待就绪期间也须重新核对。"""
+    async with get_db_context() as db:
+        row = await db.get(Instance, irow.instance_id)
+        pending = await db.get(Task, task.id)
+        if row is None or pending is None or pending.status != TaskStatus.PENDING:
+            return
+        inst = InstanceSpec.model_validate(row.spec)
+        if not inst.legacy_ascend:
+            return
+        try:
+            actual = _legacy_devices(row, inst, await deployment_service.load_online_gpus(db))
+        except Conflict as error:
+            log.warning("旧昇腾实例 %s 暂缓重发：%s", row.instance_id, error)
+            return
+        payload = _legacy_start_snapshot(pending, row, inst, actual)
+        if payload is None:
+            log.warning("旧昇腾实例 %s 的启动快照与原分配不符，暂缓重发", row.instance_id)
+            return
+        pending.payload = payload
+    await task_ops.dispatch_task(pending)
+
+
 async def _wait_rows(
     deployment_id: str,
     rows: list[Instance],
@@ -770,6 +863,7 @@ async def _wait_rows(
     ``fail_deployment``。PENDING task 每轮重发。``latest`` 由 start_head/start_workers 传入
     （``_ensure_start_tasks`` 已取过并含本轮新建 task），其余调用方缺省自行查。
     """
+    ensured = latest is not None
     keys = [_start_key(r) for r in rows]
     if latest is None:
         latest = _latest_by_key(await _task_rows_by_keys(keys))
@@ -814,7 +908,10 @@ async def _wait_rows(
             continue
         all_ok = False
         if t is None or t.status == TaskStatus.PENDING:
-            if t is not None:
+            if t is not None and (irow.spec or {}).get("legacy_ascend"):
+                if not ensured:  # START 阶段已由 _ensure_start_tasks 核验并下发
+                    await _redrive_legacy_start(t, irow)
+            elif t is not None:
                 await task_ops.dispatch_task(t)  # 重发遗留 PENDING
             continue
         if t.status == TaskStatus.RUNNING:
@@ -1020,6 +1117,26 @@ async def _audit_runtime_restart(
     )
 
 
+async def _verified_runtime_shards(drivable: list[Instance], rows: list[Instance]) -> list[Instance]:
+    """自愈会先停同引擎的健康容器。预停之前核对整组旧挂载，存疑时仅暂缓该引擎。"""
+    engines = {_key_args(row)[0] for row in drivable}
+    legacy = [row for row in rows if (row.spec or {}).get("legacy_ascend") and _key_args(row)[0] in engines]
+    if not legacy:
+        return drivable
+    async with get_db_context() as db:
+        pool = await deployment_service.load_online_gpus(db)
+    blocked = set()
+    for row in legacy:
+        try:
+            inst = InstanceSpec.model_validate(row.spec)
+            _legacy_devices(row, inst, pool)
+        except (Conflict, ValidationError) as error:
+            engine_id = _key_args(row)[0]
+            blocked.add(engine_id)
+            log.warning("旧昇腾引擎 %s 暂缓自愈，保留现有容器：%s", engine_id, error)
+    return [row for row in drivable if _key_args(row)[0] not in blocked]
+
+
 async def reconcile_runtime_instances(deployment_id: str) -> None:
     """RUNNING 部署的运行期自愈：异常分片按**引擎整份重启**（指数退避）驱动到 READY。
 
@@ -1101,11 +1218,11 @@ async def reconcile_runtime_instances(deployment_id: str) -> None:
                     )
                     continue
         drivable.append(r)
+    drivable = await _verified_runtime_shards(drivable, irows)
     if not drivable:
         return
 
-    # 整份重启（引擎粒度）：真死分片所在的引擎，其已就绪分片一并重置（取消旧 SUCCESS
-    # START task 防幂等短路 + 实例回 PENDING），与本轮驱动的死分片同轮重启
+    # 整份重启（引擎粒度）：真死分片所在的引擎，其已就绪分片一并重置。
     dead_engines = {_key_args(r)[0] for r in drivable if r.status in INSTANCE_DEAD_STATUSES}
     sibling_ids: set[str] = set()
     siblings: list[Instance] = []
@@ -1139,11 +1256,9 @@ async def reconcile_runtime_instances(deployment_id: str) -> None:
             await asyncio.gather(*[_prestop(r) for r in siblings])
             async with get_db_context() as db:
                 sib_keys = [_start_key(r) for r in siblings]
-                cancel_rows = [
-                    t
-                    for t in (await db.execute(select(Task).where(Task.resource_key.in_(sib_keys)))).scalars()
-                    if t.status in TASK_INCOMPLETE_STATUSES
-                ]
+                tasks = list((await db.execute(select(Task).where(Task.resource_key.in_(sib_keys)))).scalars())
+                latest = _latest_by_key(tasks)
+                cancel_rows = [t for t in tasks if t.status in TASK_INCOMPLETE_STATUSES]
                 for t in cancel_rows:
                     t.status = TaskStatus.CANCELLED
                 # 库里置 CANCELLED 之外还要下发 $cancel：在途 START 的 node 端执行器
@@ -1156,6 +1271,20 @@ async def reconcile_runtime_instances(deployment_id: str) -> None:
                     if row is not None:
                         row.status = InstanceStatus.PENDING
                         row.container_id = None
+                        if (row.spec or {}).get("legacy_ascend"):
+                            # 预停后旧 SUCCESS 已失效。保留历史，先排队新一轮，防止下一轮
+                            # _backfill_ready 误报 READY；实际下发仍遵循首起组顺序。
+                            r.status = InstanceStatus.PENDING
+                            previous = latest.get(_start_key(r))
+                            if previous is not None and previous.status == TaskStatus.SUCCESS:
+                                await task_ops.ensure_task_row(
+                                    db,
+                                    resource_type=TaskResourceType.INSTANCE,
+                                    resource_key=previous.resource_key,
+                                    node_id=row.assigned_node,
+                                    task_type=TaskType.START_INSTANCE,
+                                    payload=previous.payload,
+                                )
                 await db.flush()
                 log.info(
                     "runtime self-heal %s: 引擎 %s 整份重启（预停并重置已就绪分片 %s）",

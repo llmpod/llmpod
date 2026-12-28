@@ -10,18 +10,23 @@ from __future__ import annotations
 import asyncio
 import inspect
 from contextlib import asynccontextmanager
+from copy import deepcopy
+from unittest.mock import AsyncMock
 
 import pytest
 
 from _fakes import FakeSession
 
 from llmpod.apps.manager.deployment import reconciler, task_ops
+from llmpod.apps.manager.deployment.schemas import GpuCandidate
+from llmpod.config.ascend import ascend_devices
 from llmpod.config.constants import TaskStatus, TaskType
 from llmpod.models.instance import Instance
 from llmpod.models.model import Model
 from llmpod.models.model_deployment import ModelDeployment
 from llmpod.models.task import Task
 from llmpod.utils import crashlog
+from llmpod.utils.docker_naming import LABEL_ASCEND_UUIDS, deployment_container_name
 
 
 def _patch_db(monkeypatch, session):
@@ -395,6 +400,159 @@ class TestReconcileRuntimeInstances:
         inst = await session.get(Instance, "i1")
         assert inst.status == "CRASHED"
         assert calls == [["i1"]]  # 仍走重启
+
+
+class TestLegacyAscendRecovery:
+    @pytest.fixture
+    def recovery(self, monkeypatch):
+        session = FakeSession()
+        _dep(session).legacy_ascend = True
+        _model(session)
+        _patch_db(monkeypatch, session)
+        cards = []
+        monkeypatch.setattr(reconciler.deployment_service, "load_online_gpus", AsyncMock(return_value=cards))
+        monkeypatch.setattr(reconciler, "capture_crash_logs", AsyncMock())
+        stop, send = AsyncMock(), AsyncMock()
+        monkeypatch.setattr(reconciler.dispatch, "stop_container", stop)
+        monkeypatch.setattr(task_ops, "dispatch_task", send)
+        return session, cards, stop, send
+
+    def _shard(self, session, cards, rank, status, *, engine="eng-1", node_rank=0, previous="SUCCESS"):
+        iid, node = f"i{rank}", f"n{rank}"
+        board = f"SN{rank}"
+        chip = f"{board}-chip1"
+        cards.append(
+            GpuCandidate(
+                node_id=node, uuid=chip, index=0, ascend_phy_id=1, arch="cann", status="online", total_vram_gb=32
+            )
+        )
+        row = _inst(
+            session,
+            iid,
+            rank,
+            node_rank,
+            status,
+            node,
+            spec={
+                "engine_instance_id": engine,
+                "gpu_arch": "cann",
+                "legacy_ascend": True,
+                "assigned_node": node,
+                "assigned_gpu_uuids": [board],
+                "assigned_gpus": [1],
+                "ascend_chip_uuids": [chip],
+                "resolved_image": "custom:v1",
+            },
+        )
+        row.model_deployment_instance_id = engine
+        name = deployment_container_name("dep1", iid)
+        payload = {
+            "deployment_id": "dep1",
+            "instance_id": iid,
+            "container_name": name,
+            "spec": {
+                "name": name,
+                "runtime": "ascend",
+                "image": "custom:v1",
+                "args": ["serve", "--original"],
+                "env": {"ASCEND_VISIBLE_DEVICES": "1", "USER_SETTING": "old"},
+                "labels": {"custom": "keep", LABEL_ASCEND_UUIDS: f'["{board}"]'},
+                "extra_devices": ascend_devices([1]),
+            },
+            "endpoint": "http://10.0.0.1:8123",
+        }
+        task = _start_task(
+            session, rank, previous, node=node, resource_key=task_ops.instance_start_key(row), payload=payload
+        )
+        return row, task
+
+    @pytest.mark.parametrize("missing", [0, 1])
+    async def test_invalid_member_blocks_prestop_and_only_its_own_engine(self, recovery, missing):
+        session, cards, stop, send = recovery
+        head, original = self._shard(session, cards, 0, "READY")
+        head.container_id = "running"
+        worker, _ = self._shard(session, cards, 1, "CRASHED", node_rank=1)
+        self._shard(session, cards, 2, "CRASHED", engine="eng-2")
+        cards.pop(missing)
+
+        await reconciler.reconcile_runtime_instances("dep1")
+
+        stop.assert_not_awaited()
+        assert head.status == "READY" and head.container_id == "running"
+        assert worker.status == "CRASHED" and original.status == "SUCCESS"
+        send.assert_awaited_once()
+        assert send.await_args.args[0].node_id == "n2"
+
+    async def test_healthy_legacy_engine_is_untouched_without_inventory(self, recovery):
+        session, cards, stop, send = recovery
+        head, success = self._shard(session, cards, 0, "READY")
+        before = deepcopy(success.payload)
+        cards.clear()
+        await reconciler.reconcile_runtime_instances("dep1")
+        stop.assert_not_awaited()
+        send.assert_not_awaited()
+        reconciler.deployment_service.load_online_gpus.assert_not_awaited()
+        assert head.status == "READY" and success.payload == before
+
+    async def test_device_lost_after_check_does_not_rollback_other_replica(self, recovery):
+        session, cards, stop, send = recovery
+        self._shard(session, cards, 0, "CRASHED")
+        self._shard(session, cards, 1, "CRASHED", engine="eng-2")
+        reconciler.deployment_service.load_online_gpus.side_effect = [cards, cards[1:]]
+        await reconciler.reconcile_runtime_instances("dep1")
+        stop.assert_not_awaited()
+        send.assert_awaited_once()
+        assert send.await_args.args[0].node_id == "n1"
+
+    async def test_recovery_preserves_successful_snapshot_without_false_ready(self, recovery):
+        session, cards, stop, send = recovery
+        head, original = self._shard(session, cards, 0, "READY")
+        self._shard(session, cards, 1, "CRASHED", node_rank=1)
+        expected = deepcopy(original.payload)
+        expected["spec"]["labels"][LABEL_ASCEND_UUIDS] = '["SN0-chip1"]'
+
+        await reconciler.reconcile_runtime_instances("dep1")
+
+        stop.assert_awaited_once_with("n0", original.payload["container_name"])
+        send.assert_awaited_once()
+        new = send.await_args.args[0]
+        assert new.payload == expected and new.attempt == 2 and new.id != original.id
+        assert original.status == "SUCCESS" and original.payload["spec"]["labels"][LABEL_ASCEND_UUIDS] == '["SN0"]'
+        await reconciler._backfill_ready("dep1", [head])
+        assert head.status == "PENDING"
+
+    async def test_mismatched_pending_node_never_receives_original_payload(self, recovery):
+        session, cards, stop, send = recovery
+        row, pending = self._shard(session, cards, 0, "STARTING", previous="PENDING")
+        pending.node_id = "another"
+        await reconciler.reconcile_runtime_instances("dep1")
+        stop.assert_not_awaited()
+        send.assert_not_awaited()
+        assert row.status == "STARTING" and pending.status == "PENDING"
+
+    @pytest.mark.parametrize("phase", ["RUNNING", "WAIT_HEAD_READY"])
+    async def test_pending_start_waits_for_original_device_and_only_updates_labels(self, recovery, phase):
+        session, cards, stop, send = recovery
+        row, pending = self._shard(session, cards, 0, "STARTING", previous="PENDING")
+        dep = await session.get(ModelDeployment, "dep1")
+        drive = reconciler.reconcile_runtime_instances
+        if phase != "RUNNING":
+            dep.status, dep.phase = "creating", phase
+            drive = reconciler.advance_deployment
+        expected = deepcopy(pending.payload)
+        expected["spec"]["labels"][LABEL_ASCEND_UUIDS] = '["SN0-chip1"]'
+        cards[0].uuid = "other-chip1"
+        await drive("dep1")
+        stop.assert_not_awaited()
+        send.assert_not_awaited()
+        assert pending.status == "PENDING" and row.status == "STARTING"
+
+        cards[0].uuid = "SN0-chip1"
+        await drive("dep1")
+
+        send.assert_awaited_once_with(pending)
+        assert pending.payload == expected and pending.attempt == 1
+        assert row.spec["assigned_gpu_uuids"] == ["SN0"]
 
 
 class TestRuntimeFailDeployment:

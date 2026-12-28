@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import time
 from contextlib import asynccontextmanager
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -22,6 +23,8 @@ from llmpod.apps.manager.deployment import scale as scale_mod
 from llmpod.apps.manager.deployment.constants import (
     DeployStep,
 )
+from llmpod.apps.manager.deployment.resource_ledger import ReservationMove
+from llmpod.apps.manager.deployment.schemas import GpuCandidate
 from llmpod.models.deployment_gpu_assignment import DeploymentGpuAssignment
 from llmpod.models.instance import Instance
 from llmpod.models.model import Model
@@ -29,6 +32,7 @@ from llmpod.models.model_deployment import ModelDeployment
 from llmpod.models.model_deployment_instance import ModelDeploymentInstance
 from llmpod.models.model_deployment_replica import ModelDeploymentReplica
 from llmpod.models.model_endpoint import ModelEndpoint
+from llmpod.models.node import Node
 from llmpod.models.route_binding import RouteBinding
 
 
@@ -748,19 +752,19 @@ class TestScaleUpIdempotency:
         assert drive_calls["n"] == 1
 
 
+def _drive_ok_factory(session):
+    """直接判新份 serving，跳过容器启动阶段。"""
+
+    async def _drive_ok(deployment_id, trigger):
+        for r in session.all(ModelDeploymentReplica):
+            if r.seq >= 2:
+                r.status = "serving"
+
+    return _drive_ok
+
+
 class TestScaleUpStagingWriteback:
     """扩容 staging 的路径写回与初建同口径（节点回报目录权威）。"""
-
-    @staticmethod
-    def _drive_ok_factory(session):
-        """容器阶段直接判新份 serving（本类只验 staging 的写回，不跑容器阶段）。"""
-
-        async def _drive_ok(deployment_id, trigger):
-            for r in session._store[ModelDeploymentReplica].values():
-                if r.seq >= 2:
-                    r.status = "serving"
-
-        return _drive_ok
 
     async def test_writes_back_node_reported_paths(self, scale_stack, monkeypatch):
         """model_path 与 mmproj_path 都按节点回报的 local_dir 重算。
@@ -775,7 +779,7 @@ class TestScaleUpStagingWriteback:
         nm = session._store[NodeModel][(1, "n1")]
         nm.local_dir = "/data/other"
         nm.model_path = "/data/other/tiny.gguf"
-        monkeypatch.setattr(scale_mod, "_drive_new_replicas", self._drive_ok_factory(session))
+        monkeypatch.setattr(scale_mod, "_drive_new_replicas", _drive_ok_factory(session))
 
         await scale_mod.request_scale(session, dep.deployment_id, 3, trigger="test")
         await scale_mod.drive_scaling(dep.deployment_id)
@@ -793,13 +797,148 @@ class TestScaleUpStagingWriteback:
         model.mmproj_file = "mmproj-F16.gguf"
         nm = session._store[NodeModel][(1, "n1")]
         nm.model_path = None
-        monkeypatch.setattr(scale_mod, "_drive_new_replicas", self._drive_ok_factory(session))
+        monkeypatch.setattr(scale_mod, "_drive_new_replicas", _drive_ok_factory(session))
 
         await scale_mod.request_scale(session, dep.deployment_id, 3, trigger="test")
         await scale_mod.drive_scaling(dep.deployment_id)
 
         new = [s for s in session._store[Instance].values() if s.spec.get("replica_idx") == 2]
         assert new[0].spec["model_path"] == "/data/m"  # 预估路径未被 None 覆盖
+
+
+@pytest.fixture
+def legacy_ascend_stack(scale_stack, monkeypatch):
+    """12.18 两份占板 A、B，原挂载 0、1 在新卡表中都属于 A。"""
+    session, dep, _model = scale_stack
+    session.preload(Node(id="n1", capabilities=["docker"]))
+    dep.legacy_ascend = True
+    dep.spec = {**dep.spec, "image_tag": "retired-version"}
+    for seq, board in enumerate(("A", "B")):
+        row = session._store[Instance][f"i-{seq}"]
+        row.spec = {
+            **row.spec,
+            "gpu_arch": "cann",
+            "legacy_ascend": True,
+            "assigned_gpu_uuids": [board],
+            "ascend_chip_uuids": [f"A-chip{seq}"],
+            "target_gpu_model": "Ascend910",
+            "resolved_image": "registry/old:v1",
+        }
+        session._store[ModelDeploymentInstance][f"eng-{seq}"].gpu_arch = "cann"
+        assignment = session._store[DeploymentGpuAssignment][seq + 1]
+        assignment.resource_type = "cann"
+        assignment.gpu_uuid = f"A-chip{seq}"
+
+    cards = [
+        GpuCandidate(
+            node_id="n1",
+            uuid=uuid,
+            index=index,
+            name="Ascend910_9362",
+            arch="cann",
+            ascend_phy_id=physical,
+            status="online",
+            total_vram_gb=64,
+        )
+        for index, (uuid, physical) in enumerate(
+            (("A-chip0", 0), ("A-chip1", 1), ("B-chip0", 2), ("B-chip1", 3), ("C-chip0", 9), ("C-chip1", 8))
+        )
+    ]
+    monkeypatch.setattr(scale_mod.deployment_service, "load_online_gpus", AsyncMock(return_value=cards))
+    return session, dep
+
+
+class TestLegacyAscendScale:
+    async def test_preview_and_scale_preserve_original_devices_and_image(self, legacy_ascend_stack, monkeypatch):
+        session, dep = legacy_ascend_stack
+        previous = {row.instance_id: dict(row.spec) for row in session.all(Instance)}
+        preview = await scale_mod.preview_scale(session, dep.deployment_id)
+        assert preview["free_gpus"] == 1
+        assert preview["max_feasible_copies"] == 3
+        assert preview["suggested_placement"]["gpu_uuids"] == ["C-chip1"]
+
+        monkeypatch.setattr(scale_mod, "_drive_new_replicas", _drive_ok_factory(session))
+        await scale_mod.request_scale(session, dep.deployment_id, 3, trigger="test")
+        await scale_mod.drive_scaling(dep.deployment_id)
+
+        for instance_id, original in previous.items():
+            assert session._store[Instance][instance_id].spec == original
+        (new,) = [row for row in session.all(Instance) if row.instance_id not in previous]
+        assert new.spec["legacy_ascend"]
+        assert new.spec["assigned_gpu_uuids"] == new.spec["ascend_chip_uuids"] == ["C-chip1"]
+        assert new.spec["assigned_gpus"] == [8]
+        assert new.spec.get("ascend_phy_ids") is None
+        assert new.spec["resolved_image"] == "registry/old:v1"
+        assert {a.gpu_uuid for a in session.all(DeploymentGpuAssignment)} == {"A-chip0", "A-chip1", "C-chip1"}
+
+    async def test_new_replica_on_old_docker_node_is_marked_for_next_upgrade(self, scale_stack, monkeypatch):
+        session, dep, _model = scale_stack
+        session.preload(Node(id="n1", capabilities=["docker"]))
+        card = GpuCandidate(
+            node_id="n1",
+            uuid="old",
+            index=3,
+            name="Ascend 310P3",
+            driver_version="25.2.3",
+            arch="cann",
+            status="online",
+            total_vram_gb=64,
+        )
+        monkeypatch.setattr(scale_mod.deployment_service, "load_online_gpus", AsyncMock(return_value=[card]))
+        monkeypatch.setattr(scale_mod, "_drive_new_replicas", _drive_ok_factory(session))
+        await scale_mod.request_scale(session, dep.deployment_id, 3, trigger="test")
+        await scale_mod.drive_scaling(dep.deployment_id)
+        (new,) = [i for i in session.all(Instance) if i.spec["replica_idx"] == 2]
+        assert dep.legacy_ascend and new.spec["legacy_ascend"]
+        assert new.spec["assigned_gpus"] == [3]
+        assert new.spec.get("ascend_chip_uuids") is None
+        assert not session._store[Instance]["i-0"].spec.get("legacy_ascend")
+
+    async def test_failed_scale_up_only_releases_the_uncommitted_reservation(self, legacy_ascend_stack):
+        _session, dep = legacy_ascend_stack
+        ledger = scale_mod.get_orchestrator().ledger
+        for uuid in ("A-chip0", "A-chip1", "C-chip1"):
+            await ledger.reserve(dep.deployment_id, uuid, 9.9, 64)
+        await scale_mod._handle_scale_failure(dep.deployment_id, 2, 3, RuntimeError("failed"), rollback_new=True)
+        assert set(ledger.get_reserved_for_deployment(dep.deployment_id)) == {"A-chip0", "A-chip1"}
+
+    async def test_concurrent_node_rollback_keeps_remapped_reservations(self, legacy_ascend_stack, monkeypatch):
+        _session, dep = legacy_ascend_stack
+        ledger = scale_mod.get_orchestrator().ledger
+        for uuid in ("A-chip0", "A-chip1", "C-chip1"):
+            await ledger.reserve(dep.deployment_id, uuid, 9.9, 64)
+        read_assignments = scale_mod._assignments
+
+        async def _rollback_after_query(db, deployment_id):
+            rows = await read_assignments(db, deployment_id)
+            moves = [
+                ReservationMove(deployment_id, "A-chip0", "A", 9.9),
+                ReservationMove(deployment_id, "A-chip1", "B", 9.9),
+            ]
+            async with ledger.remap_reservations(moves):
+                pass
+            return rows
+
+        monkeypatch.setattr(scale_mod, "_assignments", _rollback_after_query)
+        await scale_mod._release_retired_cards(dep.deployment_id)
+        assert set(ledger.get_reserved_for_deployment(dep.deployment_id)) == {"A", "B"}
+
+    @pytest.mark.parametrize("current", [("A-chip0", "A-chip1"), ("A", "B")])
+    async def test_scale_down_preserves_retained_card_including_node_rollback(
+        self, legacy_ascend_stack, monkeypatch, current
+    ):
+        session, dep = legacy_ascend_stack
+        ledger = scale_mod.get_orchestrator().ledger
+        for idx, uuid in enumerate(current):
+            session._store[DeploymentGpuAssignment][idx + 1].gpu_uuid = uuid
+            await ledger.reserve(dep.deployment_id, uuid, 9.9, 64)
+        monkeypatch.setattr(scale_mod, "_stop_replica_shards", AsyncMock(return_value=True))
+        monkeypatch.setattr(scale_mod.dispatch, "remove_container", AsyncMock())
+        await scale_mod.request_scale(session, dep.deployment_id, 1, trigger="test")
+        await scale_mod.drive_scaling(dep.deployment_id)
+        assert {i.instance_id for i in session.all(Instance)} == {"i-0"}
+        assert {a.gpu_uuid for a in session.all(DeploymentGpuAssignment)} == {current[0]}
+        assert set(ledger.get_reserved_for_deployment(dep.deployment_id)) == {current[0]}
 
 
 class TestScaleFailureReleasesReservation:

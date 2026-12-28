@@ -131,11 +131,19 @@ class ModelListItemOut(ModelOut):
     node_count: int = Field(0, description="已下载该模型的节点数量（NodeModel.status=present）")
 
 
-class ModelDeploymentOut(orm_schema(ModelDeployment, jsonb_types={"spec": DeploymentConfig})):
+class ModelDeploymentOut(
+    orm_schema(ModelDeployment, exclude=["legacy_ascend"], jsonb_types={"spec": DeploymentConfig})
+):
     stop_pending: bool = Field(False, description="已请求停止，实例退出或显卡释放尚未确认")
 
 
-InstanceOut: type[BaseModel] = orm_schema(Instance, jsonb_types={"spec": InstanceSpec})
+class _InstanceSpecOut(InstanceSpec):
+    legacy_ascend: bool = Field(False, exclude=True)
+    legacy_ascend_conflict: bool = Field(False, exclude=True)
+    ascend_chip_uuids: list[str] | None = Field(None, exclude=True)
+
+
+InstanceOut: type[BaseModel] = orm_schema(Instance, jsonb_types={"spec": _InstanceSpecOut})
 
 
 class ModelNodeCopyOut(orm_schema(NodeModel, exclude=["model_id", "status", "created_at"])):

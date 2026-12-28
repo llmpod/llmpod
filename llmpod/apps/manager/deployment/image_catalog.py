@@ -273,8 +273,18 @@ def resolve_images(
     model_type: str | None = None,
 ) -> list[ImageEntry]:
     """按模型类别和硬件条件匹配镜像，优先返回最具体的条目。"""
+    return _matching_images(_category_entries(engine, model_type), arch, gpu_model, driver_version, engine_version)
+
+
+def _matching_images(
+    entries: list[ImageEntry],
+    arch: str,
+    gpu_model: str | None,
+    driver_version: str | None,
+    engine_version: str | None,
+) -> list[ImageEntry]:
     matched: list[tuple[tuple[int, int, int], ImageEntry]] = []
-    for e in _category_entries(engine, model_type):
+    for e in entries:
         if e.arch != arch:
             continue
         if e.gpu_model_required and not gpu_model:
@@ -396,6 +406,32 @@ def list_entries(
     return _sort_groups_by_version(out)
 
 
+# 26.12.18 旧部署按原顺序复用目录中的镜像版本、启动参数和驱动要求。
+# 即便用户当时显式指定的镜像后来被收录，也不为它追加新的启动参数。
+_LEGACY_ASCEND_IMAGES = (
+    "vllm-ascend-310p-0300",
+    "vllm-ascend-910b",
+    "vllm-ascend-910c",
+    "vllm-ascend-950dt",
+    "mindie-ascend-310p",
+    "mindie-ascend-310p-0300",
+    "mindie-ascend-310p-0231",
+)
+
+
+def _legacy_ascend_entries(entries: list[ImageEntry]) -> list[ImageEntry]:
+    by_id = {e.id: e for e in entries if e.arch == "cann"}
+    old = []
+    for image_id in _LEGACY_ASCEND_IMAGES:
+        if image_id not in by_id:
+            continue
+        entry = by_id[image_id].model_copy(update={"gpu_model_required": False})
+        if image_id == "vllm-ascend-910c":
+            entry.gpu_model = ["*910C*", "*A3*", "*9391*"]
+        old.append(entry)
+    return old
+
+
 def resolve_image_ref(
     *,
     engine: str,
@@ -405,6 +441,7 @@ def resolve_image_ref(
     engine_version: str | None = None,
     explicit_image: str | None = None,
     model_type: str | None = None,
+    legacy_ascend: bool = False,
 ) -> tuple[str, ImageEntry | None]:
     """解析镜像 + catalog 条目：显式 image 优先，否则 catalog 命中；均无 → raise。
 
@@ -413,23 +450,20 @@ def resolve_image_ref(
 
     目录候选受引擎能力和模型类别约束，显式指定的镜像仍优先。
     """
+    entries = _category_entries(engine, model_type)
+    if legacy_ascend and arch == "cann":
+        entries = _legacy_ascend_entries(entries)
     if explicit_image:
         # 明确指定目录内镜像时，入口与参数必须来自该镜像，即使硬件默认值不同。
-        for item in _category_entries(engine, model_type):
+        for item in entries:
             if item.arch == arch and item.image == explicit_image:
                 return explicit_image, item
         # 私有镜像可通过 image_tag 声明兼容版本，未指定时不借用默认镜像的参数。
         if not engine_version:
             return explicit_image, None
 
-    entry = pick_entry(
-        engine=engine,
-        arch=arch,
-        gpu_model=gpu_model,
-        driver_version=driver_version,
-        engine_version=engine_version,
-        model_type=model_type,
-    )
+    matches = _matching_images(entries, arch, gpu_model, driver_version, engine_version)
+    entry = matches[0] if matches else None
     if explicit_image and engine_version and entry is None:
         # 私有构建允许声明兼容版本。目录无对应硬件时只使用版本，不套用其他变体的参数。
         entry = ImageEntry(id="explicit", engine=engine, arch=arch, image=explicit_image, engine_version=engine_version)
@@ -448,14 +482,21 @@ def resolve_instance_image(
     model_type: str | None,
 ) -> tuple[str, ImageEntry | None]:
     """拉取、启动和扩容按相同的目标硬件、模型类别和版本选择镜像。"""
+    # 取上轮实际运行过的镜像，入口与版本敏感的参数也要跟随该镜像。
+    image = config.image
+    legacy = False
+    if inst is not None and inst.gpu_arch == "cann" and inst.legacy_ascend:
+        image = inst.resolved_image or image
+        legacy = True
     return resolve_image_ref(
         engine=engine,
         arch=getattr(inst, "gpu_arch", None) or adapter.default_arch,
         gpu_model=getattr(inst, "target_gpu_model", None),
         driver_version=getattr(inst, "target_driver_version", None),
         engine_version=config.image_tag,
-        explicit_image=config.image,
+        explicit_image=image,
         model_type=model_type,
+        legacy_ascend=legacy,
     )
 
 

@@ -96,6 +96,21 @@ async def _noop_mark_node_offline(node_id: str, db):
 
 
 class TestHeartbeatGpuBufferWiring:
+    @pytest.mark.parametrize("removed", [False, True])
+    async def test_ascend_inventory_change_retries_failed_sync(self, wired_hub, monkeypatch, removed):
+        from llmpod.apps.manager import bootstrap
+
+        _, channel, buf = wired_hub
+        buf.update("node-x", [_gpu("SN", arch="cann", ascend_phy_id=1)])
+        sync = AsyncMock(side_effect=[RuntimeError("write failed"), None])
+        monkeypatch.setattr(bootstrap, "_sync_gpu_inventory", sync)
+        gpus = [] if removed else [_gpu("SN", arch="cann", ascend_phy_id=8)]
+        for _ in range(3):
+            await channel.on_heartbeat({"info": {"gpus": gpus}})
+        assert sync.await_count == 2
+        sync.assert_awaited_with("node-x", gpus)
+        assert buf.get("node-x") == gpus
+
     async def test_heartbeat_updates_gpu_buffer(self, wired_hub):
         hub, channel, buf = wired_hub
         gpus = [_gpu("GPU-1", utilization=77.0, memory_utilization=50.0)]

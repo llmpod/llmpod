@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import CheckConstraint, DateTime, Index, Integer, String, Text, text
+from sqlalchemy import Boolean, CheckConstraint, DateTime, Index, Integer, String, Text, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -84,6 +84,13 @@ class ModelDeployment(Base, TimestampMixin):
         Integer,
         nullable=True,
         comment="在途扩缩的目标份数（SCALING 期权威意图；达成/回滚后清 NULL）",
+    )
+    legacy_ascend: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default="false",
+        comment="保留旧版 Docker 昇腾部署的设备绑定和镜像",
     )
     spec: Mapped[dict] = mapped_column(
         JSONB,

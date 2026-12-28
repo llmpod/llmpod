@@ -37,6 +37,10 @@ class InstanceSpec(BaseModel):
     assigned_gpus: list[int] | None = None
     ascend_phy_ids: list[int] | None = None  # Docker 昇腾物理设备号，按分配顺序保存
     assigned_gpu_uuids: list[str] | None = None
+    # 旧版按板选择却按 davinci 号挂载。原始选择和已核对的实际占用分别保留。
+    legacy_ascend: bool = False
+    legacy_ascend_conflict: bool = False
+    ascend_chip_uuids: list[str] | None = None
     # AMD 专用：本次分配到的卡的渲染设备节点（调度盖章时按 assigned_gpu_uuids
     # 从 GPU 池取出）。rocm 的 build_device_config 据此拼 extra_devices，缺则 fail-closed。
     render_nodes: list[str] | None = None
@@ -80,6 +84,12 @@ class InstanceSpec(BaseModel):
     # ---- CPU 部署（_plan 反解后填充；随 Instance.spec JSONB 持久化）----
     offload_layers: int | None = None  # 上 GPU 的层数（0=纯 CPU）；adapter 注入 --n-gpu-layers
     ram_claim_gb: float | None = None  # 本实例的内存 claim（ResourceLedger 记账 + 重启重建依据）
+
+    @property
+    def allocation_uuids(self) -> list[str]:
+        if self.legacy_ascend and self.ascend_chip_uuids is not None:
+            return self.ascend_chip_uuids
+        return self.assigned_gpu_uuids or []
 
     @property
     def ascend_device_ids(self) -> list[int]:

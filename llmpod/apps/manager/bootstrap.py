@@ -6,6 +6,7 @@ import hmac
 import logging
 import time
 from collections.abc import Mapping
+from contextlib import AsyncExitStack
 
 import llmpod
 from llmpod.apps.manager import app as manager_app_mod
@@ -16,7 +17,7 @@ from llmpod.core.exceptions import ConfigError
 from llmpod.core.node_auth import NodeAdmission, authenticate_node_headers
 from llmpod.db import get_db_context
 from llmpod.models.node import Node
-from llmpod.services import node_upgrade
+from llmpod.services import ascend_deployment, node_upgrade
 from llmpod.services.node_tunnel import tunnel_url
 from llmpod.services.node_service import (
     node_tombstone_hit,
@@ -30,7 +31,12 @@ from llmpod.apps.manager.nodehub import NodeHub
 from llmpod.tunnel.core.rpc_channel import RpcChannel
 from llmpod.tunnel.core.registry import ServiceRegistry
 from llmpod.tunnel.schemas import NodeReport
-from llmpod.tunnel.schemas.system import DATA_TUNNEL_VERSION, REGISTER_NACK_DECOMMISSIONED, TUNNEL_VERSION_ERROR
+from llmpod.tunnel.schemas.system import (
+    DATA_TUNNEL_VERSION,
+    REGISTER_NACK_DECOMMISSIONED,
+    TUNNEL_VERSION_ERROR,
+    GpuInfo,
+)
 from llmpod.apps.webserver.utils.bootstrap_token import bootstrap_signing_key, verify_bootstrap_token
 
 log = logging.getLogger("llmpod.apps.manager.bootstrap")
@@ -66,9 +72,26 @@ async def _propose_upgrade(node_id: str, info: NodeReport) -> None:
         log.warning("升级提议失败 node=%s", node_id, exc_info=True)
 
 
+def _ascend_inventory(gpus: list[GpuInfo]):
+    return {(g.uuid, g.index, g.ascend_phy_id) for g in gpus if g.arch == "cann"}
+
+
+async def _sync_gpu_inventory(node_id: str, gpus: list[GpuInfo]) -> None:
+    async with AsyncExitStack() as reservations, get_db_context() as db:
+        moves = await ascend_deployment.reconcile_inventory(db, node_id, gpus)
+        await sync_gpus(node_id, gpus, db)
+        if moves:
+            from llmpod.apps.manager.deployment.orchestrator import get_orchestrator
+
+            # 先完成行锁和写入，再短暂持有预留锁，防止新卡可见时仍在旧 UUID 下计账。
+            await db.flush()
+            await reservations.enter_async_context(get_orchestrator().ledger.remap_reservations(moves))
+
+
 def setup_callbacks(channel: RpcChannel, hub: NodeHub, lifespan):
     """将 LLMPod 特定的回调绑定到 RpcChannel 上。"""
     settings = lifespan.settings
+    retry_inventory = False
 
     async def reject_recovery(node_id):
         log.warning("节点 %s 仍在线，拒绝复用身份", node_id)
@@ -77,6 +100,7 @@ def setup_callbacks(channel: RpcChannel, hub: NodeHub, lifespan):
 
     async def on_hello(params: dict):
         """Node $hello：校验共享令牌、首次引导令牌，再完成注册。"""
+        nonlocal retry_inventory
         if getattr(channel, "_hello_complete", False):
             await channel.close()
             return
@@ -168,9 +192,9 @@ def setup_callbacks(channel: RpcChannel, hub: NodeHub, lifespan):
         # 5. 同步 GPU（静态资产写库）。sync_gpus 失败不阻断注册（修复）：
         # 节点仍 online 并发 $register_ack，GPU 可在下次心跳/重连重试；避免「Node 已入库但 ack 永不发」的幽灵节点。
         try:
-            async with get_db_context() as db:
-                await sync_gpus(node_id, info.gpus, db)
+            await _sync_gpu_inventory(node_id, info.gpus)
         except Exception as e:
+            retry_inventory = bool(_ascend_inventory(info.gpus))
             log.error("sync_gpus failed for node %s (non-fatal; ack still sent): %s", node_id, e)
 
         # 6. 初始化 GPU 实时状态缓冲（首次注册即写入一帧，便于即时查询）
@@ -223,6 +247,7 @@ def setup_callbacks(channel: RpcChannel, hub: NodeHub, lifespan):
         info 携带 CPU/内存/swap/disk/load 等运行时指标与 GPU 实时状态。
         高频字段写入内存缓冲（GpuStatusBuffer），DB 仅保存静态资产。
         """
+        nonlocal retry_inventory
         node_id = channel.node_id
         if not node_id:
             return
@@ -263,17 +288,20 @@ def setup_callbacks(channel: RpcChannel, hub: NodeHub, lifespan):
         except Exception as e:
             log.debug("touch_node_heartbeat failed for %s: %s", node_id, e)
 
-        # 更新 GPU 实时状态缓冲 + 热插拔检测（GPU uuid 集合变化 → sync_gpus 写库）
+        # 昇腾驱动重载后 UUID 不变，挂载号仍可能发生变化。
         gpu_buf = manager_app_mod.gpu_buffer
         if gpu_buf is not None and "gpus" in raw_info:
             gpus = info.gpus
             new_uuids = {g.uuid for g in gpus if g.uuid}
-            if new_uuids != gpu_buf.gpu_uuids(node_id):
+            ascend = _ascend_inventory(gpus)
+            previous = _ascend_inventory(gpu_buf.get(node_id))
+            if retry_inventory or new_uuids != gpu_buf.gpu_uuids(node_id) or ascend != previous:
                 # GPU 集合变化（热插拔/驱动重载）→ 写库，使新卡对调度可见
                 try:
-                    async with get_db_context() as db:
-                        await sync_gpus(node_id, gpus, db)
+                    await _sync_gpu_inventory(node_id, gpus)
+                    retry_inventory = False
                 except Exception as e:
+                    retry_inventory = retry_inventory or bool(ascend or previous)
                     log.warning("hot-plug sync_gpus for node %s failed: %s", node_id, e)
             gpu_buf.update(node_id, gpus)
 

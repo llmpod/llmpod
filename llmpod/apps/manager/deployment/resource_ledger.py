@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from contextlib import asynccontextmanager
+from typing import NamedTuple
 
 from llmpod.apps.manager.deployment.resource import DEFAULT_HEADROOM
 
@@ -26,6 +28,13 @@ log = logging.getLogger("llmpod.apps.manager.deployment.resource_ledger")
 DEFAULT_GPU_MEMORY_UTILIZATION = DEFAULT_HEADROOM
 # 内存侧同值口径（与显存共用 headroom 策略，改一处同步）
 DEFAULT_RAM_UTILIZATION = DEFAULT_GPU_MEMORY_UTILIZATION
+
+
+class ReservationMove(NamedTuple):
+    deployment_id: str
+    previous: str
+    current: str
+    gb: float
 
 
 class ResourceLedger:
@@ -121,6 +130,20 @@ class ResourceLedger:
             claims[gpu_uuid] = claims.get(gpu_uuid, 0.0) + vram_gb
             self._add_total(self._gpu_totals, gpu_uuid, vram_gb)
 
+    @asynccontextmanager
+    async def remap_reservations(self, moves: list[ReservationMove]):
+        """提交 GPU 清单变化时串行化预留。提交失败保留旧账本，不复活并发释放的预留。"""
+        async with self._guard:
+            yield
+            for move in moves:
+                claims = self._reserved.get(move.deployment_id)
+                if not claims or move.previous not in claims:
+                    continue
+                old = claims.pop(move.previous)
+                self._add_total(self._gpu_totals, move.previous, -old)
+                claims[move.current] = claims.get(move.current, 0) + move.gb
+                self._add_total(self._gpu_totals, move.current, move.gb)
+
     async def release(self, deployment_id: str) -> None:
         """释放某部署的全部预留（显存 + 内存；rollback/停止/删除时调）。"""
         async with self._guard:
@@ -177,11 +200,7 @@ class ResourceLedger:
         读时对登记表逐卡求 ``_gpu_totals``——统一内存节点一张机器一张卡，求和
         规模是 O(登记卡数)，不落第二份增量总和（两处记账会漂移）。
         """
-        return sum(
-            self._gpu_totals.get(uuid, 0.0)
-            for uuid, owner in self._unified_cards.items()
-            if owner == node_id
-        )
+        return sum(self._gpu_totals.get(uuid, 0.0) for uuid, owner in self._unified_cards.items() if owner == node_id)
 
     async def refresh_unified_cards(self, db=None) -> int:
         """从 Gpu 表重载统一内存卡登记表（uuid → node_id），返回登记张数。
@@ -202,11 +221,7 @@ class ResourceLedger:
             rows = (await session.execute(_select(GpuModel))).scalars()
             # 只登记在线卡：离线/已删的行不参与扣减（其残留预留会虚扣节点内存可用量）。
             # 过滤放 Python 侧（Gpu 表行数小）而非 SQL where——与登记判据同处一目了然
-            return {
-                g.uuid: g.node_id
-                for g in rows
-                if g.status == GpuStatus.ONLINE and is_unified_memory_gpu(g.name)
-            }
+            return {g.uuid: g.node_id for g in rows if g.status == GpuStatus.ONLINE and is_unified_memory_gpu(g.name)}
 
         try:
             if db is not None:

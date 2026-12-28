@@ -17,6 +17,7 @@ from collections import defaultdict
 
 from sqlalchemy import select
 
+from llmpod.apps.manager.deployment.ascend_compat import resolve_legacy_devices
 from llmpod.apps.manager.deployment.category import category_to_path
 from llmpod.apps.manager.deployment.command import (
     render_command_template,
@@ -81,7 +82,7 @@ from llmpod.models.model_deployment_instance import ModelDeploymentInstance
 from llmpod.models.model_deployment_replica import ModelDeploymentReplica
 from llmpod.models.model_endpoint import ModelEndpoint
 from llmpod.models.task import Task
-from llmpod.services import deploy_log_service, deployment_projection, deployment_service
+from llmpod.services import ascend_deployment, deploy_log_service, deployment_projection, deployment_service
 from llmpod.services.publish_service import ensure_binding, ensure_route, republish_route
 from llmpod.tunnel.schemas import DeploySpec
 from llmpod.utils.crypto import generate_uuid
@@ -377,9 +378,10 @@ class DeploymentOrchestrator:
                 instances = await self._plan(db, dep, model, config)
 
             # 清理该部署的残留容器（崩溃恢复/重部署时清孤儿，按 deployment-id label）
-            await self.cleanup_deployment_containers(
-                dep.deployment_id, {i.assigned_node for i in instances if i.assigned_node}
-            )
+            if not dep.legacy_ascend:
+                await self.cleanup_deployment_containers(
+                    dep.deployment_id, {i.assigned_node for i in instances if i.assigned_node}
+                )
 
             # 2. 模型分发：声明式触发下载并等 node_model 就绪——不再 fail-close。
             #    完成时 node_model.model_path（权威）写回 instance.spec + phase=PULL_IMAGE。
@@ -506,6 +508,8 @@ class DeploymentOrchestrator:
             # 重启复用原实例、不重新调度：实例落在没有副本的节点上时只会沿错节点重跑
             # staging（权重不在，必失败），与「规划从未落盘」走同一套清规划重排。
             if not irows or (copy_nodes is not None and any(r.assigned_node not in copy_nodes for r in irows)):
+                if dep.legacy_ascend:
+                    raise Conflict("旧昇腾部署缺少原实例或原节点的模型副本，已保留原配置，请核查后再启动")
                 # 规划期失败的部署没有实例行（``_plan`` 在持久化前抛错）——不是「不可启动」，
                 # 而是规划从未落盘：清空规划状态后交控制器重跑 _plan（spec 里的 force 原样带过去）。
                 # 先释放账本旧预留：重规划会重新记账（累加），残留会让新预留凭空多出一份。
@@ -530,6 +534,11 @@ class DeploymentOrchestrator:
                 return
             irows.sort(key=lambda r: r.rank)
             instances = [InstanceSpec.model_validate(r.spec or {}) for r in irows]
+            for row, inst in zip(irows, instances):
+                if inst.legacy_ascend and (
+                    inst.assigned_node != row.assigned_node or inst.instance_id != row.instance_id
+                ):
+                    raise Conflict("旧昇腾实例与原节点或实例记录不符，已保留原配置")
             adapter = get_adapter(dep.engine)
             # 旧结构数据补建副本/引擎行：restart 不经过 _plan（模型在盘时 phase 直落
             # PULL_IMAGE），不补的话 finalize 查不到份、端点计划为空，部署停在 finalizing
@@ -564,8 +573,9 @@ class DeploymentOrchestrator:
                 r.status = InstanceStatus.PENDING
                 r.container_id = None
                 r.last_error = None
-                # 清上一轮实际镜像：新一轮 START 重算前详情页不显示旧值
-                inst.resolved_image = None
+                # 旧昇腾部署须在清理上轮任务前保留实际镜像，拉取与启动始终复用。
+                if not inst.legacy_ascend:
+                    inst.resolved_image = None
                 r.spec = inst.model_dump()
             # 副本/引擎投影回初值：停止期间的 down/serving 是上一轮残影，新一轮容器
             # 阶段推进时投影链重算（此处不重算——分片刚回 PENDING，算了也是 provisioning）
@@ -701,13 +711,26 @@ class DeploymentOrchestrator:
             config.engine_params, [i.vram_percent for i in instances], config.command
         )
 
+        # 用户保存的板卡选择不变。只有占用校验和预留按节点当前上报的设备计。
+        pool_by_uuid = {g.uuid: g for g in gpu_pool}
+        assigned = {}
+        legacy_util = {}
         wanted: list[str] = []
         # 逐卡预期 arch：异构多副本各份各的镜像（instance.gpu_arch 已随 assign 逐卡盖章）。
         # 重启按每张原卡自己的 arch 校验，而非首实例 arch——否则 cann 份被误判「架构不符」。
         arch_by_uuid: dict[str, str] = {}
         for inst in instances:
             inst_arch = inst.gpu_arch or adapter.default_arch
-            for uuid in inst.assigned_gpu_uuids or []:
+            if inst.legacy_ascend:
+                devices = resolve_legacy_devices(inst, gpu_pool)
+                if pool_by_uuid[devices[0]].ascend_phy_id is not None:
+                    inst.ascend_chip_uuids = devices
+                if inst.vram_percent:
+                    legacy_util.update(dict.fromkeys(devices, inst.vram_percent))
+            else:
+                devices = inst.assigned_gpu_uuids or []
+            assigned[inst.instance_id] = devices
+            for uuid in devices:
                 wanted.append(uuid)
                 arch_by_uuid[uuid] = inst_arch
         if not wanted:
@@ -735,7 +758,8 @@ class DeploymentOrchestrator:
             return
 
         # 原卡仍可用？（在线 + 各自 arch）
-        pool_by_uuid = {g.uuid: g for g in gpu_pool}
+        if len(wanted) != len(set(wanted)) and any(i.legacy_ascend for i in instances):
+            raise Conflict("原部署的多个分片指向同一设备，请核查原设备绑定")
         offline = [
             u
             for u in wanted
@@ -747,7 +771,7 @@ class DeploymentOrchestrator:
             raise Conflict(f"原卡已不可用（离线/架构不符/不存在）：{offline}")
 
         for inst in instances:
-            if inst.gpu_arch == "cann":
+            if inst.gpu_arch == "cann" and not inst.legacy_ascend:
                 _stamp_ascend_devices(inst, pool_by_uuid)
 
         # 冲突：原卡被别的部署占用（复用 resolve_gpu_occupancy 的 status-aware 解析，
@@ -769,7 +793,7 @@ class DeploymentOrchestrator:
         for uuid, entries in others_by_uuid.items():
             card = pool_by_uuid[uuid]
             others_declared = sum(o.declared_gb for o in entries)
-            reserve_gb = card_reserve(card, util)
+            reserve_gb = card_reserve(card, legacy_util.get(uuid, util))
             # 平台信封按卡取占比上限（统一内存卡 0.8，独显 0.9），与账本容量同一口径
             if reserve_gb + others_declared > card.total_vram_gb * vram_utilization_for_card(card) + 1e-6:
                 colocation_fits = False
@@ -796,17 +820,20 @@ class DeploymentOrchestrator:
             )
             allocated: dict[str, float] = {}
             eff_util = util
-            for uuid in inst.assigned_gpu_uuids or []:
+            for uuid in assigned[inst.instance_id]:
                 g = pool_by_uuid[uuid]
                 # 原卡再预留按卡封顶（统一内存卡 0.8）——与首建 assign 同口径；
                 # spec 同步盖封顶值，旧部署重启后引擎 flag 不再按未封顶的旧值注入
-                eff_util = clamp_vram_utilization(util, getattr(g, "name", None))
+                eff_util = clamp_vram_utilization(legacy_util.get(uuid, util), getattr(g, "name", None))
                 inst.vram_percent = eff_util
                 reserve_gb = card_reserve(g, eff_util)
                 if not force:
                     # 与首建 assign 同一条物理闸：停止期间原卡被平台外进程占走时，
                     # 原卡再预留按账本判会放行，容器起来即 OOM 白失败一轮
-                    if not physical_fits(g, reserve_gb, inst_vram):
+                    # 旧部署原来按整板估算需求，不能拿它与单芯片容量比较。
+                    # 仍按实际芯片检查可用显存、原占比和其他部署的预留。
+                    need_gb = None if inst.legacy_ascend and g.ascend_phy_id is not None else inst_vram
+                    if not physical_fits(g, reserve_gb, need_gb):
                         used = getattr(g, "used_vram_gb", None) or 0.0
                         raise Conflict(
                             f"原卡 {uuid} 实时可用显存不足（需 {reserve_gb:.1f}GB，"
@@ -828,7 +855,7 @@ class DeploymentOrchestrator:
                 GpuAssignment(
                     instance_id=inst.instance_id,
                     node_id=inst.assigned_node,
-                    gpu_uuids=list(inst.assigned_gpu_uuids or []),
+                    gpu_uuids=assigned[inst.instance_id],
                     vram_gb=inst_vram,
                     gpu_memory_utilization=eff_util,
                     allocated=allocated,
@@ -868,6 +895,8 @@ class DeploymentOrchestrator:
             await _backfill_legacy_topology_rows(db, dep, instances, existing, adapter)
             return instances
 
+        if dep.legacy_ascend:
+            raise Conflict("旧昇腾部署缺少原实例记录，不能自动重新分配设备")
         instances = adapter.expand_topology(config.topology, model_type=model.model_type)
         for idx, inst in enumerate(instances):
             inst.instance_id = generate_uuid()
@@ -1025,6 +1054,7 @@ class DeploymentOrchestrator:
             util=util,
             local_taken=_local_taken,
         )
+        await ascend_deployment.mark_old_nodes(db, dep, instances)
         _stamp_engine_arch(engines, instances, arch)
 
         # 持久化四层（replica/engine 先于容器行——容器挂引擎）+ DeploymentGpuAssignment
@@ -1558,8 +1588,10 @@ def build_run_spec(
     adapter.configure_storage(inst, dep.deployment_id, env, volumes)
     # 复用已有 labels，旧节点的 DeploySpec 禁止未知字段。
     ascend_labels = {}
+    if device.runtime == "ascend" and inst.legacy_ascend and (inst.legacy_ascend_conflict or not inst.allocation_uuids):
+        raise LLMPodValidationError("旧昇腾实例的设备绑定未能核实，已保留原配置")
     if device.runtime == "ascend" and inst.assigned_gpu_uuids:
-        uuids = inst.assigned_gpu_uuids
+        uuids = inst.allocation_uuids
         if len(uuids) != len(inst.assigned_gpus or []) or len(set(uuids)) != len(uuids):
             raise LLMPodValidationError("昇腾设备 UUID 数量不匹配或重复")
         ascend_labels[LABEL_ASCEND_UUIDS] = json.dumps(uuids, separators=(",", ":"))

@@ -28,9 +28,11 @@ import logging
 import time
 
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from llmpod.apps.manager import dispatch
 from llmpod.apps.manager.deployment import task_ops
+from llmpod.apps.manager.deployment.ascend_compat import legacy_pool
 from llmpod.apps.manager.deployment.constants import (
     DeploymentPhase,
     DeploymentStatus,
@@ -40,14 +42,20 @@ from llmpod.apps.manager.deployment.constants import (
     ReplicaStatus,
 )
 from llmpod.apps.manager.deployment import image_catalog
-from llmpod.apps.manager.deployment.engine import get_adapter
+from llmpod.apps.manager.deployment.engine import EngineAdapter, get_adapter
 from llmpod.apps.manager.deployment.orchestrator import (
     _build_topology_rows,
     _stamp_assigned_instances,
     _stamp_engine_arch,
     get_orchestrator,
 )
-from llmpod.apps.manager.deployment.schemas import DeploymentConfig, InstanceSpec, Topology, set_topology_copies
+from llmpod.apps.manager.deployment.schemas import (
+    DeploymentConfig,
+    GpuCandidate,
+    InstanceSpec,
+    Topology,
+    set_topology_copies,
+)
 from llmpod.apps.manager.deployment.scheduler import validate_same_cpu_arch, validate_same_subnet
 from llmpod.apps.manager.deployment.scheduler.gpu import (
     GpuScheduler,
@@ -83,7 +91,7 @@ from llmpod.models.model_deployment import ModelDeployment
 from llmpod.models.model_deployment_instance import ModelDeploymentInstance
 from llmpod.models.model_deployment_replica import ModelDeploymentReplica
 from llmpod.models.model_endpoint import ModelEndpoint
-from llmpod.services import deploy_log_service, deployment_projection, deployment_service
+from llmpod.services import ascend_deployment, deploy_log_service, deployment_projection, deployment_service
 from llmpod.utils.crypto import generate_uuid
 from llmpod.utils.docker_naming import deployment_container_name
 
@@ -166,6 +174,89 @@ async def load_scale_context(
     return dep, model, config, replicas
 
 
+async def _assignments(db: AsyncSession, deployment_id: str) -> list[DeploymentGpuAssignment]:
+    stmt = select(DeploymentGpuAssignment).where(DeploymentGpuAssignment.deployment_id == deployment_id)
+    return list((await db.execute(stmt)).scalars())
+
+
+def _inherited_image(card: GpuCandidate, existing: list[Instance]) -> str | None:
+    """优先复用同型号、同节点的旧镜像；同一条件有多个镜像时交给旧目录解析。"""
+    best = 0
+    images = set()
+    for row in existing:
+        spec = row.spec or {}
+        if not spec.get("legacy_ascend") or spec.get("gpu_arch") != "cann" or not spec.get("resolved_image"):
+            continue
+        score = 2 if card.name and spec.get("target_gpu_model") == card.name else 0
+        if row.assigned_node == card.node_id:
+            score += 1
+        if not score or score < best:
+            continue
+        if score > best:
+            images.clear()
+            best = score
+        images.add(spec["resolved_image"])
+    return images.pop() if len(images) == 1 else None
+
+
+async def _scale_candidates(
+    db: AsyncSession,
+    dep: ModelDeployment,
+    existing: list[Instance],
+    copy_nodes: set[str] | None,
+    adapter: EngineAdapter,
+    config: DeploymentConfig,
+    topo: Topology,
+    model_type: str | None,
+) -> tuple[list[GpuCandidate], set[str], list[str], dict[str, str]]:
+    """预览和实际扩容共享卡池、已有占用、可选架构和旧镜像。"""
+    pool = await deployment_service.load_online_gpus(db)
+    if copy_nodes is not None:
+        pool = [g for g in pool if g.node_id in copy_nodes]
+    assignments = await _assignments(db, dep.deployment_id)
+    occupied = {a.gpu_uuid for a in assignments}
+    images = {}
+    if dep.legacy_ascend:
+        # 旧板序号可能实际指向另一块板上的芯片，扩容需避开这两块板。
+        for row in existing:
+            spec = row.spec or {}
+            if spec.get("legacy_ascend"):
+                occupied.update(spec.get("assigned_gpu_uuids") or [])
+                occupied.update(spec.get("ascend_chip_uuids") or [])
+        docker = await ascend_deployment.docker_pool(db, pool)
+        pool = []
+        for card in legacy_pool(docker, occupied_uuids=occupied):
+            if card.arch == "cann":
+                probe = InstanceSpec(
+                    gpu_arch="cann",
+                    legacy_ascend=True,
+                    target_gpu_model=card.name,
+                    target_driver_version=card.driver_version,
+                    resolved_image=_inherited_image(card, existing),
+                )
+                try:
+                    image, _ = image_catalog.resolve_instance_image(
+                        dep.engine, adapter, config, probe, model_type=model_type
+                    )
+                except LLMPodValidationError:
+                    continue
+                images[card.uuid] = image
+            pool.append(card)
+
+    archs = adapter.schedulable_archs(
+        topo,
+        gpu_pool=pool,
+        engine_version=config.image_tag,
+        explicit_image=config.image,
+        must_include=_shards_arch(existing),
+        model_type=model_type,
+    )
+    # 已核实可用的旧版镜像可能不在新版目录。保留拓扑和固定架构约束。
+    if images and not config.image and "cann" not in archs and not adapter.topology_conflict("cann", topo):
+        archs = [a for a in adapter.arch_order if a in archs or a == "cann"]
+    return pool, occupied, archs, images
+
+
 async def preview_scale(db, deployment_id: str) -> dict:
     """只读预检：当前份数 / 每份卡数 / 可扩上限 / 空闲卡 / 扩容调度位置（不落库）。
 
@@ -198,9 +289,9 @@ async def preview_scale(db, deployment_id: str) -> dict:
         topo = topo.with_updates(replicas=current)
 
     adapter = get_adapter(dep.engine)
-    gpu_pool = await deployment_service.load_online_gpus(db)
-    if copy_nodes is not None:
-        gpu_pool = [g for g in gpu_pool if g.node_id in copy_nodes]
+    gpu_pool, existing_uuids, arch_candidates, _ = await _scale_candidates(
+        db, dep, existing, copy_nodes, adapter, config, topo, model.model_type
+    )
     # 生效占比与真实扩容同口径（存量份落盘值优先），预览容量才不会「预览说能扩、
     # 真扩按继承占比判不够」
     util = adapter.effective_memory_utilization(
@@ -214,27 +305,7 @@ async def preview_scale(db, deployment_id: str) -> dict:
     def card_ok(g) -> bool:
         return sched.card_fits(g, vram_per_gpu, util)
 
-    # 调度偏好与 _plan 同源：逐引擎架构回落序（适配器声明服务得了 + 有镜像）+ 本地性 +
-    # 卡痕迹——预览与真实扩容必须同口径，否则「预览说能扩、真扩落别处」
-    arch_candidates = adapter.schedulable_archs(
-        topo,
-        gpu_pool=gpu_pool,
-        engine_version=config.image_tag,
-        explicit_image=config.image,
-        must_include=_shards_arch(existing),
-        model_type=model.model_type,
-    )
     prefs = await deployment_service.placement_prefs(db, model_id=model.id, pool=gpu_pool, arch_order=arch_candidates)
-
-    # 存量卡（本部署已占）：占用的卡对扩容不可见
-    existing_uuids = {
-        a.gpu_uuid
-        for a in (
-            await db.execute(
-                select(DeploymentGpuAssignment).where(DeploymentGpuAssignment.deployment_id == deployment_id)
-            )
-        ).scalars()
-    }
 
     def _fits(copies: int) -> list | None:
         """总份数到 copies 是否可行（新增 copies-current 份 + 存量卡排重）；返回新份调度或 None。"""
@@ -555,11 +626,9 @@ async def _scale_up(deployment_id: str, target: int, trigger: str) -> None:
             # 登记表滞后（扩容前有新节点注册）会把统一内存节点按两池独立放行——
             # 与 _plan / restart / _resolve_lane 三个部署动作入口同模式
             await orch.ledger.refresh_unified_cards(db)
-            gpu_pool = await deployment_service.load_online_gpus(db)
-            if copy_nodes is not None:
-                # 卡池收缩到副本节点集合：调度、arch 推断与容量判定都只看这些节点，
-                # 与 preview 同口径（否则「预览说落这台、真扩落别处」）
-                gpu_pool = [g for g in gpu_pool if g.node_id in copy_nodes]
+            gpu_pool, existing_uuids, arch_candidates, legacy_images = await _scale_candidates(
+                db, dep, existing_shards, copy_nodes, adapter, config, topo, model.model_type
+            )
             vram_per_gpu = adapter.vram_per_gpu(
                 model, topo, engine_params=config.engine_params, kv_cache=config.kv_cache
             )
@@ -570,17 +639,6 @@ async def _scale_up(deployment_id: str, target: int, trigger: str) -> None:
                 config.engine_params, [(s.spec or {}).get("vram_percent") for s in existing_shards], config.command
             )
             arch = infer_selection_arch(gpu_pool, None, adapter.default_arch)
-            # 与 _plan 同三件套：架构回落序（服务得了 + 有镜像）+ 本地性 + 卡痕迹
-            # must_include：本部署当前架构——仅固定镜像时收窄到该 arch；未固定时镜像按
-            # 调度到的卡 arch 由 catalog 解析，跨架构扩容是允许的
-            arch_candidates = adapter.schedulable_archs(
-                topo,
-                gpu_pool=gpu_pool,
-                engine_version=config.image_tag,
-                explicit_image=config.image,
-                must_include=_shards_arch(existing_shards),
-                model_type=model.model_type,
-            )
             prefs = await deployment_service.placement_prefs(
                 db, model_id=model.id, pool=gpu_pool, arch_order=arch_candidates
             )
@@ -598,16 +656,7 @@ async def _scale_up(deployment_id: str, target: int, trigger: str) -> None:
                 # 扩容全自动调度：逐 arch 试探（默认 arch 放不下落候选序后面的——
                 # nvidia 满了还能落 cann 卡，份内同 arch 由单 arch Filter 保证）
                 prefs=prefs,
-                preused_uuids={
-                    a.gpu_uuid
-                    for a in (
-                        await db.execute(
-                            select(DeploymentGpuAssignment).where(
-                                DeploymentGpuAssignment.deployment_id == deployment_id
-                            )
-                        )
-                    ).scalars()
-                },
+                preused_uuids=existing_uuids,
             )
 
             # 4. rank 解析 + 端口（同 _plan 口径：逐引擎 rendezvous、逐实例服务口）
@@ -641,6 +690,17 @@ async def _scale_up(deployment_id: str, target: int, trigger: str) -> None:
                 util=util,
                 local_taken=_local_taken,
             )
+
+            await ascend_deployment.mark_old_nodes(db, dep, insts)
+            for inst in insts:
+                if inst.gpu_arch == "cann" and legacy_images:
+                    # legacy_pool 已用实际挂载编号作 index。保持旧环境变量语义，
+                    # 芯片 UUID 另存给节点核验和显存账本使用。
+                    inst.legacy_ascend = True
+                    if inst.ascend_phy_ids:
+                        inst.ascend_chip_uuids = list(inst.assigned_gpu_uuids)
+                    inst.ascend_phy_ids = None
+                    inst.resolved_image = legacy_images[inst.assigned_gpu_uuids[0]]
 
             # 5. 落行（replica/engine 先于容器行）。引擎行 arch 随 lead 分片实际调度到的卡
             _stamp_engine_arch(engine_rows, insts, arch)
@@ -926,7 +986,7 @@ async def _scale_down(deployment_id: str, current: int, target: int, trigger: st
             dep_row = await db.get(ModelDeployment, deployment_id)
             if dep_row is None:
                 return
-            uuids = await _purge_replica_rows(db, deployment_id, engines, shards, [rep])
+            await _purge_replica_rows(db, deployment_id, engines, shards, [rep])
             # 份数回写：删完这份后的实际剩余行数
             remaining_replicas = await deployment_projection.replica_rows_of(db, deployment_id)
             remaining = len(remaining_replicas)
@@ -945,16 +1005,7 @@ async def _scale_down(deployment_id: str, current: int, target: int, trigger: st
                 extra={"trigger": trigger, "seq": seq, "copies": remaining},
             )
             await db.flush()
-        # 释放改为差集口径：commit 在 release 之前，本协程若在两步之间被取消
-        # （controller 停在途扩缩），行已删、按 uuids 的释放无行可查——ledger 是
-        # 进程内账本，这几张卡就成了伴随进程生命周期的幽灵预留（预览/准入少算
-        # 卡）。与扩容失败回滚的 leak_uuids 兜底同款：对「账本现有预留 − 存量行
-        # 持卡」求差——行已删也无妨，新会话读到的就是删除后状态
-        orch = get_orchestrator()
-        async with get_db_context() as db:
-            keep_uuids = _assigned_uuids(await deployment_service.list_instances(db, deployment_id))
-        leak_uuids = set(orch.ledger.get_reserved_for_deployment(deployment_id)) - keep_uuids
-        await orch.ledger.release_cards(deployment_id, set(uuids) | leak_uuids)
+        await _release_retired_cards(deployment_id)
         await _release_ram_of_shards(deployment_id, shards)
         # 4. 删除被摘份的停止容器：行已删，容器名（含 instance_id）不会再被任何路径引用，
         #    留在节点上只占磁盘（stop 是纯停不删；扩容回滚与 delete 部署都做清理，缩容
@@ -985,26 +1036,51 @@ async def _release_ram_of_shards(deployment_id: str, shards) -> None:
         await get_orchestrator().ledger.release_ram_nodes(deployment_id, amounts)
 
 
-def _assigned_uuids(shards) -> set[str]:
-    """从实例行集抽取行内 spec 记录的持卡 uuid 集（assignment 对账的口径）。"""
-    return {u for s in shards for u in ((s.spec or {}).get("assigned_gpu_uuids") or [])}
+def _assigned_uuids(shards: list[Instance], assignments: list[DeploymentGpuAssignment]) -> set[str]:
+    """以分片对应的实际预留为准；旧记录没有 instance_id 时按原板号和已核实芯片兜底。"""
+    by_instance: dict[str, set[str]] = {}
+    unbound = set()
+    bound = set()
+    for assignment in assignments:
+        if assignment.instance_id:
+            by_instance.setdefault(assignment.instance_id, set()).add(assignment.gpu_uuid)
+            bound.add(assignment.gpu_uuid)
+        else:
+            unbound.add(assignment.gpu_uuid)
+    owned = set()
+    for row in shards:
+        if row.instance_id in by_instance:
+            owned.update(by_instance[row.instance_id])
+            continue
+        spec = row.spec or {}
+        recorded = set(spec.get("assigned_gpu_uuids") or [])
+        recorded.update(spec.get("ascend_chip_uuids") or [])
+        # 账本已预留但事务尚未落行时，保留实例绑定，不能把别的分片的预留当成自己的。
+        owned.update((unbound & recorded) or (recorded - bound))
+    return owned
+
+
+async def _release_retired_cards(deployment_id: str) -> None:
+    """删行提交后对账，覆盖调度已预留但新分片尚未落库即失败的情况。"""
+    ledger = get_orchestrator().ledger
+    # 只释放查库前已存在的预留。查库期间节点可能升级或回滚，查询快照里的
+    # 旧 UUID 不能用于判定刚迁到新 UUID 的存量预留已失效。
+    reserved = set(ledger.get_reserved_for_deployment(deployment_id))
+    async with get_db_context() as db:
+        retained = await deployment_service.list_instances(db, deployment_id)
+        keep = _assigned_uuids(retained, await _assignments(db, deployment_id))
+    await ledger.release_cards(deployment_id, reserved - keep)
 
 
 async def _purge_replica_rows(
     db, deployment_id: str, engines: list[ModelDeploymentInstance], shards: list[Instance], replicas: list
-) -> set[str]:
-    """删副本三层行（容器/引擎/副本）+ 对应 GPU assignment 行；返回涉及的 GPU uuid 集。
-
-    缩容摘份与扩容失败回滚共用的破坏性路径——只删「这些份」的行，assignment 按行内
-    spec 记录的卡精确对账（不碰存量份的卡）。传入行可能来自已关闭 session（detached
-    不能直接 delete），按主键在本 session 重取后删。
-    """
-    uuids = _assigned_uuids(shards)
-    for a in (
-        await db.execute(select(DeploymentGpuAssignment).where(DeploymentGpuAssignment.deployment_id == deployment_id))
-    ).scalars():
-        if a.gpu_uuid in uuids:
-            await db.delete(a)
+) -> None:
+    """缩容与扩容失败回滚共用，只删除本批分片的预留及副本三层行。"""
+    assignments = await _assignments(db, deployment_id)
+    uuids = _assigned_uuids(shards, assignments)
+    for assignment in assignments:
+        if assignment.gpu_uuid in uuids:
+            await db.delete(assignment)
     for s in shards:
         row = await db.get(Instance, s.instance_id)
         if row is not None:
@@ -1017,7 +1093,6 @@ async def _purge_replica_rows(
         row = await db.get(ModelDeploymentReplica, r.replica_id)
         if row is not None:
             await db.delete(row)
-    return uuids
 
 
 async def _stop_replica_shards(deployment_id: str, shards) -> bool:
@@ -1055,7 +1130,6 @@ async def _handle_scale_failure(
             extra={"error": str(error)[:500], "from": original, "to": target},
         )
         return False
-    orch = get_orchestrator()
     async with get_db_context() as db:
         dep, model, config, replicas = await load_scale_context(db, deployment_id)
         base = config.topology.replicas
@@ -1064,10 +1138,6 @@ async def _handle_scale_failure(
         engine_ids = {e.instance_id for e in engines}
         all_shards = await deployment_service.list_instances(db, deployment_id)
         shards = [s for s in all_shards if s.model_deployment_instance_id in engine_ids]
-        # 存量份仍持有的卡（新份不释放这些）：行还在的存量分片 + 无行但账本里属于存量的
-        doomed_ids = {s.instance_id for s in shards}
-        keep_uuids = _assigned_uuids(s for s in all_shards if s.instance_id not in doomed_ids)
-        leak_uuids = set(orch.ledger.get_reserved_for_deployment(deployment_id)) - keep_uuids
         # 残留容器清理线索（行删除后不能再查）：best-effort stop+rm，按容器名直停
         leftovers = [(s.assigned_node, deployment_container_name(deployment_id, s.instance_id)) for s in shards]
         # 人读原因（调度拒绝自带的中文说明）优先呈现，原始异常串另附 extra 供排障——
@@ -1089,9 +1159,9 @@ async def _handle_scale_failure(
             await StopService().cancel_start_tasks(deployment_id, shards)
         except Exception as e:
             log.warning("scale rollback: 取消在途 START task 失败（best-effort，_scrub 兜底）: %s", e)
-        uuids = await _purge_replica_rows(db, deployment_id, engines, shards, doomed)
+        await _purge_replica_rows(db, deployment_id, engines, shards, doomed)
         await db.flush()
-    await orch.ledger.release_cards(deployment_id, set(uuids) | leak_uuids)
+    await _release_retired_cards(deployment_id)
     await _release_ram_of_shards(deployment_id, shards)
 
     # 新份容器可能已起：按容器名 best-effort 直停直删（行已删，task 机制不可用；

@@ -55,6 +55,9 @@ async def recover_on_startup() -> list[str]:
         for dep in inflight:
             if dep.phase in STAGING_PHASES:
                 inflight_ids.append(dep.deployment_id)
+                if dep.legacy_ascend:
+                    # _plan 会复用原实例，不能把原挂载、已核对的芯片和镜像一起删掉。
+                    continue
                 # 四层一起清（副本/引擎/分片/预留）：只清分片会让重驱动重建撞
                 # (deployment_id, seq) 唯一约束
                 await deployment_service.clear_planning_slate(db, dep.deployment_id)

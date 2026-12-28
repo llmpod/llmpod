@@ -709,3 +709,164 @@ async def test_restart_ascend_refreshes_assignment_by_uuid(orch, patched_db):
     assert inst.spec["ascend_phy_ids"] == [9]
     assert inst.spec["target_gpu_model"] == gpu.name
     assert inst.spec["target_driver_version"] == gpu.driver_version
+
+
+@pytest.fixture
+def legacy_ascend(patched_db):
+    """原板 SN 已离线，原实例实际挂载的 davinci1 对应 SN-chip1，展示顺序反转。"""
+    db = patched_db
+    _seed(db)
+    dep = db.all(ModelDeployment)[0]
+    dep.legacy_ascend = True
+    row = db.all(Instance)[0]
+    row.spec = {
+        **row.spec,
+        "legacy_ascend": True,
+        "gpu_arch": "cann",
+        "assigned_gpu_uuids": ["SN"],
+        "assigned_gpus": [1],
+        "target_gpu_model": "Ascend910",
+        "target_driver_version": "24.1",
+        "resolved_image": "private/vllm:old",
+        "model_path": "/data/models/m",
+        "served_model_name": "m",
+    }
+    board = db.all(Gpu)[0]
+    board.uuid, board.index, board.arch = "SN", 1, "cann"
+    board.status, board.name, board.total_vram_gb = "offline", "Ascend910", 44.0
+    db.preload(Node(id="n1", capabilities=["docker"], status="online"))
+    for phy_id in (0, 1):
+        db.preload(
+            Gpu(
+                id=phy_id + 2,
+                uuid=f"SN-chip{phy_id}",
+                node_id="n1",
+                index=1 - phy_id,
+                name="Ascend910_9362",
+                driver_version="25.5.5",
+                arch="cann",
+                total_vram_gb=22.0,
+                status="online",
+                spec={"ascend_phy_id": phy_id},
+            )
+        )
+    return db
+
+
+class TestLegacyAscendRestart:
+    @pytest.mark.parametrize("used_gb", [0.0, 10.0])
+    async def test_old_board_estimate_does_not_override_real_chip_capacity(
+        self, orch, legacy_ascend, monkeypatch, used_gb
+    ):
+        from llmpod.apps.manager.deployment import feasibility
+
+        monkeypatch.setattr(feasibility, "load_used_vram_by_uuid", lambda: {"SN-chip1": used_gb})
+        (await legacy_ascend.get(Model, 1)).size_gb = 21
+        if used_gb:
+            with pytest.raises(Conflict, match="实时可用显存不足"):
+                await orch.restart("dep-1", trigger="user:1")
+        else:
+            await orch.restart("dep-1", trigger="user:1")
+            assert orch.ledger.get_reserved_for_deployment("dep-1") == {"SN-chip1": pytest.approx(_expected_vram())}
+
+    async def test_stop_start_preserves_original_binding_and_accounts_for_real_chip(
+        self, orch, legacy_ascend, monkeypatch
+    ):
+        import json
+
+        from llmpod.apps.manager.deployment import orchestrator, reconciler
+        from llmpod.apps.manager.deployment.schemas import DeploymentConfig
+        from llmpod.apps.manager.deployment.stop import StopService
+        from llmpod.utils.docker_naming import LABEL_ASCEND_UUIDS
+
+        db = legacy_ascend
+        dep = await db.get(ModelDeployment, "dep-1")
+        model = await db.get(Model, dep.model_id)
+        row = await db.get(Instance, "i-0")
+
+        async def confirmed_stop(self, deployment_id):
+            assert deployment_id == dep.deployment_id
+            row.status = "STOPPED"
+            return True
+
+        monkeypatch.setattr(StopService, "stop_instances", confirmed_stop)
+        monkeypatch.setattr(reconciler, "get_db_context", orchestrator.get_db_context)
+        monkeypatch.setattr(reconciler, "get_orchestrator", lambda: orch)
+        for display_index in (0, 7):
+            (await db.get(Gpu, 3)).index = display_index
+            await orch.restart(dep.deployment_id, trigger="user:1")
+
+            assert dep.status == "creating" and dep.phase == "PULL_IMAGE"
+            assert row.status == "PENDING" and row.assigned_node == "n1"
+            inst = InstanceSpec.model_validate(row.spec)
+            assert dep.legacy_ascend and inst.legacy_ascend
+            assert inst.assigned_gpu_uuids == ["SN"] and inst.assigned_gpus == [1]
+            assert inst.ascend_chip_uuids == ["SN-chip1"]
+            assert inst.tp == 1 and inst.resolved_image == "private/vllm:old"
+            assert inst.target_gpu_model == "Ascend910" and inst.target_driver_version == "24.1"
+            (assignment,) = db.all(DeploymentGpuAssignment)
+            assert assignment.instance_id == row.instance_id and assignment.gpu_uuid == "SN-chip1"
+            assert assignment.allocated_vram_gb == pytest.approx(_expected_vram())
+            assert orch.ledger.get_reserved_for_deployment("dep-1") == {"SN-chip1": pytest.approx(_expected_vram())}
+
+            config = DeploymentConfig.model_validate(dep.spec)
+            payload = reconciler._start_payload(dep, model, get_adapter(dep.engine), config, inst)
+            assert payload.spec.image == "private/vllm:old"
+            assert json.loads(payload.spec.labels[LABEL_ASCEND_UUIDS]) == ["SN-chip1"]
+            assert payload.spec.env["ASCEND_VISIBLE_DEVICES"] == "1"
+            assert payload.spec.extra_devices[0] == "/dev/davinci1:/dev/davinci1:rwm"
+
+            dep.status, dep.phase = "stopped", "STOPPING"
+            await reconciler.converge_stop_deployment(dep.deployment_id)
+            assert db.all(Instance) == [row]
+            assert not db.all(DeploymentGpuAssignment)
+            assert not orch.ledger.has_reservation(dep.deployment_id)
+
+    @pytest.mark.parametrize("fault", ["missing", "replaced", "renumbered", "conflicting_task"])
+    async def test_force_cannot_use_an_unverified_device(self, orch, legacy_ascend, fault):
+        db = legacy_ascend
+        row = await db.get(Instance, "i-0")
+        chip = await db.get(Gpu, 3)
+        if fault == "missing":
+            chip.status = "offline"
+        elif fault == "replaced":
+            chip.uuid = "OTHER-chip1"
+        elif fault == "renumbered":
+            row.spec["ascend_chip_uuids"] = ["SN-chip1"]
+            chip.spec = {"ascend_phy_id": 0}
+            (await db.get(Gpu, 2)).spec = {"ascend_phy_id": 1}
+        else:
+            row.spec["legacy_ascend_conflict"] = True
+        with pytest.raises(Conflict, match="昇腾"):
+            await orch.restart("dep-1", force=True)
+        assert (await db.get(ModelDeployment, "dep-1")).status == "stopped"
+        assert row.spec["assigned_gpu_uuids"] == ["SN"] and row.spec["assigned_gpus"] == [1]
+        assert not db.all(DeploymentGpuAssignment)
+        assert not orch.ledger.has_reservation("dep-1")
+
+    async def test_conflict_uses_current_chip_assignment(self, orch, legacy_ascend):
+        db = legacy_ascend
+        db.preload(ModelDeployment(deployment_id="other", status="running", name="other"))
+        db.preload(
+            DeploymentGpuAssignment(
+                id=9, deployment_id="other", gpu_uuid="SN-chip1", allocated_vram_gb=8.0, resource_type="cann"
+            )
+        )
+        with pytest.raises(Conflict) as caught:
+            await orch.restart("dep-1")
+        assert caught.value.details["occupied"][0]["gpu_uuid"] == "SN-chip1"
+        assert (await db.get(ModelDeployment, "dep-1")).status == "stopped"
+
+    async def test_missing_model_on_original_node_never_replans(self, orch, legacy_ascend):
+        db = legacy_ascend
+        model = await db.get(Model, 1)
+        model.source, model.node_id = "node", "n2"
+        db.all(NodeModel)[0].node_id = "n2"  # 其他节点仍保留副本，普通部署会在此清空规划并重排。
+        with pytest.raises(Conflict, match="原节点的模型副本"):
+            await orch.restart("dep-1", force=True)
+        dep = await db.get(ModelDeployment, "dep-1")
+        assert dep.status == "stopped" and dep.phase == "STOPPING"
+        (row,) = db.all(Instance)
+        assert row.instance_id == "i-0" and row.assigned_node == "n1"
+        assert row.spec["assigned_gpu_uuids"] == ["SN"] and row.spec["assigned_gpus"] == [1]
+        assert not orch.ledger.has_reservation("dep-1")

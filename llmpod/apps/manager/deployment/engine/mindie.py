@@ -243,6 +243,9 @@ _TORCH_INSTALL_PATH = "/usr/local/lib64/python3.11/site-packages/torch"
 
 
 def _needs_fp16_patch(instance: InstanceSpec) -> bool:
+    if instance.legacy_ascend:
+        # 26.12.18 生成的引导脚本始终执行此步骤。保留原模板，避免重启时改变模型精度。
+        return True
     model = (instance.target_gpu_model or "").upper()
     return not model or "310P" in model or "300I" in model
 
@@ -398,7 +401,7 @@ class MindIEAdapter(EngineAdapter):
         # Docker 已通过物理号限定挂载。容器内的 CANN 逻辑编号由驱动分配，无需再次过滤。
         ids = ",".join(str(i) for i in instance.ascend_device_ids)
         env = {"ASCEND_VISIBLE_DEVICES": ids}
-        if not instance.ascend_phy_ids:
+        if instance.legacy_ascend or not instance.ascend_phy_ids:
             # 旧节点沿用原配置。udocker 会在启动前根据本机映射覆盖两个变量。
             env["ASCEND_RT_VISIBLE_DEVICES"] = ids
         # 只曝设备可见性。绝不能注入 ASCEND_SLOG_PRINT_TO_STDOUT=1：它让 libascend_hal.so
