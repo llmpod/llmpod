@@ -60,6 +60,7 @@ export function setupGuard(router: Router) {
     // 直接 useDialog 会触发「DialogHost 未挂载」dev 警告,故经标记延迟到布局层弹)。
     // skip(稍后再说/离开向导)/done(已完成)为会话标记,抑制提示避免重复打扰。
     if (
+      to.name !== 'not-found' &&
       window.__LLMPOD_SETTINGS__?.first_guide === true &&
       from === START_LOCATION &&
       sessionStorage.getItem(QUICK_SETUP_SKIP_KEY) === null &&
@@ -76,6 +77,9 @@ export function setupGuard(router: Router) {
       goToPortalLogin({ notice })
       return false
     }
+
+    // 404 兜底页不参与菜单鉴权:直接展示页面不存在提示,不误弹「无操作权限」
+    if (to.name === 'not-found') return true
 
     if (auth.hasMenu(String(to.name))) return true
 

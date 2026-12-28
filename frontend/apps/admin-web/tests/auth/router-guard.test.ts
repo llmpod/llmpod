@@ -230,6 +230,26 @@ describe('admin router guard', () => {
     expect(message.error).not.toHaveBeenCalled()
   })
 
+  it('404 兜底页(not-found):有菜单权限时直接放行,不弹无权限提示且不触发首次引导', async () => {
+    seedSettings(true)
+    const guard = captureGuard()
+    auth.token = 'tok'
+    auth.userInfo = { username: 'admin' }
+    auth.menus = { '/admin/dashboard': { enabled: true } }
+    auth.hasMenu.mockReturnValue(false)
+    await expect(guard({ name: 'not-found', meta: {} }, START_LOCATION)).resolves.toBe(true)
+    expect(message.error).not.toHaveBeenCalled()
+    expect(sessionStorage.getItem(QUICK_SETUP_PROMPT_KEY)).toBeNull()
+  })
+
+  it('404 兜底页(not-found):账号一个菜单权限都没有时仍清 token 并回登录页', async () => {
+    const guard = captureGuard()
+    auth.token = 'tok'
+    await expect(guard({ name: 'not-found', meta: {} })).resolves.toBe(false)
+    expect(auth.clearToken).toHaveBeenCalledTimes(1)
+    expect(goToPortalLogin).toHaveBeenCalledTimes(1)
+  })
+
   it('无权限且首菜单为空/首菜单即当前页:中断不跳转', async () => {
     const guard = captureGuard()
     auth.token = 'tok'

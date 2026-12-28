@@ -77,11 +77,13 @@ function mountController() {
   return { controller, wrapper }
 }
 
-/** 填好旧密/新密并点「修改密码」 */
+/** 填好旧密/新密/确认新密并点「修改密码」 */
 async function fillPasswordAndSubmit(form: ReturnType<typeof mount>) {
-  await form.findAll('input').find((input) => input.attributes('placeholder')?.includes('当前密码'))!
+  await form.findAll('input').find((input) => input.attributes('placeholder') === '输入当前密码')!
     .setValue('old-secret')
-  await form.findAll('input').find((input) => input.attributes('placeholder')?.includes('新密码'))!
+  await form.findAll('input').find((input) => input.attributes('placeholder') === '输入新密码')!
+    .setValue('new-secret-123')
+  await form.findAll('input').find((input) => input.attributes('placeholder') === '再次输入新密码')!
     .setValue('new-secret-123')
   const submitBtn = form.findAll('button').find((btn) => btn.text().includes('修改密码'))!
   await submitBtn.trigger('click')
@@ -178,6 +180,7 @@ describe('config useController 修改密码表单(POST /auth/change-password 对
     await vi.waitFor(() => {
       expect(form.findAll('.n-form-item-feedback').map((f) => f.text())).toContain('请输入当前密码')
       expect(form.findAll('.n-form-item-feedback').map((f) => f.text())).toContain('请输入新密码')
+      expect(form.findAll('.n-form-item-feedback').map((f) => f.text())).toContain('请再次输入新密码')
     })
     // 校验未通过即被拦截,不弹任何确认
     expect(useConfirm).not.toHaveBeenCalled()
@@ -186,14 +189,48 @@ describe('config useController 修改密码表单(POST /auth/change-password 对
     wrapper.unmount()
   })
 
+  it('一致性校验:确认新密码与新密码不一致被拦截,修正新密码一致后报错解除', async () => {
+    const { controller, wrapper } = mountController()
+    const form = mount(controller.PasswordForm, { attachTo: document.body })
+
+    await form.findAll('input').find((input) => input.attributes('placeholder') === '输入当前密码')!
+      .setValue('old-secret')
+    const newInput = form.findAll('input').find((input) => input.attributes('placeholder') === '输入新密码')!
+    const confirmInput = form.findAll('input').find((input) => input.attributes('placeholder') === '再次输入新密码')!
+    await newInput.setValue('new-secret-123')
+    await confirmInput.setValue('new-secret-999')
+
+    const submitBtn = form.findAll('button').find((btn) => btn.text().includes('修改密码'))!
+    await submitBtn.trigger('click')
+
+    await vi.waitFor(() => {
+      expect(form.findAll('.n-form-item-feedback').map((f) => f.text())).toContain(
+        '两次输入的新密码不一致',
+      )
+      expect((newInput.element as HTMLInputElement).disabled).toBe(false)
+    })
+    expect(useConfirm).not.toHaveBeenCalled()
+    expect(changePassword).not.toHaveBeenCalled()
+
+    await newInput.setValue('new-secret-999')
+    await vi.waitFor(() => {
+      expect(form.findAll('.n-form-item-feedback').map((f) => f.text())).not.toContain(
+        '两次输入的新密码不一致',
+      )
+    })
+    wrapper.unmount()
+  })
+
   it('旧密+新密提交:先弹 2 次确认,均确认后调改密接口,toast 后延迟清 token 跳登录', async () => {
     vi.useFakeTimers()
     const { controller, wrapper } = mountController()
     const form = mount(controller.PasswordForm, { attachTo: document.body })
 
-    await form.findAll('input').find((input) => input.attributes('placeholder')?.includes('当前密码'))!
+    await form.findAll('input').find((input) => input.attributes('placeholder') === '输入当前密码')!
       .setValue('old-secret')
-    await form.findAll('input').find((input) => input.attributes('placeholder')?.includes('新密码'))!
+    await form.findAll('input').find((input) => input.attributes('placeholder') === '输入新密码')!
+      .setValue('new-secret-123')
+    await form.findAll('input').find((input) => input.attributes('placeholder') === '再次输入新密码')!
       .setValue('new-secret-123')
     const submitBtn = form.findAll('button').find((btn) => btn.text().includes('修改密码'))!
     await submitBtn.trigger('click')
@@ -253,9 +290,11 @@ describe('config useController 修改密码表单(POST /auth/change-password 对
     const { controller, wrapper } = mountController()
     const form = mount(controller.PasswordForm, { attachTo: document.body })
 
-    await form.findAll('input').find((input) => input.attributes('placeholder')?.includes('当前密码'))!
+    await form.findAll('input').find((input) => input.attributes('placeholder') === '输入当前密码')!
       .setValue('wrong')
-    await form.findAll('input').find((input) => input.attributes('placeholder')?.includes('新密码'))!
+    await form.findAll('input').find((input) => input.attributes('placeholder') === '输入新密码')!
+      .setValue('new-secret')
+    await form.findAll('input').find((input) => input.attributes('placeholder') === '再次输入新密码')!
       .setValue('new-secret')
     const submitBtn = form.findAll('button').find((btn) => btn.text().includes('修改密码'))!
     await submitBtn.trigger('click')

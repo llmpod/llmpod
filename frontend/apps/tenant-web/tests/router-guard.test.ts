@@ -126,6 +126,24 @@ describe('tenant router guard', () => {
     expect(message.error).not.toHaveBeenCalled()
   })
 
+  it('404 兜底页(not-found):有菜单权限时直接放行,不弹无权限提示', async () => {
+    const guard = captureGuard()
+    auth.token = 'tok'
+    auth.userInfo = { username: 'user' }
+    auth.menus = { '/tenant/console': { enabled: true } }
+    auth.hasMenu.mockReturnValue(false)
+    await expect(guard({ name: 'not-found', meta: {} })).resolves.toBe(true)
+    expect(message.error).not.toHaveBeenCalled()
+  })
+
+  it('404 兜底页(not-found):账号一个菜单权限都没有时仍清 token 并回登录页', async () => {
+    const guard = captureGuard()
+    auth.token = 'tok'
+    await expect(guard({ name: 'not-found', meta: {} })).resolves.toBe(false)
+    expect(auth.clearToken).toHaveBeenCalledTimes(1)
+    expect(goToPortalLogin).toHaveBeenCalledTimes(1)
+  })
+
   it('无权限且首菜单为空/首菜单即当前页:中断不跳转', async () => {
     const guard = captureGuard()
     auth.token = 'tok'

@@ -20,6 +20,7 @@ interface ProfileFormValues {
 interface PasswordFormValues {
   old_password: string
   new_password: string
+  confirm_password: string
 }
 
 /** 改密成功后滞留时长:先让 toast 可见,再清 token 整页跳登录 */
@@ -80,10 +81,12 @@ export function useController() {
   const {
     LmForm: PasswordForm,
     params: passwordParams,
+    formRef: passwordFormRef,
   } = useForm<PasswordFormValues>({
     data: () => ({
       old_password: '',
       new_password: '',
+      confirm_password: '',
     }),
     options: () => [
       FormPassword('当前密码', 'old_password', {
@@ -93,6 +96,20 @@ export function useController() {
       FormPassword('新密码', 'new_password', {
         rules: [{ required: true, message: '请输入新密码', trigger: 'blur' }],
         attrs: { placeholder: '输入新密码', showPasswordOn: 'click' },
+      }),
+      FormPassword('确认新密码', 'confirm_password', {
+        rules: [
+          { required: true, message: '请再次输入新密码', trigger: ['blur', 'input'] },
+          {
+            key: 'confirm_password_match',
+            validator: (_rule, value: string) => {
+              if (!value || value === passwordParams().new_password) return true
+              return new Error('两次输入的新密码不一致')
+            },
+            trigger: ['blur', 'input'],
+          },
+        ],
+        attrs: { placeholder: '再次输入新密码', showPasswordOn: 'click' },
       }),
       FormButton('修改密码', {
         attrs: { type: 'primary' },
@@ -131,7 +148,11 @@ export function useController() {
         new_password: model.new_password,
       })
       message.success('密码修改成功,请重新登录')
-      Object.assign(passwordParams(), { old_password: '', new_password: '' })
+      Object.assign(passwordParams(), {
+        old_password: '',
+        new_password: '',
+        confirm_password: '',
+      })
       // 成功后当前 token 立即失效:先 toast 再清 token 跳登录
       setTimeout(() => {
         auth.clearToken()
@@ -139,6 +160,17 @@ export function useController() {
       }, REDIRECT_DELAY_MS)
     },
   })
+
+  // 修改「新密码」且「确认新密码」非空时,实时刷新一致性校验反馈
+  watch(
+    () => passwordParams().new_password,
+    () => {
+      if (!passwordParams().confirm_password) return
+      passwordFormRef.value
+        ?.validate(undefined, (rule) => rule.key === 'confirm_password_match')
+        .catch(() => {})
+    },
+  )
 
   // 回填个人资料(email/phone 不在 auth store 的 UserInfoData 内,须取成员详情)
   onMounted(async () => {

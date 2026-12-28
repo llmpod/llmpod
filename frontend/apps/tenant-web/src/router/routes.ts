@@ -71,6 +71,11 @@ export const routes: RouteRecordRaw[] = [
         name: 'about',
         component: () => import('@/views/about/index.vue'),
       },
+      {
+        path: ':pathMatch(.*)*',
+        name: 'not-found',
+        component: () => import('@/views/not-found/index.vue'),
+      },
     ],
   },
 ]

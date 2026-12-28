@@ -6,6 +6,7 @@ import { changePassword } from '@/api/auth'
 interface ChangePasswordFormValues {
   old_password: string
   new_password: string
+  confirm_password: string
 }
 
 /** 改密成功后滞留时长:先让 toast 可见,再清 token 整页跳登录 */
@@ -14,10 +15,11 @@ const REDIRECT_DELAY_MS = 1200
 const close = useDialogClose()
 const auth = useAuthStore()
 
-const { LmForm, submit } = useForm<ChangePasswordFormValues>({
+const { LmForm, submit, params, formRef } = useForm<ChangePasswordFormValues>({
   data: () => ({
     old_password: '',
     new_password: '',
+    confirm_password: '',
   }),
   options: () => [
     FormPassword('当前密码', 'old_password', {
@@ -27,6 +29,20 @@ const { LmForm, submit } = useForm<ChangePasswordFormValues>({
     FormPassword('新密码', 'new_password', {
       rules: [{ required: true, message: '请输入新密码', trigger: 'blur' }],
       attrs: { placeholder: '输入新密码', showPasswordOn: 'click' },
+    }),
+    FormPassword('确认新密码', 'confirm_password', {
+      rules: [
+        { required: true, message: '请再次输入新密码', trigger: ['blur', 'input'] },
+        {
+          key: 'confirm_password_match',
+          validator: (_rule, value: string) => {
+            if (!value || value === params().new_password) return true
+            return new Error('两次输入的新密码不一致')
+          },
+          trigger: ['blur', 'input'],
+        },
+      ],
+      attrs: { placeholder: '再次输入新密码', showPasswordOn: 'click' },
     }),
   ],
   layout: { labelWidth: 90 },
@@ -47,6 +63,17 @@ const { LmForm, submit } = useForm<ChangePasswordFormValues>({
     }, REDIRECT_DELAY_MS)
   },
 })
+
+// 修改「新密码」且「确认新密码」非空时,实时刷新一致性校验反馈
+watch(
+  () => params().new_password,
+  () => {
+    if (!params().confirm_password) return
+    formRef.value
+      ?.validate(undefined, (rule) => rule.key === 'confirm_password_match')
+      .catch(() => {})
+  },
+)
 
 // useDialog 点「确定」时默认读取该钩子;成功才关,失败保留弹窗
 defineExpose({

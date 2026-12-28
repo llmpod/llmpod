@@ -57,6 +57,9 @@ export function setupGuard(router: Router) {
       return false
     }
 
+    // 404 兜底页不参与菜单鉴权:直接展示页面不存在提示,不误弹「无操作权限」
+    if (to.name === 'not-found') return true
+
     if (auth.hasMenu(String(to.name))) return true
 
     // 菜单被本人自助关闭(如登录落地页已隐藏)→ 静默换到第一个可用菜单;无菜单权限才提示
