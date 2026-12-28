@@ -6,6 +6,7 @@ Node 进程：纯 asyncio，不使用 FastAPI，通过 WebSocket 客户端连接
 from __future__ import annotations
 
 import asyncio
+from functools import partial
 import logging
 import os
 from pathlib import Path
@@ -34,7 +35,8 @@ async def _finish_decommission(deployer: UDockerDeployer, store, id_path: Path) 
     id_path.unlink(missing_ok=True)
     for instance in await deployer.list(label_filter=[f"{LABEL_MANAGED}=true"], all=True):
         owner = instance.labels.get(LABEL_NODE_ID)
-        if owner and owner != node_id:
+        if not owner or owner != node_id:
+            log.warning("跳过注销清理，请核查容器 %s 的节点标签 %s（本机 %s）", instance.name, owner or "缺失", node_id)
             continue
         await deployer.remove(instance.name, force=True)
     await store.init()
@@ -55,12 +57,7 @@ async def _finish_decommission(deployer: UDockerDeployer, store, id_path: Path) 
     log.info("已注销节点 %s，保留模型和镜像层。请使用新添加节点命令重新登记。", node_id)
 
 
-async def main():
-    """Node 主入口函数。"""
-    setup_logging(settings.log_level)
-
-    log.info("Starting LLMPod Node...")
-
+def _registration_credentials() -> tuple[Path, str]:
     # Node ID：首次注册时由 Manager 生成的 UUID，持久化到 node_id_file。
     # 优先级：环境变量 LLMPOD_NODE_ID > 本地文件 > 空（首次注册，等待 Manager 分配）
     id_path = Path(settings.node_id_file)
@@ -78,6 +75,14 @@ async def main():
     token = read_node_token(settings)
     if not token:
         raise ConfigError("节点令牌缺失：请设置 LLMPOD_NODE_TOKEN 或创建 node_token 文件")
+    return id_path, token
+
+
+async def main():
+    """Node 主入口函数。"""
+    setup_logging(settings.log_level)
+    log.info("Starting LLMPod Node...")
+    id_path, token = _registration_credentials()
 
     # 初始化服务实现（容器操作委托 Deployer）
     deployer = make_deployer(settings)
@@ -94,7 +99,7 @@ async def main():
     # Node 声明式任务编排（local_tasks 持久化 + NodeAgent + TaskService RPC）。
     # agent 的 client 绑定延迟到 client 构造后（attach_client），打破 registry↔client↔agent 环。
     # registry 注入共享 deployer：容器类任务（PULL_IMAGE/…）经它操作 runtime。
-    from llmpod.apps.node.agent import NodeAgent
+    from llmpod.apps.node.agent import NodeAgent, resume_node_after_upgrade
     from llmpod.apps.node.agent_store import TaskStore
     from llmpod.apps.node.executors import default_registry
     from llmpod.apps.node.services.task import TaskServiceImpl
@@ -126,12 +131,6 @@ async def main():
             return
         await ch.send_notification("$node_upgrade_result", outcome.to_params(client.node_id))
 
-    async def resume_after_upgrade():
-        try:
-            await node_agent.resume_after_upgrade()
-        finally:
-            await data_link.resume()
-
     main_task = asyncio.current_task()
     switching = False
 
@@ -146,7 +145,7 @@ async def main():
         upgrader = NodeUpgrader(
             settings,
             suspend=node_agent.suspend_for_upgrade,
-            resume=resume_after_upgrade,
+            resume=partial(resume_node_after_upgrade, node_agent, data_link),
             drain_tunnel=data_link.suspend,
             report_result=_report_upgrade_result,
         )
@@ -156,7 +155,7 @@ async def main():
         native = NativeUpgrader(settings, node_agent, _report_upgrade_result, _switch, data_link=data_link)
 
     async def _on_upgrade(params: dict) -> None:
-        if decommissioned:
+        if decommissioned or checking_install.locked():
             return
         if upgrader is not None:
             await upgrader.handle_upgrade(params)
@@ -172,6 +171,7 @@ async def main():
             )
 
     decommissioned = False
+    checking_install = asyncio.Lock()
 
     async def _on_decommission(params: dict) -> None:
         nonlocal decommissioned
@@ -179,7 +179,7 @@ async def main():
             await data_link.suspend()
             await upgrader.self_destruct("decommission")
             return
-        if decommissioned:
+        if decommissioned or checking_install.locked():
             return
         channel = client.channel
         request = params.get("request")
@@ -192,7 +192,11 @@ async def main():
             from llmpod.apps.node.native_retire import check_installation
 
             try:
-                check_installation(native.install)
+                async with checking_install:
+                    await asyncio.to_thread(check_installation, native.install)
+                if switching:
+                    await acknowledge(False)
+                    return
             except Exception:
                 log.exception("卸载前检查失败，保留节点")
                 await acknowledge(False)

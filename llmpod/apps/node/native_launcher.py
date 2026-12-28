@@ -103,7 +103,7 @@ def _exchange(a, b):
 
 def guard(install, fd):
     record = install.data / "guardian.json"
-    expected = f"stop {os.getpid()} {install.start_ticks(os.getpid())}".encode()
+    expected = install.stop_message(os.getpid())
     stopping = False
 
     def stop(*_):
@@ -193,6 +193,12 @@ class Installation:
     def start_ticks(pid: int) -> int:
         return int(Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[1].split()[19])
 
+    @classmethod
+    def stop_message(cls, pid: int, start: int | None = None) -> bytes:
+        if start is None:
+            start = cls.start_ticks(pid)
+        return f"stop {pid} {start}".encode()
+
     def record(self, fd: int, pid: int, background: bool):
         # The lock, not its contents, determines liveness. The same file
         # description and process survive every exec during an upgrade.
@@ -241,24 +247,19 @@ class Installation:
         _write(self.request, json.dumps(info))
 
     def check_programs(self):
-        from llmpod.apps.node.native_cli import _check_program_paths
+        from llmpod.apps.node.native_cli import ENTRY_PROGRAMS, check_program_paths
 
         names = ["src", "runtime"]
         if not (self.home / "bin/.dedicated").exists():
             names.append("bin")
         try:
-            _check_program_paths(self.home, names)
+            check_program_paths(self.home, names)
         except SystemExit as error:
-            raise ValueError("升级前检查失败，程序目录中存在挂载点或数据目录") from error
+            raise ValueError(str(error)) from error
         for folder, allowed in {
             "src": {"VERSION", "RUNTIME", "RUNTIME.arm64", "llmpod", ".lock"},
             "runtime": {"python", "tools", "NOTICES", "BUILD", "ID"} | ({"bin"} if "bin" not in names else set()),
-            "runtime/bin" if "bin" not in names else "bin": {
-                "llmpod-node",
-                "native_cli.py",
-                "launcher.py",
-                "native_state.py",
-            },
+            "runtime/bin" if "bin" not in names else "bin": ENTRY_PROGRAMS,
         }.items():
             for path in (self.home / folder).iterdir():
                 if path.name not in allowed and not (folder == "src" and path.match("llmpod-*.dist-info")):
@@ -276,14 +277,15 @@ class Installation:
         self.src.rename(self.backup)
         (self.stage / "src").rename(self.src)
 
-    def registered(self, version: str, node_id: str):
+    def registered(self, version: str, node_id: str, *, cleanup=True):
         if self.pending.exists():
             info = json.loads(self.pending.read_text())
             if (version, node_id) != (info["target_version"], info["node_id"]):
                 raise ValueError("候选版本或节点身份不匹配")
             self.pending.replace(self.result)
             signal.alarm(0)
-            self.cleanup()
+            if cleanup:
+                self.cleanup()
         if self.result.exists():
             return json.loads(self.result.read_text())
         return None
@@ -337,6 +339,7 @@ class Installation:
 
 
 def _is_config_error(exc: BaseException) -> bool:
+    # 源码或运行环境可能处于恢复中，部分依赖无法导入时仍需保留原始异常。
     types: list[type[BaseException]] = []
     for module, name in (
         ("pydantic", "ValidationError"),
@@ -467,7 +470,7 @@ def main():
                 if install.control.is_socket():
                     install.control.unlink()
                 control.bind(str(install.control))
-                expected = f"stop {os.getpid()} {install.start_ticks(os.getpid())}".encode()
+                expected = install.stop_message(os.getpid())
 
                 def receive():
                     if control.recv(128) == expected and not (install.pending.exists() or install.request.exists()):

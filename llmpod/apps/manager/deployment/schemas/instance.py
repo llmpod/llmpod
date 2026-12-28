@@ -80,3 +80,8 @@ class InstanceSpec(BaseModel):
     # ---- CPU 部署（_plan 反解后填充；随 Instance.spec JSONB 持久化）----
     offload_layers: int | None = None  # 上 GPU 的层数（0=纯 CPU）；adapter 注入 --n-gpu-layers
     ram_claim_gb: float | None = None  # 本实例的内存 claim（ResourceLedger 记账 + 重启重建依据）
+
+    @property
+    def ascend_device_ids(self) -> list[int]:
+        """挂载设备和配置可见性共用物理号。旧节点和 udocker 只上报展示索引。"""
+        return self.ascend_phy_ids or self.assigned_gpus or [0]

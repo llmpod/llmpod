@@ -34,7 +34,9 @@ bash scripts/udocker/build.sh --arch all /tmp/node-dist-next
 
 ## 自建节点包下载目录
 
-如需让 Manager 使用本地构建的节点包，请将源码包、运行环境包及各自的 `.sha256` 文件放在同一个可信的 HTTPS 目录中。文件应支持直接 GET，不经过重定向。在 Manager 中将 `LLMPOD_NODE_RELEASE_URL` 设置为该目录的 URL。源码包版本应与 Manager 匹配。
+将与 Manager 版本匹配的源码包、运行环境包及各自的 `.sha256` 文件放在同一 HTTPS 目录，支持直接下载且不重定向。将 Manager 的 `LLMPOD_NODE_RELEASE_URL` 设为该目录地址。使用 Compose 时，直接在 `webserver` 的 `environment` 中设置。
+
+若使用私有 CA，在节点安装前执行 `export LLMPOD_NODE_RELEASE_CA=/path/to/ca.pem`。在线升级会复用该文件，请保存在运行账号可读的持久目录。
 
 ## 容器用户验证
 

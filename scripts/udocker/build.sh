@@ -43,6 +43,9 @@ if [[ $1 == --fingerprint ]]; then
     exit 0
 fi
 
+# 构建和复用运行包时都验证补丁行为。单独计算指纹不需要测试环境。
+uv run --frozen --isolated python -m pytest -q tests/unit/test_udocker_patches.py
+
 cpu_name() {
     case "$1" in
         amd64) echo x86_64 ;;

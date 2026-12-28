@@ -151,9 +151,7 @@ class TestCommandOverride:
         )
 
     def _inst(self) -> InstanceSpec:
-        return InstanceSpec(
-            instance_id="i1", assigned_node="n1", assigned_gpus=[0], model_path="/data/m", port=9000
-        )
+        return InstanceSpec(instance_id="i1", assigned_node="n1", assigned_gpus=[0], model_path="/data/m", port=9000)
 
     def test_custom_binary_replaces_entrypoint(self, monkeypatch):
         monkeypatch.setattr(orch_mod, "get_adapter", lambda engine: _FakeAdapter())
@@ -376,6 +374,10 @@ def test_a3_udocker_spec(tmp_path, engine, tag, image_part):
     spec = orch_mod.build_run_spec(dep, SimpleNamespace(), inst)
     assert image_part in spec.image and "310p" not in spec.image
     assert spec.gpus is None and spec.runtime == "ascend"
+    # 未上报物理号的旧节点沿用索引，udocker 在节点上另行映射可见设备。
+    assert spec.env["ASCEND_VISIBLE_DEVICES"] == "1"
+    if engine == "mindie":
+        assert spec.env["ASCEND_RT_VISIBLE_DEVICES"] == "1"
     assert UDockerDeployer(repo_dir=tmp_path, exec_mode="P1")._validate_spec(spec) == [1]
     if engine == "mindie":
         assert "torch_dtype" not in spec.args[0]
@@ -437,7 +439,13 @@ async def test_ascend_docker_maps_chips_and_rechecks_before_create(engine, monke
     create = Mock()
     monkeypatch.setattr(deployer, "_create_or_replace", create)
     await deployer.deploy(spec)
-    assert create.call_args.args[1]["devices"] == ascend_devices([9, 8])
+    kwargs = create.call_args.args[1]
+    assert kwargs["devices"] == ascend_devices([9, 8])
+    assert kwargs["environment"]["ASCEND_VISIBLE_DEVICES"] == "9,8"
+    assert "ASCEND_RT_VISIBLE_DEVICES" not in kwargs["environment"]
+    override = spec.model_copy(update={"env": {**spec.env, "ASCEND_VISIBLE_DEVICES": "1,0"}})
+    with pytest.raises(TaskExecutionError, match="ASCEND_VISIBLE_DEVICES"):
+        await deployer.deploy(override)
     cards[0].ascend_phy_id = 7
     with pytest.raises(TaskExecutionError, match="UUID"):
         await deployer.deploy(spec)
@@ -452,7 +460,7 @@ def test_ascend_label_legacy_and_invalid_identity():
 
     spec = DeploySpec(name="legacy", image="test", runtime="ascend")
     assert assigned_uuids(spec) is None
-    for raw in ("invalid", "null", "[]", '[""]', '["a","a"]', '[1]'):
+    for raw in ("invalid", "null", "[]", '[""]', '["a","a"]', "[1]"):
         spec.labels = {LABEL_ASCEND_UUIDS: raw}
         with pytest.raises(TaskExecutionError, match="UUID"):
             assigned_uuids(spec)

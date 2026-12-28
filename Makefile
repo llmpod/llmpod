@@ -1,4 +1,4 @@
-.PHONY: dev dev-proxy dev-node set-ip test test-e2e lint format setup db-reset db-migrate db-revision bump-version deps-up deps-down docker-build node-up node-build-up frontend-install frontend-build frontend-dev
+.PHONY: dev dev-proxy dev-node set-ip test test-e2e test-udocker-e2e test-tunnel-processes lint format setup db-reset db-migrate db-revision bump-version deps-up deps-down docker-build node-up node-build-up frontend-install frontend-build frontend-dev
 
 DC_DEPS := docker compose -f docker/docker-compose.deps.yml --env-file docker/.env.deps
 
@@ -66,8 +66,17 @@ frontend-dev:
 test:
 	uv run pytest tests/ -v
 
+test-tunnel-processes:
+	uv run --frozen --isolated --extra node python -m pytest -q tests/io/test_tunnel_processes.py
+
 test-e2e:
 	bash tests/e2e/run.sh
+
+# 用同一份构建产物检查 Ubuntu 版本和不同用户的安装、升级及注销流程。
+test-udocker-e2e:
+	@test -n "$(NODE_DIST)" || { echo "请用 NODE_DIST 指定节点发行包目录"; exit 2; }
+	bash tests/e2e/udocker_matrix.sh "$(NODE_DIST)"
+	bash tests/e2e/udocker_users.sh "$(NODE_DIST)"
 
 lint:
 	uv run ruff check llmpod/ scripts/ tests/ alembic/

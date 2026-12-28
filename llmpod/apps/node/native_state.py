@@ -92,9 +92,18 @@ def save_proot(path: Path, value: ProotState) -> None:
 
 
 def load_rollbacks(path: Path) -> list[RollbackRecord]:
-    if not path.exists():
+    try:
+        rows = json.loads(path.read_text())
+    except FileNotFoundError:
         return []
-    return [RollbackRecord(node_id, version) for node_id, version in json.loads(path.read_text())]
+    if not isinstance(rows, list):
+        raise ValueError("节点回滚记录格式错误")
+    records = []
+    for row in rows:
+        if not isinstance(row, list) or len(row) != 2 or not all(isinstance(v, str) and v for v in row):
+            raise ValueError("节点回滚记录缺少节点 ID 或版本")
+        records.append(RollbackRecord(*row))
+    return records
 
 
 def save_rollbacks(path: Path, records: list[RollbackRecord]) -> None:

@@ -54,6 +54,10 @@ class TestBareHost:
 
 
 class TestFullUrl:
+    def test_bracketed_ipv6_with_port(self, monkeypatch):
+        monkeypatch.setattr(settings, "node_manager_ip", "wss://[2001:db8::1]:8443")
+        assert manager_ws_url() == "wss://[2001:db8::1]:8443/ws/node"
+
     def test_https_maps_to_wss_and_keeps_no_port(self, monkeypatch):
         """反代 + TLS：http 侧保 https，ws 侧映射 wss，端口不补（由反代决定）。"""
         monkeypatch.setattr(settings, "node_manager_ip", "https://mgr.example.com")
@@ -76,6 +80,36 @@ class TestFullUrl:
 
 class TestInvalidValues:
     """误填形态全部在生成侧拦截，而不是拼出废地址发到目标机。"""
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "https://mgr.example'",
+            "https://mgr.example\nother",
+            "https://user:password@mgr.example",
+            "https://mgr.example?key=value",
+            "https://mgr.example#fragment",
+            "https://mgr.example:",
+            "https://mgr.example:0",
+            "https://mgr.example:65536",
+            "https://[2001:db8::1]'",
+            "https://[2001:db8::1",
+            "[::]",
+            "[bad'host]",
+            "[fe80::1%eth0]",
+        ],
+    )
+    def test_reject_unsafe_manager_addresses_before_rendering(self, monkeypatch, value):
+        monkeypatch.setattr(settings, "node_manager_ip", value)
+        with pytest.raises(ConfigError):
+            manager_ws_candidates()
+        with pytest.raises(ConfigError):
+            manager_http_origin()
+
+    def test_reject_unsafe_ws_path(self, monkeypatch):
+        monkeypatch.setattr(settings, "manager_ws_path", "/ws/node'")
+        with pytest.raises(ConfigError, match="LLMPOD_MANAGER_WS_PATH"):
+            manager_ws_candidates()
 
     @pytest.mark.parametrize("value", ["192.0.2.29:18080", "mgr.example.com:8080"])
     def test_bare_host_with_port(self, monkeypatch, value):

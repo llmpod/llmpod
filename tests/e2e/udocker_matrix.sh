@@ -26,7 +26,8 @@ wrapper=Path("scripts/addnode_auto.sh").read_text()
 template=wrapper.replace("{{native_script}}",template).replace("{{docker_script}}","exit 33")
 values=dict(node_version=sys.argv[1],root_launcher=Path("scripts/udocker/root-launcher").read_text(),
             manager_ws_url="ws://127.0.0.1:18765/ws/node",release_url="https://127.0.0.1:18443",
-            cluster_id="1",network_mode="tunnel",model_dir="/data/models",node_ip="",
+            cluster_id="1",network_mode="tunnel",model_dir="/data/models",node_ip="192.0.2.8",
+            addnode_ui=Path("scripts/addnode_ui.sh").read_text(),
             node_token="fixture",bootstrap_token="test-only",container_name="test-node",ignored="额外挂载")
 for key,value in values.items():
     template=template.replace("{{"+key+"}}",value)

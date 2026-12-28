@@ -19,3 +19,5 @@ class NodeInfo:
         self.last_heartbeat: float | None = None
         # 本连接最近一次升级结果摘要（$node_upgrade_result 回传时写入，供节点详情展示）
         self.upgrade_message: str | None = None
+        # 只保留当前控制连接协商时的错误，心跳不会覆盖，重连时重新判断。
+        self.tunnel_error: str | None = None

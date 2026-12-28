@@ -539,12 +539,8 @@ class TestVendorPinning:
         """首个可用的厂商锁定后，其余厂商连探测都不发生。"""
         from llmpod.apps.node.collectors.gpu import collect_gpu_info
 
-        a, a_calls = self._vendor(
-            "pin_a_test", gpus=[GpuInfo(uuid="a", index=0, name="A", vendor="pin_a_test")]
-        )
-        b, b_calls = self._vendor(
-            "pin_b_test", gpus=[GpuInfo(uuid="b", index=0, name="B", vendor="pin_b_test")]
-        )
+        a, a_calls = self._vendor("pin_a_test", gpus=[GpuInfo(uuid="a", index=0, name="A", vendor="pin_a_test")])
+        b, b_calls = self._vendor("pin_b_test", gpus=[GpuInfo(uuid="b", index=0, name="B", vendor="pin_b_test")])
         monkeypatch.setattr(gpu_mod, "REGISTRY", [a, b])
         monkeypatch.setattr(gpu_mod, "_GPU_CACHE_TTL", 0)  # 每轮都真采集
 
@@ -592,9 +588,7 @@ class TestVendorPinning:
         """锁定事件只记一条 info 日志（用户要求的可观测性）。"""
         from llmpod.apps.node.collectors.gpu import collect_gpu_info
 
-        a, _ = self._vendor(
-            "pin_log_test", gpus=[GpuInfo(uuid="a", index=0, name="A", vendor="pin_log_test")]
-        )
+        a, _ = self._vendor("pin_log_test", gpus=[GpuInfo(uuid="a", index=0, name="A", vendor="pin_log_test")])
         monkeypatch.setattr(gpu_mod, "REGISTRY", [a])
         monkeypatch.setattr(gpu_mod, "_GPU_CACHE_TTL", 0)
 
@@ -1056,6 +1050,7 @@ class TestAscendCollector:
 
         gpus = AscendCollector().collect()
         assert [g.uuid for g in gpus] == ["BOARD-SERIAL-0-chip0", "BOARD-SERIAL-0-chip1"]
+        assert [g.index for g in gpus] == [0, 1]
         assert [g.ascend_phy_id for g in gpus] == [8, 9]
         assert [g.total_vram_gb for g in gpus] == [16, 16]
         assert [g.used_vram_gb for g in gpus] == [1, 2]

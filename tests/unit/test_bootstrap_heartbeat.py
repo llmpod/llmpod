@@ -272,6 +272,26 @@ class TestHelloIpPinning:
         else:
             assert len(channel.sent) == 1
 
+    async def test_invalid_tunnel_address_stays_visible_until_reconnect(self, wired_hub, monkeypatch):
+        from llmpod.apps.manager import bootstrap
+        from llmpod.config.settings import Settings
+
+        hub, channel, _ = wired_hub
+        await self._patch_hello_deps(monkeypatch, hub, "192.0.2.1")
+        lifespan = _FakeLifespan()
+        lifespan.node_token = "t"
+        lifespan.settings = Settings(_env_file=None, proxy_tunnel_url="https://api.example.org")
+        bootstrap.setup_callbacks(channel, hub, lifespan)
+        info = {"network_mode": "tunnel", "data_tunnel_version": DATA_TUNNEL_VERSION}
+        await channel.on_hello({"node_id": "node-x", "token": "t", "cluster_id": 1, "info": info})
+        method, ack = channel.sent[0]
+        assert method == "$register_ack" and "LLMPOD_PROXY_TUNNEL_URL" in ack["tunnel_error"]
+        assert not any(method == "$data_tunnel" for method, _ in channel.sent)
+        await channel.on_heartbeat({"info": {}})
+        assert hub.get("node-x").tunnel_error == ack["tunnel_error"]
+        current = hub.register("node-x", _FakeChannel("node-x"), NodeReport(**info))
+        assert current.tunnel_error is None
+
     async def test_real_resolution_overrides_self_report(self, wired_hub, monkeypatch):
         """真实选定路径（register_node 桩内调用 resolve_ip）：选定值覆盖自报值，
         落库与 hub 内存态一致。"""
@@ -307,6 +327,26 @@ class TestHelloIpPinning:
         )
         assert registered["resolve_ip"] is not None
         assert registered["info"].ip == "172.17.0.2"
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_auto_upgrade_confirmation_uses_lifespan_settings(wired_hub, monkeypatch, enabled):
+    import llmpod
+    from llmpod.apps.manager import bootstrap
+    from llmpod.config.settings import Settings
+
+    hub, channel, _ = wired_hub
+    monkeypatch.setattr(bootstrap.global_settings, "node_auto_upgrade", not enabled)
+    lifespan = _FakeLifespan()
+    lifespan.settings = Settings(_env_file=None, node_auto_upgrade=enabled)
+    bootstrap.setup_callbacks(channel, hub, lifespan)
+    confirm = channel.notification_handlers["$node_upgrade_confirm"]
+    await confirm({"request": "a", "target_version": llmpod.__version__})
+    await confirm({"request": "b", "target_version": "0.0.1"})
+    assert channel.sent == [
+        ("$node_upgrade_confirm", {"request": "a", "allowed": enabled}),
+        ("$node_upgrade_confirm", {"request": "b", "allowed": False}),
+    ]
 
 
 class TestUpgradeRelayOnHello:
@@ -536,6 +576,33 @@ class TestHeartbeatRepropose:
 
     def _proposals(self, channel):
         return [p for m, p in channel.sent if m == "$node_upgrade"]
+
+    async def test_rollback_blocks_manager_reproposal_after_restart(self, wired_hub, monkeypatch, tmp_path):
+        import llmpod
+        from llmpod.apps.manager import bootstrap, dispatch
+        from llmpod.apps.node.collectors import system
+        from llmpod.apps.node.native_state import RollbackRecord, save_rollbacks
+
+        channel = self._wire(wired_hub, monkeypatch, auto_upgrade=True)
+        monkeypatch.setattr(system.settings, "node_id", "")
+        monkeypatch.setattr(system.settings, "node_id_file", str(tmp_path / "id"))
+        monkeypatch.setattr(system.settings, "node_task_db", str(tmp_path / "tasks.db"))
+        (tmp_path / "id").write_text("node-x")
+        save_rollbacks(
+            tmp_path / "upgrade-rollbacks.json",
+            [RollbackRecord("node-x", llmpod.__version__), RollbackRecord("other", "9999.1.1")],
+        )
+        info = {"hostname": "h", "version": "0.0.1", "rollback_versions": system._rollback_versions()}
+        assert info["rollback_versions"] == (llmpod.__version__,)
+        for _ in range(2):
+            bootstrap._UPGRADE_PROPOSE_AT.clear()
+            await channel.on_heartbeat({"info": info})
+            assert not self._proposals(channel)
+        sent, _ = await dispatch.send_node_upgrade("node-x", current_version=info["version"], auto=False)
+        assert sent
+        monkeypatch.setattr(llmpod, "__version__", "9999.1.1")
+        await channel.on_heartbeat({"info": info})
+        assert [p.get("auto") for p in self._proposals(channel)] == [None, True]
 
     async def test_outdated_node_reproposed_after_cooldown(self, wired_hub, monkeypatch):
         import llmpod

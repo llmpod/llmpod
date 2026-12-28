@@ -17,6 +17,8 @@ import uuid
 import httpx
 
 import llmpod
+from llmpod.apps.node.agent import resume_node_after_upgrade
+from llmpod.apps.node.native_cli import ENTRY_PROGRAMS
 from llmpod.apps.node.native_launcher import Installation, VERSION
 from llmpod.apps.node.native_state import required_runtime, runtime_arch
 from llmpod.apps.node.upgrader import UpgradeOutcome
@@ -25,33 +27,47 @@ from llmpod.services.version_service import parse_version
 
 log = logging.getLogger(__name__)
 OFFICIAL_RELEASE_URL = "https://llmpod.ai/src/download/node"
+_PROC = Path("/proc")
 
 
 def check_idle(home: Path):
-    from llmpod.apps.node.deployers.udocker import _Run, _running
+    from llmpod.apps.node.deployers.udocker import has_running_workloads
 
     repo = Path(os.environ.get("UDOCKER_DIR", home / "udocker"))
     busy = "运行环境更新需先停止推理，再点击升级。自动升级将在空闲后重试。"
-    for record in (repo / ".llmpod/workloads").glob("*/run.json"):
-        if _running(_Run.model_validate_json(record.read_bytes())):
-            raise RuntimeError(busy)
-    for proc in Path("/proc").glob("[0-9]*"):
+    if has_running_workloads(repo):
+        raise RuntimeError(busy)
+    containers = os.fsencode(repo / "containers") + b"/"
+    for proc in _PROC.iterdir():
+        if not proc.name.isdecimal() or int(proc.name) == os.getpid():
+            continue
         try:
-            if proc.stat().st_uid != os.geteuid() or int(proc.name) == os.getpid():
-                continue
             args = (proc / "cmdline").read_bytes().split(b"\0")
-            if any(os.fsencode(repo / "containers") in arg for arg in args) or (
+            if any(containers in arg for arg in args):
+                raise RuntimeError(busy)
+            # 共享安装可能被其他账号手动启动。命令行未暴露仓库路径时也不能认定空闲。
+            runner = args[0].rsplit(b"/", 1)[-1]
+            if runner.startswith((b"proot", b"fakechroot")) or (
                 b"run" in args and any(b"udocker" in arg for arg in args)
             ):
-                raise RuntimeError(busy)
-            if args and (b"proot" in args[0] or b"fakechroot" in args[0]):
-                raise RuntimeError("发现手动启动的推理环境，请确认停止后重试。")
-            if b"FAKECHROOT_BASE=" in (proc / "environ").read_bytes():
+                raise RuntimeError(f"发现手动启动的推理环境（PID {proc.name}），请确认停止后重试。")
+            # 普通用户通常无权读取其他账号的 environ，不要求无关系统进程提供该权限。
+            if proc.stat().st_uid == os.geteuid() and b"FAKECHROOT_BASE=" in (proc / "environ").read_bytes():
                 raise RuntimeError(busy)
         except (FileNotFoundError, ProcessLookupError):
             continue
         except PermissionError as exc:
-            raise RuntimeError("无法确认手动推理进程状态，请检查进程访问权限。") from exc
+            # 已退出、尚未被父进程回收的进程没有运行中的实例，但其 environ 可能拒绝访问。
+            try:
+                fields = (proc / "stat").read_bytes().rpartition(b") ")[2]
+                state = fields.partition(b" ")[0]
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            except PermissionError:
+                state = b""
+            if state in (b"Z", b"X"):
+                continue
+            raise RuntimeError(f"无法确认手动推理进程状态，请检查 {proc} 的访问权限。") from exc
 
 
 def _download_official(helper: str, archive: Path, expected: str, ca: str):
@@ -97,14 +113,8 @@ def stage_runtime(install, digest, base, ca):
     runtime = stage / "runtime"
     (runtime / "ID").write_text(digest + "\n")
     entry = stage / "bin"
-    for file in (
-        entry / "llmpod-node",
-        entry / "launcher.py",
-        entry / "native_cli.py",
-        entry / "native_state.py",
-        runtime / "BUILD",
-        runtime / "tools/bin/udocker",
-    ):
+    programs = [entry / name for name in sorted(ENTRY_PROGRAMS)]
+    for file in (*programs, runtime / "BUILD", runtime / "tools/bin/udocker"):
         if not file.is_file():
             raise ValueError(f"运行环境不完整 {file.name}")
     if (install.home / "bin/.dedicated").is_file():
@@ -204,7 +214,11 @@ class NativeUpgrader:
         return self.data_link.paused or self.agent.maintenance or self.install.pending.exists()
 
     async def registered(self, node_id: str):
-        result = self.install.registered(llmpod.__version__, node_id)
+        # 先在主线程提交切换、解除注册超时，再异步清理旧运行环境。
+        pending = self.install.pending.exists()
+        result = self.install.registered(llmpod.__version__, node_id, cleanup=False)
+        if pending:
+            await finish_cleanup(asyncio.to_thread(self.install.cleanup))
         self.node_id = node_id
         if result:
             detail = result.get("detail")
@@ -238,12 +252,6 @@ class NativeUpgrader:
         # Leave the channel reader available for heartbeats and other RPCs.
         self.task = asyncio.create_task(self._prepare(target, bool(params.get("auto"))), name="native-upgrade")
 
-    async def _resume(self):
-        try:
-            await self.agent.resume_after_upgrade()
-        finally:
-            await self.data_link.resume()
-
     async def _check_cutover(self, target: str, auto: bool, runtime: bool):
         if auto:
             await self.recheck(target)
@@ -271,13 +279,13 @@ class NativeUpgrader:
                 await finish_cleanup(self.agent.suspend_for_upgrade())
                 if runtime:
                     await asyncio.to_thread(check_idle, self.install.home)
-                self.install.propose(target, self.node_id)
+                await finish_cleanup(asyncio.to_thread(self.install.propose, target, self.node_id))
             except (Exception, asyncio.CancelledError):
-                await finish_cleanup(self._resume())
+                await finish_cleanup(resume_node_after_upgrade(self.agent, self.data_link))
                 raise
         except Exception as exc:
             log.warning("Cannot prepare node %s: %s", target, exc)
-            shutil.rmtree(stage, ignore_errors=True)
+            await finish_cleanup(asyncio.to_thread(shutil.rmtree, stage, ignore_errors=True))
             await self.report(
                 UpgradeOutcome(phase, target_version=target, error_class=type(exc).__name__, detail=str(exc)[:200])
             )

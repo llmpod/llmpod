@@ -44,16 +44,19 @@ chmod 644 "$work/probe.py"
 sed -e '/^{{root_launcher}}$/ {
 r scripts/udocker/root-launcher
 d
+}' -e '/^{{addnode_ui}}$/ {
+r scripts/addnode_ui.sh
+d
 }' -e "s/{{node_version}}/$version/g" -e 's|{{release_url}}|https://test.invalid|g' \
     -e 's|{{manager_ws_url}}|ws://127.0.0.1:1/ws/node|g' -e 's/{{cluster_id}}/1/g' -e 's/{{network_mode}}/tunnel/g' \
-    -e 's|{{model_dir}}|/data/models|g' -e 's/{{node_ip}}//g' -e 's/{{node_token}}/test-only/g' -e 's/{{bootstrap_token}}/test-only/g' \
+    -e 's|{{model_dir}}|/data/models|g' -e 's/{{node_ip}}/192.0.2.8/g' -e 's/{{node_token}}/test-only/g' -e 's/{{bootstrap_token}}/test-only/g' \
     scripts/udocker/addnode.sh > "$work/install"
 chmod 644 "$work/install"
 for account in ${TEST_ACCOUNTS:-0:0 1000:1000 12345:23456}; do
     opts=()
     if [[ $account != 0:0 ]]; then opts+=(--cap-drop ALL); fi
     if [[ $account == 12345:* ]]; then opts+=(--tmpfs /opt/llmpod:exec,uid=12345,gid=23456); fi
-    opts+=(-v "$work:/tmp/protected/src/volume:ro")
+    opts+=(--tmpfs /tmp/protected:exec,mode=1777 -v "$work:/tmp/protected/src/volume:ro")
     docker run --rm --network none --user "$account" "${opts[@]}" --security-opt no-new-privileges \
         -v "$work:/fixture:ro" -v "$dist:/dist:ro" -i "ubuntu:${UBUNTU_VERSION:-24.04}" bash -seu <<'SH'
 set -o pipefail
@@ -192,7 +195,7 @@ refresh > /tmp/refresh.log
 llmpod-node stop
 sha256sum -c /tmp/keep
 LLMPOD_MODEL_STORE_DIR="$dir/src/models" expect_error 1 llmpod-node uninstall --yes
-grep -q '模型目录' /tmp/error
+grep -Fq "数据目录 $dir/src/models" /tmp/error
 mv udocker/lib/VERSION udocker/lib/VERSION.saved
 expect_error 1 llmpod-node doctor
 grep -q '失败.*udocker 引擎' /tmp/error

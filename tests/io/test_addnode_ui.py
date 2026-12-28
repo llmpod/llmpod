@@ -14,13 +14,13 @@ SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
 pytestmark = pytest.mark.skipif(not shutil.which("script"), reason="需要 script 模拟终端")
 
 
-def _terminal(tmp_path, keys, *, ascend=False, columns=64):
+def _terminal(tmp_path, keys, *, ascend=False, columns=64, docker="absent", recovering=False):
     def executable(name, content):
         path = tmp_path / name
         path.write_text("#!/bin/bash\n" + content)
         path.chmod(0o755)
 
-    executable("docker", "exit 1")
+    executable("docker", "exit 0" if docker == "local" else "exit 1")
     executable("nvidia-smi", "exit 1")
     executable("lspci", "exit 1")
     executable("ip", "echo '2: eth0 inet 192.0.2.9/24 scope global eth0'")
@@ -38,7 +38,19 @@ INFO
         if ascend
         else "exit 1",
     )
+    home = tmp_path / "node"
+    if recovering or docker == "local":
+        (home / "src").mkdir(parents=True)
+        (home / "src/RUNTIME").touch()
+        (home / "data").mkdir()
+        (home / "data/launcher.lock").touch()
+        (home / "data/node_id").write_text("saved-id")
+        (home / ".env").write_text(
+            "LLMPOD_NODE_CLUSTER_ID=1\nLLMPOD_NODE_MANAGER_URL=ws://manager/ws/node\n"
+            "LLMPOD_NODE_NAME=original\nLLMPOD_NODE_NETWORK_MODE=direct\nLLMPOD_NODE_ADVERTISE_IP=192.0.2.5\n"
+        )
     native = (SCRIPTS / "udocker/addnode.sh").read_text().split("# New intermediate directories")[0]
+    native += "configure_installation\n"
     native += 'echo "RESULT $NODE_NAME $NETWORK_MODE $NODE_IP $CPU_ONLY $root $store $model"\n'
     source = (SCRIPTS / "addnode_auto.sh").read_text()
     for name, value in {
@@ -49,6 +61,7 @@ INFO
         "network_mode": "tunnel",
         "alternate_token": "switch-allowed",
         "cluster_id": "1",
+        "manager_ws_url": "ws://manager/ws/node",
         "node_ip": "",
     }.items():
         source = source.replace("{{" + name + "}}", value)
@@ -61,7 +74,8 @@ INFO
     env = {k: v for k, v in os.environ.items() if not k.startswith("LLMPOD_")}
     env.update(
         PATH=f"{tmp_path}:{os.environ['PATH']}",
-        LLMPOD_HOME=str(tmp_path / "node"),
+        LLMPOD_HOME=str(home),
+        DOCKER_HOST="tcp://remote:2375" if docker == "remote" else "unix:///var/run/docker.sock",
         LLMPOD_NODE_NAME="gpu-node",
         ASCEND_VISIBLE_DEVICES="9,8",
     )
@@ -110,3 +124,25 @@ def test_native_310p_is_not_cpu_only(tmp_path):
     assert rc == 0, output
     assert "2 × 310P3" in output
     assert "RESULT gpu-node tunnel 192.0.2.9 0" in output
+
+
+@pytest.mark.parametrize("docker", ["remote", "local"])
+def test_conflicting_modes_require_an_explicit_selection(tmp_path, docker):
+    rc, output = _terminal(tmp_path, "\nq", ascend=True, docker=docker)
+    assert rc == 1, output
+    assert "无默认项" in output and "请选择可持久保存的目录" not in output
+
+
+def test_recovery_reconfirms_address_and_keeps_identity(tmp_path):
+    rc, output = _terminal(tmp_path, "\n\n\n", recovering=True)
+    assert rc == 0, output
+    assert "原地址 192.0.2.5" in output
+    assert "RESULT original direct 192.0.2.9" in output
+
+
+def test_long_paths_are_shown_before_address_confirmation(tmp_path):
+    rc, output = _terminal(tmp_path, "\n\nq", ascend=True, columns=40)
+    assert rc == 1, output
+    for label, path in (("安装目录", "node"), ("镜像目录", "node/udocker"), ("模型目录", "node/models")):
+        assert f"{label}  {tmp_path / path}" in output
+    assert not (tmp_path / "node").exists()

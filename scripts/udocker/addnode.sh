@@ -35,7 +35,10 @@ unfinished_install() {
         case "$item" in
             "$root"/data|"$root"/tmp|"$root"/logs|"$root"/lost+found) ;;
             "$root"/bin) [[ -f $item/.dedicated ]] || return 1 ;;
-            *) [[ $store/ == "$item/"* || $model/ == "$item/"* ]] || return 1 ;;
+            *)
+                # 本次菜单改过镜像或模型目录时，保留上次尝试创建的目录。
+                [[ $store/ == "$item/"* || $model/ == "$item/"* ||
+                   ${previous_store:-}/ == "$item/"* || ${previous_model:-}/ == "$item/"* ]] || return 1 ;;
         esac
     done
 }
@@ -64,22 +67,29 @@ paths() {
             done
         fi
     fi
-    local path parent
+    local path parent options
     for path in "$root" "$store" "$model"; do
         [[ $path == /* && $path != *[$'\n\r:']* && $path != / && $(realpath -m -- "$path") == "$path" ]] || return 1
         parent=$path
         while [[ ! -e $parent ]]; do parent=$(dirname -- "$parent"); done
-        [[ -d $parent && -x $parent ]] || return 1
+        [[ -d $parent && -x $parent ]] || { echo "无法进入目录 $parent" >&2; return 1; }
+        if [[ $path != "$model" ]] && command -v findmnt > /dev/null; then
+            options=$(findmnt -n -o VFS-OPTIONS -T "$parent" 2>/dev/null || :)
+            [[ ,$options, != *,noexec,* ]] || { echo "目录 $path 禁止执行程序（noexec）。" >&2; return 1; }
+        fi
         if [[ $path == "$root" && -e $root/.env && ! -f $root/tmp/install/pending ]]; then
             if [[ -s $root/data/node_id ]]; then
                 [[ $(saved LLMPOD_NODE_MANAGER_URL) == '{{manager_ws_url}}' && $(saved LLMPOD_NODE_CLUSTER_ID) == '{{cluster_id}}' ]] ||
                     { echo '已有节点属于其他 Manager 或集群。' >&2; return 1; }
             fi
         fi
-        if [[ $path != "$model" || ! -d $model ]] && [[ ${LLMPOD_REFRESH_RUNTIME:-0} != 1 ]]; then
-            [[ -w $parent ]] || { echo "目录不可写 $parent" >&2; return 1; }
-            [[ $(df -Pk "$parent" | awk 'END {print $4}') -gt 0 ]] || { echo "空间不足 $parent" >&2; return 1; }
+        # 已有模型允许只读挂载。降权后由实际运行用户再次检查下载条件。
+        if [[ $path == "$model" && -d $model ]]; then
+            [[ -r $model ]] || { echo "模型目录不可读 $model" >&2; return 1; }
+            [[ -w $model && $EUID != 0 ]] || continue
         fi
+        [[ -w $parent ]] || { echo "目录不可写 $parent" >&2; return 1; }
+        [[ $(df -Pk "$parent" | awk 'END {print $4}') -gt 0 ]] || { echo "空间不足 $path（所在目录 $parent）" >&2; return 1; }
     done
     for path in "$store" "$model"; do
         case "$path/" in
@@ -96,144 +106,165 @@ CLUSTER_ID='{{cluster_id}}'
 NETWORK_MODE='{{network_mode}}'
 ALTERNATE_TOKEN='{{alternate_token}}'
 CPU_ONLY=0
-if [[ -t 1 && -z ${LLMPOD_BOOTSTRAP_ASSUME_YES:-} ]] && { exec 3<>/dev/tty; } 2>/dev/null; then
 {{addnode_ui}}
-    echo '请选择可持久保存的目录。'
-    store=${repo:-$root/udocker}
-    model=${models:-$root/models}
-    paths || echo "请检查目录 $root 和安装身份。" >&2
-    while :; do
-        recovering=0
-        if [[ -s $root/data/node_id && -f $root/.env && ! -L $root/.env ]]; then
-            echo '已有节点沿用登记时的身份和接入配置。'
-            recovering=1
-            NETWORK_MODE=$(saved LLMPOD_NODE_NETWORK_MODE)
-            NETWORK_MODE=${NETWORK_MODE:-direct}
-            NODE_NAME=$(saved LLMPOD_NODE_NAME)
-            NODE_NAME=${NODE_NAME:-$(hostname)}
-            NODE_IP=$(saved LLMPOD_NODE_ADVERTISE_IP)
-        fi
-        ui_run udocker "$recovering" <&3
-        repo=$store models=$model
-        if paths; then break; fi
-        echo "目录冲突或不可用，请检查绝对路径和安装身份 $root。" >&2
-    done
-    exec 3>&-
-else
-    paths || fail "目录冲突或不可用，请检查绝对路径和安装身份 $root。"
+if [[ -n ${LLMPOD_NODE_RELEASE_CA:-} ]]; then
+    ca=$(realpath -e -- "$LLMPOD_NODE_RELEASE_CA") || fail '找不到 LLMPOD_NODE_RELEASE_CA 指定的 CA 文件。'
+    [[ -f $ca && $ca != *[$'\n\r']* && $ca != *' #'* && $ca != *'${'* ]] ||
+        fail '请指定可写入配置的 CA 文件路径。'
+    export LLMPOD_NODE_RELEASE_CA=$ca
 fi
-[[ $NODE_NAME =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,254}$ ]] || fail '节点名称格式无效。'
-[[ $NODE_IP != *[$'\n\r']* ]] || fail '节点 IP 不能包含换行。'
-export LLMPOD_INSTALL_NAME=$NODE_NAME LLMPOD_INSTALL_IP=$NODE_IP
-export LLMPOD_INSTALL_MODE=$NETWORK_MODE LLMPOD_INSTALL_CPU=$CPU_ONLY
-export LLMPOD_UDOCKER_REPO_DIR="$store" LLMPOD_MODEL_STORE_DIR="$model"
-[[ $root == /* && ! -L $root ]] || fail '请使用绝对路径且不要将安装目录设为符号链接。'
+interactive=0 recovering=0 previous_store='' previous_model=''
+if [[ -t 1 && -z ${LLMPOD_BOOTSTRAP_ASSUME_YES:-} ]] && { exec 3<>/dev/tty; } 2>/dev/null; then
+    interactive=1
+fi
+configure_installation() {
+    if (( interactive )); then
+        echo '请选择可持久保存的目录。'
+        store=${repo:-$root/udocker}
+        model=${models:-$root/models}
+        paths || echo "请检查目录 $root 和安装身份。" >&2
+        while :; do
+            recovering=0
+            if [[ -s $root/data/node_id && -f $root/.env && ! -L $root/.env ]]; then
+                echo '已有节点沿用登记时的身份和接入配置。'
+                recovering=1
+                NETWORK_MODE=$(saved LLMPOD_NODE_NETWORK_MODE)
+                NETWORK_MODE=${NETWORK_MODE:-direct}
+                NODE_NAME=$(saved LLMPOD_NODE_NAME)
+                NODE_NAME=${NODE_NAME:-$(hostname)}
+                NODE_IP=$(saved LLMPOD_NODE_ADVERTISE_IP)
+            fi
+            ui_run udocker "$recovering" <&3
+            repo=$store models=$model
+            if paths; then break; fi
+            echo "目录冲突或不可用，请检查绝对路径和安装身份 $root。" >&2
+        done
+    else
+        paths || fail "目录冲突或不可用，请检查绝对路径和安装身份 $root。"
+    fi
+    [[ $NODE_NAME =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,254}$ ]] || fail '节点名称格式无效。'
+    valid_ipv4 "$NODE_IP" || fail '请在引导命令中传入有效的 node_ip=<本机互联IPv4>，设置 LLMPOD_NODE_ADVERTISE_IP，或在菜单中选择。'
+    export LLMPOD_INSTALL_NAME=$NODE_NAME LLMPOD_INSTALL_IP=$NODE_IP
+    export LLMPOD_INSTALL_MODE=$NETWORK_MODE LLMPOD_INSTALL_CPU=$CPU_ONLY
+    export LLMPOD_UDOCKER_REPO_DIR="$store" LLMPOD_MODEL_STORE_DIR="$model"
+    [[ $root == /* && ! -L $root ]] || fail '请使用绝对路径且不要将安装目录设为符号链接。'
+}
 # New intermediate directories must be traversable after dropping root.
 # Keep the leaf private and leave every existing parent untouched.
 make_path() (
     if (( EUID == 0 )); then umask 066; fi
     mkdir -p -m700 -- "$1"
 )
-make_path "$root" && cd -P -- "$root" || fail '请用 LLMPOD_HOME 指定可写、可执行的持久目录。'
-export LLMPOD_HOME="$PWD"
-[[ $PWD != / ]] || fail '请使用独立安装目录。'
-for item in src runtime bin tmp tmp/install data .env; do
-    [[ ! -L $item ]] || fail "拒绝使用符号链接 $item"
-done
-# Check before replacing even the root entry or recovering an interrupted rename.
-protect_path() {
-    case "$1/" in
-        "$PWD/src/"*|"$PWD/runtime/"*|"$PWD/bin/"*|"$PWD/tmp/install/"*)
-            fail "程序目录下有挂载点或数据目录 $1，取消安装。" ;;
-    esac
-}
-while read -r _ _ _ _ mount _; do
-    printf -v mount '%b' "$mount"
-    protect_path "$mount"
-done < /proc/self/mountinfo
-for item in "${LLMPOD_MODEL_STORE_DIR:-models}" "$store" models udocker logs; do
-    path=$(realpath -m -- "$item") || fail "无法解析数据目录 $item"
-    protect_path "$path"
-done
-# Refuse an unrelated directory before writing a launcher, lock or staging area.
-if [[ ${LLMPOD_REFRESH_RUNTIME:-0} == 1 && ! -f tmp/install/pending ]]; then
-    [[ -f src/llmpod/apps/node/app.py && -f runtime/ID && -f src/$LLMPOD_RUNTIME_MARKER && -f .env ]] ||
-        fail '无法确认已有 LLMPod 安装，取消替换。'
-    [[ $(<runtime/ID) =~ ^[0-9a-f]{64}$ && $(<src/$LLMPOD_RUNTIME_MARKER) == "$(<runtime/ID)" ]] ||
-        fail '运行环境与源码不匹配，取消替换。'
-fi
-installer=(/bin/bash -s -- current)
-if (( EUID == 0 )); then
-    # Keep the privileged entry outside all user-replaceable program paths.
-    # Sticky bit allows src/runtime renames but protects the root-owned bin.
-    [[ -O . && $PWD != / ]] || fail '请用目录属主安装，或为 root 指定独立空目录。'
-    if [[ -e bin || -L bin ]]; then
-        [[ -d bin && ! -L bin && -O bin && $(stat -c %a bin) == 755 && -f bin/.dedicated && $(stat -c %a .) == 1770 ]] ||
-            fail '检测到其他安装，请使用原安装用户，或用 LLMPOD_HOME 指定新目录。'
-    else
-        for item in .[!.]* ..?* *; do
-            [[ ! -e $item && ! -L $item || $item == models || $item == lost+found ]] ||
-                fail 'root 首次安装需要独立空目录，可用 LLMPOD_HOME 指定。'
-        done
-    fi
-    command -v setpriv >/dev/null || fail '缺少 setpriv，请从普通用户终端运行引导命令。'
-    if ! id -u llmpod >/dev/null 2>&1; then
-        account=(--user-group)
-        if [[ -d data ]]; then
-            uid=$(stat -c %u data)
-            gid=$(stat -c %g .)
-            [[ $uid != 0 && $gid != 0 && $gid == "$(stat -c %g data)" ]] || fail '无法核实原 UID/GID。'
-            if getent passwd "$uid" || getent group "$gid" || getent group llmpod; then fail '原 UID/GID 已被占用。'; fi
-            groupadd --system --gid "$gid" llmpod
-            account=(--uid "$uid" --gid "$gid")
-        fi
-        useradd --system "${account[@]}" --no-create-home --home-dir "$PWD/data/home" --shell /usr/sbin/nologin llmpod ||
-            fail '无法创建 llmpod 账号，请从普通用户终端安装。'
-    fi
-    [[ $(id -u llmpod) != 0 && $(id -g llmpod) != 0 && $(id -gn llmpod) == llmpod ]] ||
-        fail '需要独立的非 root 用户和同名组 llmpod。'
-    if [[ -d bin && -s data/node_id && ( ! -d $store || ! -d $model ) ]]; then
-        fail '原数据目录不存在，请检查镜像和模型卷挂载。'
-    fi
-    if [[ ! -d bin ]]; then
-        mkdir -m755 bin
-        touch bin/.dedicated
-        if ! chgrp llmpod . || ! chmod 1770 .; then
-            unlink bin/.dedicated
-            rmdir bin
-            fail '目录不能调整属组或权限，请使用可写目录和普通用户。'
-        fi
-    fi
-    for path in "$store" "$model"; do
-        if [[ ! -e $path && $path != "$PWD/"* ]]; then
-            make_path "$path"
-            chown llmpod:llmpod -- "$path" || fail "无法设置目录属主 $path"
-        fi
+prepare_installation() {
+    make_path "$root" && cd -P -- "$root" || fail '请用 LLMPOD_HOME 指定可写、可执行的持久目录。'
+    export LLMPOD_HOME="$PWD"
+    [[ $PWD != / ]] || fail '请使用独立安装目录。'
+    for item in src runtime bin tmp tmp/install data .env; do
+        [[ ! -L $item ]] || fail "拒绝使用符号链接 $item"
     done
-    # Render only the trusted launcher. Never persist the bootstrap token here.
-    entry=$(mktemp bin/.entry.XXXXXXXX)
-    cat > "$entry" <<'LLMPOD_ROOT_ENTRY'
+    # Check before replacing even the root entry or recovering an interrupted rename.
+    protect_path() {
+        case "$1/" in
+            "$PWD/src/"*|"$PWD/runtime/"*|"$PWD/bin/"*|"$PWD/tmp/install/"*)
+                fail "程序目录下有挂载点或数据目录 $1，取消安装。" ;;
+        esac
+    }
+    while read -r _ _ _ _ mount _; do
+        printf -v mount '%b' "$mount"
+        protect_path "$mount"
+    done < /proc/self/mountinfo
+    for item in "${LLMPOD_MODEL_STORE_DIR:-models}" "$store" models udocker logs; do
+        path=$(realpath -m -- "$item") || fail "无法解析数据目录 $item"
+        protect_path "$path"
+    done
+    # Refuse an unrelated directory before writing a launcher, lock or staging area.
+    if [[ ${LLMPOD_REFRESH_RUNTIME:-0} == 1 && ! -f tmp/install/pending ]]; then
+        [[ -f src/llmpod/apps/node/app.py && -f runtime/ID && -f src/$LLMPOD_RUNTIME_MARKER && -f .env ]] ||
+            fail '无法确认已有 LLMPod 安装，取消替换。'
+        [[ $(<runtime/ID) =~ ^[0-9a-f]{64}$ && $(<src/$LLMPOD_RUNTIME_MARKER) == "$(<runtime/ID)" ]] ||
+            fail '运行环境与源码不匹配，取消替换。'
+    fi
+    installer=(/bin/bash -s -- current)
+    if (( EUID == 0 )); then
+        # Keep the privileged entry outside all user-replaceable program paths.
+        # Sticky bit allows src/runtime renames but protects the root-owned bin.
+        [[ -O . && $PWD != / ]] || fail '请用目录属主安装，或为 root 指定独立空目录。'
+        if [[ -e bin || -L bin ]]; then
+            [[ -d bin && ! -L bin && -O bin && $(stat -c %a bin) == 755 && -f bin/.dedicated && $(stat -c %a .) == 1770 ]] ||
+                fail '检测到其他安装，请使用原安装用户，或用 LLMPOD_HOME 指定新目录。'
+        else
+            for item in .[!.]* ..?* *; do
+                [[ ! -e $item && ! -L $item || $item == models || $item == lost+found ]] ||
+                    fail 'root 首次安装需要独立空目录，可用 LLMPOD_HOME 指定。'
+            done
+        fi
+        command -v setpriv >/dev/null || fail '缺少 setpriv，请从普通用户终端运行引导命令。'
+        if ! id -u llmpod >/dev/null 2>&1; then
+            account=(--user-group)
+            if [[ -d data ]]; then
+                uid=$(stat -c %u data)
+                gid=$(stat -c %g .)
+                [[ $uid != 0 && $gid != 0 && $gid == "$(stat -c %g data)" ]] || fail '无法核实原 UID/GID。'
+                if getent passwd "$uid" || getent group "$gid" || getent group llmpod; then fail '原 UID/GID 已被占用。'; fi
+                groupadd --system --gid "$gid" llmpod
+                account=(--uid "$uid" --gid "$gid")
+            fi
+            useradd --system "${account[@]}" --no-create-home --home-dir "$PWD/data/home" --shell /usr/sbin/nologin llmpod ||
+                fail '无法创建 llmpod 账号，请从普通用户终端安装。'
+        fi
+        [[ $(id -u llmpod) != 0 && $(id -g llmpod) != 0 && $(id -gn llmpod) == llmpod ]] ||
+            fail '需要独立的非 root 用户和同名组 llmpod。'
+        if [[ -d bin && -s data/node_id && ( ! -d $store || ! -d $model ) ]]; then
+            fail '原数据目录不存在，请检查镜像和模型卷挂载。'
+        fi
+        if [[ ! -d bin ]]; then
+            mkdir -m755 bin
+            touch bin/.dedicated
+            if ! chgrp llmpod . || ! chmod 1770 .; then
+                unlink bin/.dedicated
+                rmdir bin
+                fail '目录不能调整属组或权限，请使用可写目录和普通用户。'
+            fi
+        fi
+        for path in "$store" "$model"; do
+            if [[ ! -e $path && $path != "$PWD/"* ]]; then
+                make_path "$path"
+                chown llmpod:llmpod -- "$path" || fail "无法设置目录属主 $path"
+            fi
+        done
+        # Render only the trusted launcher. Never persist the bootstrap token here.
+        entry=$(mktemp bin/.entry.XXXXXXXX)
+        cat > "$entry" <<'LLMPOD_ROOT_ENTRY'
 {{root_launcher}}
 LLMPOD_ROOT_ENTRY
-    chmod 755 "$entry"
-    mv -T "$entry" bin/llmpod-node
-    installer=("$PWD/bin/llmpod-node" --install)
-elif [[ -f bin/.dedicated ]]; then
-    installer=("$PWD/bin/llmpod-node" --install)
-fi
+        chmod 755 "$entry"
+        mv -T "$entry" bin/llmpod-node
+        installer=("$PWD/bin/llmpod-node" --install)
+    elif [[ -f bin/.dedicated ]]; then
+        installer=("$PWD/bin/llmpod-node" --install)
+    fi
 
-# The bootstrap command itself is delivered on stdin. Supply the remaining
-# script on a new stdin, keeping all tokens out of argv and the environment.
-# PID 1 must still become the foreground node. Otherwise the original installer
-# can publish the command after the unprivileged installation succeeds.
-if (( $$ == 1 )); then installer=(exec "${installer[@]}"); fi
-"${installer[@]}" <<'LLMPOD_INSTALL'
+    # The bootstrap command itself is delivered on stdin. Supply the remaining
+    # script on a new stdin, keeping all tokens out of argv and the environment.
+    # PID 1 must still become the foreground node. Otherwise the original installer
+    # can publish the command after the unprivileged installation succeeds.
+    if (( $$ == 1 )); then installer=(exec "${installer[@]}"); fi
+}
+
+while :; do
+    configure_installation
+    prepare_installation
+    if "${installer[@]}" 3>&- <<'LLMPOD_INSTALL'
 set -euo pipefail
 umask 077
 fail() { echo "$*" >&2; exit 1; }
 (( EUID != 0 )) || fail '无法切换到普通运行用户。'
-cd -- "$LLMPOD_HOME" || fail '运行用户无法进入安装目录，请检查各级父目录的执行权限。'
-[[ -w . && -x . ]] || fail '请用 LLMPOD_HOME 指定可写、可执行的持久目录。'
+path_error() { echo "$*" >&2; exit 84; }
+cd -- "$LLMPOD_HOME" || path_error "运行用户无法进入 $LLMPOD_HOME，请检查各级父目录的执行权限。"
+[[ -w . && -x . ]] || path_error "运行用户无法写入 $LLMPOD_HOME，请检查目录权限。"
+if [[ -n ${LLMPOD_NODE_RELEASE_CA:-} && ! -r $LLMPOD_NODE_RELEASE_CA ]]; then
+    fail "运行用户无法读取 CA 文件 $LLMPOD_NODE_RELEASE_CA"
+fi
 [[ ! -d data || -O data ]] || fail '现有节点数据属于其他用户，请使用原安装账号。'
 programs=(src runtime bin)
 entry=bin/llmpod-node
@@ -282,30 +313,40 @@ if [[ -e .env ]]; then
     done
 fi
 check_fs() (
-    set -e
-    testdir=$(mktemp -d "$1/.llmpod-check.XXXXXXXX")
+    # 在临时子目录中实测写入和执行，不修改用户数据。
+    testdir=$(mktemp -d "$1/.llmpod-check.XXXXXXXX") || path_error "运行用户无法写入 $1"
     trap 'rm -r -- "$testdir"' EXIT
-    trap 'echo "运行用户无法在 $1 执行程序或创建软链接，请检查文件系统和权限。" >&2' ERR
-    printf '#!/bin/sh\nexit 0\n' > "$testdir/run"
-    chmod 700 "$testdir/run"
-    "$testdir/run"
-    if [[ $1 == "$repo" ]]; then ln -s run "$testdir/tag:latest"; "$testdir/tag:latest"; fi
+    printf '#!/bin/sh\nexit 0\n' > "$testdir/run" && chmod 700 "$testdir/run" && "$testdir/run" ||
+        path_error "无法在 $1 写入或执行程序，请检查空间及执行权限。"
+    if [[ $1 == "$repo" ]]; then
+        ln -s run "$testdir/tag:latest" && "$testdir/tag:latest" ||
+            path_error "镜像目录 $1 不支持软链接或含冒号的文件名。"
+    fi
 )
-mkdir -p -- "$repo" "$model_store_dir"
-[[ -x $model_store_dir && -r $model_store_dir ]] || fail "无法读取模型目录 $model_store_dir"
-if [[ ! -w $model_store_dir ]]; then echo "模型目录只读，无法下载新模型 $model_store_dir"; fi
-for path in "$PWD" "$repo"; do
-    check_fs "$path"
-done
+check_filesystems() {
+    local path
+    for path in "$repo" "$model_store_dir"; do
+        mkdir -p -- "$path" || path_error "运行用户无法创建目录 $path"
+    done
+    [[ -x $model_store_dir && -r $model_store_dir ]] || path_error "无法读取模型目录 $model_store_dir"
+    if [[ -w $model_store_dir ]]; then
+        [[ $(df -Pk "$model_store_dir" | awk 'END {print $4}') -gt 0 ]] ||
+            path_error "模型目录 $model_store_dir 空间不足，无法下载模型。"
+    else
+        echo "模型目录只读，无法下载新模型 $model_store_dir"
+    fi
+    check_fs "$PWD"
+    check_fs "$repo"
+}
 export LLMPOD_REPROBE=1
 start_node() {
     printf '管理命令 %q --help\n' "$LLMPOD_HOME/bin/llmpod-node"
     exec 9>&-
     # 新登记的配置由 .env 统一提供，避免调用者的旧环境覆盖终端选择。
     unset LLMPOD_INSTALL_MODE LLMPOD_INSTALL_NAME LLMPOD_INSTALL_IP LLMPOD_INSTALL_CPU
-    unset LLMPOD_AUTO_MENU LLMPOD_MENU_CPU_REASON
+    unset LLMPOD_AUTO_MENU LLMPOD_MENU_CPU_REASON LLMPOD_NODE_ADVERTISE_IP
     if [[ ! -s data/node_id ]]; then
-        unset LLMPOD_NODE_NAME LLMPOD_NODE_ADVERTISE_IP LLMPOD_NODE_NETWORK_MODE LLMPOD_NODE_CPU_ONLY
+        unset LLMPOD_NODE_NAME LLMPOD_NODE_NETWORK_MODE LLMPOD_NODE_CPU_ONLY
     fi
     exec "$LLMPOD_HOME/bin/llmpod-node" start
 }
@@ -355,6 +396,14 @@ check_install() {
     done
     shopt -u dotglob nullglob
 }
+save_install_config() {
+    local config=$1
+    if [[ -n ${LLMPOD_NODE_RELEASE_CA:-} ]]; then
+        sed -i '/^LLMPOD_NODE_RELEASE_CA=/d' "$config"
+        printf '\nLLMPOD_NODE_RELEASE_CA=%s\n' "$LLMPOD_NODE_RELEASE_CA" >> "$config"
+    fi
+    mv -T "$config" .env
+}
 write_config() {
     local config
     if [[ -s data/node_id ]]; then
@@ -364,7 +413,8 @@ write_config() {
         for var in LLMPOD_UDOCKER_MODEL_ROOT LLMPOD_MODEL_STORE_DIR LLMPOD_UDOCKER_REPO_DIR; do
             if ! grep -q "^$var=." .env; then missing+=("$var"); fi
         done
-        (( ${#missing[@]} )) || return 0
+        if (( !${#missing[@]} )) && [[ -z ${LLMPOD_NODE_RELEASE_CA:-} ]] &&
+            grep -Fxq "LLMPOD_NODE_ADVERTISE_IP=$LLMPOD_INSTALL_IP" .env; then return 0; fi
         IFS= read -r LLMPOD_UDOCKER_MODEL_ROOT <<'LLMPOD_MODEL_ROOT'
 {{model_dir}}
 LLMPOD_MODEL_ROOT
@@ -373,7 +423,9 @@ LLMPOD_MODEL_ROOT
         for var in "${missing[@]}"; do
             printf '\n%s=%s\n' "$var" "${!var}" >> "$config"
         done
-        mv -T "$config" .env
+        sed -i '/^LLMPOD_NODE_ADVERTISE_IP=/d' "$config"
+        printf '\nLLMPOD_NODE_ADVERTISE_IP=%s\n' "$LLMPOD_INSTALL_IP" >> "$config"
+        save_install_config "$config"
         return
     fi
     config=$(mktemp data/.node-env.XXXXXXXX)
@@ -397,11 +449,12 @@ LLMPOD_CONFIG
         sed -E '/^(LLMPOD_NODE_(MANAGER_URL|NETWORK_MODE|CLUSTER_ID|TOKEN|BOOTSTRAP_TOKEN|ADVERTISE_IP|RELEASE_URL|ID|CPU_ONLY|NAME)|LLMPOD_UDOCKER_MODEL_ROOT|LLMPOD_UDOCKER_REPO_DIR|LLMPOD_MODEL_STORE_DIR)=/d' .env >> "$config"
     fi
     printf 'LLMPOD_MODEL_STORE_DIR=%s\nLLMPOD_UDOCKER_REPO_DIR=%s\n' "$model_store_dir" "$repo" >> "$config"
-    mv -T "$config" .env
+    save_install_config "$config"
     if [[ -f data/decommissioned ]]; then unlink data/decommissioned; fi
 }
 if [[ -x $entry && $refresh != 1 && -s data/node_id ]]; then
     check_install
+    check_filesystems
     write_config
     echo "复用已有安装，启动节点并连接管理端"
     start_node
@@ -420,6 +473,8 @@ mkdir -m700 tmp/install
 touch tmp/install/.llmpod
 mkdir -m700 -p tmp/install/{new,old} logs
 trap 'restore_install' EXIT
+# 先标记未完成的安装，路径检查失败后可以在不覆盖其他文件的前提下重选目录。
+check_filesystems
 # curl's meter uses CR-delimited rows. Never treat a chunked transfer's
 # rolling "Total" (often 100% from the first byte) as a known file size.
 download_progress() {
@@ -508,11 +563,10 @@ if [[ $1 == dedicated ]]; then mv -T tmp/install/new/bin tmp/install/new/runtime
 if [[ $refresh == 1 ]]; then
     tmp/install/new/runtime/python/bin/python3 -I -B - <<'PY'
 from pathlib import Path
-from llmpod.apps.node.deployers.udocker import _Run, _running
+from llmpod.apps.node.deployers.udocker import has_running_workloads
 import os
-for path in (Path(os.environ["LLMPOD_UDOCKER_REPO_DIR"]) / ".llmpod/workloads").glob("*/run.json"):
-    if _running(_Run.model_validate_json(path.read_bytes())):
-        raise SystemExit("请先停止推理实例，再更新运行环境。")
+if has_running_workloads(Path(os.environ["LLMPOD_UDOCKER_REPO_DIR"])):
+    raise SystemExit("请先停止推理实例，再更新运行环境。")
 PY
     check_install
 fi
@@ -529,6 +583,16 @@ echo "LLMPod Node $version 已安装到 $LLMPOD_HOME"
 step 5 "启动节点并连接管理端"
 start_node
 LLMPOD_INSTALL
+    then break
+    else rc=$?; fi
+    if (( rc == 84 && interactive && !recovering )); then
+        previous_store=$store previous_model=$model
+        echo '请修改目录后重新确认。' >&2
+        continue
+    fi
+    exit "$rc"
+done
+if (( interactive )); then exec 3>&-; fi
 
 install_command() {
     local target="$LLMPOD_HOME/bin/llmpod-node" dir link existing parent mode

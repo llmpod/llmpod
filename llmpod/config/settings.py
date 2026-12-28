@@ -48,6 +48,7 @@ class Settings(BaseSettings):
     # Nginx 统一接入时配置，优先于「请求 Host + proxy_port」推导；空=按请求推导
     proxy_advertise_url: str = ""
     proxy_tunnel_url: str = ""  # 节点可达的完整 ws(s) 地址，留空从网关宣告地址推导
+    tunnel_buffer_budget_mib: int = Field(default=1024, ge=1)
     tunnel_max_streams: int = Field(default=2048, ge=1)
     tunnel_node_max_streams: int = Field(default=1024, ge=1, le=2048)
     tunnel_response_window_mib: int = Field(default=1, ge=1, le=2047)  # HTTP/2 连接窗口上限为 2³¹−1 字节

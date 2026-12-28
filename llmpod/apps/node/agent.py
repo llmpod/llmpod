@@ -40,6 +40,14 @@ log = logging.getLogger("llmpod.apps.node.agent")
 _TERMINAL_ERROR = (TaskStatus.FAILED, TaskStatus.CANCELLED)
 
 
+async def resume_node_after_upgrade(agent: NodeAgent, data_link) -> None:
+    """升级中止后按顺序恢复接单和数据隧道，确保隧道不会一直处于排空状态。"""
+    try:
+        await agent.resume_after_upgrade()
+    finally:
+        await data_link.resume()
+
+
 class NodeAgent:
     """声明式任务编排器（持有 store / executors / manager_link）。"""
 

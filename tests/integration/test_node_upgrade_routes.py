@@ -6,6 +6,9 @@ dispatch monkeypatch 路由模块命名空间符号）。
 
 from __future__ import annotations
 
+import logging
+from unittest.mock import AsyncMock
+
 from httpx import AsyncClient
 import pytest
 
@@ -23,6 +26,14 @@ from llmpod.models.node import Node
 from llmpod.models.model_deployment import ModelDeployment
 
 _admin = admin_session()
+
+
+@pytest.fixture(autouse=True)
+def audit_writer(monkeypatch):
+    # 审计不走路由的 get_db 依赖，须单独隔离独立会话。
+    writer = AsyncMock()
+    monkeypatch.setattr("llmpod.services.audit_service._write_audit", writer)
+    return writer
 
 
 def _node(node_id="n1", version=None, status=NodeStatus.ONLINE) -> Node:
@@ -162,13 +173,9 @@ class TestUpgradeBatch:
         response = await client.post("/api/v1/admin/nodes/upgrade-batch", json={"node_ids": ["ghost"]})
         assert response.status_code == 404
 
-    async def test_batch_empty_ids_rejected(self, client: AsyncClient, monkeypatch):
+    async def test_batch_empty_ids_rejected(self, client: AsyncClient):
         """显式空列表 ≠ 缺省全量：拒绝（防「没勾选」传 [] 被解释成全集群升级）。"""
 
-        async def _no_audit(*_a, **_k):
-            return None
-
-        monkeypatch.setattr("llmpod.services.audit_service._write_audit", _no_audit)
         session = FakeSession()
         session.preload(_node("n1", version="0.0.1"))
         _setup(client, session, None)
@@ -195,8 +202,7 @@ class TestDeleteEndpoint:
         assert session.all(Node) == [node]
 
     @pytest.mark.parametrize("outcome", ["offline", "legacy", "timeout", "failure", "success"])
-    async def test_udocker_delete_requires_ack(self, client, monkeypatch, outcome):
-        from unittest.mock import AsyncMock
+    async def test_udocker_delete_requires_ack(self, client, monkeypatch, outcome, audit_writer, caplog):
         from llmpod.apps.manager import dispatch
         from llmpod.services import node_service
 
@@ -214,6 +220,10 @@ class TestDeleteEndpoint:
         if outcome == "success":
             assert response.status_code == 200 and response.json()["data"]["cleaned"]
             tombstone.assert_awaited_once_with("n1")
+            audit_writer.assert_awaited_once()
+            row = audit_writer.await_args.args[0]
+            assert (row.action, row.resource_id, row.result) == ("delete", "n1", "success")
+            assert not [record for record in caplog.records if record.levelno >= logging.ERROR]
         else:
             assert response.status_code == 409
             assert session.all(Node) == [node]
@@ -414,6 +424,26 @@ class TestForceRemove:
 
 
 class TestVersionVisibility:
+    async def test_tunnel_config_error_visible_in_list_and_detail(self, client, monkeypatch):
+        from llmpod.tunnel.core.hub import Hub
+        from llmpod.tunnel.schemas.system import DATA_TUNNEL_VERSION, NodeReport
+
+        hub = Hub()
+        monkeypatch.setattr("llmpod.apps.manager.app.node_hub", hub)
+        monkeypatch.setattr("llmpod.apps.webserver.routes.admin.node.enrich_tunnel_status", AsyncMock())
+        session = FakeSession()
+        node = _node()
+        node.network_mode = "tunnel"
+        session.preload(node)
+        _setup(client, session, monkeypatch)
+        info = NodeReport(network_mode="tunnel", data_tunnel_version=DATA_TUNNEL_VERSION)
+        live = hub.register(node.id, object(), info)
+        live.tunnel_error = "请配置节点可达的 LLMPOD_PROXY_TUNNEL_URL（ws:// 或 wss://）"
+        listing = await client.get("/api/v1/admin/nodes")
+        detail = await client.get("/api/v1/admin/nodes/n1")
+        assert listing.json()["data"]["items"][0]["tunnel_error"] == live.tunnel_error
+        assert detail.json()["data"]["tunnel_error"] == live.tunnel_error
+
     async def test_list_nodes_carries_version_status(self, client: AsyncClient):
         """列表装配 version/version_status（落后/同版/未知三态）。"""
         session = FakeSession()

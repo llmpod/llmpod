@@ -38,7 +38,7 @@ from llmpod.apps.node.deployers.base import Deployer
 from llmpod.apps.node.manager_link import ManagerLink
 from llmpod.config.constants import InstanceStatus
 from llmpod.tunnel.schemas import ContainerState, ContainerSummary, InstanceStatusPayload
-from llmpod.utils.docker_naming import LABEL_DEPLOYMENT_ID, LABEL_INSTANCE_ID, LABEL_MANAGED
+from llmpod.utils.docker_naming import LABEL_DEPLOYMENT_ID, LABEL_INSTANCE_ID, LABEL_MANAGED, LABEL_NODE_ID
 
 log = logging.getLogger("llmpod.apps.node.monitor")
 
@@ -129,6 +129,8 @@ class ContainerLivenessMonitor:
         self._manager_link = manager_link
         self._scan_interval = scan_interval
         self._tracked = _TrackedMap()
+        self._node_id = ""
+        self._conflicts: set[str] = set()
         # ensure_future 的 Task 强引用（事件循环仅持弱引用，防上报协程被 GC 静默消失）
         self._pending_reports: set[asyncio.Task] = set()
 
@@ -143,14 +145,44 @@ class ContainerLivenessMonitor:
                 log.debug("liveness scan 异常（跳过本轮）: %s", e)
             await asyncio.sleep(self._scan_interval)
 
-    async def _scan(self) -> None:
-        containers = await self._deployer.list(label_filter=[f"{LABEL_MANAGED}=true"], all=True)
-        seen: set[str] = set()
+    def _owned_instances(self, containers: list[ContainerSummary]) -> dict[str, ContainerSummary]:
+        owned = {}
+        conflicts = set()
         for summary in containers:
             inst_id = self._instance_id(summary)
             if not inst_id:
                 continue  # 缺 instance 标签的托管容器（非推理实例）不参与
-            seen.add(inst_id)
+            owner = summary.labels.get(LABEL_NODE_ID)
+            if owner != self._node_id or inst_id in owned:
+                if inst_id not in self._conflicts and inst_id not in conflicts:
+                    log.warning(
+                        "实例 %s 归属冲突，跳过监测，请核查容器 %s 的节点标签 %s 和实例 ID（本机 %s）",
+                        inst_id,
+                        summary.name,
+                        owner or "缺失",
+                        self._node_id,
+                    )
+                conflicts.add(inst_id)
+            else:
+                owned[inst_id] = summary
+        for inst_id in conflicts:
+            # 标签发生变化也不能算作容器被删，否则会触发 Manager 自动恢复。
+            self._tracked.discard(inst_id)
+            owned.pop(inst_id, None)
+        self._conflicts = conflicts
+        return owned
+
+    async def _scan(self) -> None:
+        node_id = self._manager_link.node_id
+        if not node_id:
+            return
+        if node_id != self._node_id:
+            self._node_id = node_id
+            self._tracked = _TrackedMap()
+            self._conflicts.clear()
+        containers = await self._deployer.list(label_filter=[f"{LABEL_MANAGED}=true"], all=True)
+        owned = self._owned_instances(containers)
+        for inst_id, summary in owned.items():
             if summary.state == "running":
                 # list 摘要的 State.Status=="running" ⟹ Running=true 且 Restarting=false，
                 # classify 必返 healthy——稳态跳过 inspect（每轮 0 次 daemon 往返）
@@ -161,7 +193,7 @@ class ContainerLivenessMonitor:
                 continue  # inspect 失败（NotFound→gone 由下轮 list 收敛；daemon 抖动）不误报
             self._on_present(inst_id, summary, state)
 
-        for inst_id in self._tracked.keys() - seen:
+        for inst_id in self._tracked.keys() - owned.keys():
             self._on_gone(inst_id)
 
     # ---- 单容器状态机 ----

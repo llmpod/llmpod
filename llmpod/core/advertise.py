@@ -19,8 +19,10 @@
 
 from __future__ import annotations
 
+from ipaddress import IPv6Address
 import re
-from urllib.parse import urlparse
+from typing import Never
+from urllib.parse import ParseResult, urlparse
 
 from llmpod.config.settings import settings
 from llmpod.core.exceptions import ConfigError
@@ -33,7 +35,7 @@ _HTTP_SCHEMES = {"ws": "http", "wss": "https", "http": "http", "https": "https"}
 _UNROUTABLE_HOSTS = frozenset({"0.0.0.0", "::"})
 
 
-def _reject(value: str, reason: str) -> None:
+def _reject(value: str, reason: str) -> Never:
     raise ConfigError(f"LLMPOD_NODE_MANAGER_IP 取值非法（{value!r}）：{reason}")
 
 
@@ -44,6 +46,12 @@ def _check_bare_host(value: str) -> None:
     if "/" in value:
         _reject(value, "不要带路径或斜杠，只填主机名")
     if value.startswith("[") and value.endswith("]"):
+        try:
+            address = IPv6Address(value[1:-1])
+        except ValueError as exc:
+            raise ConfigError("LLMPOD_NODE_MANAGER_IP 方括号内须为 IPv6 地址") from exc
+        if address.scope_id is not None or address.is_unspecified:
+            _reject(value, "IPv6 不能带区域标识或使用未指定地址")
         return  # 带方括号的 IPv6 字面量，唯一合法的含多冒号形态
     if value.count(":") >= 2:
         _reject(value, "IPv6 请加方括号，如 [2001:db8::1]")
@@ -55,18 +63,27 @@ def _check_bare_host(value: str) -> None:
         _reject(value, "主机名只能含字母/数字/点/连字符（IP 与域名都在此集内）")
 
 
-def _check_url(value: str) -> None:
+def _check_url(value: str) -> ParseResult:
     """完整 URL 只认 origin 形态：ws/wss/http/https + host[:port]，不带路径。"""
-    parsed = urlparse(value)
+    if any(char in value for char in "\t\r\n@?#;"):
+        raise ConfigError("LLMPOD_NODE_MANAGER_IP 不允许包含控制字符、用户信息、参数或片段")
+    try:
+        parsed = urlparse(value)
+        port = parsed.port
+    except ValueError as exc:
+        raise ConfigError("LLMPOD_NODE_MANAGER_IP 的主机名或端口不合法") from exc
     if parsed.scheme not in _WS_SCHEMES:
         _reject(value, "完整 URL 的 scheme 只认 ws/wss/http/https")
     if not parsed.netloc:
         _reject(value, "URL 缺主机部分")
     if parsed.path not in ("", "/"):
         _reject(value, "不支持路径前缀（挂在子路径下的反代请改用域名/子域名接入）")
-    host = (parsed.hostname or "").strip("[]").lower()
-    if host in _UNROUTABLE_HOSTS:
-        _reject(value, "0.0.0.0/:: 是监听地址不是对外地址，填本机 IP 或域名")
+    # 模板会直接引用整个 netloc，必须校验原文，不能只检查解析器提取的 hostname。
+    authority = re.fullmatch(r"(\[[^\]]+\]|[^:]+)(?::[0-9]+)?", parsed.netloc)
+    if not authority or port == 0:
+        _reject(value, "主机或端口不合法")
+    _check_bare_host(authority[1])
+    return parsed
 
 
 def _resolve(value: str, schemes: dict[str, str], default_scheme: str) -> tuple[str, str]:
@@ -79,8 +96,7 @@ def _resolve(value: str, schemes: dict[str, str], default_scheme: str) -> tuple[
         _check_bare_host(value)
         scheme, netloc = default_scheme, f"{value}:{settings.webserver_port}"
     else:
-        _check_url(value)
-        parsed = urlparse(value)
+        parsed = _check_url(value)
         scheme, netloc = schemes[parsed.scheme], parsed.netloc
     return scheme, netloc
 
@@ -88,6 +104,8 @@ def _resolve(value: str, schemes: dict[str, str], default_scheme: str) -> tuple[
 def manager_ws_url() -> str:
     """节点回连 Manager 的 WS 地址（渲染进引导脚本 / 节点容器 env）。"""
     scheme, netloc = _resolve(settings.node_manager_ip, _WS_SCHEMES, "ws")
+    if not re.fullmatch(r"/[A-Za-z0-9._~/-]*", settings.manager_ws_path):
+        raise ConfigError("LLMPOD_MANAGER_WS_PATH 须为不含参数或特殊字符的绝对路径")
     return f"{scheme}://{netloc}{settings.manager_ws_path}"
 
 

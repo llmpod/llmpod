@@ -35,10 +35,10 @@ import shlex
 from functools import cache
 from typing import Any, Callable
 
-from llmpod.tunnel.schemas.engine import engine_health_path
+from llmpod.tunnel.schemas.engine import MINDIE_METRICS_OFFSET, engine_health_path
 from llmpod.apps.manager.deployment.engine.base import EngineAdapter
 from llmpod.apps.manager.deployment.schemas import DeviceConfig, EngineConfig, InstanceSpec, Topology
-from llmpod.config.ascend import ASCEND_DRIVER_MOUNTS, ascend_devices
+from llmpod.config.ascend import ASCEND_A3_PATTERN, ASCEND_DRIVER_MOUNTS, ascend_devices
 from llmpod.config.enums import ModelType
 from llmpod.config.operations import OPENAI_CHAT
 from llmpod.core.exceptions import LLMPodValidationError
@@ -195,7 +195,7 @@ def _conf_2xx(instance, port: int, world: int, served: str) -> dict:
             "ipAddress": "0.0.0.0",
             "port": port,
             "managementPort": port + 1,
-            "metricsPort": port + 2,
+            "metricsPort": port + MINDIE_METRICS_OFFSET,
             "allowAllZeroIpListening": True,
             "httpsEnabled": False,
             "interCommTLSEnabled": False,
@@ -256,7 +256,7 @@ def _bootstrap_script(conf: dict, instance: InstanceSpec, engine_version: str | 
             f'sed -i \'s/"torch_dtype": *"bfloat16"/"torch_dtype": "float16"/\' '
             f"{shlex.quote(str(instance.model_path) + '/config.json')} 2>/dev/null || true\n"
         )
-    elif re.search(r"910C|(?:A3|9362|9391)\b", instance.target_gpu_model or "", re.IGNORECASE):
+    elif ASCEND_A3_PATTERN.search(instance.target_gpu_model or ""):
         # A3 在 PRoot 下初始化八个分词进程耗时过长。默认 1000 连接还会创建约 3000 个
         # RunEP 线程，频繁系统调用挤占 PRoot 跟踪进程，导致生成请求超时。
         platform_setup = (
@@ -377,12 +377,11 @@ class MindIEAdapter(EngineAdapter):
         if gpu_arch == "cann":
             # 与 VLLMAdapter 的 cann 分支同构：ascend runtime + /dev/davinci* 直通 +
             # 宿主 driver/dcmi 只读挂载（gpus=None，不走 nvidia device_requests）
-            npu_ids = list(instance.ascend_phy_ids or instance.assigned_gpus or [0])
             return DeviceConfig(
                 runtime="ascend",
                 gpus=None,
                 driver_mounts=ASCEND_DRIVER_MOUNTS,
-                extra_devices=ascend_devices(npu_ids),
+                extra_devices=ascend_devices(instance.ascend_device_ids),
                 privileged=False,
                 cap_add=[],
             )
@@ -396,9 +395,12 @@ class MindIEAdapter(EngineAdapter):
         engine_config: EngineConfig,
         health_timeout_s: int = 600,
     ) -> dict:
-        # 曝全部分配到的 NPU（与 build_device_config 的 davinci 挂载同口径）；npuDeviceIds
-        # 用逻辑重编号（0..world-1），物理选卡由设备直通 + 本变量承担
-        ids = ",".join(str(i) for i in (instance.assigned_gpus or [0]))
+        # Docker 已通过物理号限定挂载。容器内的 CANN 逻辑编号由驱动分配，无需再次过滤。
+        ids = ",".join(str(i) for i in instance.ascend_device_ids)
+        env = {"ASCEND_VISIBLE_DEVICES": ids}
+        if not instance.ascend_phy_ids:
+            # 旧节点沿用原配置。udocker 会在启动前根据本机映射覆盖两个变量。
+            env["ASCEND_RT_VISIBLE_DEVICES"] = ids
         # 只曝设备可见性。绝不能注入 ASCEND_SLOG_PRINT_TO_STDOUT=1：它让 libascend_hal.so
         # 往 stdout 写驱动日志，污染 ATB set_env.sh 的 ABI 探测命令替换（见 _env_sources
         # 注释），误加载 cxx_abi_0 版 libatb.so 导致 warmup 建图 SIGSEGV（容器 134，
@@ -406,10 +408,7 @@ class MindIEAdapter(EngineAdapter):
         # 134 的根因。
         # CANN/mindie 日志走默认文件路径（容器可写层 /root/ascend/log），daemon 的 Python
         # 级错误仍走 stderr 进容器日志，排障能力不降
-        return {
-            "ASCEND_VISIBLE_DEVICES": ids,
-            "ASCEND_RT_VISIBLE_DEVICES": ids,
-        }
+        return env
 
     @classmethod
     def health_check(cls) -> tuple[str, Callable[[Any], bool]]:
@@ -460,7 +459,7 @@ class MindIEAdapter(EngineAdapter):
                 # 派生口避开出厂固定 1026/1027（多实例同用出厂值必撞）；整组三口
                 # 经 service_port_band=3 在端口分配器登记，下一实例主口不会落进 8001/8002
                 "managementPort": port + 1,
-                "metricsPort": port + 2,
+                "metricsPort": port + MINDIE_METRICS_OFFSET,
                 "allowAllZeroIpListening": True,
                 "maxLinkNum": 1000,
                 "httpsEnabled": False,
@@ -507,7 +506,7 @@ class MindIEAdapter(EngineAdapter):
             "BackendConfig": {
                 "backendName": "mindieservice_llm_engine",
                 "modelInstanceNumber": 1,
-                # 逻辑 ID 0..world-1（物理选卡由设备直通 + ASCEND_RT_VISIBLE_DEVICES 承担）
+                # 进程可见设备对应的索引为 0..world-1。
                 "npuDeviceIds": [list(range(world))],
                 "tokenizerProcessNumber": 8,
                 "multiNodesInferEnabled": False,
@@ -595,7 +594,7 @@ class MindIEAdapter(EngineAdapter):
         subs = [
             (f'"port": {port},', '"port": {port},'),
             (f'"managementPort": {port + 1},', '"managementPort": {management_port},'),
-            (f'"metricsPort": {port + 2},', '"metricsPort": {metrics_port},'),
+            (f'"metricsPort": {port + MINDIE_METRICS_OFFSET},', '"metricsPort": {metrics_port},'),
             (f'"worldSize": {len(inst.assigned_gpus or [0])},', '"worldSize": {tp},'),
             (f'"modelName": {served},', '"modelName": "{served_model_name_json}",'),
             (f'"modelWeightPath": {json.dumps(path, ensure_ascii=False)},', '"modelWeightPath": "{model_path_json}",'),
@@ -623,7 +622,7 @@ class MindIEAdapter(EngineAdapter):
         return {
             "tp": str(world),
             "management_port": str(port + 1),
-            "metrics_port": str(port + 2),
+            "metrics_port": str(port + MINDIE_METRICS_OFFSET),
             "device_ids": ",".join(str(i) for i in range(world)),
             # 去掉外层引号：模板里已自带 `"…"`，值只需内容层的转义
             "served_model_name_json": _json_escape(inst.served_model_name or inst.model_path),

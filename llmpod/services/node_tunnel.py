@@ -1,6 +1,7 @@
 """Data tunnel address, operational state and online status."""
 
 import asyncio
+import time
 from enum import Enum, auto
 from urllib.parse import urlsplit
 
@@ -45,6 +46,10 @@ def status_key(node_id):
     return f"llmpod:tunnel:v1:status:{node_id}"
 
 
+def status_value(status: str) -> str:
+    return f"{status}|{int(time.time())}"
+
+
 class TunnelState(Enum):
     ACTIVE = auto()
     DRAIN = auto()
@@ -74,4 +79,7 @@ async def enrich_tunnel_status(nodes):
     except Exception:
         states = [None] * len(tunnels)
     for node, state in zip(tunnels, states):
-        node.tunnel_status = state or "unknown"
+        # Older gateways only wrote online/offline. Redis TTL still determines freshness.
+        status, _, observed = (state or "").partition("|")
+        node.tunnel_status = status if status in {"online", "offline"} else "unknown"
+        node.tunnel_observed_at = int(observed) if observed.isdecimal() and len(observed) <= 12 else None

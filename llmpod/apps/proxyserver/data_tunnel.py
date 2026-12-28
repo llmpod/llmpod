@@ -10,6 +10,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from functools import lru_cache
+from typing import Literal
 
 import httpx
 from fastapi import WebSocket, WebSocketDisconnect
@@ -18,8 +19,15 @@ from h2.exceptions import H2Error
 from llmpod.apps.proxyserver.snapshot import EngineTarget
 from llmpod.core.node_auth import authenticate_node_headers, read_node_token
 from llmpod.db import get_redis
-from llmpod.services.node_tunnel import TunnelState, status_key, tunnel_state
-from llmpod.tunnel.h2_session import DRAIN_TIMEOUT_SECONDS, Session, TunnelBusy, TunnelDisconnected, Unavailable
+from llmpod.services.node_tunnel import TunnelState, status_key, status_value, tunnel_state
+from llmpod.tunnel.h2_session import (
+    DRAIN_TIMEOUT_SECONDS,
+    BufferBudget,
+    Session,
+    TunnelBusy,
+    TunnelDisconnected,
+    Unavailable,
+)
 
 log = logging.getLogger(__name__)
 _MAX_PENDING_PROBES = 16
@@ -100,11 +108,23 @@ class Probe:
     due: float = 0
     last_success: float | None = None
     reason: type[Exception] | None = None
+    failure_scope: Literal["capacity", "session", "engine"] | None = None
+    recovered_at: float | None = None
+
+    def success(self):
+        self.last_success = time.monotonic()
+        if self.reason is not None:
+            self.recovered_at = self.last_success
+        self.healthy = True
+        self.failures = 0
+        self.reason = None
+        self.failure_scope = None
 
 
 class DataTunnels:
     def __init__(self, cfg):
         self.cfg = cfg
+        self.buffer_budget = BufferBudget(cfg.tunnel_buffer_budget_mib * 1024**2)
         self.active = set()
         self.active_probes = set()
         self.sessions: dict[str, Session] = {}
@@ -135,8 +155,7 @@ class DataTunnels:
         # Never reopen a suspended target based on a stale in-flight response.
         state = self.probes.get(engine)
         if state and state.healthy and state.session is self.session(engine):
-            state.last_success = time.monotonic()
-            state.failures = 0
+            state.success()
             state.due = state.last_success + self.cfg.engine_probe_interval
 
     def client(self, engine, timeout, *, probe=False):
@@ -235,9 +254,9 @@ class DataTunnels:
 
     async def _probe(self, target, state, direct):
         started = time.monotonic()
-        client = direct
-        if state.session:
-            client = self.client(target, self.cfg.engine_probe_timeout, probe=True)
+        tracked = self.probes.get(target) is state
+        client = direct if state.session is None else self.client(target, self.cfg.engine_probe_timeout, probe=True)
+        failure = None
         try:
             url = httpx.URL(target.base).copy_with(path=target.health_path, query=None)
             async with asyncio.timeout(self.cfg.engine_probe_timeout):
@@ -245,29 +264,37 @@ class DataTunnels:
                     resp.raise_for_status()
                     if resp.status_code != 200:
                         raise ValueError("unexpected health status")
-            if not state.healthy:
-                log.info("引擎探测通过 instance=%s", target.instance_id)
-            state.healthy = True
-            state.failures = 0
-            state.reason = None
-            state.last_success = time.monotonic()
-        except (Unavailable, TunnelDisconnected, httpx.PoolTimeout) as exc:
-            state.reason = type(exc)
         except Exception as exc:
-            if state.last_success and state.last_success > started:
-                return
-            state.failures += 1
-            state.reason = type(exc)
-            if state.failures >= self.cfg.engine_probe_failures and state.healthy:
-                state.healthy = False
-                log.warning("暂停向引擎转发请求 instance=%s reason=%s", target.instance_id, state.reason.__name__)
+            failure = exc
         finally:
             if client is not direct:
                 await client.aclose()
-            interval = self.cfg.engine_probe_interval
-            if state.failures:
-                interval = min(interval, 2 ** min(6, state.failures - 1))
-            state.due = time.monotonic() + interval * random.uniform(0.9, 1.1)
+
+        # Independent probes for unbound voice deletion are not in self.probes.
+        if state.session is not self.session(target) or (tracked and self.probes.get(target) is not state):
+            return None
+        if failure is None:
+            if not state.healthy:
+                log.info("引擎探测通过 instance=%s", target.instance_id)
+            state.success()
+        elif state.last_success and state.last_success > started:
+            return state
+        else:
+            state.reason = type(failure)
+            if isinstance(failure, (TunnelBusy, httpx.PoolTimeout)):
+                state.failure_scope = "capacity"
+            elif isinstance(failure, (Unavailable, TunnelDisconnected)):
+                state.failure_scope = "session"
+            else:
+                state.failure_scope = "engine"
+                state.failures += 1
+                if state.failures >= self.cfg.engine_probe_failures and state.healthy:
+                    state.healthy = False
+                    log.warning("暂停向引擎转发请求 instance=%s reason=%s", target.instance_id, state.reason.__name__)
+        interval = self.cfg.engine_probe_interval
+        if state.failures:
+            interval = min(interval, 2 ** min(6, state.failures - 1))
+        state.due = time.monotonic() + interval * random.uniform(0.9, 1.1)
         return state
 
     async def serve(self, ws: WebSocket):
@@ -290,6 +317,7 @@ class DataTunnels:
             ws.receive_bytes,
             ws.send_bytes,
             active=self.active,
+            buffer_budget=self.buffer_budget,
             active_probes=self.active_probes,
             limit=self.cfg.tunnel_max_streams,
             node_limit=self.cfg.tunnel_node_max_streams,
@@ -314,7 +342,7 @@ class DataTunnels:
                 # 在线标记仅供管理台展示。
                 try:
                     async with asyncio.timeout(3):
-                        await get_redis().set(status_key(node), "online", ex=25)
+                        await get_redis().set(status_key(node), status_value("online"), ex=25)
                 except Exception as exc:
                     log.warning("隧道在线状态上报失败 node=%s reason=%s", node, type(exc).__name__)
                 done, _ = await asyncio.wait({reader}, timeout=_RECHECK_SECONDS)
@@ -345,6 +373,6 @@ class DataTunnels:
                 self.wake.set()
                 with suppress(Exception):
                     async with asyncio.timeout(1):
-                        await get_redis().set(status_key(node), "offline", ex=25)
+                        await get_redis().set(status_key(node), status_value("offline"), ex=25)
             with suppress(RuntimeError, WebSocketDisconnect):
                 await ws.close()

@@ -28,7 +28,7 @@ import subprocess
 from llmpod.apps.node.collectors.gpu import dcmi
 from llmpod.apps.node.collectors.gpu.base import GpuCollectorBase
 from llmpod.apps.node.collectors.gpu.probe import device_nodes
-from llmpod.config.ascend import ascend_chip_name
+from llmpod.config.ascend import ASCEND_A3_PATTERN, ascend_chip_name
 from llmpod.config.settings import settings
 from llmpod.tunnel.schemas.system import GpuInfo
 
@@ -97,7 +97,7 @@ _SOC_NORMALIZE = [
     (re.compile(r"310P\d*", re.IGNORECASE), "310p"),
     (re.compile(r"910B\d*", re.IGNORECASE), "910b"),
     (re.compile(r"910A\d*", re.IGNORECASE), "910a"),
-    (re.compile(r"(?:910C\d*|A3|9362|9391)\b", re.IGNORECASE), "a3"),
+    (ASCEND_A3_PATTERN, "a3"),
 ]
 
 
@@ -338,8 +338,10 @@ class AscendCollector(GpuCollectorBase):
                     return mapping[card, chip][1]
                 if not mapping and len(card_ids) == count == 1:
                     nodes = device_nodes(_DAVINCI_NODE_PATTERNS)
-                    if len(nodes) == 1 and (single := re.fullmatch(r"/dev/davinci(\d+)", nodes[0])):
-                        return int(single[1])
+                    if len(nodes) == 1:
+                        match = re.fullmatch(r"/dev/davinci(\d+)", nodes[0])
+                        if match:
+                            return int(match[1])
                 raise
 
         gpus: list[GpuInfo] = []

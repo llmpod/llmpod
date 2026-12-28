@@ -1,5 +1,9 @@
 """昇腾部署的标准设备与驱动路径。"""
 
+import re
+
+ASCEND_A3_PATTERN = re.compile(r"(?:910C\d*|A3|9362|9391)\b", re.IGNORECASE)
+
 
 def ascend_chip_name(name: str, variant: str) -> str:
     """部分 910 驱动只在 NPU Name 给出具体型号。"""

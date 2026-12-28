@@ -144,6 +144,7 @@ class NodeReport(BaseModel):
     # ---- 版本：node 运行的 llmpod.__version__（$hello/$heartbeat 均带；
     # manager 比对自身版本得到 version_status，升级联动以此为准）----
     version: str = ""
+    rollback_versions: tuple[str, ...] = ()  # 本节点已回滚的版本，仅阻止自动提议
     # ---- NodeService.info() 额外字段（RPC 按需查询时附加，心跳不填）----
     node_id: str | None = None
     started: float | None = None

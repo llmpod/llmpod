@@ -18,7 +18,7 @@ from llmpod.apps.proxyserver.request_logger import RequestLogger
 from llmpod.apps.proxyserver.routing.selector import EndpointSelector
 from llmpod.apps.proxyserver.snapshot import EngineTarget, RouteEntry, RouteTarget
 from llmpod.config.operations import OPENAI_CHAT
-from llmpod.tunnel.h2_session import TunnelBusy, TunnelDisconnected, Unavailable
+from llmpod.tunnel.h2_session import Session, TunnelBusy, TunnelDisconnected, Unavailable
 
 
 def _route(with_backup):
@@ -94,3 +94,116 @@ async def test_tunnel_failover_and_accounting(tmp_path, error, with_backup, retr
     assert row.http_status == logged_status
     assert row.retry_count == retries
     assert row.endpoint_id == (10 if retries else 11)
+
+
+@pytest.mark.parametrize(
+    "cause, expected",
+    [
+        ("draining", TunnelBusy),
+        ("pool", TunnelBusy),
+        ("connect", httpx.ConnectError),
+        ("timeout", httpx.ReadTimeout),
+        ("unknown", httpx.RemoteProtocolError),
+        ("after-headers", httpx.RemoteProtocolError),
+    ],
+)
+async def test_node_failure_crosses_wire_without_replaying_uncertain_requests(cause, expected):
+    """网关已经发出请求，节点先进入排空或转发时出错。使用真实 h2 编解码。"""
+    to_node, to_proxy = asyncio.Queue(), asyncio.Queue()
+
+    async def engine(stream):
+        if cause == "after-headers":
+            await stream.start_response([(b":status", b"200")])
+            stream.session.conn.reset_stream(stream.sid, error_code=7)
+            await stream.session.flush()
+            return
+        raise {"pool": httpx.PoolTimeout, "connect": httpx.ConnectError, "timeout": httpx.ReadTimeout}.get(
+            cause, RuntimeError
+        )("engine failed")
+
+    handler = AsyncMock(side_effect=engine)
+    proxy = Session(to_proxy.get, to_node.put)
+    node = Session(to_node.get, to_proxy.put, handler)
+    tasks = [asyncio.create_task(session.run()) for session in (proxy, node)]
+    try:
+        async with asyncio.timeout(3):
+            await asyncio.gather(proxy.ready.wait(), node.ready.wait())
+            node.draining = cause == "draining"
+            with pytest.raises(expected) as failed:
+                response = await proxy.request(httpx.Request("POST", "http://engine/chat", content=b"{}"), "head")
+                try:
+                    await response.aread()
+                finally:
+                    await response.aclose()
+            assert type(failed.value) is expected
+            assert handler.await_count == int(not node.draining)
+            assert not proxy.active
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def test_runtime_selector_uses_injected_proxy_settings():
+    from llmpod.config.settings import Settings
+
+    cfg = Settings(_env_file=None, upstream_failure_threshold=1, upstream_cooldown_seconds=20, affinity_enabled=True)
+    runtime = ProxyRuntime(cfg)
+    assert runtime.selector.affinity_enabled
+    target = _route(True).targets[1]
+    assert runtime.selector.select((target,))
+    runtime.selector.report_failure(target.endpoint_id, cooldown=True)
+    assert runtime.selector.select((target,)) is None
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_temporary_client_closes_independently_of_responses_stream(monkeypatch, cancel):
+    from llmpod.config.operations import OPENAI_RESPONSES
+
+    runtime = ProxyRuntime()
+    runtime.logger = None
+    entry = _route(False)
+    primary = entry.targets[0]
+    released = asyncio.Event()
+
+    class Body(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'event: response.created\ndata: {"type":"response.created","response":{"model":"s"}}\n\n'
+            yield b'event: response.completed\ndata: {"type":"response.completed","response":{"status":"completed"}}\n\n'
+
+        async def aclose(self):
+            released.set()
+
+    session = SimpleNamespace(draining=False, ready=asyncio.Event())
+    session.ready.set()
+    session.request = AsyncMock(
+        return_value=httpx.Response(200, stream=Body(), headers={"content-type": "text/event-stream"})
+    )
+    runtime.tunnels.sessions[primary.engine.node_id] = session
+    runtime.tunnels.probes[primary.engine] = Probe(session, True)
+    temp = runtime.tunnels.client(primary.engine, 10)
+    monkeypatch.setattr(runtime.tunnels, "client", lambda *_: temp)
+    async with httpx.AsyncClient() as direct:
+        response = await _forward_with_failover(
+            runtime=runtime,
+            redis=None,
+            ctx=ApiKeyContext(1, None, frozenset({"m1"}), None, None, None, {}),
+            entry=entry,
+            held=None,
+            reserved=None,
+            adapter=ADAPTERS[OPENAI_RESPONSES],
+            body={"model": "m1", "input": "hi", "stream": True},
+            operation=OPENAI_RESPONSES,
+            request_id="req",
+            start=time.monotonic(),
+            get_client=lambda *_: direct,
+            passthrough_headers=None,
+        )
+        assert temp.is_closed and not direct.is_closed
+        assert not released.is_set()
+        assert b"response.created" in await anext(response.body_iterator)
+        if cancel:
+            await response.body_iterator.aclose()
+        else:
+            assert b"response.completed" in b"".join([part async for part in response.body_iterator])
+        assert released.is_set()

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -188,7 +189,7 @@ def env(tmp_path, monkeypatch):
     db = data / "node_tasks.db"
     db.write_bytes(b"sqlite-bytes")
     monkeypatch.setenv("LLMPOD_NODE_CONTAINER_NAME", "llmpod-node")
-    settings = Settings(node_task_db=str(db))
+    settings = Settings(_env_file=None, node_task_db=str(db), node_id="node-x", node_id_file=str(data / "node_id"))
     return {"data": data, "db": db, "settings": settings}
 
 
@@ -340,6 +341,66 @@ class TestDance:
         assert not calls
         assert not (env["data"] / up.STATE_FILE).exists()
         assert not u._snapshot_path().exists()
+        await u.handle_upgrade({"target_version": "99.0.0", "image_ref": "reg.local/a:1", "auto": True})
+        assert cli.pulled == ["reg.local/a:1", "reg.local/a:1"]
+
+    @pytest.mark.parametrize("first_auto", [True, False])
+    async def test_rollback_blocks_only_auto_for_same_node_and_version(self, env, agent, monkeypatch, first_auto):
+        # 首次注册的节点只将身份写入文件，进程内 settings 仍为空。
+        env["settings"].node_id = ""
+        (env["data"] / "node_id").write_text("node-x")
+        cli = self._base_cli()
+        u, calls = _make_upgrader(env, agent, cli, monkeypatch)
+        monkeypatch.setattr(up, "READY_TIMEOUT_SECONDS", 0)
+        proposal = {"target_version": "99.0.0", "image_ref": "reg.local/a:1"}
+        auto = {**proposal, "auto": True}
+        await u.handle_upgrade(auto if first_auto else proposal)
+        assert len(cli.created) == 1 and calls == ["suspend", "resume"]
+        await u.handle_upgrade(auto)
+        assert len(cli.created) == 1 and not u.busy
+
+        restarted, _ = _make_upgrader(env, agent)
+        await restarted.handle_upgrade(auto)
+        assert len(cli.created) == 1
+        await restarted.handle_upgrade(proposal)
+        await restarted.handle_upgrade(auto)
+        assert len(cli.created) == 2
+        await restarted.handle_upgrade({**auto, "target_version": "99.0.1"})
+        assert len(cli.created) == 3
+        await restarted.handle_upgrade(auto)
+        assert len(cli.created) == 3
+        env["settings"].node_id = "node-y"
+        await restarted.handle_upgrade(auto)
+        assert len(cli.created) == 4
+
+    async def test_rollback_survives_record_write_error(self, env, agent, monkeypatch):
+        cli = self._base_cli()
+        u, calls = _make_upgrader(env, agent, cli, monkeypatch)
+        monkeypatch.setattr(up, "READY_TIMEOUT_SECONDS", 0)
+        auto = {"target_version": "99.0.0", "image_ref": "reg.local/a:1", "auto": True}
+
+        def fail_write(path, records):
+            raise OSError("disk full")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(up, "save_rollbacks", fail_write)
+            await u.handle_upgrade(auto)
+        assert cli.containers.get("llmpod-node").id == "id-llmpod-node"
+        assert calls == ["suspend", "resume"]
+        await u.handle_upgrade(auto)
+        await up.NodeUpgrader(env["settings"]).handle_upgrade(auto)
+        assert len(cli.created) == 1
+
+    async def test_unreadable_rollback_history_stops_auto_but_permits_manual(self, env, agent, monkeypatch):
+        (env["data"] / "upgrade-rollbacks.json").write_text("not json")
+        u, _ = _make_upgrader(env, agent)
+        dance = AsyncMock(return_value=None)
+        monkeypatch.setattr(u, "_dance", dance)
+        proposal = {"target_version": "99.0.0", "image_ref": "reg.local/a:1"}
+        await u.handle_upgrade({**proposal, "auto": True})
+        dance.assert_not_awaited()
+        await u.handle_upgrade(proposal)
+        dance.assert_awaited_once_with("99.0.0", "reg.local/a:1")
 
     async def test_drain_after_pull_before_suspending_tasks(self, env, agent, monkeypatch):
         cli = self._base_cli()
@@ -551,6 +612,8 @@ class TestDance:
         # 已完成的回滚步骤照做：新容器删了、老容器 rename 回原名
         assert cli.find("new-id-llmpod-node").removed is True
         assert cli.find("id-llmpod-node").name == "llmpod-node"
+        await u.handle_upgrade({"target_version": "99.0.0", "image_ref": "reg.local/a:1", "auto": True})
+        assert len(cli.created) == 1
 
     async def test_success_rm_failure_still_exits(self, env, agent, monkeypatch, no_exit):
         """成功路径 rm -f 自己失败也要硬退出：落兜底会让老容器退出维护、与新
@@ -720,13 +783,25 @@ class TestBootRecovery:
         half = cli.add(FakeContainer("llmpod-node", cid="new-id-llmpod-node"))  # 半成品占原名
         u = up.NodeUpgrader(env["settings"])
         monkeypatch.setattr(up, "get_docker_client", lambda: cli)
-        monkeypatch.setattr(up, "READY_TIMEOUT_SECONDS", 0.05)
-        state = {"phase": "started", "target": "9", "image_ref": "r", "new_id": half.id, "token": "tok-1", "ts": 1.0}
+        monkeypatch.setattr(up, "READY_TIMEOUT_SECONDS", 0)
+        state = {
+            "phase": "started",
+            "target": "99.0.0",
+            "image_ref": "r",
+            "new_id": half.id,
+            "token": "tok-1",
+            "ts": 1.0,
+        }
         (env["data"] / up.STATE_FILE).write_text(json.dumps(state))
         assert await u.recover_on_boot() is True
         assert half.removed is True
         assert old.name == "llmpod-node"
         assert not (env["data"] / up.STATE_FILE).exists()
+        restarted = up.NodeUpgrader(env["settings"])
+        retry = AsyncMock(return_value=None)
+        monkeypatch.setattr(restarted, "_dance", retry)
+        await restarted.handle_upgrade({"target_version": "99.0.0", "image_ref": "reg.local/a:1", "auto": True})
+        retry.assert_not_awaited()
 
     async def test_old_container_new_ready_self_removes(self, env, monkeypatch, no_exit):
         """started 相位 + 新容器已写 fresh marker → 老容器功成身退（rm -f self）。"""
@@ -754,6 +829,21 @@ class TestBootRecovery:
         assert old.removed is True
         assert new.removed is False
         assert no_exit == [0]
+        assert not (env["data"] / "upgrade-rollbacks.json").exists()
+
+    async def test_same_container_name_different_node_does_not_inherit_rollback(self, env, monkeypatch):
+        u = up.NodeUpgrader(env["settings"])
+        u._write_state("started", "99.0.0", "reg.local/a:1", "new-id", 1.0, "tok-1")
+        u._make_snapshot()
+        env["settings"].node_id = "node-y"
+        env["db"].write_bytes(b"new-node-db")
+        cli = FakeDockerClient()
+        cli.add(FakeContainer("llmpod-node", cid=_MY_ID))
+        _wire_self_id(monkeypatch, _MY_ID)
+        monkeypatch.setattr(up, "get_docker_client", lambda: cli)
+        assert await up.NodeUpgrader(env["settings"]).recover_on_boot() is False
+        assert env["db"].read_bytes() == b"new-node-db"
+        assert not (env["data"] / "upgrade-rollbacks.json").exists()
 
     async def test_stale_state_from_previous_node_only_cleared(self, env, monkeypatch):
         """前任节点漏清的状态（token 不匹配 + 名下都不是自己，典型=复用数据卷重装）

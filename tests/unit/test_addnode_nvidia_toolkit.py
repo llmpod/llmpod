@@ -333,3 +333,11 @@ def test_switch_to_tunnel_in_terminal(tmp_path):
     run = next(call for call in calls if call.startswith("run -d"))
     assert "LLMPOD_NODE_NETWORK_MODE=tunnel" in run
     assert "LLMPOD_NODE_BOOTSTRAP_TOKEN=alternate-test-token" in run
+
+
+def test_cancel_before_configuring_docker_runtime(tmp_path):
+    if not shutil.which("script"):
+        pytest.skip("需要 script 命令模拟终端")
+    result, calls = _run_bootstrap(tmp_path, gpu_works=True, prompt_input="q")
+    assert result.returncode != 0
+    assert not any(call.startswith(("info --format", "run ", "pull ")) for call in calls)

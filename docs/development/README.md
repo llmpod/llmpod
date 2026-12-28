@@ -75,6 +75,8 @@ make dev-proxy
 | --- | --- |
 | `make test` | 运行后端测试 |
 | `make test-e2e` | 创建独立 Docker 测试栈并运行端到端测试 |
+| `make test-tunnel-processes` | 验证控制连接重连时数据隧道仍可用 |
+| `make test-udocker-e2e NODE_DIST=/tmp/node-dist` | 验证 [udocker 发行包](../../scripts/udocker/README.md)的安装、升级和回滚 |
 | `make lint` | 运行后端 Ruff 检查 |
 | `make deps-down` | 停止本地 PostgreSQL / Redis，保留数据卷 |
 

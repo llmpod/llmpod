@@ -16,8 +16,22 @@ from llmpod.core.async_cleanup import finish_cleanup
 from llmpod.core.engine_http import EngineBody, EngineHTTPClient
 from llmpod.core.node_auth import node_headers
 from llmpod.tunnel.contract import EngineService
-from llmpod.tunnel.h2_session import DRAIN_TIMEOUT_SECONDS, MAX_MESSAGE, MAX_STREAMS, REQUEST_HEADERS, Session, Stream
-from llmpod.tunnel.schemas.engine import EngineRequest, EngineResponse, engine_health_path
+from llmpod.tunnel.h2_session import (
+    DRAIN_TIMEOUT_SECONDS,
+    MAX_MESSAGE,
+    MAX_STREAMS,
+    REQUEST_HEADERS,
+    Session,
+    Stream,
+    TunnelBadRequest,
+)
+from llmpod.tunnel.schemas.engine import (
+    AUDIO_RESPONSE_HEADERS,
+    MINDIE_METRICS_OFFSET,
+    EngineRequest,
+    EngineResponse,
+    engine_health_path,
+)
 from llmpod.tunnel.schemas.system import DATA_TUNNEL_VERSION
 from llmpod.utils.docker_naming import (
     LABEL_ENGINE_PORT,
@@ -52,10 +66,7 @@ _RESPONSE_HEADERS = {
     b"content-disposition",
     b"retry-after",
     b"x-request-id",
-    b"x-audio-truncated",
-    b"x-vllm-omni-input-tokens",
-    b"x-vllm-omni-output-tokens",
-    b"x-vllm-omni-total-tokens",
+    *(name.encode("ascii") for name in AUDIO_RESPONSE_HEADERS),
 }
 _MAX_CONTROL_BYTES = 1024 * 1024
 _CONTROL_SLOTS = 4
@@ -74,7 +85,7 @@ class LocalEngine:
     kind: str
 
     def url(self, path: str) -> str:
-        port = self.port + (2 if self.kind == "mindie" and path == "/metrics" else 0)
+        port = self.port + (MINDIE_METRICS_OFFSET if self.kind == "mindie" and path == "/metrics" else 0)
         return f"http://127.0.0.1:{port}{path}"
 
     @property
@@ -183,7 +194,7 @@ class EngineProxyService:
             or (method == "DELETE" and re.fullmatch(r"/v1/audio/voices/[\w-]{1,128}", path))
         )
         if not valid:
-            raise ValueError("数据通道禁止该操作")
+            raise TunnelBadRequest("数据通道禁止该操作")
         engine = await self.resolve(instance_id)
         forwarded = [(k, v) for k, v in stream.headers if k in REQUEST_HEADERS]
         content = None
@@ -236,14 +247,8 @@ class ControlAdapter(EngineService):
     async def request(self, request: EngineRequest) -> EngineResponse:
         async with asyncio.timeout(5), self.slots:
             engine = await self.proxy.resolve(request.instance_id)
-            method, path = {
-                "health": ("GET", engine.health_path),
-                "models": ("GET", "/v1/models"),
-                "metrics": ("GET", "/metrics"),
-                "sleep": ("POST", "/sleep"),
-                "wake_up": ("POST", "/wake_up"),
-            }[request.operation]
-            async with self.proxy.request(engine, method, path, headers={"accept-encoding": "identity"}) as resp:
+            path = {"health": engine.health_path, "models": "/v1/models", "metrics": "/metrics"}[request.operation]
+            async with self.proxy.request(engine, "GET", path, headers={"accept-encoding": "identity"}) as resp:
                 data = bytearray()
                 async for block in resp.aiter_bytes():
                     if len(data) + len(block) > _MAX_CONTROL_BYTES:

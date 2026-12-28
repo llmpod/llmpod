@@ -222,11 +222,15 @@ async def sync_gpus(node_id: str, gpus: list[GpuInfo], db: AsyncSession):
         # 否则会把 soc_model 挤掉（本函数是 spec 的唯一写点，不做键级合并）。
         # None 与空串都不落键：昇腾芯片名取不到时 soc_model 是空串，要保持「无意义的值
         # 不落键」的原语义；hip_index 为 0 是有效值，照常保留
-        spec = {
-            key: value
-            for key in ("soc_model", "render_node", "hip_index", "ascend_phy_id")
-            if (value := getattr(gpu_info, key)) not in (None, "")
-        }
+        spec: dict[str, str | int] = {}
+        if gpu_info.soc_model:
+            spec["soc_model"] = gpu_info.soc_model
+        if gpu_info.render_node:
+            spec["render_node"] = gpu_info.render_node
+        if gpu_info.hip_index is not None:
+            spec["hip_index"] = gpu_info.hip_index
+        if gpu_info.ascend_phy_id is not None:
+            spec["ascend_phy_id"] = gpu_info.ascend_phy_id
 
         existing = existing_by_uuid.get(gpu_uuid)
 
@@ -419,8 +423,10 @@ def enrich_nodes_runtime(nodes: list[Node]) -> list[Node]:
         n.control_online = live is not None if node_hub is not None else None
         n.upgrade_message = live.upgrade_message if live else None
         n.tunnel_error = None
-        if n.network_mode == "tunnel" and live and live.info and not live.info.supports_data_tunnel:
-            n.tunnel_error = TUNNEL_VERSION_ERROR
+        if n.network_mode == "tunnel" and live:
+            n.tunnel_error = live.tunnel_error
+            if live.info and not live.info.supports_data_tunnel:
+                n.tunnel_error = TUNNEL_VERSION_ERROR
         runtime: dict = {}
 
         # 系统实时（CPU / 内存 / 磁盘）
@@ -573,7 +579,7 @@ async def set_node_tombstone(node_id: str) -> None:
         log.warning("注销标记写入失败（Redis 不可用）：node %s 重连可能复活", node_id)
 
 
-async def udocker_deployments(node: Node, db: AsyncSession) -> list[str]:
+async def udocker_deployments(db: AsyncSession, node: Node) -> list[str]:
     """停止的实例、多机分片和未调度的显式选卡均保留节点引用。"""
     if "udocker" not in (node.capabilities or []):
         return []
@@ -630,7 +636,7 @@ async def decommission_node(node_id: str, db: AsyncSession, *, force: bool = Fal
         return await _force_remove_node(node, db)
 
     is_native = "udocker" in (node.capabilities or [])
-    deployments = await udocker_deployments(node, db)
+    deployments = await udocker_deployments(db, node)
     if deployments:
         raise Conflict(f"节点仍关联部署「{'、'.join(deployments)}」，请先删除或迁移部署后再注销")
 

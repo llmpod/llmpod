@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Sequence
-from typing import Self
+from typing import Literal, Self
 
 from pydantic import BaseModel, Field
 
@@ -105,6 +105,7 @@ class BootstrapNodeParams(BaseModel):
     def from_raw(
         cls,
         *,
+        deployer: Literal["docker", "udocker", "auto"] = "docker",
         node_ip: str | None = None,
         container_name: str | None = None,
         data_volume: str | None = None,
@@ -118,6 +119,17 @@ class BootstrapNodeParams(BaseModel):
         环境不合法，脚本会拒绝继续，自动化装机必须在引导命令带 node_ip）。
         （node_ip 对外命名；落进容器是 env LLMPOD_NODE_ADVERTISE_IP，内部命名沿用既有配置）
         """
+        # 显式选择 udocker 时，容器和挂载由外层平台分配。auto 仍可在终端选择 Docker。
+        if deployer == "udocker" and (
+            container_name is not None
+            or data_volume is not None
+            or model_host_dir is not None
+            or extra_mounts is not None
+            or image is not None
+        ):
+            raise LLMPodValidationError(
+                "udocker 安装不支持 container_name / data_volume / model_host_dir / extra_mounts / image"
+            )
         p = cls(
             node_ip=(node_ip or "").strip(),
             container_name=container_name or DEFAULT_CONTAINER_NAME,

@@ -2,15 +2,18 @@
 
 udocker Node 支持 Linux x86_64 和 ARM64（aarch64），以普通用户连接现有 Manager。安装脚本会自动选择本机运行环境。推理镜像也需要提供对应架构，并满足设备和驱动要求。外层容器平台分配 GPU 和持久卷，模型可以通过只读卷挂载。以下命令使用 Ubuntu 24.04 amd64。
 
-安装方式与接入模式可以独立选择。默认直连要求网关能访问节点的推理端口。若算力容器位于 NAT 后，可选择[隧道接入](deployment.md)，节点将主动连接管理端的 `/ws/node` 和网关的 `/ws/tunnel`。首次注册后沿用原接入模式。
+默认直连要求网关能访问节点的推理端口。节点位于 NAT 后时，可选择[隧道接入](deployment.md#4-选择节点接入模式)。已登记的节点恢复时沿用原接入模式。
 
 ## 在 Web 添加节点
 
 1. 准备可写且可执行的持久目录（默认 `/opt/llmpod`），保证 `src` 与 `tmp` 在同一文件系统。平台应提供 Bash、curl、可信 CA、tar、gzip、sha256sum、flock、realpath、df 和 awk。纯 Ubuntu 镜像可能缺少 curl 和证书。无需预装 Python、udocker、Docker 或 systemd。首次安装也可用 `LLMPOD_HOME` 指定其他持久路径，后续请保持绝对路径不变。
-2. 确认节点能通过 HTTPS 下载与 Manager 版本匹配的节点包。如果使用[自建节点包下载目录](../../scripts/udocker/README.md#自建节点包下载目录)，可在节点环境中通过 `LLMPOD_NODE_RELEASE_CA` 指定私有 CA 文件。正式环境的管理端引导链接也应使用 HTTPS。
-3. 在节点列表选择集群与接入模式。将生成的命令整行复制到 root 或普通用户终端运行。在目标终端选择 udocker，用 ↑↓ 选中节点名称、接入模式、安装目录、镜像目录或模型目录，按 `u` 原位修改，回车保存。确认配置后选择互联 IP，再回车安装。隧道模式下多机 PP 仍需各节点通过该 IP 互通。命令内有短期凭据，请勿公开。首次引导脚本下载并校验源码与运行环境，写入权限为 0600 的 `.env`，在独立会话中启动 Node 并返回终端。首次下载失败时，用原账号和相同目录重新执行即可。令牌过期后请重新生成命令。已登记节点沿用原身份，仅补齐缺失的目录配置。
-4. 在 Web 确认节点上线，关闭终端后再次确认心跳持续更新。启动命令打印的 PID 仅代表后台进程已创建。日志位于实际安装目录的 `logs/node.log`。平台若在退出登录时清理整个会话下的所有进程，后台 Node 也会停止。
-5. 使用 API 时，向 `POST /api/v1/admin/nodes/bootstrap-token` 提交 `{"cluster_id":1,"deployer":"udocker","network_mode":"tunnel"}` 即可签发隧道节点的安装命令。省略 `network_mode` 时默认直连，Web 生成 `deployer=auto` 通用命令。API 省略 `deployer` 时默认使用 Docker。udocker 安装不接受 `container_name` / `data_volume` / `model_host_dir` / `extra_mounts` / `image`，这些参数会被拒绝。额外挂载、GPU 和模型目录由外层容器平台分配。模型默认保存到 `$LLMPOD_HOME/models`。外部模型卷可在引导命令的环境中设置 `LLMPOD_MODEL_STORE_DIR`，安装脚本会把它写入 `.env`，之后执行 `llmpod-node start` 无需重复设置。安装脚本把 Manager 的集群模型根目录写入 `LLMPOD_UDOCKER_MODEL_ROOT`，默认是 `/data/models`。下载、磁盘预检、探测和删除都使用节点上的实际目录，推理引擎通过挂载访问集群路径。
+2. 确认节点可通过 HTTPS 下载节点包。使用私有源或私有 CA 时，参见[自建节点包下载目录](../../scripts/udocker/README.md#自建节点包下载目录)。
+3. 在节点列表选择集群和接入模式，将安装命令复制到目标终端执行。命令含引导令牌，请勿公开。选择 udocker，核对目录和互联 IPv4 地址。多机推理要求节点间能通过该地址互访。
+4. 在 Web 确认节点上线。安装中断后，用原账号在原目录重试。令牌过期时重新生成命令。关闭终端后若节点离线，检查平台是否清理了后台进程。
+
+通过 API 签发隧道安装命令时，向 `POST /api/v1/admin/nodes/bootstrap-token` 提交 `{"cluster_id":1,"deployer":"udocker","network_mode":"tunnel"}`。无人值守安装需通过 `node_ip` 或 `LLMPOD_NODE_ADVERTISE_IP` 指定互联 IPv4 地址。
+
+GPU 和挂载目录由外层容器提供，安装命令不接受 Docker 专用参数。模型默认存放在 `$LLMPOD_HOME/models`，使用外部模型卷时在安装前设置 `LLMPOD_MODEL_STORE_DIR`。
 
 ## 安装身份与目录
 
@@ -80,6 +83,8 @@ llmpod-node logs -n 50 -f
 | `llmpod-node version` | 查看已安装的 Node 版本和运行环境 ID |
 | `llmpod-node uninstall` | 确认后卸载程序。非交互执行需显式加 `--yes` |
 
+**切回 GPU 或 NPU** 前，先确认设备权限，再将节点 `.env` 中的 `LLMPOD_NODE_CPU_ONLY` 改为 `0` 并重启节点。
+
 **容器重启后**，若平台没有配置启动命令，用原账号执行 `/opt/llmpod/bin/llmpod-node start` 即可恢复，无需重新签发令牌。若能设置容器启动命令，使用 `exec /opt/llmpod/bin/llmpod-node`。后台模式由安装包内的 Python 守护一个 Node 进程。PID 1 的停止与重启由容器平台处理。
 
 **停止和重启** 使用 `data/launcher.lock` 和仅运行账号可访问的本地 Unix 套接字 `data/node.sock`。安装目录所在文件系统需支持文件锁、Unix 套接字和目录重命名。切换版本期间请等待升级结束。停止等待超过 15 秒时命令会报错，请检查日志和状态。不会强杀进程，也不会向整个进程组发信号。
@@ -120,15 +125,11 @@ llmpod-node logs -n 50 -f
 
 ## 在线升级
 
-在管理端点击升级，或调用 `POST /api/v1/admin/nodes/{node_id}/upgrade`。Manager 通过现有 WebSocket 通道发送目标版本，节点只从本地配置的 HTTPS 目录拉取对应源码包。管理端开启 `LLMPOD_NODE_AUTO_UPGRADE` 后，也会在注册和心跳时自动提议。自动重试在同一 Manager 进程内有 600 秒冷却期，手动升级可以立即重试。
+在管理端点击升级，或调用 `POST /api/v1/admin/nodes/{node_id}/upgrade`。如需自动升级，在管理端设置 `LLMPOD_NODE_AUTO_UPGRADE=true`。
 
-`dispatched=true` 仅表示指令已经发出。请确认同一个节点重新上线，版本状态变为 `ok`，并查看系统审计中由节点回传的升级结果。网络异常可能导致审计通知未送达，单凭下发成功不能推断升级成功。
-
-AMD64 节点读取安装包中的 `src/RUNTIME`，ARM64 节点读取 `src/RUNTIME.arm64`。若目标版本缺少本机架构的运行环境信息，升级会在切换前停止。ID 相同时只切换源码，ID 变化时一并校验并切换 Runtime 和普通用户启动器。存在手动或托管推理时延后环境切换。手动下发需要在停推理后重新点击，自动升级由 Manager 后续重新提议。发生回滚后，该节点相同目标版本只能手动重试。当前连接的结果显示在节点详情，历史记录见系统审计。
-
-下载时旧 Node 继续工作。自动升级在暂停隧道前和切换前向 Manager 确认授权及目标版本。若授权撤销、目标改变或仍有任务执行，本轮自动升级会退出，不取消现有任务。SHA-256、版本及运行环境校验通过后，Node 暂停任务并关闭 SQLite，保存快照和切换记录，暂存旧源码，再用 exec 在原 PID 上启动新版本。新版本须在 60 秒内以原 ID 收到注册确认。成功后清理旧副本。Python 启动异常或注册超时会触发回滚。进程被强杀或容器重启后，手动启动 Node 时会恢复未完成的升级。
-
-升级期间管理连接会短暂断开。独立推理进程可以继续工作。隧道模式下，节点会先等待已有推理请求结束，再切换版本。等待有超时限制，长请求可能中断。请在升级后确认数据隧道恢复在线。手动升级可能中断执行中的部署任务，请避开模型冷启动窗口。停止外层容器会一并停止推理进程。
+- 避开部署任务和长请求。升级会短暂中断管理连接和数据隧道。若需切换运行环境，请先停止所有推理，包括手动启动的实例。
+- `dispatched=true` 表示指令已发出。请确认原节点重新上线、版本状态为 `ok`。隧道节点还需确认数据连接已恢复。历史结果见系统审计。
+- 启动失败或注册超时会触发回滚。同一版本只能手动重试。
 
 ## 运行环境维护
 

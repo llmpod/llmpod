@@ -10,10 +10,12 @@ from __future__ import annotations
 import ipaddress
 import logging
 import os
+from pathlib import Path
 import platform
 import socket
 import time
 
+from llmpod.apps.node.native_state import load_rollbacks
 from llmpod.config.settings import settings
 from llmpod.tunnel.schemas.system import NodeReport, SystemInfo
 
@@ -24,8 +26,8 @@ _MB = 1024**2
 
 # 容器/虚拟网桥接口名前缀：这些接口上的地址只在本机容器圈内有意义，不该进
 # 上报的候选清单（见 _non_loopback_ips）。新增虚拟化栈照惯例往前缀里补。
-# 与 scripts/addnode_template.sh 的 VIRTUAL_IFACE_PREFIXES 同步维护（引导脚本
-# 交互确认与容器内上报用同一套过滤口径）。
+# 对照 scripts/addnode_ui.sh 的 detect_addresses 维护。安装菜单隐藏 Docker 网桥，
+# 其他虚拟接口允许手动选择，自动上报候选则全部排除。
 # 注意只列 "br-"（docker 自建网络桥 br-<id>）：br0 这类管理员手建的 LAN 桥是
 # 真实互联地址，不能滤。
 _VIRTUAL_IFACE_PREFIXES = ("docker", "br-", "veth", "virbr", "kube", "cni", "flannel", "calico", "tunl", "cbr0")
@@ -78,6 +80,21 @@ def collect_system_info() -> SystemInfo:
     )
 
 
+def _rollback_versions() -> tuple[str, ...]:
+    # 首次登记后节点 ID 已写入文件，当前进程的 settings 可能还没有更新。
+    path = Path(settings.node_task_db).with_name("upgrade-rollbacks.json")
+    try:
+        records = load_rollbacks(path)
+        if not records:
+            return ()
+        node_id = settings.node_id or Path(settings.node_id_file).read_text().strip()
+        return tuple(record.target_version for record in records if record.node_id == node_id)
+    except (OSError, ValueError, TypeError):
+        # 升级器还会在执行前独立检查历史记录，采集失败不影响节点心跳。
+        log.warning("无法读取节点回滚记录 %s", path)
+        return ()
+
+
 def collect_node_info() -> NodeReport:
     """聚合系统 + GPU 采集，返回 NodeReport。
 
@@ -100,6 +117,7 @@ def collect_node_info() -> NodeReport:
         gpus=gpu_info,
         capabilities=capabilities,
         version=llmpod.__version__,
+        rollback_versions=_rollback_versions(),
     )
 
 

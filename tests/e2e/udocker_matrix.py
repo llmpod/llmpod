@@ -72,13 +72,13 @@ async def verify_upgrade(ws, connected):
         await notification(ws, "$node_upgrade", target_version=target, auto=auto)
 
     await propose(ws, "9997.1.1-test")
-    ws = await asyncio.wait_for(connected.get(), 60)
+    ws, _ = await asyncio.wait_for(connected.get(), 60)
     assert (await result(ws))["result"] == "success"
     assert Path("runtime/ID").read_text() == old
     simulate = subprocess.Popen(["proot", "60"], executable="/bin/sleep")
     try:
         await propose(ws, "9998.1.1")
-        assert "手动" in (await result(ws))["detail"]
+        assert "发现手动启动" in (await result(ws))["detail"]
     finally:
         simulate.terminate()
         simulate.wait()
@@ -94,13 +94,20 @@ async def verify_upgrade(ws, connected):
                     break
             if data.get("method") == "$node_upgrade_result":
                 raise AssertionError(data)
-    ws = await asyncio.wait_for(connected.get(), 50)
+    ws, _ = await asyncio.wait_for(connected.get(), 50)
     assert (await result(ws))["result"] == "success"
     assert Path("runtime/ID").read_text() != old
     new = Path("runtime/ID").read_text()
     await propose(ws, "9999.1.1")
-    ws = await asyncio.wait_for(connected.get(), 90)
+    ws, info = await asyncio.wait_for(connected.get(), 90)
+    assert info["rollback_versions"] == ["9999.1.1"]
     assert "已回滚" in (await result(ws))["detail"]
+    async with asyncio.timeout(30):
+        while True:
+            message = json.loads(await ws.recv())
+            if message.get("method") == "$heartbeat":
+                assert message["params"]["info"]["rollback_versions"] == ["9999.1.1"]
+                break
     assert Path("runtime/ID").read_text() == new and Path("src/VERSION").read_text().strip() == "9998.1.1"
     assert Path("data/node_id").read_text() == "fixture-1"
     assert not Path("tmp/upgrade").exists()
@@ -132,14 +139,19 @@ async def main():
         hello = json.loads(await ws.recv())
         assert hello["method"] == "$hello"
         await ws.send(json.dumps({"method": "$register_ack", "params": {"node_id": "fixture-1"}}))
-        await connected.put(ws)
+        await connected.put((ws, hello["params"]["info"]))
         await ws.wait_closed()
 
     async with websockets.serve(manager, "127.0.0.1", 18765):
         subprocess.run(["bash", "/fixture/install"], check=True)
         os.chdir("/tmp/node")
         try:
-            ws = await asyncio.wait_for(connected.get(), 40)
+            ws, _ = await asyncio.wait_for(connected.get(), 40)
+            assert "LLMPOD_NODE_RELEASE_CA=/fixture/cert.pem" in Path(".env").read_text().splitlines()
+            if upgrades:
+                del os.environ["LLMPOD_NODE_RELEASE_CA"]
+                await asyncio.to_thread(subprocess.run, ["bin/llmpod-node", "restart"], check=True)
+                ws, _ = await asyncio.wait_for(connected.get(), 40)
             assert Path("data/proot.json").is_file()
             assert b"ELF" in subprocess.check_output(["runtime/tools/bin/file", "runtime/python/bin/python3.12"])
             subprocess.run(["bin/llmpod-node", "doctor"], check=True)

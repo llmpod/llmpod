@@ -520,9 +520,7 @@ class TestBuildEnv:
         """2.x 基线上命令模板反推仍可完整回放（端口/模型/worldSize 不被形态变化打断）。"""
         inst = InstanceSpec(model_path="/m", served_model_name="m", port=18234, nnodes=1, assigned_gpus=[0, 1])
         auto = adapter.generate_start_args(inst, Topology(tp=2), {}, engine_version="2.3.1")
-        replayed = _conf_from_script(
-            render_command_template(adapter.command_template(auto, inst), inst, adapter)
-        )
+        replayed = _conf_from_script(render_command_template(adapter.command_template(auto, inst), inst, adapter))
         server = replayed["ServerConfig"]
         assert (server["port"], server["managementPort"], server["metricsPort"]) == (18234, 18235, 18236)
         model = replayed["BackendConfig"]["ModelDeployConfig"]["ModelConfig"][0]
@@ -669,6 +667,7 @@ def test_a3_bootstrap_keeps_model_config_and_limits_proot_tokenizers(adapter, tm
         ("950DT", False, False),
         ("Ascend910_9391", False, True),
         ("910C", False, True),
+        ("910C1", False, True),
         ("Atlas 800I A3", False, True),
     ],
 )

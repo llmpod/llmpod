@@ -1482,7 +1482,7 @@ async def _forward_with_failover(
     max_retries = entry.failover_max_retries if entry.failover_enabled else 0
     # strict（缓存优先）：亲和没有给出可用目标时选择器直接返回 None（快速失败），
     # 不甩到别的端点；亲和命中的请求失败后也不再换端（见循环内 break）
-    strict = settings.affinity_failover_policy == AffinityFailoverPolicy.STRICT.value
+    strict = runtime.cfg.affinity_failover_policy == AffinityFailoverPolicy.STRICT.value
     selection = runtime.selector.select(candidates, hashes=hashes, scope=scope, strict=strict)
     attempts = 1 + max_retries
 
@@ -1535,7 +1535,7 @@ async def _forward_with_failover(
             last_error = e
             last_target = target  # 失败落账需记录最后失败的端点（与 last_error 同源）
             last_reason = reason
-            # Once h2 headers were sent the engine may already have started work.
+            # Retry only when the tunnel guarantees the engine never received the request.
             if tunneled and not isinstance(e, Unavailable):
                 break
             # strict（缓存优先）且本次目标来自亲和：不换端，快速失败，不把会话甩到
@@ -1546,6 +1546,11 @@ async def _forward_with_failover(
                 break
             selection = runtime.selector.select(candidates, exclude=tried, hashes=hashes, scope=scope)
             continue
+        finally:
+            if tunneled and operation != OPENAI_CHAT:
+                # TunnelTransport owns no sockets. A streaming response owns its
+                # h2 stream independently and is closed by the protocol adapter.
+                await client.aclose()
         # 记成功与写亲和延迟到「确有产出」之后：非流式 forward 返回即有完整响应；
         # 流式 forward 只拿到响应头 + 首事件，真正的收尾（完整消费 / 断流）在生成器
         # finally（见 _stream_body）——那里成功才记、断流计失败。此处先记会把「吐完

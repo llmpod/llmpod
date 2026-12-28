@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 import logging
 
 import httpx
@@ -259,20 +260,22 @@ async def handle_voice_list(runtime, request: Request, db, redis):
     return JSONResponse({"voices": presets, "uploaded_voices": uploaded})
 
 
-def _voice_client(runtime, engine):
+@asynccontextmanager
+async def _voice_client(runtime, engine):
     client = get_shared_client()
     if engine and engine.mode == "tunnel":
-        return runtime.tunnels.client(engine, client.timeout)
-    return client
+        async with runtime.tunnels.client(engine, client.timeout) as tunnel:
+            yield tunnel
+    else:
+        yield client
 
 
 async def _fetch_voices(target: RouteTarget, runtime=None) -> tuple[list[str], set[str] | None] | None:
     """区分上游未提供上传清单与明确返回空清单，永不直接公开上游上传记录。"""
     url = normalize_api_base(target.api_base).rstrip("/") + _VOICES_FACE_PATH
     try:
-        resp = await _voice_client(runtime, target.engine).get(
-            url, headers=bearer_auth_headers(target.api_key), timeout=5.0
-        )
+        async with _voice_client(runtime, target.engine) as client:
+            resp = await client.get(url, headers=bearer_auth_headers(target.api_key), timeout=5.0)
         resp.raise_for_status()
         data = resp.json()
         if not isinstance(data, dict) or not isinstance(data.get("voices"), list):
@@ -377,14 +380,14 @@ async def handle_voice_create(runtime, request: Request, db, redis):
     upstream_fields["consent"] = consent_placeholder(ctx.tenant_id, ctx.key_id)
 
     url = normalize_api_base(target.api_base).rstrip("/") + _VOICES_FACE_PATH
-    client = _voice_client(runtime, target.engine)
     # 文件件重建与字段过滤走 multipart_args（与推理面同一条构造路径：
     # dict 形态供 AsyncClient、``__`` 前缀键跳过——upstream_fields 已无
     # name/consent/model，全部进上游表单）
     try:
-        resp = await client.post(
-            url, **multipart_args(upstream_fields, files), headers=bearer_auth_headers(target.api_key)
-        )
+        async with _voice_client(runtime, target.engine) as client:
+            resp = await client.post(
+                url, **multipart_args(upstream_fields, files), headers=bearer_auth_headers(target.api_key)
+            )
         _check_voice_result(resp)
     except httpx.HTTPError as e:
         log.warning("voice register upstream error (endpoint=%s): %r", target.endpoint_id, e)

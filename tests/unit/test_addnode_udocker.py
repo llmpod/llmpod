@@ -107,7 +107,7 @@ test "$(readlink "$HOME/bin/llmpod-node")" = /nonexistent
 
 
 def test_uninstall_only_removes_link_to_this_install(tmp_path, monkeypatch):
-    from llmpod.apps.node.native_cli import _remove_programs
+    from llmpod.apps.node.native_cli import remove_programs
 
     monkeypatch.setenv("HOME", str(tmp_path))
     home = tmp_path / "node"
@@ -119,6 +119,131 @@ def test_uninstall_only_removes_link_to_this_install(tmp_path, monkeypatch):
     other = tmp_path / "bin/llmpod-node"
     other.parent.mkdir()
     other.symlink_to("/another/node/bin/llmpod-node")
-    _remove_programs(home, ["bin"])
+    remove_programs(home, ["bin"])
     assert not link.is_symlink()
     assert other.is_symlink()
+
+
+def _native_script():
+    root = Path(__file__).resolve().parents[2] / "scripts"
+    return (
+        (root / "udocker/addnode.sh")
+        .read_text()
+        .replace("{{addnode_ui}}", (root / "addnode_ui.sh").read_text())
+        .replace("{{node_ip}}", "")
+        .replace("{{cluster_id}}", "1")
+        .replace("{{network_mode}}", "direct")
+    )
+
+
+def test_unattended_addresses_are_checked_before_writing(tmp_path):
+    script = _native_script().split("# New intermediate directories")[0] + "configure_installation\n"
+    for address in ("", "not-an-ip", "127.0.0.1", "010.1.2.3", "::1", "192.0.2.8"):
+        result = subprocess.run(
+            ["bash", "-c", script],
+            env={"PATH": os.defpath, "LLMPOD_HOME": str(tmp_path / "node"), "LLMPOD_NODE_ADVERTISE_IP": address},
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if address == "192.0.2.8":
+            assert result.returncode == 0, result.stderr
+        else:
+            assert result.returncode != 0 and "LLMPOD_NODE_ADVERTISE_IP" in result.stderr
+    assert not (tmp_path / "node").exists()
+
+
+def test_recovery_replaces_address_and_persists_private_ca(tmp_path):
+    from llmpod.config.settings import Settings
+
+    template = _native_script()
+    script = template[
+        template.index("save_install_config() {") : template.index("\nif [[ -x $entry && $refresh != 1 &&")
+    ]
+    (tmp_path / "data").mkdir()
+    ca = tmp_path / "private ca.pem"
+    ca.touch()
+    env = {
+        "PATH": os.defpath,
+        "LLMPOD_NODE_RELEASE_CA": str(ca),
+        "LLMPOD_INSTALL_IP": "192.0.2.9",
+        "LLMPOD_INSTALL_MODE": "direct",
+        "LLMPOD_INSTALL_NAME": "first",
+        "LLMPOD_INSTALL_CPU": "1",
+        "model_store_dir": "/models",
+        "repo": "/repo",
+    }
+    config = tmp_path / ".env"
+    subprocess.run(["bash", "-eu", "-c", script + "\nwrite_config"], env=env, cwd=tmp_path, check=True)
+    assert Settings(_env_file=config).node_release_ca == str(ca)
+    (tmp_path / "data/node_id").write_text("original")
+    env.pop("LLMPOD_NODE_RELEASE_CA")
+    env.update(LLMPOD_INSTALL_IP="192.0.2.10", LLMPOD_INSTALL_MODE="tunnel", LLMPOD_INSTALL_NAME="second")
+    subprocess.run(["bash", "-eu", "-c", script + "\nwrite_config"], env=env, cwd=tmp_path, check=True)
+    saved = config.read_text().splitlines()
+    assert f"LLMPOD_NODE_RELEASE_CA={ca}" in saved
+    assert [line for line in saved if line.startswith("LLMPOD_NODE_ADVERTISE_IP=")] == [
+        "LLMPOD_NODE_ADVERTISE_IP=192.0.2.10"
+    ]
+    assert "LLMPOD_NODE_NETWORK_MODE=direct" in saved and "LLMPOD_NODE_NAME=first" in saved
+
+
+def test_existing_writable_models_need_space(tmp_path):
+    template = _native_script()
+    script = template[template.index("check_fs() (") : template.index("export LLMPOD_REPROBE")]
+    models = tmp_path / "models"
+    models.mkdir()
+    result = subprocess.run(
+        [
+            "bash",
+            "-eu",
+            "-c",
+            script + '\ndf() { echo "disk 1 1 0"; }\npath_error() { echo "$*"; exit 84; }\ncheck_filesystems',
+        ],
+        env={"PATH": os.defpath, "model_store_dir": str(models), "repo": str(tmp_path / "images")},
+        capture_output=True,
+        text=True,
+        cwd=tmp_path,
+    )
+    assert result.returncode == 84
+    assert str(models) in result.stdout and "空间不足" in result.stdout
+
+
+def test_unsupported_image_filesystem_returns_to_menu():
+    import shutil
+    import tempfile
+
+    import pytest
+
+    if not shutil.which("script"):
+        pytest.skip("需要 script 命令模拟终端")
+    with tempfile.TemporaryDirectory() as directory:
+        uid = os.geteuid() or 65534
+        if not os.geteuid():
+            os.chown(directory, uid, -1)
+        work = Path(directory)
+        (work / "install").write_text(_native_script())
+        for name, body in {
+            "ln": "exit 1",
+            "curl": "exit 22",
+            "ip": "echo '2: eth0 inet 192.0.2.8/24 scope global eth0'",
+            "nvidia-smi": "echo 'GPU, 2048, 1'",
+        }.items():
+            binary = work / name
+            binary.write_text("#!/bin/sh\n" + body)
+            binary.chmod(0o755)
+        result = subprocess.run(
+            ["script", "-qe", "-c", "bash install", "/dev/null"],
+            input="\n1q",
+            text=True,
+            capture_output=True,
+            env={"HOME": directory, "PATH": f"{directory}:{os.defpath}", "LLMPOD_HOME": str(work / "node")},
+            cwd=directory,
+            user=uid,
+            timeout=8,
+        )
+        assert result.returncode == 1, result.stdout
+        assert "不支持软链接" in result.stdout and "请修改目录" in result.stdout
+        assert result.stdout.count("2/4  确认配置") >= 2
+        assert not (work / "node/.env").exists()
+        assert not list(work.rglob(".llmpod-check.*"))

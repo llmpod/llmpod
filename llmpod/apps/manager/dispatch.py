@@ -112,6 +112,8 @@ async def send_node_upgrade(
         return False, f"节点版本不落后（version={current_version or '未知'}）"
     _, node = _require_node(node_id)
     target_version = llmpod.__version__
+    if auto and node.info and target_version in node.info.rollback_versions:
+        return False, "节点已回滚此版本，请手动重试"
     image_ref = official_image_ref()
     log.info("Dispatching $node_upgrade to node=%s target=%s image=%s", node_id, target_version, image_ref)
     params: dict[str, str | bool] = {"target_version": target_version, "image_ref": image_ref}

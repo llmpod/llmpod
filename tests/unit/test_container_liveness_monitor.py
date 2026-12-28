@@ -8,6 +8,8 @@ monkeypatch ``time.monotonic`` 推进（不真实 sleep）。容器退出/重启
 
 from __future__ import annotations
 
+import pytest
+
 from llmpod.apps.node.monitor import (
     GONE_RETENTION,
     NEVER_HEALTHY_GRACE,
@@ -34,6 +36,7 @@ def _summary(name="c1", inst_id="i1", dep_id="dep1", state="running"):
         state=state,
         labels={
             "llmpod.managed": "true",
+            "llmpod.node-id": "n1",
             "llmpod.deployment-id": dep_id,
             "llmpod.instance-id": inst_id,
         },
@@ -462,6 +465,42 @@ class TestSteadyStateFastPath:
 
 
 class TestUnlabeled:
+    @pytest.mark.parametrize("owner", [None, "other"])
+    async def test_owner_change_never_reports_disappearance(self, owner, caplog):
+        link = FakeLink()
+        summary = _summary()
+        mon, deployer = _make([summary], {}, link)
+        await mon._scan()
+        assert mon._tracked.keys() == {"i1"}
+        summary.state = "exited"  # 冲突后不得再 inspect
+        if owner:
+            summary.labels["llmpod.node-id"] = owner
+        else:
+            del summary.labels["llmpod.node-id"]
+        await mon._scan()
+        await mon._scan()
+        deployer.containers.clear()
+        await mon._scan()
+        await _flush()
+        assert mon._tracked.keys() == set()
+        assert link.reports == []
+        assert caplog.text.count("归属冲突") == 1
+
+    async def test_unregistered_or_changed_node_has_no_previous_baseline(self):
+        link = FakeLink()
+        link.node_id = ""
+        mon, deployer = _make([_summary()], {}, link)
+        await mon._scan()
+        assert deployer.list_filters == []
+        link.node_id = "n1"
+        await mon._scan()
+        assert mon._tracked.keys() == {"i1"}
+        link.node_id = "n2"
+        deployer.containers.clear()
+        await mon._scan()
+        await _flush()
+        assert link.reports == []
+
     async def test_missing_instance_label_skipped(self):
         """缺 instance 标签的托管容器不参与状态机。"""
         link = FakeLink()

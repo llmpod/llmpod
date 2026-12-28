@@ -67,7 +67,7 @@ async def test_voice_list_and_registration_skip_failed_direct_target(monkeypatch
             platform_id="voice_demo",
         )
     )
-    hub = DataTunnels(Settings())
+    hub = DataTunnels(Settings(_env_file=None))
     engine = EngineTarget("node", "head", "direct", "http://engine/v1", "/health")
     hub.probes[engine] = Probe(None, False)
     target = RouteTarget(5, "d", engine.base, None, "speech", "vllm", 1, 1, engine=engine)
@@ -103,7 +103,7 @@ async def test_voice_delete_checks_original_instance_without_restoring_routing(m
     monkeypatch.setattr(voices_api, "authenticate_http", AsyncMock(return_value=SimpleNamespace(key_id=3, tenant_id=1)))
     monkeypatch.setattr(voices_api, "get_shared_client", lambda: SimpleNamespace(timeout=2))
     monkeypatch.setattr(voices_api, "maintenance_reject", lambda *_: None)
-    hub = DataTunnels(Settings())
+    hub = DataTunnels(Settings(_env_file=None))
     runtime = SimpleNamespace(tunnels=hub, get_or_build=AsyncMock(return_value=SimpleNamespace(maintenance=None)))
     calls = []
 
@@ -136,7 +136,7 @@ async def test_voice_delete_checks_original_instance_without_restoring_routing(m
 
 
 async def test_unbound_deletes_share_one_probe_and_keep_inference_disabled():
-    hub = DataTunnels(Settings())
+    hub = DataTunnels(Settings(_env_file=None))
     target = EngineTarget("node", "head", "tunnel", "http://engine/v1", "/health")
     checked = asyncio.Event()
     resume = asyncio.Event()
@@ -169,3 +169,26 @@ async def test_unbound_deletes_share_one_probe_and_keep_inference_disabled():
             await client.post(target.base + "/chat/completions")
     assert calls == ["GET", "DELETE"]
     assert not hub.targets and not hub.probes and not hub.pending
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_only_temporary_voice_client_is_closed(monkeypatch, cancel):
+    shared = httpx.AsyncClient()
+    hub = DataTunnels(Settings(_env_file=None))
+    monkeypatch.setattr(voices_api, "get_shared_client", lambda: shared)
+    runtime = SimpleNamespace(tunnels=hub)
+    target = EngineTarget("node", "head", "tunnel", "http://engine/v1", "/health")
+    try:
+        async with voices_api._voice_client(runtime, None) as direct:
+            assert direct is shared
+        try:
+            async with voices_api._voice_client(runtime, target) as tunnel:
+                assert not tunnel.is_closed
+                if cancel:
+                    raise asyncio.CancelledError
+        except asyncio.CancelledError:
+            assert cancel
+        assert tunnel.is_closed
+        assert not shared.is_closed
+    finally:
+        await shared.aclose()

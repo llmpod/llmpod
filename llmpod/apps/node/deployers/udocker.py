@@ -33,6 +33,7 @@ from llmpod.apps.node.ops.model_dir import model_host_path
 from llmpod.config.ascend import ASCEND_DRIVER, ASCEND_DRIVER_MOUNTS, ASCEND_TOOLS, ascend_devices
 from llmpod.config.constants import InstanceStage, PullImageStage
 from llmpod.config.settings import settings
+from llmpod.core.async_cleanup import finish_cleanup
 from llmpod.core.exceptions import ConfigError
 from llmpod.tunnel.schemas import ContainerState, ContainerSummary, DeployResult, DeploySpec, RemoveResult, StopResult
 
@@ -149,6 +150,19 @@ def _workload_groups(run: _Run) -> set[int]:
 
 def _running(run: _Run) -> bool:
     return _service_running(run) or bool(_workload_groups(run))
+
+
+def has_running_workloads(repo: Path) -> bool:
+    """检查托管实例，包括启动器已退出但进程组还在的实例。记录异常时终止检查。"""
+    try:
+        directories = list((repo / ".llmpod/workloads").iterdir())
+    except FileNotFoundError:
+        return False
+    for directory in directories:
+        run = _read_record(directory / "run.json", _Run)
+        if run is not None and _running(run):
+            return True
+    return False
 
 
 def _signal_workload(run: _Run, sig: signal.Signals) -> None:
@@ -538,8 +552,9 @@ class UDockerDeployer(Deployer):
                 cpu = "aarch64" if platform.machine() in ("aarch64", "arm64") else "x86_64"
                 for driver_dir in (f"/usr/lib/{cpu}-linux-gnu", "/usr/lib64"):
                     if (root / driver_dir.lstrip("/") / "libcuda.so.1").is_file():
-                        paths = env.get("LD_LIBRARY_PATH", "").split(":")
-                        env["LD_LIBRARY_PATH"] = ":".join(dict.fromkeys(filter(None, [*paths, driver_dir])))
+                        paths = [path for path in env.get("LD_LIBRARY_PATH", "").split(":") if path]
+                        paths.append(driver_dir)
+                        env["LD_LIBRARY_PATH"] = ":".join(dict.fromkeys(paths))
                         break
         if config.get("WorkingDir"):
             options.append(f"--workdir={config['WorkingDir']}")
@@ -685,17 +700,20 @@ class UDockerDeployer(Deployer):
 
     async def _stop(self, workdir: Path, timeout: int) -> None:
         run = _read_record(workdir / "run.json", _Run)
-        if run is None or not _running(run):
+        if run is None or not await asyncio.to_thread(_running, run):
             return
-        _signal_workload(run, signal.SIGTERM)
+        # 进程组检查可能遍历整个 /proc。发信号期间若取消，先等待该操作完成再释放实例锁。
+        await finish_cleanup(asyncio.to_thread(_signal_workload, run, signal.SIGTERM))
         loop = asyncio.get_running_loop()
         deadline = loop.time() + max(timeout, 0)
-        while _running(run) and loop.time() < deadline:
+        while loop.time() < deadline:
+            if not await asyncio.to_thread(_running, run):
+                return
             await asyncio.sleep(0.05)
-        if _running(run):
-            _signal_workload(run, signal.SIGKILL)
+        if await asyncio.to_thread(_running, run):
+            await finish_cleanup(asyncio.to_thread(_signal_workload, run, signal.SIGKILL))
             for _ in range(100):
-                if not _running(run):
+                if not await asyncio.to_thread(_running, run):
                     return
                 await asyncio.sleep(0.05)
             raise TaskExecutionError(f"udocker 进程组 {run.pid} 未停止")
@@ -762,7 +780,8 @@ class UDockerDeployer(Deployer):
             if indices:
                 shm = workdir / "shm"
                 if shm.exists():
-                    shutil.rmtree(shm)
+                    await finish_cleanup(asyncio.to_thread(shutil.rmtree, shm))
+                    _cancelled(event)
                 shm.mkdir(mode=0o700)
             with os.fdopen(os.open(workdir / "env", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as stream:
                 for env_key, value in env.items():
@@ -823,13 +842,13 @@ class UDockerDeployer(Deployer):
             if state is None:
                 return RemoveResult(success=True, removed=False, container_name=name)
             run = _read_record(directory / "run.json", _Run)
-            if run is not None and _running(run) and not force:
+            if not force and run is not None and await asyncio.to_thread(_running, run):
                 raise TaskExecutionError(f"udocker 实例 {name} 仍在运行")
             await self._stop(directory, 10)
             for key, instance_id in state.instances.items():
                 await self._remove_instance(self._alias(name, key), instance_id)
             if (directory / "shm").exists():
-                shutil.rmtree(directory / "shm")
+                await finish_cleanup(asyncio.to_thread(shutil.rmtree, directory / "shm"))
             for filename in ("run.json", "run.log", "env"):
                 (directory / filename).unlink(missing_ok=True)
             state_path.unlink()

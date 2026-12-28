@@ -1,119 +1,29 @@
 """Packaged Node update protocol, including rollback across process restarts."""
 
-from contextlib import closing
 import fcntl
 import hashlib
 import io
 import os
 from pathlib import Path
 import platform
-import shutil
-import sqlite3
 import subprocess
-import sys
 import tarfile
-import tempfile
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import httpx
 import pytest
 
 import llmpod
 from llmpod.apps.node import native_upgrade as upgrade
-from llmpod.apps.node import native_cli, native_launcher
-from llmpod.apps.node.native_launcher import Installation
+from llmpod.apps.node import native_cli, native_launcher, native_retire
 
-OLD = "26.9.30"
-NEW = "26.10.1"
-PATCH = "26.10.1.1"
-
-
-@pytest.mark.parametrize("dedicated", [False, True])
-def test_cli_distinguishes_installation_named_runtime_from_dedicated_entry(dedicated):
-    with tempfile.TemporaryDirectory() as directory:
-        base = Path(directory)
-        base.chmod(0o755)
-        home = base if dedicated else base / "runtime"
-        entry = base / "runtime/bin"
-        entry.mkdir(parents=True)
-        if dedicated:
-            (home / "bin").mkdir()
-            (home / "bin/.dedicated").touch()
-        (home / ".env").touch()
-        launcher = entry / "llmpod-node"
-        shutil.copy(Path(__file__).parents[2] / "scripts/udocker/llmpod-node", launcher)
-        python = home / "runtime/python/bin/python3"
-        python.parent.mkdir(parents=True)
-        python.write_text('#!/bin/sh\necho "$LLMPOD_HOME"\n')
-        python.chmod(0o755)
-
-        # Exercise the unprivileged entry even when pytest runs as root.
-        def invoke(path):
-            return subprocess.run(
-                [launcher, "version"],
-                user=os.geteuid() or 65534,
-                env={"PATH": os.defpath, "LLMPOD_HOME": str(path)},
-                capture_output=True,
-                text=True,
-            )
-
-        result = invoke(home)
-        assert result.returncode == 0, result.stderr
-        assert result.stdout.strip() == str(home)
-        assert invoke(entry).returncode != 0
-
-
-def test_background_start_transfers_lock_and_detaches(install, monkeypatch):
-    monkeypatch.setattr(Installation, "prepare", lambda self: None)
-    monkeypatch.setenv("LLMPOD_HOME", str(install.home))
-    monkeypatch.setattr(sys, "argv", ["launcher.py", "start"])
-    # Keep the inherited lock in a real child without starting a network client.
-    spawn = subprocess.Popen
-    children = []
-
-    def spawn_probe(args, **kwargs):
-        assert args[-2] == "background" and kwargs["pass_fds"] == (int(args[-1]),)
-        probe = "import time; print('detached', flush=True); time.sleep(30)"
-        children.append(spawn([sys.executable, "-c", probe], **kwargs))
-        return children[-1]
-
-    monkeypatch.setattr(subprocess, "Popen", spawn_probe)
-    try:
-        native_launcher.main()
-        (child,) = children
-        assert os.getsid(child.pid) == child.pid
-        assert (install.home / "logs/node.log").is_file()
-        with pytest.raises(SystemExit, match="already running"):
-            native_launcher.main()
-    finally:
-        for child in children:
-            child.terminate()
-            child.wait(timeout=5)
+from _native_installation import NEW, OLD, make_installation
 
 
 @pytest.fixture
 def install(tmp_path):
-    layout = Installation(tmp_path)
-    layout.src.mkdir()
-    (layout.src / "VERSION").write_text(OLD)
-    (tmp_path / "runtime").mkdir()
-    (tmp_path / "runtime/ID").write_text("base")
-    layout.data.mkdir()
-    layout.lock.touch()
-    (layout.data / "node_id").write_text("node-1")
-    with closing(sqlite3.connect(layout.db)) as db:
-        db.execute("create table tasks (task integer)")
-        db.execute("insert into tasks values (7)")
-        db.commit()
-    return layout
-
-
-def activate(install, version=NEW):
-    (install.stage / "src").mkdir(parents=True)
-    (install.stage / "src/VERSION").write_text(version)
-    install.propose(version, "node-1")
-    install.activate()
+    return make_installation(tmp_path)
 
 
 def test_stale_owner_cannot_control_an_unrelated_lock_holder(install):
@@ -141,56 +51,120 @@ def test_uninstall_does_not_remove_recovery_files(install, marker):
 def test_uninstall_protects_nested_bind_mounts(install, monkeypatch):
     monkeypatch.setenv("LLMPOD_MODEL_STORE_DIR", str(install.home / "models"))
     mount = str(install.src / "mounted models").replace(" ", r"\040")
-    monkeypatch.setattr(Path, "read_text", lambda *args, **kwargs: f"1 2 0:3 / {mount} rw - tmpfs tmpfs rw")
+    mountinfo = install.data / "mountinfo"
+    mountinfo.write_text(f"1 2 0:3 / {mount} rw - tmpfs tmpfs rw")
+    monkeypatch.setattr(native_cli, "_MOUNTINFO", mountinfo)
     with pytest.raises(SystemExit, match="挂载点"):
-        native_cli._check_program_paths(install.home, ["src", "runtime"])
+        native_cli.check_program_paths(install.home, ["src", "runtime"])
 
 
-@pytest.mark.parametrize("version,identity", [(OLD, "node-1"), (NEW, "different")])
-def test_unconfirmed_switch_restores_database_and_identity(install, version, identity):
-    activate(install)
-    with closing(sqlite3.connect(install.db)) as db:
-        db.execute("drop table tasks")
-    (install.data / "node_id").write_text(identity)
-    with pytest.raises(ValueError):
-        install.registered(version, identity)
-    # A new process only has the persistent volume to infer the rollback state.
-    reboot = Installation(install.home)
-    reboot.recover("interrupted")
-    reboot.recover("repeat")
-    assert (reboot.src / "VERSION").read_text() == OLD
-    assert (reboot.data / "node_id").read_text() == "node-1"
-    assert not reboot.stage.exists()
-    with closing(sqlite3.connect(reboot.db)) as db:
-        assert db.execute("select * from tasks").fetchall() == [(7,)]
-    assert reboot.registered(OLD, "node-1")["detail"] == "interrupted"
-    activate(reboot)
+def test_guard_only_obeys_current_process_stop_message(install, monkeypatch):
+    install.control = install.data / "node.sock"
+    control = MagicMock()
+    control.__enter__.return_value = control
+    pid = os.getpid()
+    control.recv.side_effect = [install.stop_message(pid, 0), install.stop_message(pid, install.start_ticks(pid))]
+    monkeypatch.setattr(native_launcher, "socket", SimpleNamespace(socket=lambda *_: control, AF_UNIX=1, SOCK_DGRAM=2))
+    monkeypatch.setattr(native_launcher, "signal", SimpleNamespace(signal=Mock(), SIGTERM=15))
+    child = Mock(pid=123, returncode=0)
+    child.poll.return_value = None
+    monkeypatch.setattr(native_launcher, "subprocess", SimpleNamespace(Popen=Mock(return_value=child)))
+
+    native_launcher.guard(install, 4)
+    assert control.recv.call_count == 2
+    child.terminate.assert_called_once()
+    child.wait.assert_called_once()
+    assert native_cli._state.load_guardian(install.data / "guardian.json").pid is None
 
 
-def test_committed_update_survives_restart_and_is_next_rollback_target(install):
-    activate(install)
-    assert install.registered(NEW, "node-1")["target_version"] == NEW
-    assert not install.pending.exists() and not install.snapshot.exists()
-    install.recover("reboot after ack")
-    assert (install.src / "VERSION").read_text() == NEW
-    activate(install, PATCH)
-    assert (install.src / "VERSION").read_text() == PATCH
-    install.recover("candidate failed")
-    assert (install.src / "VERSION").read_text() == NEW
-    assert not install.stage.exists()
+def test_retire_preflight_explains_unsafe_paths(install, monkeypatch):
+    monkeypatch.setattr(native_retire, "os", SimpleNamespace(geteuid=lambda: 0))
+    with pytest.raises(RuntimeError, match="普通账号"):
+        native_retire.check_installation(install)
+    monkeypatch.setattr(
+        native_retire,
+        "os",
+        SimpleNamespace(geteuid=lambda: 1234, path=os.path, access=os.access, W_OK=os.W_OK, X_OK=os.X_OK),
+    )
+    (install.home / "tmp/install").mkdir(parents=True)
+    with pytest.raises(RuntimeError, match="tmp/install"):
+        native_retire.check_installation(install)
+    (install.home / "tmp/install").rmdir()
+    install.src.rename(install.home / "other")
+    install.src.symlink_to(install.home / "other")
+    with pytest.raises(RuntimeError, match="软链接.*src"):
+        native_retire.check_installation(install)
 
 
-@pytest.mark.parametrize("requested", [False, True])
-def test_interrupted_staging_does_not_switch_or_overwrite_tasks(install, requested):
-    install.stage.mkdir(parents=True)
-    (install.stage / "part").write_bytes(b"incomplete")
-    if requested:
-        install.propose(NEW, "node-1")
-    before = install.db.read_bytes()
-    install.recover("interrupted")
-    assert not install.stage.exists() and not install.request.exists()
-    assert (install.src / "VERSION").read_text() == OLD
-    assert install.db.read_bytes() == before
+def test_retire_keeps_user_settings_and_data_but_removes_credentials(install, monkeypatch):
+    monkeypatch.setenv("HOME", str(install.home / "user"))
+    monkeypatch.setattr(native_retire, "check_installation", Mock())
+    (install.home / "bin").mkdir()
+    (install.home / "tmp").mkdir()
+    install.db.write_bytes(b"preserve")
+    (install.data / "node_token").write_text("token")
+    config = install.home / ".env"
+    config.write_text(
+        "LLMPOD_NODE_ID=a\nexport LLMPOD_NODE_TOKEN=b\nLLMPOD_NODE_BOOTSTRAP_TOKEN=c\nLLMPOD_NODE_IP=10.1.2.3\n"
+    )
+    native_retire.uninstall_programs(install)
+    native_retire.check_installation.assert_called_once_with(install)
+    assert config.read_text() == "LLMPOD_NODE_IP=10.1.2.3\n"
+    assert install.db.read_bytes() == b"preserve"
+    assert not (install.data / "node_token").exists()
+    assert not install.src.exists()
+    assert not (install.home / "runtime").exists()
+
+
+@pytest.mark.parametrize("command", ["shared", "proot", "udocker", "unrelated"])
+def test_idle_checks_foreign_user_command_without_reading_unrelated_environ(install, monkeypatch, command):
+    proc_root = install.home / "proc"
+    proc = proc_root / "987654"
+    proc.mkdir(parents=True)
+    monkeypatch.setattr(upgrade, "_PROC", proc_root)
+    monkeypatch.setattr(
+        upgrade,
+        "os",
+        SimpleNamespace(environ={}, getpid=os.getpid, geteuid=lambda: os.geteuid() + 1, fsencode=os.fsencode),
+    )
+    args = {
+        "shared": f"python\0{install.home}/udocker/containers/123/ROOT/main.py",
+        "proot": "/tools/proot-x86_64\0-r\0ROOT",
+        "udocker": "python\0/opt/udocker\0run\0engine",
+        "unrelated": "/usr/bin/systemd",
+    }
+    (proc / "cmdline").write_bytes(args[command].encode())
+    (proc / "environ").mkdir()  # 若读取将抛出 IsADirectoryError
+    if command == "unrelated":
+        upgrade.check_idle(install.home)
+    else:
+        with pytest.raises(RuntimeError, match="停止"):
+            upgrade.check_idle(install.home)
+
+
+@pytest.mark.parametrize("state", [b"Z", b"X", b"S", None])
+def test_idle_excludes_only_exited_processes_when_environ_denied(install, monkeypatch, state):
+    proc = MagicMock()
+    proc.name = "987654"
+    proc.stat.return_value.st_uid = os.geteuid()
+    stat = Mock()
+    if state is None:
+        stat.read_bytes.side_effect = PermissionError
+    else:
+        stat.read_bytes.return_value = b"987654 (old) launcher) " + state + b" 1 2 3"
+    files = {
+        "cmdline": Mock(read_bytes=Mock(return_value=b"")),
+        "environ": Mock(read_bytes=Mock(side_effect=PermissionError)),
+        "stat": stat,
+    }
+    proc.__truediv__.side_effect = files.__getitem__
+    monkeypatch.setattr(upgrade, "_PROC", Mock(iterdir=lambda: [proc]))
+    monkeypatch.delenv("UDOCKER_DIR", raising=False)
+    if state in (b"Z", b"X"):
+        upgrade.check_idle(install.home)
+    else:
+        with pytest.raises(RuntimeError, match="访问权限"):
+            upgrade.check_idle(install.home)
 
 
 @pytest.mark.parametrize("value", ["../bad", "26.12.2/..", "x", "1.2", OLD])
@@ -339,51 +313,6 @@ async def test_failed_native_switch_resumes_tunnel(install, monkeypatch):
     link.resume.assert_awaited_once()
     assert report.await_args.args[0].result == "create_failed"
     switch.assert_not_called()
-
-
-def test_interruption_between_directory_renames(install, monkeypatch):
-    from pathlib import Path
-
-    rename = Path.rename
-
-    def interrupted(self, dest):
-        if self == install.stage / "src":
-            raise OSError("interrupted before activation")
-        return rename(self, dest)
-
-    monkeypatch.setattr(Path, "rename", interrupted)
-    with pytest.raises(OSError):
-        activate(install)
-    assert install.pending.exists() and not install.src.exists()
-    Installation(install.home).recover("reboot")
-    assert (install.src / "VERSION").read_text() == OLD
-    assert not install.stage.exists()
-
-
-@pytest.mark.parametrize("dedicated", [False, True])
-def test_runtime_swaps_recover_identity_and_block_only_failed_target(install, dedicated):
-    (install.home / "bin").mkdir()
-    if dedicated:
-        (install.home / "bin/.dedicated").touch()
-    entry = "runtime/bin" if dedicated else "bin"
-    (install.home / entry).mkdir(exist_ok=True)
-    (install.home / entry / "launcher.py").write_text("old")
-    (install.stage / "runtime").mkdir(parents=True)
-    (install.stage / entry).mkdir()
-    (install.stage / entry / "launcher.py").write_text("candidate")
-    (install.stage / "runtime/ID").write_text("candidate")
-    activate(install)
-    assert install.runtime_id == "candidate"
-    assert (install.home / entry / "launcher.py").read_text() == "candidate"
-    reboot = Installation(install.home)
-    reboot.recover("candidate exited")
-    assert reboot.runtime_id == "base"
-    assert (install.home / entry / "launcher.py").read_text() == "old"
-    assert reboot.blocked("node-1", NEW)
-    assert not reboot.blocked("node-2", NEW)
-    assert not reboot.blocked("node-1", PATCH)
-    activate(reboot)
-    assert reboot.registered(NEW, "node-1")["target_version"] == NEW
 
 
 @pytest.mark.parametrize("fault", ["denied", "busy", "task", "revoked", "late_busy", "late_task", None])

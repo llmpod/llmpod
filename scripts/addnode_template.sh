@@ -402,11 +402,6 @@ prepare_nvidia_runtime() {
     ensure_nvidia_cdi_specs
 }
 
-if [ "$NVIDIA_DRIVER_OK" = "1" ] && ! prepare_nvidia_runtime; then
-    NVIDIA_DRIVER_OK=0
-    GPU_SKIP_REASON="已跳过 NVIDIA Container Toolkit"
-fi
-
 # Ascend 运行时只服务平台侧 MindIE 容器部署；节点代理自身靠手工设备挂载即可采集，
 # 故缺失时仅警告不中断（与 nvidia 的降级 CPU-only 语义不同）。
 ascend_runtime_available() {
@@ -488,7 +483,6 @@ RUN_FLAGS+=(--privileged)
 if [ "$NVIDIA_DRIVER_OK" = "1" ]; then
     echo "NVIDIA GPU:"
     nvidia-smi --query-gpu=name,memory.total --format=csv,noheader || true
-    RUN_FLAGS+=(--runtime=nvidia --gpus all)
     DEVICE_SUMMARY="NVIDIA"
 elif [ -n "$GPU_SKIP_REASON" ]; then
     DEVICE_SUMMARY="CPU-only（$GPU_SKIP_REASON）"
@@ -498,9 +492,6 @@ fi
 DAVINCI_DEVS=( $(ls /dev/davinci[0-9]* 2>/dev/null || true) )
 if [ ${#DAVINCI_DEVS[@]} -gt 0 ]; then
     echo "检测到 Ascend NPU: ${DAVINCI_DEVS[*]}"
-    if ! prepare_ascend_runtime; then
-        echo "警告: 已继续安装，但该节点暂无法部署 MindIE 推理容器（缺 ascend 运行时）。"
-    fi
     for dev in "${DAVINCI_DEVS[@]}" /dev/davinci_manager /dev/devmm_svm /dev/hisi_hdc; do
         RUN_FLAGS+=(--device "$dev:$dev:rwm")
     done
@@ -600,6 +591,23 @@ fi
 if ! valid_ipv4 "$NODE_IP"; then
     echo "请在引导命令中传入有效的 node_ip=<本机互联IP>，或在菜单中选择。"
     exit 1
+fi
+# 配置与互联地址确认后再安装运行时或重启 Docker。
+if [ "$NVIDIA_DRIVER_OK" = "1" ]; then
+    if prepare_nvidia_runtime; then
+        RUN_FLAGS+=(--runtime=nvidia --gpus all)
+    else
+        NVIDIA_DRIVER_OK=0
+        if [[ $DEVICE_SUMMARY == NVIDIA ]]; then
+            DEVICE_SUMMARY="CPU-only（已跳过 NVIDIA Container Toolkit）"
+            CPU_ONLY=1
+        else
+            DEVICE_SUMMARY=${DEVICE_SUMMARY#NVIDIA + }
+        fi
+    fi
+fi
+if [ ${#DAVINCI_DEVS[@]} -gt 0 ] && ! prepare_ascend_runtime; then
+    echo "警告: 已继续安装，但该节点暂无法部署 MindIE 推理容器（缺 ascend 运行时）。"
 fi
 ENV_FLAGS+=(-e "LLMPOD_NODE_CPU_ONLY=$CPU_ONLY")
 

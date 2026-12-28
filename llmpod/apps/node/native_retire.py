@@ -7,31 +7,34 @@ from pathlib import Path
 import re
 import tempfile
 
-from llmpod.apps.node.native_cli import _remove_programs
+from llmpod.apps.node.native_cli import remove_programs
 from llmpod.apps.node.native_launcher import Installation
 from llmpod.apps.node.native_state import required_runtime
 
 
 def check_installation(install: Installation) -> None:
     home = install.home
-    if (
-        os.geteuid() == 0
-        or home.resolve() != home
-        or home == Path("/")
-        or not (home / "src/llmpod/apps/node/app.py").is_file()
-        or not (home / "runtime/python/bin/python3").is_file()
-        or (home / "data").is_symlink()
-        or (home / "tmp").is_symlink()
-        or os.path.lexists(home / "tmp/install")
-        or (home / "bin").is_symlink()
-        or any((home / name).stat().st_uid != os.geteuid() for name in ("src", "runtime", "data", "tmp", ".env"))
-        or not os.access(home, os.W_OK | os.X_OK)
-        or (home / ".env").is_symlink()
-        or not (home / ".env").is_file()
-        or not re.fullmatch("[0-9a-f]{64}", install.runtime_id)
-        or install.runtime_id != required_runtime(install.src)
-    ):
-        raise RuntimeError("无法确认 udocker 安装目录，取消自动卸载")
+    uid = os.geteuid()
+    if uid == 0:
+        raise RuntimeError("请使用安装 udocker 节点的普通账号执行卸载")
+    if home == Path("/") or home.resolve() != home:
+        raise RuntimeError(f"安装路径无效或包含软链接 {home}")
+    if not os.access(home, os.W_OK | os.X_OK):
+        raise RuntimeError(f"缺少安装目录的写入或执行权限 {home}")
+    if os.path.lexists(home / "tmp/install"):
+        raise RuntimeError(f"存在未完成的安装或卸载 {home / 'tmp/install'}")
+    for name in ("src", "runtime", "data", "tmp", "bin", ".env"):
+        path = home / name
+        if path.is_symlink():
+            raise RuntimeError(f"安装路径不能为软链接 {path}")
+        if name != "bin" and path.stat().st_uid != uid:
+            raise RuntimeError(f"安装文件不属于当前账号 {path}")
+    for name in ("src/llmpod/apps/node/app.py", "runtime/python/bin/python3", ".env"):
+        if not (home / name).is_file():
+            raise RuntimeError(f"缺少安装文件 {home / name}")
+    runtime_id = install.runtime_id
+    if not re.fullmatch("[0-9a-f]{64}", runtime_id) or runtime_id != required_runtime(install.src):
+        raise RuntimeError(f"运行环境标识无效或与源码不匹配 {home / 'runtime/ID'}")
     install.check_programs()
 
 
@@ -52,4 +55,4 @@ def uninstall_programs(install: Installation) -> None:
         tmp.writelines(kept)
     Path(tmp.name).replace(config)
     (install.data / "node_token").unlink(missing_ok=True)
-    _remove_programs(home, names)
+    remove_programs(home, names)

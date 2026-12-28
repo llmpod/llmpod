@@ -49,6 +49,7 @@ from llmpod.apps.proxyserver.snapshot import RouteTarget
 from llmpod.apps.proxyserver.usage_cache import upstream_metrics
 from llmpod.config.settings import settings
 from llmpod.core.encoding import lenient_utf8, parse_wire_json
+from llmpod.tunnel.schemas.engine import AUDIO_INPUT_TOKENS, AUDIO_OUTPUT_TOKENS, AUDIO_TOTAL_TOKENS, AUDIO_TRUNCATED
 
 
 def _transcription_usage(dumped: Any, *, stream: bool = False) -> dict | None:
@@ -101,11 +102,11 @@ def _speech_header_usage(headers) -> dict | None:
         value = int(raw)
         return value if value <= 2_147_483_647 else None
 
-    inp = _int_header("x-vllm-omni-input-tokens")
-    out = _int_header("x-vllm-omni-output-tokens")
+    inp = _int_header(AUDIO_INPUT_TOKENS)
+    out = _int_header(AUDIO_OUTPUT_TOKENS)
     if inp is None or out is None:
         return None
-    total = _int_header("x-vllm-omni-total-tokens")
+    total = _int_header(AUDIO_TOTAL_TOKENS)
     upstream = {"input_tokens": inp, "output_tokens": out}
     if total is not None:
         upstream["total_tokens"] = total
@@ -439,7 +440,7 @@ class SpeechAdapter(ProtocolAdapter):
         resp = await client.post(url, content=json_payload(body), headers=headers)
         resp.raise_for_status()
         validate_speech_response(resp.headers.get("content-type", ""), resp.content)
-        truncated = resp.headers.get("x-audio-truncated", "").strip().lower()
+        truncated = resp.headers.get(AUDIO_TRUNCATED, "").strip().lower()
         # 二进制音频无 model 字段（体与头都没有）：原样透传
         return ForwardResult(
             raw=resp.content,

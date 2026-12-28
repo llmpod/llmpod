@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import fcntl
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -15,16 +14,14 @@ import sys
 import time
 
 
-def _load_state():
-    path = Path(__file__).resolve().with_name("native_state.py")
-    spec = importlib.util.spec_from_file_location("llmpod_native_state", path)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
+if __package__:
+    from . import native_state as _state
+else:
+    # 独立入口由 launcher 将 bin 置于 sys.path 首位，恢复期间 src 可能不存在。
+    import native_state as _state
 
-
-_state = _load_state()
+ENTRY_PROGRAMS = frozenset({"llmpod-node", "launcher.py", "native_cli.py", "native_state.py"})
+_MOUNTINFO = Path("/proc/self/mountinfo")
 
 
 def _arguments(argv):
@@ -134,7 +131,7 @@ def _control(install, lock, command):
                     raise SystemExit("等待 Node 停止超时，请检查日志。未强制终止进程。")
                 if not sent:
                     try:
-                        control.sendto(f"stop {pid} {start}".encode(), str(install.control))
+                        control.sendto(install.stop_message(pid, start), str(install.control))
                         sent = True
                     except (FileNotFoundError, ConnectionRefusedError):
                         pass  # Node is still importing the application.
@@ -202,18 +199,23 @@ def _doctor(install):
     return int(bool(errors))
 
 
-def _check_program_paths(home, names):
+def check_program_paths(home, names):
     programs = [home / name for name in names]
     if home == Path("/") or any(path.is_symlink() or not path.is_dir() for path in programs):
         raise SystemExit("安装目录无效，取消卸载。")
     # rmtree would descend into bind mounts, including same-device ones.
     protected = [Path(os.environ["LLMPOD_MODEL_STORE_DIR"]).resolve()]
     protected.append(Path(os.environ.get("UDOCKER_DIR", home / "udocker")).resolve())
-    for line in Path("/proc/self/mountinfo").read_text(errors="surrogateescape").splitlines():
+    for line in _MOUNTINFO.read_text(errors="surrogateescape").splitlines():
         mount = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), line.split()[4])
         protected.append(Path(mount))
-    if any(path.is_relative_to(program) for program in programs for path in protected):
-        raise SystemExit("程序目录下有挂载点或模型目录，取消卸载。")
+    for path in protected:
+        if any(path.is_relative_to(program) for program in programs):
+            raise SystemExit(f"程序目录下有挂载点或数据目录 {path}，取消卸载。")
+
+
+# 已安装的旧 launcher 可能先切换到新版源码，再更新独立运行环境。
+_check_program_paths = check_program_paths
 
 
 def _uninstall(install, lock, confirmed):
@@ -224,26 +226,17 @@ def _uninstall(install, lock, confirmed):
     home = install.home
     names = ["src", "runtime"]
     if not (home / "bin/.dedicated").is_file():
-        if {p.name for p in (home / "bin").iterdir()} != {
-            "llmpod-node",
-            "launcher.py",
-            "native_cli.py",
-            "native_state.py",
-        }:
+        if {p.name for p in (home / "bin").iterdir()} != ENTRY_PROGRAMS:
             raise SystemExit("bin 中有其他文件，请移出后重试。")
         names.append("bin")
-    _check_program_paths(home, names)
+    check_program_paths(home, names)
     if install.runtime_id != _state.required_runtime(install.src):
         raise SystemExit("运行环境与源码不匹配，取消卸载。")
     try:
-        from llmpod.apps.node.deployers.udocker import _Run, _running
+        from llmpod.apps.node.deployers.udocker import has_running_workloads
 
-        workloads = Path(os.environ["UDOCKER_DIR"]) / ".llmpod/workloads"
-        if workloads.exists():
-            for directory in workloads.iterdir():
-                path = directory / "run.json"
-                if path.exists() and _running(_Run.model_validate_json(path.read_bytes())):
-                    raise SystemExit("仍有托管推理进程，请先停止全部推理。")
+        if has_running_workloads(Path(os.environ["UDOCKER_DIR"])):
+            raise SystemExit("仍有托管推理进程，请先停止全部推理。")
     except Exception:
         raise SystemExit("无法核实推理实例状态，取消卸载。") from None
     print(f"将卸载 {home} 中的程序，保留 .env、data、models、udocker 和 logs。请确认手动推理已停止。")
@@ -252,11 +245,11 @@ def _uninstall(install, lock, confirmed):
             raise SystemExit("非交互卸载需要 --yes。")
         if input("确认卸载？[y/N] ").lower() not in ("y", "yes"):
             raise SystemExit("已取消卸载。")
-    _remove_programs(home, names)
+    remove_programs(home, names)
     print("Node 已卸载。使用原账号和原目录重新执行添加节点命令即可复用数据。")
 
 
-def _remove_programs(home, names):
+def remove_programs(home, names):
     # Reuse the offline installer's interrupted-rename recovery protocol.
     stage = home / "tmp/install"
     stage.mkdir(mode=0o700)

@@ -161,7 +161,7 @@ def setup_callbacks(channel: RpcChannel, hub: NodeHub, lifespan):
         channel.registry = registry
         channel.node_id = node_id
         channel._hello_complete = True
-        hub.register(node_id, channel, info)
+        live = hub.register(node_id, channel, info)
         if old is not None and old.channel is not channel:
             log.warning("node_id=%s duplicate connection, kicking old", node_id)
             await old.channel.close()
@@ -202,7 +202,8 @@ def setup_callbacks(channel: RpcChannel, hub: NodeHub, lifespan):
                 except ConfigError as exc:
                     ack_params["tunnel_error"] = str(exc)
             if "tunnel_error" in ack_params:
-                log.warning("node=%s %s", node_id, ack_params["tunnel_error"])
+                live.tunnel_error = ack_params["tunnel_error"]
+                log.warning("node=%s %s", node_id, live.tunnel_error)
         await channel.send_notification("$register_ack", ack_params)
         if data_url:
             await channel.send_notification(
@@ -366,7 +367,8 @@ def setup_callbacks(channel: RpcChannel, hub: NodeHub, lifespan):
     async def confirm_auto_upgrade(params: dict):
         if not getattr(channel, "node_id", None):
             return
-        allowed = bool(global_settings.node_auto_upgrade and llmpod.__version__ == params.get("target_version"))
+        cfg = lifespan.settings or global_settings
+        allowed = bool(cfg.node_auto_upgrade and llmpod.__version__ == params.get("target_version"))
         await channel.send_notification("$node_upgrade_confirm", {"request": params.get("request"), "allowed": allowed})
 
     # 绑定回调

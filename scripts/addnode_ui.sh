@@ -202,7 +202,11 @@ address_menu() {
     else
         box_line '  选择网关和其他节点可达的本机 IP'
     fi
-    box_line ''
+    if (( recovering )); then
+        box_line "  原地址 ${NODE_IP:-未设置}，请确认"
+    else
+        box_line ''
+    fi
     display=$((rows-14))
     (( display > 0 )) || display=1
     if (( ip_focus >= display )); then start=$((ip_focus-display+1)); fi
@@ -259,7 +263,7 @@ configuration() {
         fi
     done
     if (( recovering )); then
-        hint='↵ 恢复原节点    Esc 返回'
+        hint='↵ 确认恢复地址    Esc 返回'
     elif (( selecting_mode )); then
         hint='←→ 切换    ↵ 保存    Esc 取消'
     elif (( editing )); then
@@ -296,7 +300,8 @@ draw() {
         mode)
             choice 0 "$focus" "$docker_label"
             choice 1 "$focus" "$native_label"
-            hint='↑↓ 选择    ↵ 确认' ;;
+            if (( focus < 0 )); then hint='无默认项，请按 ↑↓ 或数字选择'
+            else hint='↑↓ 选择    ↵ 确认'; fi ;;
         config) configuration ;;
         address) address_menu ;;
         install)
@@ -505,7 +510,11 @@ ui_run() {
             export LLMPOD_MENU_CPU_REASON=$cpu_reason
         fi
         page=mode
-        if [[ $recommended == 2 || $docker_ok == 0 ]]; then focus=1; fi
+        case $recommended in
+            1) focus=0 ;;
+            2) focus=1 ;;
+            *) focus=-1 ;;
+        esac
     else
         if [[ ${LLMPOD_AUTO_MENU:-} != 1 ]]; then
             printf 'Linux %s · UID %s · PID 1 为 %s\n' "$(uname -m)" "$EUID" "$(cat /proc/1/comm)"
@@ -531,7 +540,8 @@ ui_run() {
         if [[ $cpu_reason ]]; then page=cpu; fi
         detect_addresses
         if [[ $NODE_IP ]]; then
-            manual_ip=$NODE_IP; ip_focus=$manual
+            # 恢复时旧地址可能已随算力容器释放，优先选择仍在本机的地址。
+            if (( !recovering )); then manual_ip=$NODE_IP; ip_focus=$manual; fi
             for i in "${!ips[@]}"; do
                 if [[ ${ips[i]} == "$NODE_IP" ]]; then ip_focus=$i; manual_ip=''; break; fi
             done
@@ -594,22 +604,23 @@ ui_run() {
                 cpu_only=1
                 page=config ;;
             mode)
-                next_choice "$focus" 2
-                focus=$selected
+                if (( focus < 0 )) && [[ $key == up ]]; then
+                    focus=1
+                else
+                    next_choice "$focus" 2
+                    focus=$selected
+                fi
                 case $key in
                     number) (( raw <= 2 )) || continue; focus=$((raw-1)) ;;
                     enter|right) ;;
                     esc) exit 1 ;;
                     *) continue ;;
                 esac
-                if (( focus == 0 && !docker_ok || focus == 1 && !native_ok )); then continue; fi
+                if (( focus < 0 || focus == 0 && !docker_ok || focus == 1 && !native_ok )); then continue; fi
                 choice=$((focus+1)); finished=1 ;;
             config)
                 error=''
-                if (( recovering )) && [[ $key != left && $key != esc ]]; then
-                    if [[ $key == enter ]]; then finished=1; fi
-                    continue
-                fi
+                if (( recovering )) && [[ $key != left && $key != esc && $key != enter ]]; then continue; fi
                 next_choice "$focus" "${#names[@]}"
                 focus=$selected
                 case $key in
@@ -617,8 +628,13 @@ ui_run() {
                     number) if (( raw <= ${#names[@]} )); then focus=$((raw-1)); begin_edit; fi ;;
                     edit|right) begin_edit ;;
                     enter)
-                        if [[ ! $node =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,254}$ ]]; then
+                        if (( !recovering )) && [[ ! $node =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,254}$ ]]; then
                             error='请修改节点名称'; focus=0; continue
+                        fi
+                        # 脱离固定宽度的菜单完整打印路径，由终端自动换行，Esc 可返回修改。
+                        if [[ $mode == udocker ]]; then
+                            printf '\r\n安装目录  %s\r\n镜像目录  %s\r\n模型目录  %s\r\n' "$home" "$ui_repo" "$native_models"
+                            cursor_offset=0 last_box=0
                         fi
                         page=address ;;
                 esac ;;
@@ -626,7 +642,7 @@ ui_run() {
                 next_choice "$ip_focus" "$((manual+1))"
                 ip_focus=$selected
                 case $key in
-                    esc|left) page=config; focus=1 ;;
+                    esc|left) page=config; focus=1; if (( recovering )); then focus=-1; fi ;;
                     enter) accept_ip ;;
                     number) if (( raw <= manual+1 )); then ip_focus=$((raw-1)); accept_ip; fi ;;
                 esac ;;

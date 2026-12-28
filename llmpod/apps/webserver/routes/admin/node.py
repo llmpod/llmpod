@@ -105,7 +105,7 @@ async def get_node(
     node = result.scalar_one_or_none()
     if not node:
         raise NotFound("Node", node_id)
-    node.udocker_deployments = await udocker_deployments(node, db)
+    node.udocker_deployments = await udocker_deployments(db, node)
     await enrich_nodes(db, [node])
     enrich_nodes_runtime([node])
     enrich_nodes_version_status([node])
@@ -381,26 +381,15 @@ async def mint_bootstrap_token_endpoint(
     ttl = request.ttl if request.ttl is not None else settings.bootstrap_token_ttl
     ttl = max(60, min(int(ttl), settings.bootstrap_token_max_ttl))
 
-    # 引导参数只作为目标机安装时的默认值。udocker 安装的容器、卷和挂载由外层平台分配，
-    # 不校验也不拼进 URL；携带这些 Docker 专用参数会被明确拒绝。
-    if request.deployer == "udocker":
-        if any(
-            getattr(request, name) is not None
-            for name in ("container_name", "data_volume", "model_host_dir", "extra_mounts", "image")
-        ):
-            raise LLMPodValidationError(
-                "udocker 安装不支持 container_name / data_volume / model_host_dir / extra_mounts / image"
-            )
-        params = BootstrapNodeParams.from_raw(node_ip=request.node_ip)
-    else:
-        params = BootstrapNodeParams.from_raw(
-            node_ip=request.node_ip,
-            container_name=request.container_name,
-            data_volume=request.data_volume,
-            model_host_dir=request.model_host_dir,
-            extra_mounts=request.extra_mounts,
-            image=request.image,
-        )
+    params = BootstrapNodeParams.from_raw(
+        deployer=request.deployer,
+        node_ip=request.node_ip,
+        container_name=request.container_name,
+        data_volume=request.data_volume,
+        model_host_dir=request.model_host_dir,
+        extra_mounts=request.extra_mounts,
+        image=request.image,
+    )
     allow_switch = request.allow_mode_switch
     if request.network_mode == "tunnel" or allow_switch:
         try:

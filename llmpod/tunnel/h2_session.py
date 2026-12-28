@@ -11,10 +11,12 @@ import asyncio
 import logging
 from collections.abc import AsyncIterable, Awaitable, Buffer, Callable
 from contextlib import suppress
+from dataclasses import dataclass
 
 import httpx
 from h2.config import H2Configuration
 from h2.connection import H2Connection
+from h2.errors import ErrorCodes
 from h2.events import (
     ConnectionTerminated,
     DataReceived,
@@ -43,15 +45,40 @@ Headers = list[tuple[bytes, bytes]]
 
 
 class Unavailable(httpx.ConnectError):
-    """No request headers were sent. Selection may safely try another endpoint."""
+    """The request was never submitted to the engine. Selection may safely try another endpoint."""
 
 
 class TunnelBusy(Unavailable):
-    """Local stream capacity exhausted before submission."""
+    """Local or remote capacity exhausted before submission."""
+
+
+class TunnelBadRequest(ValueError):
+    """The operation was rejected by the node before contacting the engine."""
 
 
 class TunnelDisconnected(httpx.RemoteProtocolError):
     """The shared link failed after submission. Never replay or blame the engine."""
+
+
+@dataclass
+class BufferBudget:
+    """Shared by all sessions in one gateway. Admission and release never yield."""
+
+    limit: int
+    used: int = 0
+
+    def check(self, request: httpx.Request, body: bytes | None) -> int:
+        # Reserve space for the incoming stream window, in-flight frames,
+        # headers in both directions and any upload held by the HTTP adapter.
+        upload = len(body) if body is not None else 0
+        if body is None:
+            length = request.headers.get("content-length", "")
+            if length.isdecimal() and len(length) <= 19:
+                upload = int(length)
+        size = WINDOW + 2 * FRAME_SIZE + 2 * MAX_HEADERS + upload
+        if self.used + size > self.limit:
+            raise TunnelBusy("数据隧道缓冲区已满")
+        return size
 
 
 class _TunnelResponse(httpx.Response):
@@ -72,8 +99,11 @@ class Stream(httpx.AsyncByteStream):
     def __init__(self, session: Session, sid: int):
         self.session = session
         self.sid = sid
+        self.reservation = 0
         self.headers: Headers = []
         self.head_ready = asyncio.Event()
+        self.refused = False
+        self.response_started = False
         self._waiter: asyncio.Future[bool] | None = None
         self._read_timer: asyncio.TimerHandle | None = None
         self._read_deadline = 0.0
@@ -118,6 +148,8 @@ class Stream(httpx.AsyncByteStream):
             self.worker.cancel()
 
     def check(self):
+        if self.refused:
+            raise TunnelBusy("节点拒绝接收新请求")
         if self.error:
             if self.session.closed:
                 raise TunnelDisconnected(self.error)
@@ -165,6 +197,7 @@ class Stream(httpx.AsyncByteStream):
         self.check()
         conn = self.session.conn
         conn.send_headers(self.sid, headers, end_stream=not body)
+        self.response_started = True
         if body:
             if len(body) > self.frame_credit():
                 await self.session.flush()
@@ -178,6 +211,7 @@ class Stream(httpx.AsyncByteStream):
         self.check()
         conn = self.session.conn
         conn.send_headers(self.sid, headers)
+        self.response_started = True
         if read_nowait is not None:
             credit = self.frame_credit()
             if credit > 0:
@@ -213,7 +247,13 @@ class Stream(httpx.AsyncByteStream):
         conn.end_stream(self.sid)
         await self.session.flush()
 
+    def release_buffer(self):
+        if self.reservation:
+            self.session.buffer_budget.used -= self.reservation
+            self.reservation = 0
+
     async def aclose(self):
+        self.release_buffer()
         session = self.session
         removed = session.remove(self.sid)
         if self.error is None:
@@ -287,6 +327,7 @@ class Session:
         handler: Callable[[Stream], Awaitable[None]] | None = None,
         *,
         active: set[Stream] | None = None,
+        buffer_budget: BufferBudget | None = None,
         active_probes: set[Stream] | None = None,
         limit: int = 2048,
         node_limit: int = 1024,
@@ -299,6 +340,7 @@ class Session:
         self.streams: dict[int, Stream] = {}
         self.blocked: dict[int, asyncio.Event] = {}
         self.active = active if active is not None else set()
+        self.buffer_budget = buffer_budget
         self.active_probes = active_probes if active_probes is not None else set()
         self.limit = limit
         self.node_limit = node_limit
@@ -319,6 +361,7 @@ class Session:
     def remove(self, sid):
         stream = self.streams.pop(sid, None)
         if stream:
+            stream.release_buffer()
             if sid in self.probes:
                 self.probes.remove(sid)
                 self.active_probes.discard(stream)
@@ -449,6 +492,10 @@ class Session:
             if not task.cancelling():
                 task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        for stream in self.streams.values():
+            # A completed response can still be held by a slow downstream.
+            if not stream.eof or stream.error:
+                stream.release_buffer()
         self.active_probes.difference_update(self.streams.values())
         self.active.difference_update(self.streams.values())
         self.streams.clear()
@@ -472,7 +519,7 @@ class Session:
         sid = getattr(event, "stream_id", None)
         if isinstance(event, RequestReceived):
             if not self.handler or self.draining or len(self.streams) >= MAX_STREAMS:
-                self.conn.reset_stream(sid, error_code=7)
+                self.conn.reset_stream(sid, error_code=ErrorCodes.REFUSED_STREAM)
                 return
             stream = self.streams[sid] = Stream(self, sid)
             stream.headers = event.headers
@@ -510,6 +557,13 @@ class Session:
             stream._notify_reader()
         elif isinstance(event, StreamReset):
             self.remove(sid)
+            # Only a peer refusal before response headers guarantees non-submission.
+            stream.refused = (
+                self.handler is None
+                and event.remote_reset
+                and event.error_code == ErrorCodes.REFUSED_STREAM
+                and not stream.head_ready.is_set()
+            )
             stream.fail("对端取消数据流")
 
     def _spawn(self, stream, work, *, server=False):
@@ -518,6 +572,21 @@ class Session:
                 await work()
             except Exception as exc:
                 log.debug("h2 stream %d failed: %s", stream.sid, type(exc).__name__)
+                if server and not stream.response_started and not stream.error:
+                    with suppress(httpx.HTTPError, H2Error):
+                        if isinstance(exc, httpx.PoolTimeout):
+                            # The node could not acquire an engine connection.
+                            self.conn.reset_stream(stream.sid, error_code=ErrorCodes.REFUSED_STREAM)
+                        elif isinstance(exc, TunnelBadRequest):
+                            await stream.send_buffered_response([(b":status", b"400")], b"")
+                        elif isinstance(exc, (httpx.ConnectError, httpx.TimeoutException)):
+                            # Reserved transport metadata is never copied from engine responses.
+                            timeout = isinstance(exc, httpx.TimeoutException)
+                            headers = [
+                                (b":status", b"504" if timeout else b"502"),
+                                (b"x-llmpod-engine-error", type(exc).__name__.encode()),
+                            ]
+                            await stream.send_buffered_response(headers, b"")
                 stream.fail("上游传输失败")
             finally:
                 if server or stream.error:
@@ -557,12 +626,16 @@ class Session:
             body = request.content
         except httpx.RequestNotRead:
             body = None
+        reservation = self.buffer_budget.check(request, body) if self.buffer_budget else 0
         try:
             sid = self.conn.get_next_available_stream_id()
             self.conn.send_headers(sid, headers, end_stream=body == b"")
         except H2Error as exc:
             raise Unavailable("无法创建隧道流") from exc
         stream = self.streams[sid] = Stream(self, sid)
+        if self.buffer_budget:
+            self.buffer_budget.used += reservation
+            stream.reservation = reservation
         if probe:
             self.probes.add(sid)
             self.active_probes.add(stream)
@@ -579,7 +652,12 @@ class Session:
             async with asyncio.timeout(stream.read_timeout):
                 await stream.head_ready.wait()
             stream.check()
-            status = int(dict(stream.headers)[b":status"])
+            fields = dict(stream.headers)
+            status = int(fields[b":status"])
+            if status in (502, 504) and b"x-llmpod-engine-error" in fields:
+                error = _ENGINE_ERRORS.get(fields[b"x-llmpod-engine-error"])
+                if error:
+                    raise error("节点连接引擎失败", request=request)
             return _TunnelResponse(
                 status, headers=[(k, v) for k, v in stream.headers if not k.startswith(b":")], stream=stream
             )
@@ -588,6 +666,15 @@ class Session:
             if isinstance(exc, TimeoutError):
                 raise httpx.ReadTimeout("隧道首包超时") from exc
             raise
+
+
+_ENGINE_ERRORS = {
+    b"ConnectError": httpx.ConnectError,
+    b"ConnectTimeout": httpx.ConnectTimeout,
+    b"ReadTimeout": httpx.ReadTimeout,
+    b"WriteTimeout": httpx.WriteTimeout,
+    b"TimeoutException": httpx.TimeoutException,
+}
 
 
 REQUEST_HEADERS = {

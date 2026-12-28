@@ -381,12 +381,11 @@ class VLLMAdapter(VLLMBaseAdapter):
         if gpu_arch == "cann":
             # Ascend：ascend-docker-runtime + /dev/davinci* + 宿主 driver/dcmi 挂载。
             # gpus=None（不走 nvidia device_requests）；NPU 由 runtime + extra_devices 注入。
-            npu_ids = list(instance.ascend_phy_ids or instance.assigned_gpus or [0])
             return DeviceConfig(
                 runtime="ascend",
                 gpus=None,
                 driver_mounts=ASCEND_DRIVER_MOUNTS,
-                extra_devices=ascend_devices(npu_ids),
+                extra_devices=ascend_devices(instance.ascend_device_ids),
                 privileged=False,
                 cap_add=[],
             )
@@ -409,7 +408,7 @@ class VLLMAdapter(VLLMBaseAdapter):
                 "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
                 # 全部分配到的 NPU 逗号串——与 build_device_config 的 /dev/davinci* 挂载
                 # 同一口径：只曝第一张会让 vllm-ascend 可见设备数 < tp，多卡部署初始化必败
-                "ASCEND_VISIBLE_DEVICES": ",".join(str(i) for i in (instance.assigned_gpus or [0])),
+                "ASCEND_VISIBLE_DEVICES": ",".join(str(i) for i in instance.ascend_device_ids),
                 "VLLM_ENGINE_READY_TIMEOUT_S": cls._ready_timeout(health_timeout_s),
             }
             return env

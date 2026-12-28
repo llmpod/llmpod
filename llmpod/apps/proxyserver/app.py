@@ -68,27 +68,28 @@ class ProxyRuntime:
     """网关运行态：配置快照（原子替换）+ 快照外的回源 + 端点选择器 + 后台任务登记。"""
 
     def __init__(self, cfg=settings) -> None:
+        self.cfg = cfg
         self.tunnels = DataTunnels(cfg)
         self._snapshot: ConfigSnapshot | None = None
-        if settings.affinity_enabled and settings.affinity_failover_policy not in AffinityFailoverPolicy.values():
+        if cfg.affinity_enabled and cfg.affinity_failover_policy not in AffinityFailoverPolicy.values():
             # 策略取值写错只告警不拦启动：请求路径按非 strict 处理（rebind 语义），
             # 行为退到可用性优先那一侧
             log.warning(
                 "未知的亲和换端策略 %r（合法取值 %s），按 rebind（可用性优先）处理",
-                settings.affinity_failover_policy,
+                cfg.affinity_failover_policy,
                 AffinityFailoverPolicy.values(),
             )
         self.selector = EndpointSelector(
             reachable=self.tunnels.available,
-            cooldown_seconds=settings.upstream_cooldown_seconds,
-            failure_threshold=settings.upstream_failure_threshold,
+            cooldown_seconds=cfg.upstream_cooldown_seconds,
+            failure_threshold=cfg.upstream_failure_threshold,
             affinity=(
                 EndpointAffinity(
-                    ttl_seconds=settings.affinity_ttl_seconds,
-                    max_entries=settings.affinity_max_entries,
-                    stride=settings.affinity_stride,
+                    ttl_seconds=cfg.affinity_ttl_seconds,
+                    max_entries=cfg.affinity_max_entries,
+                    stride=cfg.affinity_stride,
                 )
-                if settings.affinity_enabled
+                if cfg.affinity_enabled
                 else None
             ),
         )

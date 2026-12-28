@@ -29,7 +29,7 @@ manager 视角节点不 offline。引擎容器继续运行，隧道推理在替�
     7a 成功     清状态/快照 → 上报 → docker rm -f 自己（rm 失败也硬退出：落兜底
                 会让老容器退出维护与新容器双活；restart 拉起后撞 retire_if_superseded
                 收敛；进程 exit 137；restart 策略随容器消失失效不复活）
-    7b 失败     按 new_id 删新容器 + 恢复 sqlite 快照 + rename 回原名 + 重开
+    7b 失败     记录该节点和目标版本以停止自动重试，按 new_id 删新容器 + 恢复 sqlite 快照 + rename 回原名 + 重开
                 sqlite + 退出维护 + 上报（附日志尾）。回滚任一步未完成 → 保留
                 状态文件与快照、**留在维护态**（此刻退出维护继续写库，会让下次
                 启动的快照还原丢掉这段写入），上报指引 docker restart 收敛
@@ -62,6 +62,7 @@ from pathlib import Path
 
 import llmpod
 from llmpod.apps.node.deployers.docker import get_docker_client
+from llmpod.apps.node.native_state import RollbackRecord, load_rollbacks, save_rollbacks
 from llmpod.config.settings import Settings
 from llmpod.core.async_cleanup import finish_cleanup
 from llmpod.services.version_service import parse_version
@@ -342,6 +343,8 @@ class NodeUpgrader:
         # 之间无 await 即原子——并发提议只有第一个能置位，后续直接忽略，
         # 不需要再叠一把 asyncio.Lock。
         self._busy = False
+        self._rollback_file = self._data_dir() / "upgrade-rollbacks.json"
+        self._unsaved_rollbacks: set[RollbackRecord] = set()
 
     # ---- 对外入口 ----
 
@@ -351,9 +354,9 @@ class NodeUpgrader:
         return self._busy
 
     async def handle_upgrade(self, params: dict) -> None:
-        """$node_upgrade 通知入口：{target_version, image_ref}。
+        """$node_upgrade 通知入口：{target_version, image_ref, auto?}。
 
-        通知是「提议」：版本已达标/升级中 → 忽略，manager 无状态机（重连 hello 兜底）。
+        Manager 重启后可能再次提议已回滚版本，只有管理员手动下发时才允许重试。
         """
         target = str(params.get("target_version") or "")
         image_ref = str(params.get("image_ref") or "")
@@ -362,6 +365,8 @@ class NodeUpgrader:
             return
         if self._busy:
             log.info("node_upgrade: 升级已在进行，忽略重复提议")
+            return
+        if params.get("auto") and self._auto_upgrade_blocked(target):
             return
         self._busy = True  # 与上面的 if 之间无 await，原子：并发提议只有第一个能置位
         try:
@@ -792,6 +797,40 @@ class NodeUpgrader:
 
     # ---- 等就绪 / 回滚 ----
 
+    def _auto_upgrade_blocked(self, target: str) -> bool:
+        record = RollbackRecord(self._current_node_id(), target)
+        if not record.node_id:
+            log.warning("无法确认节点身份，跳过自动升级 %s", target)
+            return True
+        if record in self._unsaved_rollbacks:
+            self._record_rollback(target)
+            return True
+        try:
+            blocked = record in load_rollbacks(self._rollback_file)
+        except (OSError, ValueError, TypeError):
+            log.exception("无法读取 %s，跳过自动升级 %s", self._rollback_file, target)
+            return True
+        if blocked:
+            log.info("跳过已回滚版本 %s 的自动升级", target)
+        return blocked
+
+    def _record_rollback(self, target: str) -> None:
+        """在回滚开始前记录，避免中途退出或快照恢复失败后重复自动升级。"""
+        record = RollbackRecord(self._current_node_id(), target)
+        if not record.node_id or not target:
+            log.warning("缺少节点身份或目标版本，无法记录回滚")
+            return
+        try:
+            records = load_rollbacks(self._rollback_file)
+            if record not in records:
+                records.append(record)
+                save_rollbacks(self._rollback_file, records)
+            self._unsaved_rollbacks.discard(record)
+        except (OSError, ValueError, TypeError):
+            # 即使数据卷暂时不可写也要恢复旧容器，并阻止本进程再次尝试。
+            self._unsaved_rollbacks.add(record)
+            log.exception("无法写入 %s，仅本进程内阻止自动升级 %s", self._rollback_file, target)
+
     async def _report(self, outcome: UpgradeOutcome) -> bool:
         """best-effort 上报（WS 断了/回调抛异常都不影响升级语义）；返回是否实际送出。"""
         if self._report_result is None:
@@ -814,6 +853,7 @@ class NodeUpgrader:
         退出维护继续写库则会让下次启动的快照还原丢掉这段写入——维持现状交
         docker restart 收敛最稳。
         """
+        self._record_rollback(outcome.target_version)
         detail, rollback_ok = await self._rollback(cli, name, old_name, new_id)
         if rollback_ok:
             self._clear_state()
@@ -821,7 +861,8 @@ class NodeUpgrader:
         else:
             outcome.error_class = outcome.error_class or "rollback_incomplete"
         restart_hint = "" if rollback_ok else "回滚未完成，请 docker restart 本容器由启动恢复收敛"
-        outcome.detail = "; ".join(x for x in (detail, outcome.detail, restart_hint) if x) or None
+        retry_hint = "已回滚，此版本须手动重试" if rollback_ok else "此版本须手动重试"
+        outcome.detail = "; ".join(x for x in (retry_hint, detail, outcome.detail, restart_hint) if x)
         return outcome
 
     async def _wait_ready(
@@ -988,6 +1029,15 @@ class NodeUpgrader:
         token = state.get("token")
         log.warning("发现升级残留 phase=%s new_id=%s（启动恢复收敛）", phase, str(new_id)[:12])
 
+        # 复用同一数据卷和容器名重新安装时，不能把前任的回滚记录和任务快照交给新节点。
+        saved_node_id = state.get("node_id")
+        node_id = self._current_node_id()
+        if saved_node_id and node_id and saved_node_id != node_id:
+            log.warning("启动恢复：升级状态属于其他节点，只清理残留文件")
+            self._clear_state()
+            self._discard_snapshot()
+            return False
+
         if token and os.environ.get(DANCE_TOKEN_ENV) == token:
             # 本容器是升级新容器（升级令牌匹配）。只清状态文件（让旧容器不再按相位收敛），
             # **快照留给旧容器处置**：成功路径 7a 由旧容器 discard、失败路径 7b 由旧容器
@@ -1026,43 +1076,32 @@ class NodeUpgrader:
 
         try:
             if phase == PHASE_CREATING:
-                await self._recover_creating(cli, name, me, my_id, token)
+                await self._recover_creating(cli, name, me, my_id, token, target)
                 return True
             new = await _get_or_none(cli, new_id) if new_id else None
 
-            if phase.startswith(f"{PHASE_CANCELLED}:") and new is None:
-                # 取消时还没 create（renamed 相位窗口）：rename 回原名回家
-                if me is not None:
-                    await asyncio.to_thread(me.rename, os.environ["LLMPOD_NODE_CONTAINER_NAME"])
-                    log.info("恢复（cancelled 早相位）：rename 回原名")
-            elif phase == PHASE_RENAMED and me is not None and new is None:
-                # create 前死：无新容器，直接回家
-                await asyncio.to_thread(me.rename, os.environ["LLMPOD_NODE_CONTAINER_NAME"])
-                log.info("恢复（renamed 相位）：rename 回原名")
-            else:
-                # started/created/error 相位：新容器可能只是还没就绪——等 marker
-                # （新容器要完成 python 启动 + WS 注册才写，宽限等齐；只认本次升级
-                # 令牌写出者，老容器重连写的 marker 不算数）
-                ready = False
-                if new is not None:
-                    ready = (await self._wait_ready(new, ts, target, token or ""))[0]
+            if new is not None:
+                # 只认本次升级的新容器完成 WS 注册后写出的 marker。
+                ready = (await self._wait_ready(new, ts, target, token or ""))[0]
                 if ready and me is not None:
                     log.info("恢复：新容器已就绪（升级实际成功）→ rm -f self 功成身退")
                     self._clear_state()
                     self._discard_snapshot()
                     await asyncio.to_thread(me.remove, force=True)
                     os._exit(0)
-                # 未就绪 / 无新容器 → 清半成品 + 回家
-                if new is not None:
-                    try:
-                        await asyncio.to_thread(new.remove, force=True)
-                        log.info("恢复：已清理半成品新容器 %s", str(new_id)[:12])
-                    except Exception:
-                        log.exception("恢复：清理半成品失败（保留状态，下次启动再试）")
-                        return True
-                if me is not None:
-                    await asyncio.to_thread(me.rename, os.environ["LLMPOD_NODE_CONTAINER_NAME"])
-                    log.info("恢复：rename 回原名")
+            # rename 之前也可能取消或中断，此时没有需要撤销的容器变更。
+            if me is not None or new_id:
+                self._record_rollback(target)
+            if new is not None:
+                try:
+                    await asyncio.to_thread(new.remove, force=True)
+                    log.info("恢复：已清理半成品新容器 %s", str(new_id)[:12])
+                except Exception:
+                    log.exception("恢复：清理半成品失败（保留状态，下次启动再试）")
+                    return True
+            if me is not None:
+                await asyncio.to_thread(me.rename, name)
+                log.info("恢复：rename 回原名")
             # 快照还原只发生在**新容器存在过**的残留上（它启动可能写过库，还原是
             # 为撤销它的写入）；从未建出新容器的失败（pull/建容器前异常）库没人
             # 动过，还原反而拿替换流程开始时的旧快照盖掉此后正常运行的写入——只弃不还原
@@ -1081,7 +1120,7 @@ class NodeUpgrader:
             log.exception("启动恢复异常（保留状态文件，下次启动再试）")
             return True
 
-    async def _recover_creating(self, cli, name: str, me, my_id: str, token) -> None:
+    async def _recover_creating(self, cli, name: str, me, my_id: str, token, target: str) -> None:
         """creating 相位收敛：create 调用进行中被打断，{name} 可能已被半成品占住。
 
         半成品带本次升级令牌 env（create 注入、daemon 建好了容器但我们没拿到
@@ -1089,16 +1128,19 @@ class NodeUpgrader:
         created 相位落盘之后，任务库无人动过，快照只弃不还原）；不带令牌的持有
         者是异源容器，不敢动，保留状态交人工。"""
         holder = await _get_or_none(cli, name)
-        if holder is not None and holder.id != my_id:
+        other_holder = holder is not None and holder.id != my_id
+        if other_holder:
             holder_token = _container_env_token(holder)
-            if token and holder_token == token:
-                await asyncio.to_thread(holder.remove, force=True)
-                log.info("恢复（creating 相位）：已清占名半成品 %s（升级令牌匹配）", str(holder.id)[:12])
-            else:
+            if not token or holder_token != token:
                 log.error(
                     "恢复（creating 相位）：%s 持有者不带本次升级令牌（异源容器），不敢自动处置，需人工处理", name
                 )
                 return  # 保留状态文件，下次启动再试
+        if me is not None:
+            self._record_rollback(target)
+        if other_holder:
+            await asyncio.to_thread(holder.remove, force=True)
+            log.info("恢复（creating 相位）：已清占名半成品 %s（升级令牌匹配）", str(holder.id)[:12])
         if me is not None:
             await asyncio.to_thread(me.rename, name)
             log.info("恢复（creating 相位）：rename 回原名")
@@ -1159,6 +1201,7 @@ class NodeUpgrader:
         path.write_text(
             json.dumps(
                 {
+                    "node_id": self._current_node_id(),
                     "phase": phase,
                     "target": target,
                     "image_ref": image_ref,
