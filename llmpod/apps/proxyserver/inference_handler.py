@@ -52,6 +52,7 @@ from llmpod.apps.proxyserver.protocol import (
     ADAPTERS,
     ProtocolAdapter,
     UploadPart,
+    UpstreamResponseError,
     collect_passthrough_headers,
 )
 from llmpod.apps.proxyserver.protocol.audio import has_local_audio_reference
@@ -59,6 +60,15 @@ from llmpod.apps.proxyserver import metrics as proxy_metrics
 from llmpod.apps.proxyserver.request_body import BodyTooLargeError, read_json_bounded
 from llmpod.apps.proxyserver.request_logger import RequestLogRecord
 from llmpod.apps.proxyserver.routing import compute_boundary_hashes, route_reason
+from llmpod.apps.proxyserver.routing.health import (
+    Attempt,
+    Caller,
+    Failure,
+    UpstreamDeadlineExceeded,
+    classify,
+    response_status,
+    retry_after,
+)
 from llmpod.apps.proxyserver.snapshot import MaintenanceState, RouteEntry, RouteTarget
 from llmpod.config.constants import PLATFORM_PROXY_KEY_NAME
 from llmpod.config.enums import AffinityFailoverPolicy, UsageSource
@@ -72,7 +82,7 @@ from llmpod.config.operations import (
 )
 from llmpod.config.settings import settings
 from llmpod.core.async_cleanup import finish_cleanup
-from llmpod.tunnel.h2_session import TunnelBusy, TunnelDisconnected, Unavailable
+from llmpod.tunnel.h2_session import TunnelBusy, Unavailable
 
 log = logging.getLogger("llmpod.proxyserver")
 _SSE_WRITE_LIMIT = 16 * 1024  # 合并上限，单帧超过该大小时仍完整交付。
@@ -152,13 +162,19 @@ def upstream_error_response(e: Exception, protocol: str = "openai") -> JSONRespo
     if status == 503:
         return error_response(protocol, 503, "tunnel capacity exhausted", "service_unavailable", "tunnel_busy")
     if status == 429:
-        return error_response(protocol, 429, "upstream rate limited", "rate_limit_error", "engine_rate_limited")
+        return _rate_limited_response(protocol, retry_after(e))
     if status == 504:
         return error_response(protocol, 504, "upstream timeout", "api_error", "upstream_timeout")
     if status in _UPSTREAM_PASSTHROUGH_STATUSES:
         message = _upstream_reject_message(e, status)
         return error_response(protocol, status, message, "invalid_request_error", "upstream_rejected")
     return error_response(protocol, 502, "upstream error", "api_error", "bad_gateway")
+
+
+def _rate_limited_response(protocol: str, delay: int) -> JSONResponse:
+    response = error_response(protocol, 429, "upstream rate limited", "rate_limit_error", "engine_rate_limited")
+    response.headers["Retry-After"] = str(delay)
+    return response
 
 
 _UPSTREAM_PASSTHROUGH_STATUSES = frozenset({400, 413, 422})
@@ -176,10 +192,9 @@ def _upstream_status(e: Exception) -> int:
     """
     if isinstance(e, TunnelBusy):
         return 503
-    if isinstance(e, httpx.HTTPStatusError):
-        code = e.response.status_code
-        if code == 429 or code in _UPSTREAM_PASSTHROUGH_STATUSES:
-            return code
+    code = response_status(e)
+    if code == 429 or code in _UPSTREAM_PASSTHROUGH_STATUSES:
+        return code
     return 504 if isinstance(e, httpx.TimeoutException) else 502
 
 
@@ -187,6 +202,8 @@ def _upstream_error_message(e: Exception) -> str:
     """上游失败原因（不暴露端点 URL，仅状态/类型，供 request_log.error_message）。"""
     if isinstance(e, httpx.HTTPStatusError):
         return f"upstream HTTP {e.response.status_code}"
+    if isinstance(e, UpstreamResponseError) and e.upstream_status:
+        return f"upstream response error {e.upstream_status}"
     return f"upstream {type(e).__name__}"
 
 
@@ -196,6 +213,8 @@ def _upstream_error_detail(e: Exception) -> str | None:
     管理员有全系统可见权（拓扑/端点/key 本就可见），原文直存保真排障——只做
     500 字符截断防超长错误体撑爆列。取不到原文（连接层异常）返回 None。
     """
+    if isinstance(e, UpstreamResponseError):
+        return str(e)
     if not isinstance(e, httpx.HTTPStatusError):
         return None
     try:
@@ -230,29 +249,27 @@ def _upstream_reject_message(e: Exception, status: int) -> str:
     return f"upstream rejected request (HTTP {status})"
 
 
-def _failure_counts_toward_cooldown(e: Exception, candidate_count: int) -> bool:
-    """失败是否计入端点熔断；failover 循环与流式中断收尾共用同一口径。
+def _current_attempt(runtime, attempt: Attempt) -> bool:
+    engine = attempt.target.engine
+    if engine is None or (engine.mode == "direct" and attempt.probe is None):
+        return True
+    probe = runtime.tunnels.probes.get(engine)
+    return probe is not None and probe is attempt.probe and probe.session is runtime.tunnels.session(engine)
 
-    端点级 = 真连接类故障（引擎死/网络断），即便只有一个候选也熔断——否则每个请求
-    都会再挂满整个超时才失败，流量持续灌进黑洞。
 
-    以下失败不计入引擎熔断：
-    - ``Unavailable`` / ``TunnelDisconnected``：共享隧道不可用或断线，重连后独立探测；
-    - ``httpx.PoolTimeout``：本进程连接池饱和，引擎活着；
-    - ``UpstreamDeadlineExceeded``：我们自己的墙钟预算耗尽（长 prefill 首字节慢）；
-    - ``httpx.HTTPStatusError`` 且状态码为 4xx：请求本身被拒绝（超上下文、参数非法）。
-
-    一次数据隧道断开会同时中止多条在途流。按流累计这类失败会让正常引擎在
-    隧道重连并通过探测后仍处于冷却期。是否允许换端重试由请求提交状态单独决定。
-
-    多候选时上游 5xx 与其余传输错误也冷却（慢/挤的端点让路给其他候选）。
-    """
-    if isinstance(e, (UpstreamDeadlineExceeded, httpx.PoolTimeout, Unavailable, TunnelDisconnected)):
-        return False
-    if isinstance(e, httpx.HTTPStatusError):
-        return e.response.status_code >= 500 and candidate_count > 1
-    endpoint_level = isinstance(e, httpx.RequestError)
-    return endpoint_level or candidate_count > 1
+def _note_failure(runtime, attempt: Attempt, error: Exception, *, has_backup: bool = False) -> None:
+    if not _current_attempt(runtime, attempt):
+        return
+    kind = classify(error)
+    if isinstance(error, UpstreamDeadlineExceeded) and has_backup:
+        kind = Failure.SLOW
+    if attempt.caller.operation in IMAGE_OPERATIONS and kind == Failure.UNCERTAIN:
+        # 部分绘图上游用空结果或无状态的 error 帧表达内容拒绝。
+        if not isinstance(error, httpx.RequestError) and response_status(error) is None:
+            kind = Failure.REJECTED
+    attempt.health.failure(attempt, kind, delay=retry_after(error) if kind == Failure.RATE_LIMIT else 1)
+    if kind in (Failure.CONNECT, Failure.UNCERTAIN, Failure.SLOW) and attempt.target.engine:
+        runtime.tunnels.suspect(attempt.target.engine)
 
 
 def _face_candidates(entry: RouteEntry, operation: str) -> tuple[RouteTarget, ...]:
@@ -261,14 +278,18 @@ def _face_candidates(entry: RouteEntry, operation: str) -> tuple[RouteTarget, ..
     return tuple(t for t in entry.targets if t.protocol == protocol)
 
 
-def _note_endpoint_success(runtime, target: RouteTarget, hashes: list[str] | None, scope: str) -> None:
+def _note_endpoint_success(runtime, attempt: Attempt, hashes: list[str] | None, scope: str) -> None:
     """端点本轮已证健康：清零失败计数 + 亲和写/改绑。
 
     只在「确有产出」后调用（非流式 forward 返回完整响应 / 流式生成器走完）：选中即写
     会把失败端点固定；每次成功都重写也顺带刷新 TTL——会话活着就一直绑定，空闲到期
     自然解除。
     """
-    runtime.selector.report_success(target.endpoint_id)
+    target = attempt.target
+    if not _current_attempt(runtime, attempt):
+        return
+    if not attempt.health.success(attempt):
+        return
     if target.engine:
         runtime.tunnels.succeeded(target.engine)
     runtime.selector.bind_affinity(hashes, target.endpoint_id, scope=scope)
@@ -381,6 +402,15 @@ async def admit_inference_request(
     # 鉴权、路由和授权回源只读库，结果都是值对象。预扣另开事务，先归还查询连接，
     # 否则并发冷启动时所有请求都可能持有一个连接再等第二个。
     await db.rollback()
+
+    caller = Caller(ctx.key_id, ctx.tenant_id, entry.route_id, operation)
+    delay = runtime.selector.health.rejection_delay(caller)
+    if delay:
+        response = error_response(
+            protocol, 429, "too many rejected requests", "rate_limit_error", "rate_limit_exceeded"
+        )
+        response.headers["Retry-After"] = str(delay)
+        raise HandledError(response, reject_reason="rate_limited", meta=reject_meta)
 
     # 输入 token 预估计算一次，限流占位 / 配额判定 / 预扣估算共用（CJK 等按 1 token 高估）
     est_prompt = estimate_prompt_tokens(payload, operation)
@@ -546,6 +576,7 @@ class _StreamCloseGuard(StreamingResponse):
 
     _finalize: Callable[[], Coroutine[Any, Any, None]] | None = None
     _upstream: object | None = None
+    _attempt: Attempt | None = None
     stream_exited: dict[str, bool]
 
     async def _stream_until_disconnect(self, receive, send):
@@ -579,6 +610,8 @@ class _StreamCloseGuard(StreamingResponse):
                 if self.background is not None:
                     await self.background()
         finally:
+            if self._attempt is not None:
+                self._attempt.release()
             if self._finalize is not None:
                 await finish_cleanup(self._finalize())
 
@@ -1390,13 +1423,6 @@ def _upstream_deadline_seconds(operation: str, adapter: ProtocolAdapter, payload
     return settings.upstream_ttfb_timeout if adapter.is_streaming(payload) else settings.upstream_nonstream_timeout
 
 
-class UpstreamDeadlineExceeded(httpx.ReadTimeout):
-    """平台侧墙钟预算耗尽（:func:`_upstream_deadline_seconds`），非上游 socket 读超时。
-
-    长上下文 prefill、慢首字节这类「本请求超出我们的预算」不是端点死了——
-    端点熔断不按端点级计（见 _forward_with_failover 的分类）。"""
-
-
 async def _forward_bounded(
     adapter,
     client,
@@ -1478,30 +1504,27 @@ async def _forward_with_failover(
     hashes = compute_boundary_hashes(operation, body) if runtime.selector.affinity_enabled else None
     scope = f"{entry.name}:{operation}"
 
-    deadline = _upstream_deadline_seconds(operation, adapter, body)
+    deadline = time.monotonic() + _upstream_deadline_seconds(operation, adapter, body)
     max_retries = entry.failover_max_retries if entry.failover_enabled else 0
-    # strict（缓存优先）：亲和没有给出可用目标时选择器直接返回 None（快速失败），
-    # 不甩到别的端点；亲和命中的请求失败后也不再换端（见循环内 break）
     strict = runtime.cfg.affinity_failover_policy == AffinityFailoverPolicy.STRICT.value
-    selection = runtime.selector.select(candidates, hashes=hashes, scope=scope, strict=strict)
-    attempts = 1 + max_retries
-
+    caller = Caller(ctx.key_id, ctx.tenant_id, entry.route_id, operation)
     tried: frozenset[int] = frozenset()
     last_error: Exception | None = None
     last_target: RouteTarget | None = None
     last_reason: str | None = None
-    for attempt in range(attempts):
+    for index in range(min(1 + max_retries, len(candidates))):
+        selection = runtime.selector.select(
+            candidates, exclude=tried, hashes=hashes, scope=scope, strict=strict, caller=caller
+        )
         if selection is None:
             break
         target = selection.target
-        # 本次尝试的选路出处：触发时机看是不是第 2 次起（上游已失败过），机制看亲和是否命中
-        reason = route_reason(retried=attempt > 0, via_affinity=selection.via_affinity)
+        reason = route_reason(retried=index > 0, via_affinity=selection.via_affinity)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 and last_error is not None:
+            break
         tried = tried | {target.endpoint_id}
-        client = get_client(target.api_base, target.api_key)
         tunneled = target.engine is not None and target.engine.mode == "tunnel"
-        if tunneled:
-            factory = runtime.tunnels.chat_client if operation == OPENAI_CHAT else runtime.tunnels.client
-            client = factory(target.engine, client.timeout)
         # 在线调试可同时选择详细 JSON 和流式，vLLM 只允许整包返回详细分段。
         # 仅调整本次转发，保留原始请求供日志和切换到其他上游时使用。
         payload = body
@@ -1516,69 +1539,76 @@ async def _forward_with_failover(
         ):
             payload = {**body, "response_format": "json"}
             payload.pop("timestamp_granularities[]", None)
+        probe = runtime.tunnels.probes.get(target.engine) if target.engine else None
+        attempt = runtime.selector.health.begin(target, caller, probe=probe)
+        handed_to_stream = False
         try:
-            result = await _forward_bounded(
-                adapter,
-                client,
+            client = get_client(target.api_base, target.api_key)
+            if tunneled:
+                factory = runtime.tunnels.chat_client if operation == OPENAI_CHAT else runtime.tunnels.client
+                client = factory(target.engine, client.timeout)
+            try:
+                result = await _forward_bounded(
+                    adapter,
+                    client,
+                    target,
+                    alias_name=entry.name,
+                    payload=payload,
+                    timeout=remaining,
+                    passthrough_headers=passthrough_headers,
+                    files=files,
+                )
+            except adapter.upstream_errors as e:
+                _note_failure(runtime, attempt, e, has_backup=entry.failover_enabled and len(candidates) > 1)
+                last_error, last_target, last_reason = e, target, reason
+                # 已收到 HTTP 响应、读写超时和提交状态未知的 POST 均不重放。
+                unsubmitted = isinstance(e, Unavailable) or (
+                    not tunneled and isinstance(e, (httpx.ConnectError, httpx.ConnectTimeout))
+                )
+                if not unsubmitted or (strict and selection.via_affinity):
+                    break
+                continue
+            finally:
+                if tunneled and operation != OPENAI_CHAT:
+                    await client.aclose()
+            if result.stream is None:
+                _note_endpoint_success(runtime, attempt, hashes, scope)
+            response = await respond(
+                runtime,
+                redis,
+                ctx,
+                entry,
+                held,
+                reserved,
                 target,
-                alias_name=entry.name,
-                payload=payload,
-                timeout=deadline,
-                passthrough_headers=passthrough_headers,
-                files=files,
+                adapter,
+                result,
+                body,
+                operation,
+                request_id,
+                start,
+                retry_count=index,
+                route_reason=reason,
+                hashes=hashes,
+                scope=scope,
+                log_body=log_body,
+                attempt=attempt,
             )
-        except adapter.upstream_errors as e:
-            runtime.selector.report_failure(
-                target.endpoint_id, cooldown=_failure_counts_toward_cooldown(e, len(candidates))
-            )
-            log.warning("upstream error (endpoint=%s op=%s): %r", target.endpoint_id, operation, e)
-            last_error = e
-            last_target = target  # 失败落账需记录最后失败的端点（与 last_error 同源）
-            last_reason = reason
-            # Retry only when the tunnel guarantees the engine never received the request.
-            if tunneled and not isinstance(e, Unavailable):
-                break
-            # strict（缓存优先）且本次目标来自亲和：不换端，快速失败，不把会话甩到
-            # 别的上游。rebind 与冷会话（无缓存可保）的换端仍带 affinity：刚失败的
-            # 那个已被 exclude 挡掉，若同一会话还有绑到其他端点的较短边界，那端至少
-            # 缓存着一段前缀，比随机换一个更好
-            if strict and selection.via_affinity:
-                break
-            selection = runtime.selector.select(candidates, exclude=tried, hashes=hashes, scope=scope)
-            continue
+            handed_to_stream = result.stream is not None
+            return response
         finally:
-            if tunneled and operation != OPENAI_CHAT:
-                # TunnelTransport owns no sockets. A streaming response owns its
-                # h2 stream independently and is closed by the protocol adapter.
-                await client.aclose()
-        # 记成功与写亲和延迟到「确有产出」之后：非流式 forward 返回即有完整响应；
-        # 流式 forward 只拿到响应头 + 首事件，真正的收尾（完整消费 / 断流）在生成器
-        # finally（见 _stream_body）——那里成功才记、断流计失败。此处先记会把「吐完
-        # 首帧即死」的半死端点固定给会话且失败计数被反复清零、永不熔断。
-        if result.stream is None:
-            _note_endpoint_success(runtime, target, hashes, scope)
-        return await respond(
-            runtime,
-            redis,
-            ctx,
-            entry,
-            held,
-            reserved,
-            target,
-            adapter,
-            result,
-            body,
-            operation,
-            request_id,
-            start,
-            retry_count=len(tried) - 1,
-            route_reason=reason,
-            hashes=hashes,
-            scope=scope,
-            log_body=log_body,
-        )
+            if not handed_to_stream:
+                attempt.release()
 
     if last_error is None:
+        delay = runtime.selector.health.retry_delay(candidates, caller)
+        if delay:
+            return reject_response(
+                {"key_id": ctx.key_id, "tenant_id": ctx.tenant_id, "model_alias": entry.name},
+                operation,
+                _rate_limited_response(adapter.protocol, delay),
+                "rate_limited",
+            )
         # 全程没取到目标（候选全冷却 / 全被本轮排除）：从未触达上游，走 rejected 落账
         return reject_response(
             {"key_id": ctx.key_id, "tenant_id": ctx.tenant_id, "model_alias": entry.name},
@@ -1643,6 +1673,7 @@ async def respond(
     *,
     retry_count: int,
     route_reason: str,
+    attempt: Attempt | None = None,
     hashes: list[str] | None = None,
     scope: str = "",
     log_body: dict | None = None,
@@ -1685,6 +1716,7 @@ async def respond(
                 hashes=hashes,
                 scope=scope,
                 stream_exited=stream_exited,
+                attempt=attempt,
                 log_body=log_body,
             ),
             # SSE 面走事件流惯例；裸音频流（speech 的 stream_format=audio）按上游
@@ -1692,6 +1724,7 @@ async def respond(
             media_type=result.stream_media_type or "text/event-stream",
         )
         response._upstream = result.stream
+        response._attempt = attempt
         response.stream_exited = stream_exited
         return response
     usage = result.usage
@@ -1831,6 +1864,7 @@ async def _stream_body(
     *,
     retry_count: int,
     route_reason: str,
+    attempt: Attempt | None = None,
     hashes: list[str] | None = None,
     scope: str = "",
     stream_exited: dict,
@@ -1885,9 +1919,8 @@ async def _stream_body(
             if ev.upstream_error:
                 status = "error"
                 error_message = ev.upstream_error
-                # 图片拒绝、坏终图与整包解析失败同口径。不能因内容拒绝摘除唯一的图片端点。
-                cooldown = operation not in IMAGE_OPERATIONS or len(_face_candidates(entry, operation)) > 1
-                runtime.selector.report_failure(target.endpoint_id, cooldown=cooldown)
+                if attempt is not None:
+                    _note_failure(runtime, attempt, UpstreamResponseError(error_message, ev.upstream_status))
             if ev.wire:
                 # 首段文本（含思考内容）立即发出；后续只合并同一上游读内的
                 # 完整帧，避免突发积压时为每个 token 发起一次 socket 写入。
@@ -1914,6 +1947,9 @@ async def _stream_body(
         # 占位 output_tokens=1，提前 EOF 时仍须按已收到内容估算 usage。
         if status == "success" and adapter.requires_terminal_event and finish_reason is None:
             status = "interrupted"
+            error_message = "missing terminal event"
+            if attempt is not None:
+                _note_failure(runtime, attempt, UpstreamResponseError("missing terminal event"))
     except (GeneratorExit, asyncio.CancelledError):
         if status != "error":
             status = "interrupted"
@@ -1921,16 +1957,18 @@ async def _stream_body(
     except Exception as e:
         status = "error"
         error_message = f"stream failed: {type(e).__name__}"
-        runtime.selector.report_failure(
-            target.endpoint_id,
-            cooldown=_failure_counts_toward_cooldown(e, len(_face_candidates(entry, operation))),
-        )
-        log.warning("stream died mid-flight (endpoint=%s op=%s): %r", target.endpoint_id, operation, e)
+        if attempt is not None:
+            _note_failure(runtime, attempt, e)
         if pending:
             # 后一帧解析失败时仍交付已经成功解析的前缀。
             yield bytes(pending)
         raise
     finally:
+        if attempt is not None:
+            if status == "success":
+                _note_endpoint_success(runtime, attempt, hashes, scope)
+            attempt.release()
+
         # ASGI 任务可能被直接取消。关闭上游、结算与落账必须一起完成，
         # 否则外层 guard 会把已交付的流当成未消费的响应解冻。
         async def finalize(usage: dict | None) -> None:
@@ -1946,15 +1984,14 @@ async def _stream_body(
             # 置标记告知 guard 已释放过（guard 的 finally 见标记则不再 dec）。
             stream_exited["exited"] = True
             proxy_metrics.exit_request()
-            if status == "success":
-                _note_endpoint_success(runtime, target, hashes, scope)
             # usage 缺失（客户端读完即断 / 上游收尾 chunk 丢失）时按已交付内容估算：
             # 否则 compute_cost 按 None→0 结算，白嫖整段输出。计量行的 interrupted
             # 状态即「token 为估算值」的标记，可事后对账。已有部分上报（如 anthropic
             # message_start 只带 input）则只补缺的半边。上游在产出前报错（error 且无
             # 任何已交付内容）时保持 usage=None——没有可归属的生成用量。
             usage_estimated = False
-            if status != "error" or usage is not None or billable_parts:
+            # 空流没有产生可计费用量。断流之前已交付的内容仍按原规则结算。
+            if status == "success" or usage or billable_parts or (status == "interrupted" and not error_message):
                 usage, usage_estimated = _complete_stream_usage(usage, billable_parts, body, operation, status, target)
             await asyncio.gather(
                 settle_usage(redis, ctx, entry.name, usage, reserved),

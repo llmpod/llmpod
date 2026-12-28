@@ -31,6 +31,68 @@ from llmpod.core.engine_http import EngineHTTPClient
 PASSTHROUGH_HEADERS: tuple[str, ...] = ("anthropic-version", "anthropic-beta")
 
 
+class UpstreamResponseError(Exception):
+    """HTTP 成功，响应体明确报告失败。没有可靠的状态码时保留未知。"""
+
+    def __init__(self, message: str, upstream_status: int | None = None):
+        super().__init__(message[:300])
+        self.upstream_status = upstream_status
+
+
+def is_error_payload(payload: object) -> bool:
+    """仅检查协议外层的失败标志，不扫描模型输出、工具参数或错误文案。"""
+    if not isinstance(payload, dict):
+        return False
+    error = payload.get("error")
+    return (
+        (error is not None and error is not False)
+        or payload.get("type") == "error"
+        or payload.get("object") == "error"
+        or payload.get("status") == "failed"
+        or payload.get("success") is False
+    )
+
+
+def _error_status(payload: dict) -> int | None:
+    error = payload.get("error")
+    detail = error if isinstance(error, dict) else {}
+    for obj in (detail, payload):
+        for code in (obj.get("status_code"), obj.get("status"), obj.get("code")):
+            if isinstance(code, str) and len(code) == 3 and code.isascii() and code.isdigit():
+                code = int(code)
+            if isinstance(code, int) and 400 <= code <= 599:
+                return code
+    for kind in (detail.get("code"), detail.get("type"), payload.get("code"), payload.get("type")):
+        if kind in ("invalid_request_error", "context_length_exceeded", "content_policy_violation"):
+            return 400
+        if kind in ("rate_limit_error", "rate_limit_exceeded"):
+            return 429
+    return None
+
+
+def _error_message(payload: dict, fallback: str) -> str:
+    error = payload.get("error")
+    if isinstance(error, dict):
+        message = error.get("message") or error.get("type")
+    else:
+        message = error or payload.get("message")
+    return message[:300] if isinstance(message, str) and message else fallback
+
+
+def raise_for_payload_error(payload: object) -> None:
+    if isinstance(payload, dict) and is_error_payload(payload):
+        raise UpstreamResponseError(_error_message(payload, "upstream error"), _error_status(payload))
+
+
+def parse_error_event(data: str) -> dict:
+    """具名 error 事件也可能直接携带纯文本。"""
+    try:
+        payload = json.loads(data)
+    except (ValueError, RecursionError):
+        payload = None
+    return payload if isinstance(payload, dict) else {"message": data}
+
+
 @dataclass(slots=True)
 class StreamEvent:
     """流式响应中的一个事件：待转发的帧 + 本事件携带的 usage/文本增量。
@@ -49,6 +111,25 @@ class StreamEvent:
     finish_reason: str | None = None
     # 下一条完整 data 帧已在同一上游块内。下游可合并写入，不用等待网络。
     more_buffered: bool = False
+    upstream_status: int | None = None  # 流内错误携带的状态码，与 SSE 的 HTTP 200 分开
+
+    @classmethod
+    def from_error(
+        cls,
+        wire: bytes,
+        payload: dict,
+        *,
+        fallback: str = "upstream stream error",
+        usage: dict | None = None,
+        finish_reason: str | None = None,
+    ) -> StreamEvent:
+        return cls(
+            wire=wire,
+            usage=usage,
+            finish_reason=finish_reason,
+            upstream_error=_error_message(payload, fallback),
+            upstream_status=_error_status(payload),
+        )
 
 
 @dataclass
@@ -299,7 +380,7 @@ class ProtocolAdapter(ABC):
     子类需实现：
 
     - ``protocol``：落账 request_log.protocol 字段（openai / anthropic / ...）
-    - ``upstream_errors``：路由层捕获的上游异常族（进冷却 + 错误归一）
+    - ``upstream_errors``：路由层捕获的上游异常族（按失败原因处理）
     - ``forward()``：转发 + 整形 + usage/文本提取，产出 ``ForwardResult``
 
     客户端复用（httpx 按 origin 池化）与 URL 解析已下沉到基类：
@@ -313,12 +394,13 @@ class ProtocolAdapter(ABC):
     """
 
     protocol: str = ""
-    # 上游失败通用异常族（进冷却 + 错误归一）：连接/状态错 + JSON 解析失败。
+    # 上游失败通用异常族。是否影响端点健康由网关按失败原因判定。
     # 子类有专属异常时用 `+ (Xxx,)` 扩展即可。
     upstream_errors: tuple[type[Exception], ...] = (
         httpx.HTTPStatusError,
         httpx.RequestError,
         json.JSONDecodeError,
+        UpstreamResponseError,
     )
     # 是否写 request_log 计量行（无 usage/计费语义的操作可关，如 count_tokens；
     # 关了也只关日志，计费走 held 独立判断——两者不是一回事）
@@ -326,7 +408,7 @@ class ProtocolAdapter(ABC):
     # 流式正常收尾是否以「见过终态事件（finish_reason 帧）」为必要条件：无
     # [DONE] 尾哨兵的协议（anthropic messages / responses / speech 的 SSE 与
     # 裸音频流）干净 EOF 不足以证明正常完成，未见终态事件按 interrupted 计；
-    # 有 [DONE] 哨兵的 openai chat 惯例协议收哨兵/EOF 即正常。管道流式收尾
+    # OpenAI Chat 由适配器自行检查 [DONE] 或 finish_reason。管道流式收尾
     # 读本标志判定，不枚举操作常量——新协议只声明自己的收尾语义。
     requires_terminal_event: bool = False
 

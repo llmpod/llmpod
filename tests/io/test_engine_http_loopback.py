@@ -262,6 +262,28 @@ async def test_native_compressed_body_and_error_details_do_not_require_another_s
 
 
 @pytest.mark.parametrize("stream", [False, True])
+async def test_native_large_compressed_error_preserves_status_and_retry_after(stream):
+    raw = b"a" * (1024 * 1024)
+
+    async def handler(request):
+        if request.path == "/ok":
+            return web.Response(body=b"ok")
+        return web.Response(
+            status=429, body=gzip.compress(raw), headers={"Content-Encoding": "gzip", "Retry-After": "5"}
+        )
+
+    async with _server(handler) as server, _client(1) as client:
+        with pytest.raises(httpx.HTTPStatusError) as raised:
+            async with _json(client, server, stream=stream):
+                pytest.fail("error response should be rejected before yielding")
+        response = raised.value.response
+        assert response.status_code == 429 and response.headers["retry-after"] == "5"
+        assert response.content == raw[:16384]
+        async with _json(client, server + "/ok") as response:
+            assert await response.aread() == b"ok"
+
+
+@pytest.mark.parametrize("stream", [False, True])
 async def test_native_read_timeout_with_broken_body_releases_slot(stream):
     async def handler(request):
         if request.path == "/ok":

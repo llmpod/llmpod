@@ -23,7 +23,8 @@ def sends(monkeypatch):
 
     async def send(client, request, *, stream=False, **kwargs):
         calls.append(client)
-        if stream:
+        # The pool can request streamed headers even for a buffered call.
+        if request.method == "POST":
             return httpx.Response(200, request=request, stream=httpx.ByteStream(b"chunk"))
         return httpx.Response(200, request=request, content=b"ok")
 
@@ -125,7 +126,7 @@ async def test_stream_close_error_returns_slot(monkeypatch):
             raise httpx.ReadError("close failed")
 
     async def send(client, request, *, stream=False, **kwargs):
-        if stream:
+        if request.method == "POST":
             return httpx.Response(200, request=request, stream=BrokenStream())
         return httpx.Response(200, request=request, content=b"ok")
 
@@ -276,3 +277,18 @@ async def test_httpx_ready_chunks_respect_custom_task_factory():
         assert len(created) == 2  # Read and EOF both use the installed factory.
     finally:
         loop.set_task_factory(previous)
+
+
+@pytest.mark.parametrize("status", [200, 429, 503])
+async def test_buffered_pool_caps_only_error_bodies_and_releases_slot(status):
+    payload = b"x" * 65536
+    raw = (
+        f"HTTP/1.1 {status} Test\r\nConnection: close\r\nRetry-After: 12\r\nContent-Length: {len(payload)}\r\n\r\n"
+    ).encode() + payload
+    async with _client(1) as client:
+        client._transport._pool._network_backend = httpcore.AsyncMockBackend([raw])
+        response = await client.get(URL)
+        assert response.status_code == status and response.headers["retry-after"] == "12"
+        assert response.content == (payload if status == 200 else payload[:16384])
+        assert response.is_closed and client._busy == [0]
+        assert (await client.get(URL)).status_code == status

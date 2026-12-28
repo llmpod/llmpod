@@ -19,7 +19,7 @@ from h2.settings import SettingCodes
 from llmpod.apps.node.engine_proxy import ControlAdapter, DataLink, EngineProxyService
 from llmpod.apps.proxyserver import data_tunnel
 from llmpod.apps.proxyserver.data_tunnel import DataTunnels
-from llmpod.apps.proxyserver.inference_handler import _failure_counts_toward_cooldown
+from llmpod.apps.proxyserver.routing.health import Caller, Failure, classify
 from llmpod.apps.proxyserver.routing.selector import EndpointSelector
 from llmpod.apps.proxyserver.snapshot import EngineTarget, RouteTarget
 from llmpod.config.settings import Settings
@@ -154,14 +154,46 @@ async def test_disconnect_does_not_trip_engine_cooldown_on_reconnect(connected):
         old.close()
         errors = await asyncio.gather(*calls, return_exceptions=True)
 
+    caller = Caller(1, None, 1, "chat")
     for exc in errors:
         assert isinstance(exc, TunnelDisconnected)
         assert not isinstance(exc, Unavailable)
-        selector.report_failure(route.endpoint_id, cooldown=_failure_counts_toward_cooldown(exc, 1))
+        attempt = selector.health.begin(route, caller)
+        selector.health.failure(attempt, classify(exc))
+        attempt.release()
     await until(lambda: hub.available(target))
     assert hub.session(target) is not old
     assert selector.select((route,)) is not None
-    assert _failure_counts_toward_cooldown(httpx.RemoteProtocolError("engine reset"), 1)
+    assert selector.select((route,), caller=caller) is not None
+    assert classify(httpx.RemoteProtocolError("engine reset")) == Failure.UNCERTAIN
+
+
+async def test_restricted_health_path_after_reconnect_requires_inference_success(connected):
+    client, hub, target, _, _, _, health, _ = connected
+    health[0] = 401
+    old = hub.session(target)
+    old.close()
+    await until(lambda: hub.requires_validation(target))
+    assert hub.session(target) is not old and hub.available(target)
+    assert not hub.probes[target].healthy
+    selector = EndpointSelector(reachable=hub.available, validation=hub.validation_token)
+    route = RouteTarget(1, "dep", target.base, "/chat/completions", "s", "vllm", 1, 1, engine=target)
+    caller = Caller(1, None, 1, "chat")
+    other = Caller(2, None, 1, "chat")
+    attempt = selector.health.begin(route, caller)
+    assert selector.select((route,), caller=other) is None
+    selector.health.failure(attempt, Failure.REJECTED)
+    attempt.release()
+    assert selector.select((route,), caller=other) is not None
+    attempt = selector.health.begin(route, other)
+    try:
+        response = await client.post(target.base + "/chat/completions", content=b"ok")
+        assert response.content == b"ok"
+        assert selector.health.success(attempt)
+        hub.succeeded(target)
+    finally:
+        attempt.release()
+    assert hub.probes[target].healthy and not hub.requires_validation(target)
 
 
 async def test_closed_tunnel_response_releases_large_bodies_without_cyclic_gc(connected):

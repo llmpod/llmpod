@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import codecs
+import zlib
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 
 import aiohttp
 import anyio
@@ -13,6 +14,71 @@ import httpx
 from yarl import URL
 
 from llmpod.core.async_cleanup import finish_cleanup
+
+_ERROR_BODY_LIMIT = 16 * 1024
+
+
+def _decode_error_body(data: bytes, encoding: str) -> bytes:
+    """Limit decompression as well as bytes read from an unsuccessful reply."""
+    if encoding in ("", "identity"):
+        return data
+    if encoding in ("gzip", "deflate"):
+        with suppress(zlib.error):
+            return zlib.decompressobj(32 + zlib.MAX_WBITS).decompress(data, _ERROR_BODY_LIMIT)
+    if encoding == "deflate":
+        # Some engines send raw DEFLATE without the zlib wrapper.
+        with suppress(zlib.error):
+            return zlib.decompressobj(-zlib.MAX_WBITS).decompress(data, _ERROR_BODY_LIMIT)
+    return b""
+
+
+async def _bounded_error_response(response: httpx.Response) -> httpx.Response:
+    """Keep the status and retry hints even if the optional diagnostic body stalls or breaks."""
+    if response.is_stream_consumed:
+        if len(response.content) <= _ERROR_BODY_LIMIT:
+            return response
+        content = response.content[:_ERROR_BODY_LIMIT]
+    else:
+        raw = bytearray()
+        try:
+            async with asyncio.timeout(2):
+                async for block in response.aiter_raw():
+                    raw.extend(block[: _ERROR_BODY_LIMIT - len(raw)])
+                    if len(raw) >= _ERROR_BODY_LIMIT:
+                        break
+        except (httpx.RequestError, TimeoutError):
+            pass
+        finally:
+            with suppress(httpx.RequestError):
+                await response.aclose()
+        content = _decode_error_body(bytes(raw), response.headers.get("content-encoding", "").lower().strip())
+    headers = response.headers.copy()
+    for name in ("content-length", "content-encoding", "transfer-encoding"):
+        headers.pop(name, None)
+    return httpx.Response(response.status_code, headers=headers, content=content, request=response.request)
+
+
+async def raise_for_engine_status(response: httpx.Response, *, stream: bool = True) -> None:
+    """Check status before buffering a body. Streaming redirects may never finish."""
+    if response.is_success:
+        return
+    if not stream or response.is_error:
+        response = await _bounded_error_response(response)
+    else:
+        await response.aclose()
+    response.raise_for_status()
+
+
+async def post_engine(client: httpx.AsyncClient, url: str, **kwargs) -> httpx.Response:
+    """Buffer successful replies only, including when using the tunnel's plain HTTPX client."""
+    if isinstance(client, EngineHTTPClient):
+        response = await client.post(url, **kwargs)
+        response.raise_for_status()
+        return response
+    async with client.stream("POST", url, **kwargs) as response:
+        await raise_for_engine_status(response, stream=False)
+        await response.aread()
+        return response
 
 
 async def _httpx_io[T](work: Awaitable[T], *, eager: bool = False) -> T:
@@ -320,11 +386,21 @@ class EngineHTTPClient(_EnginePool):
             release()
             raise
 
-    async def send(self, request: httpx.Request, **kwargs) -> httpx.Response:
+    async def send(self, request: httpx.Request, *, stream: bool = False, **kwargs) -> httpx.Response:
         timeout = request.extensions.get("timeout", {}).get("pool", self.timeout.pool)
         pool, release = await self._lease(timeout, lambda: request)
         try:
-            response = await _EnginePool.send(pool, request, **kwargs)
+            # HTTPX's default buffered send eagerly reads the body regardless of status.
+            response = await _EnginePool.send(pool, request, stream=True, **kwargs)
+            if not stream:
+                try:
+                    if response.is_success:
+                        await response.aread()
+                    else:
+                        response = await _bounded_error_response(response)
+                except BaseException:
+                    await response.aclose()
+                    raise
             if response.is_closed:
                 # Buffered content is held separately by the response.
                 response.stream = httpx.ByteStream(b"")
@@ -418,20 +494,11 @@ async def open_json(
             else:
                 # Decode compressed/non-UTF-8 responses on the original stream.
                 wrapped = httpx.Response(native.status, headers=native.raw_headers, request=request(), stream=body)
-                if not wrapped.is_success:
-                    # A redirect may never end. Streaming callers only
-                    # need buffered error details for 4xx and 5xx.
-                    if not stream or wrapped.is_error:
-                        await wrapped.aread()
-                    wrapped.raise_for_status()
+                await raise_for_engine_status(wrapped, stream=stream)
                 yield wrapped
     elif stream:
         async with client.stream("POST", url, content=content, headers=headers) as response:
-            if response.is_error:
-                await response.aread()
-            response.raise_for_status()
+            await raise_for_engine_status(response)
             yield response
     else:
-        response = await client.post(url, content=content, headers=headers)
-        response.raise_for_status()
-        yield response
+        yield await post_engine(client, url, content=content, headers=headers)

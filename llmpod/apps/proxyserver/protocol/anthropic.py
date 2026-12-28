@@ -23,11 +23,15 @@ from llmpod.apps.proxyserver.protocol.base import (
     StreamEvent,
     UploadPart,
     eager_stream,
+    is_error_payload,
     json_payload,
+    parse_error_event,
+    raise_for_payload_error,
 )
 from llmpod.apps.proxyserver.usage_cache import normalize_anthropic_usage
 from llmpod.apps.proxyserver.snapshot import RouteTarget
 from llmpod.core.encoding import lenient_utf8, parse_wire_json
+from llmpod.core.engine_http import post_engine, raise_for_engine_status
 
 _ANTHROPIC_VERSION = "2023-06-01"
 
@@ -74,9 +78,9 @@ class AnthropicMessagesAdapter(ProtocolAdapter):
         if body.get("stream"):
             return await eager_stream(self._stream_messages(client, url, body, headers, alias_name))
 
-        resp = await client.post(url, content=json_payload(body), headers=headers)
-        resp.raise_for_status()
+        resp = await post_engine(client, url, content=json_payload(body), headers=headers)
         dumped = parse_wire_json(resp.content)
+        raise_for_payload_error(dumped)
         if isinstance(dumped, dict):
             shaped = {**dumped, "model": alias_name}
             usage = normalize_anthropic_usage(shaped.get("usage"))
@@ -94,18 +98,14 @@ class AnthropicMessagesAdapter(ProtocolAdapter):
         """事件逐条整形：message_start 内嵌 message.model 回写别名；抽出 usage/文本增量。"""
         event_name: str | None = None
         async with client.stream("POST", url, content=json_payload(body), headers=headers) as resp:
-            if resp.is_error:
-                # 错误体在流关闭前读入缓存：raise_for_status 抛出后响应即关，事后
-                # 再读 .text / .json() 会抛 ResponseNotRead——错误落账（error_detail）
-                # 与上游 4xx 透传的原因文本就都拿不到了
-                await resp.aread()
-            resp.raise_for_status()
+            await raise_for_engine_status(resp)
             async for line in resp.aiter_lines():
                 line = line.strip()
                 if line.startswith("event:"):
                     event_name = line[len("event:") :].strip()
                 elif line.startswith("data:"):
-                    dumped = json.loads(line[len("data:") :].strip())
+                    data = line[len("data:") :].strip()
+                    dumped = parse_error_event(data) if event_name == "error" else json.loads(data)
                     if not isinstance(dumped, dict):
                         # 畸形上游（data 非对象）：原样透传，不解析、不崩溃
                         yield StreamEvent(wire=lenient_utf8(f"data: {json.dumps(dumped, ensure_ascii=False)}\n\n"))
@@ -114,7 +114,10 @@ class AnthropicMessagesAdapter(ProtocolAdapter):
                         dumped["message"] = {**dumped["message"], "model": alias_name}
 
                     etype = dumped.get("type")
-                    usage = text = finish_reason = billable_text = upstream_error = None
+                    if event_name == "error" or is_error_payload(dumped):
+                        yield StreamEvent.from_error(lenient_utf8(f"event: error\ndata: {data}\n\n"), dumped)
+                        return
+                    usage = text = finish_reason = billable_text = None
                     if etype == "message_start":
                         usage = normalize_anthropic_usage((dumped.get("message") or {}).get("usage"))
                         if usage:
@@ -129,8 +132,6 @@ class AnthropicMessagesAdapter(ProtocolAdapter):
                         delta = dumped.get("delta") or {}
                         text = delta.get("text")
                         billable_text = delta.get("partial_json") or delta.get("thinking")
-                    elif etype == "error":
-                        upstream_error = str((dumped.get("error") or {}).get("type") or "upstream stream error")
 
                     yield StreamEvent(
                         wire=lenient_utf8(
@@ -140,7 +141,6 @@ class AnthropicMessagesAdapter(ProtocolAdapter):
                         usage=usage,
                         text=text,
                         billable_text=billable_text,
-                        upstream_error=upstream_error,
                         finish_reason=finish_reason,
                     )
                     event_name = None
@@ -175,9 +175,10 @@ class AnthropicCountTokensAdapter(ProtocolAdapter):
         # 落到主端点上——对 /v1/messages 而言就是真跑一次生成，且此处不落账。
         url = self._url(target, "/messages", sub_path="/count_tokens")
         headers = _anthropic_headers(target.api_key, passthrough_headers)
-        resp = await client.post(url, content=json_payload(body), headers=headers)
-        resp.raise_for_status()
-        return ForwardResult(body=parse_wire_json(resp.content), usage=None)
+        resp = await post_engine(client, url, content=json_payload(body), headers=headers)
+        dumped = parse_wire_json(resp.content)
+        raise_for_payload_error(dumped)
+        return ForwardResult(body=dumped, usage=None)
 
 
 def get_anthropic_client(api_base: str | None = None, api_key: str | None = None) -> httpx.AsyncClient:

@@ -19,24 +19,21 @@
 故障换端仍然先试会话亲和（同一会话可能还有绑到别的端点的较短边界，或绑在降级组里的
 端点——可用组下移后它就在组内），亲和也答不出才按优先级 + 权重重选。
 
-- 冷却（熔断）：连续失败 ≥ failure_threshold 进 cooldown_seconds 窗口；成功清零计数。
-  窗口内该端点不再被选中——即便它是唯一候选（调用方对这种「端点级故障」也要求熔断，
-  见 inference_handler 的 report_failure 调用点），此时请求快速 503 而不是逐个挂满超时。
-  唯一例外是 ``select(strict=True)``：缓存优先策略宁可快速失败也不把会话甩到别的上游。
+- 建连失败可冷却整个端点。其他错误由 EndpointHealth 按上游操作和调用者隔离。
+- strict 模式下已绑定的上游无法使用时快速失败，冷却期内不会绕过限制。
 - v1 冷却与亲和状态均为进程内（单副本）；多副本部署时改为 Redis 共享。
 """
 
 from __future__ import annotations
 
-import logging
 import random
 import time
 from dataclasses import dataclass
 
+from llmpod.apps.proxyserver.routing.health import Caller, EndpointHealth
 from llmpod.apps.proxyserver.routing.session_affinity import EndpointAffinity
 from llmpod.apps.proxyserver.snapshot import RouteTarget
 
-log = logging.getLogger("llmpod.proxyserver.routing.selector")
 
 DEFAULT_COOLDOWN_SECONDS = 60
 DEFAULT_FAILURE_THRESHOLD = 10
@@ -72,12 +69,6 @@ class Selection:
     via_affinity: bool
 
 
-@dataclass
-class _EndpointState:
-    consecutive_failures: int = 0
-    cooldown_until: float = 0.0
-
-
 class EndpointSelector:
     """端点选择器（有状态：跨请求维护失败计数、冷却窗口与会话亲和绑定）。"""
 
@@ -85,6 +76,8 @@ class EndpointSelector:
         self,
         *,
         reachable=None,
+        validation=None,
+        capacity: int = 4096,
         cooldown_seconds: int = DEFAULT_COOLDOWN_SECONDS,
         failure_threshold: int = DEFAULT_FAILURE_THRESHOLD,
         affinity: EndpointAffinity | None = None,
@@ -92,18 +85,16 @@ class EndpointSelector:
         rng: random.Random | None = None,
     ):
         self._reachable = reachable
-        self._cooldown_seconds = cooldown_seconds
-        self._failure_threshold = failure_threshold
         self._affinity = affinity
         self._clock = clock
         self._rng = rng or random.Random()
-        self._states: dict[int, _EndpointState] = {}
-
-    def _state(self, endpoint_id: int) -> _EndpointState:
-        return self._states.setdefault(endpoint_id, _EndpointState())
-
-    def _available(self, endpoint_id: int) -> bool:
-        return self._clock() >= self._state(endpoint_id).cooldown_until
+        self.health = EndpointHealth(
+            clock=clock,
+            cooldown=cooldown_seconds,
+            threshold=failure_threshold,
+            capacity=capacity,
+            validation=validation,
+        )
 
     @property
     def affinity_enabled(self) -> bool:
@@ -122,6 +113,7 @@ class EndpointSelector:
         hashes: list[str] | None = None,
         scope: str = "",
         strict: bool = False,
+        caller: Caller | None = None,
     ) -> Selection | None:
         """选一个端点：优先级分组（门槛）→ 组内会话亲和 → 组内加权随机。
 
@@ -143,11 +135,17 @@ class EndpointSelector:
             t.endpoint_id: t
             for t in targets
             if t.endpoint_id not in exclude
-            and self._available(t.endpoint_id)
+            and self.health.available(t, caller)
             and (self._reachable is None or self._reachable(t.engine))
         }
         if not available:
             return None
+
+        # 平台预算超时不能证明服务宕机。有其他候选时仅让该调用者的新请求优先走备用，
+        # 无替代目标和严格亲和都保留原选择，避免慢请求导致整条路由不可用。
+        if not strict and caller and len(available) > 1 and self.health.circuits:
+            responsive = {key: t for key, t in available.items() if not self.health.slow(t, caller)}
+            available = responsive or available
 
         # 第 1 档：优先级分组——只取可用的最高 priority 组，低组完全不看（见模块
         # docstring：亲和与负载均衡都不得把流量压到低组去）
@@ -182,26 +180,8 @@ class EndpointSelector:
             self._affinity.bind(hashes, endpoint_id, scope=scope)
 
     def report_success(self, endpoint_id: int) -> None:
-        self._state(endpoint_id).consecutive_failures = 0
+        self.health.connected(endpoint_id)
 
     def report_failure(self, endpoint_id: int, *, cooldown: bool = True) -> None:
-        """记录失败；连续失败达阈值即熔断该端点 ``cooldown_seconds``。
-
-        ``cooldown=False``（HTTP 4xx/5xx 这类**请求级**错误、且无别的候选）不计数也不冷却——
-        冷却唯一端点会让用户换个正常请求也吃 503；而连接/超时这类**端点级**故障由调用方
-        传 ``cooldown=True``，即使唯一候选也熔断（否则每个请求都要挂满整个超时）。
-        """
-        st = self._state(endpoint_id)
-        if not cooldown:
-            st.consecutive_failures = 0
-            return
-        st.consecutive_failures += 1
-        if st.consecutive_failures >= self._failure_threshold:
-            st.cooldown_until = self._clock() + self._cooldown_seconds
-            st.consecutive_failures = 0  # 进冷却即重置，恢复后重新起算
-            # 熔断对运维可见：端点被摘出候选，窗口内不再派流量
-            log.warning(
-                "端点 %s 连续失败达阈值，熔断 %ds（窗口内不再选它）",
-                endpoint_id,
-                self._cooldown_seconds,
-            )
+        if cooldown:
+            self.health.unreachable((endpoint_id,), self._clock())

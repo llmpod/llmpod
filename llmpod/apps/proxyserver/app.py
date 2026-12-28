@@ -81,6 +81,8 @@ class ProxyRuntime:
             )
         self.selector = EndpointSelector(
             reachable=self.tunnels.available,
+            validation=self.tunnels.validation_token,
+            capacity=cfg.upstream_max_connections,
             cooldown_seconds=cfg.upstream_cooldown_seconds,
             failure_threshold=cfg.upstream_failure_threshold,
             affinity=(

@@ -31,21 +31,24 @@ from llmpod.apps.proxyserver.protocol.base import (
     bearer_headers,
     eager_stream,
     face_url,
+    is_error_payload,
     json_payload,
+    parse_error_event,
+    raise_for_payload_error,
 )
 from llmpod.apps.proxyserver.snapshot import RouteTarget
 from llmpod.core.encoding import lenient_utf8, parse_wire_json
+from llmpod.core.engine_http import post_engine, raise_for_engine_status
 
-# 终态事件：收到任一即正常收尾（EOF 无终态事件 ⇒ interrupted，由 inference_handler
-# 的流式收尾判定消费）。SGLang 另有 response.done 终态（宽容收下，防单引擎差异误判）。
-_TERMINAL_EVENTS = frozenset({"response.completed", "response.incomplete", "response.failed", "response.done"})
+# EOF 未见终态由 inference_handler 标记为中断。兼容 SGLang 的 response.done。
+_TERMINAL_EVENTS = frozenset({"response.completed", "response.incomplete", "response.done"})
 
 
 def _terminal_finish_reason(dumped: dict) -> str | None:
     """终态事件 → 结束原因（原样保留不归一，查询侧统一翻译截断口径）。
 
     completed → stop；incomplete（``incomplete_details.reason``）→ 保留原值
-    （``max_output_tokens`` = 被输出上限截断）；failed → error。
+    （``max_output_tokens`` = 被输出上限截断）。
     """
     etype = dumped.get("type")
     if etype in ("response.completed", "response.done"):
@@ -54,8 +57,6 @@ def _terminal_finish_reason(dumped: dict) -> str | None:
         details = dumped.get("response") or {}
         reason = (details.get("incomplete_details") or {}).get("reason") if isinstance(details, dict) else None
         return str(reason) if reason else "incomplete"
-    if etype == "response.failed":
-        return "error"
     return None
 
 
@@ -137,9 +138,9 @@ class OpenAIResponsesAdapter(ProtocolAdapter):
         if body.get("stream"):
             return await eager_stream(self._stream_responses(client, url, body, headers, alias_name))
 
-        resp = await client.post(url, content=json_payload(body), headers=headers)
-        resp.raise_for_status()
+        resp = await post_engine(client, url, content=json_payload(body), headers=headers)
         dumped = parse_wire_json(resp.content)
+        raise_for_payload_error(dumped)
         shaped: Any = dumped
         usage: dict | None = None
         finish_reason: str | None = None
@@ -153,8 +154,6 @@ class OpenAIResponsesAdapter(ProtocolAdapter):
             elif status == "incomplete":
                 details = shaped.get("incomplete_details") or {}
                 finish_reason = str(details.get("reason") or "incomplete")
-            elif status == "failed":
-                finish_reason = "error"
         # 畸形上游（顶层非对象）：原样透传，不重写 model、不崩溃（usage/finish_reason 维持 None）
         return ForwardResult(body=shaped, usage=usage, finish_reason=finish_reason)
 
@@ -168,12 +167,7 @@ class OpenAIResponsesAdapter(ProtocolAdapter):
         """
         event_name: str | None = None
         async with client.stream("POST", url, content=json_payload(body), headers=headers) as resp:
-            if resp.is_error:
-                # 错误体在流关闭前读入缓存：raise_for_status 抛出后响应即关，事后
-                # 再读 .text / .json() 会抛 ResponseNotRead——错误落账（error_detail）
-                # 与上游 4xx 透传的原因文本就都拿不到了
-                await resp.aread()
-            resp.raise_for_status()
+            await raise_for_engine_status(resp)
             async for line in resp.aiter_lines():
                 line = line.strip()
                 if line.startswith("event:"):
@@ -186,6 +180,10 @@ class OpenAIResponsesAdapter(ProtocolAdapter):
                         # json.loads 抛错打断已收完终态事件的流（与 openai 面的显式
                         # break 同思路）
                         break
+                    if event_name == "error" or (event_name and event_name.endswith(".error")):
+                        wire = lenient_utf8(f"event: {event_name}\ndata: {data}\n\n")
+                        yield StreamEvent.from_error(wire, parse_error_event(data))
+                        return
                     dumped = json.loads(data)
                     if not isinstance(dumped, dict):
                         # 畸形上游（data 非对象）：原样透传，不解析、不崩溃
@@ -202,23 +200,26 @@ class OpenAIResponsesAdapter(ProtocolAdapter):
 
                     usage = _usage_of(response_obj)
                     finish_reason = _terminal_finish_reason(dumped) if etype in _TERMINAL_EVENTS else None
-                    # 流内错误（HTTP 200 但事件流报错）：终态 failed，或 SGLang/网关
-                    # 层的 error 事件（type 含 .error 或 error 载荷）
-                    upstream_error: str | None = None
-                    if etype == "response.failed":
-                        upstream_error = "response.failed"
-                    elif etype and etype.endswith(".error"):
-                        upstream_error = str(dumped.get("error") or dumped.get("message") or etype)
+                    wire = lenient_utf8(
+                        f"event: {event_name or (etype or 'event')}\ndata: {json.dumps(dumped, ensure_ascii=False)}\n\n"
+                    )
+                    # 一些兼容网关只在 response.done 的快照里报告失败。
+                    failed_snapshot = is_error_payload(response_obj)
+                    if failed_snapshot or etype == "response.failed":
+                        detail = response_obj if failed_snapshot and not dumped.get("error") else dumped
+                        yield StreamEvent.from_error(
+                            wire, detail, fallback="response.failed", usage=usage, finish_reason="error"
+                        )
+                        return
+                    if is_error_payload(dumped) or (etype and etype.endswith(".error")):
+                        yield StreamEvent.from_error(wire, dumped, usage=usage)
+                        return
 
                     yield StreamEvent(
-                        wire=lenient_utf8(
-                            f"event: {event_name or (etype or 'event')}\ndata: "
-                            f"{json.dumps(dumped, ensure_ascii=False)}\n\n"
-                        ),
+                        wire=wire,
                         usage=usage,
                         text=_delta_text(dumped),
                         billable_text=_delta_billable(dumped),
-                        upstream_error=upstream_error,
                         finish_reason=finish_reason,
                     )
                     event_name = None

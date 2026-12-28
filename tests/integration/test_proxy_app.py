@@ -158,11 +158,11 @@ AUTH = {"Authorization": "Bearer sk-live123"}
 
 
 def _fake_upstream_ok(fail_hosts: tuple[str, ...] = ()):
-    """构造 mock 上游：正常返回 chat completion；host 命中 fail_hosts 的返回 500。"""
+    """构造 mock 上游：正常返回 chat completion；host 命中 fail_hosts 则连接失败。"""
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.host in fail_hosts:
-            return httpx.Response(500, json={"error": "boom"})
+            raise httpx.ConnectError("connection refused", request=request)
         return httpx.Response(
             200,
             json={
@@ -234,7 +234,13 @@ def _add_failover_endpoint(db):
 
 @pytest.mark.parametrize(
     ("first_status", "failover", "second_status", "expected"),
-    [(200, True, None, 200), (404, True, 200, 200), (400, True, 422, 422), (404, False, None, 502)],
+    [
+        (200, True, None, 200),
+        (404, True, None, 502),
+        (400, True, None, 400),
+        (404, False, None, 502),
+        (None, True, 200, 200),
+    ],
 )
 async def test_external_image_routing(client, monkeypatch, tmp_path, first_status, failover, second_status, expected):
     """外部模型同协议按优先级分流，兼容旧默认 chat 和未填操作的新记录。"""
@@ -258,6 +264,8 @@ async def test_external_image_routing(client, monkeypatch, tmp_path, first_statu
         assert request.url.path == "/v1/images/generations"
         seen.append((request.url.host, json.loads(request.content)["model"], request.headers["authorization"]))
         status = first_status if len(seen) == 1 else second_status
+        if status is None:
+            raise httpx.ConnectError("connection refused", request=request)
         if status == 200:
             return httpx.Response(200, json={"data": [{"url": "https://images.test/result.png"}]})
         return httpx.Response(status, json={"error": {"message": "unsupported model"}})
@@ -1010,8 +1018,8 @@ class TestRequestLogging:
         assert row.endpoint_id == 10
         assert row.engine == "external"
 
-    async def test_upstream_error_logged_with_retry(self, client, monkeypatch, tmp_path):
-        """上游全失败（failover 耗尽）→ 502 且 error 计量行落账（含重试次数与流向）。"""
+    async def test_upstream_500_logged_without_replay(self, client, monkeypatch, tmp_path):
+        """上游已响应 500，POST 可能已经提交，只记录原端点一次。"""
         c, db, redis, app = client
         _add_failover_endpoint(db)
 
@@ -1038,7 +1046,8 @@ class TestRequestLogging:
         row = rows[0]
         assert row.status == "error"
         assert row.http_status == 502
-        assert row.retry_count == 1
+        assert row.retry_count == 0
+        assert row.endpoint_id == 11
         assert row.upstream_type == "local"
         assert row.error_message == "upstream HTTP 500"
 
@@ -1589,3 +1598,117 @@ async def test_tunnel_full_returns_service_unavailable(client, monkeypatch):
     )
     assert resp.status_code == 503
     assert resp.json()["error"]["code"] == "tunnel_busy"
+
+
+@pytest.mark.parametrize(
+    "failure, expected",
+    [
+        (400, 400),
+        (401, 502),
+        (403, 502),
+        (404, 502),
+        (422, 422),
+        (429, 429),
+        (500, 502),
+        (503, 502),
+        (httpx.ReadTimeout("slow"), 504),
+        (httpx.WriteTimeout("write"), 504),
+        (httpx.RemoteProtocolError("lost response"), 502),
+        (httpx.PoolTimeout("busy"), 504),
+    ],
+)
+async def test_failover_never_replays_ambiguous_or_rejected_post(client, monkeypatch, failure, expected):
+    c, db, _, app = client
+    _add_failover_endpoint(db)
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.host)
+        if isinstance(failure, Exception):
+            raise failure
+        return httpx.Response(failure, json={"error": {"message": "bad"}}, headers={"retry-after": "600"})
+
+    async with AsyncClient(transport=httpx.MockTransport(handler)) as upstream:
+        monkeypatch.setattr(app_mod, "get_openai_client", lambda *_: upstream)
+        body = {"model": "m1", "messages": [{"role": "user", "content": "test"}]}
+        response = await c.post("/v1/chat/completions", json=body, headers=AUTH)
+    assert response.status_code == expected
+    assert calls == ["engine-fail.test"]
+    assert not app.state.proxy.selector.health.active
+    if expected == 429:
+        assert response.headers["retry-after"] == "60"
+
+
+@pytest.mark.parametrize("stream", [True, False])
+async def test_embedded_429_charges_no_success_and_respects_delay(client, monkeypatch, tmp_path, stream):
+    c, db, _, app = client
+    _attach_logger(app, db, tmp_path)
+    calls = []
+    error = {"error": {"type": "rate_limit_error", "message": "slow down"}}
+
+    def handler(request):
+        calls.append(request.url.host)
+        if stream:
+            return httpx.Response(
+                200, text=f"data: {json.dumps(error)}\n\n", headers={"content-type": "text/event-stream"}
+            )
+        return httpx.Response(200, json=error)
+
+    async with AsyncClient(transport=httpx.MockTransport(handler)) as upstream:
+        monkeypatch.setattr(app_mod, "get_openai_client", lambda *_: upstream)
+        body = {"model": "m1", "messages": [{"role": "user", "content": "test"}], "stream": stream}
+        first = await c.post("/v1/chat/completions", json=body, headers=AUTH)
+        assert first.status_code == (200 if stream else 429)
+        second = await c.post("/v1/chat/completions", json=body, headers=AUTH)
+    assert second.status_code == 429
+    assert second.headers["retry-after"] == "1"
+    assert len(calls) == 1
+    await _wait_for_logs(app)
+    (row,) = db.all(RequestLog)
+    assert row.status == "error" and not row.cost and row.retry_count == 0
+    assert not app.state.proxy.selector.health.active
+
+
+async def test_bad_request_burst_stops_before_forwarding(client, monkeypatch):
+    c, _, _, app = client
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.host)
+        return httpx.Response(400, json={"error": {"message": "invalid input"}})
+
+    async with AsyncClient(transport=httpx.MockTransport(handler)) as upstream:
+        monkeypatch.setattr(app_mod, "get_openai_client", lambda *_: upstream)
+        body = {"model": "m1", "messages": [{"role": "user", "content": "test"}]}
+        for _ in range(20):
+            response = await c.post("/v1/chat/completions", json=body, headers=AUTH)
+            assert response.status_code == 400
+        response = await c.post("/v1/chat/completions", json=body, headers=AUTH)
+    assert response.status_code == 429 and 1 <= int(response.headers["retry-after"]) <= 2
+    assert len(calls) == 20
+    assert not app.state.proxy.selector.health.circuits
+
+
+async def test_slow_upstream_does_not_replay_and_next_request_uses_backup(client, monkeypatch):
+    from llmpod.config.settings import settings
+
+    c, db, _, _ = client
+    _add_failover_endpoint(db)
+    monkeypatch.setattr(settings, "upstream_nonstream_timeout", 0.2)
+    calls = []
+
+    async def handler(request):
+        calls.append(request.url.host)
+        if request.url.host == "engine-fail.test":
+            await asyncio.sleep(20)
+        return _fake_upstream_ok()(request)
+
+    async with AsyncClient(transport=httpx.MockTransport(handler)) as upstream:
+        monkeypatch.setattr(app_mod, "get_openai_client", lambda *_: upstream)
+        body = {"model": "m1", "messages": [{"role": "user", "content": "test"}]}
+        first = await c.post("/v1/chat/completions", json=body, headers=AUTH)
+        assert first.status_code == 504
+        assert calls == ["engine-fail.test"]
+        second = await c.post("/v1/chat/completions", json=body, headers=AUTH)
+        assert second.status_code == 200
+    assert calls == ["engine-fail.test", "engine.test"]

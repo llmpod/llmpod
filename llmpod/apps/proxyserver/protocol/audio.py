@@ -40,15 +40,19 @@ from llmpod.apps.proxyserver.protocol.base import (
     bearer_headers,
     eager_stream,
     face_url,
+    is_error_payload,
     iter_sse_frames,
     json_payload,
     multipart_args,
+    parse_error_event,
+    raise_for_payload_error,
     rewrite_model_if_present,
 )
 from llmpod.apps.proxyserver.snapshot import RouteTarget
 from llmpod.apps.proxyserver.usage_cache import upstream_metrics
 from llmpod.config.settings import settings
 from llmpod.core.encoding import lenient_utf8, parse_wire_json
+from llmpod.core.engine_http import post_engine, raise_for_engine_status
 from llmpod.tunnel.schemas.engine import AUDIO_INPUT_TOKENS, AUDIO_OUTPUT_TOKENS, AUDIO_TOTAL_TOKENS, AUDIO_TRUNCATED
 
 
@@ -151,12 +155,8 @@ class InvalidTranscriptionResponse(ValueError):
 def is_audio_error(body: object) -> bool:
     if not isinstance(body, dict):
         return False
-    return (
-        body.get("error") is not None
-        or body.get("type") == "error"
-        or body.get("object") == "error"
-        or body.get("success") is False
-        or (body.get("detail") is not None and "text" not in body and body.get("success") is not True)
+    return is_error_payload(body) or (
+        body.get("detail") is not None and "text" not in body and body.get("success") is not True
     )
 
 
@@ -210,11 +210,11 @@ class TranscriptionsAdapter(ProtocolAdapter):
             return await eager_stream(
                 self._stream_transcription(client, url, body, files, headers, alias_name, mirror=mirror)
             )
-        resp = await client.post(url, **multipart_args(body, files), headers=headers)
-        resp.raise_for_status()
+        resp = await post_engine(client, url, **multipart_args(body, files), headers=headers)
         content_type = resp.headers.get("content-type", "")
         if _is_plain_text(content_type):
             obj = _json_object(resp.content)
+            raise_for_payload_error(obj)
             if not resp.content.strip() or (obj is not None and not is_transcription_result(obj)):
                 raise InvalidTranscriptionResponse("no upstream transcription")
             if (
@@ -232,6 +232,7 @@ class TranscriptionsAdapter(ProtocolAdapter):
             # 纯文本响应没有上游用量，结算时使用解析出的媒体时长。
             return ForwardResult(raw=resp.content, raw_content_type=content_type)
         dumped = parse_wire_json(resp.content, cache_keys=True)
+        raise_for_payload_error(dumped)
         if not is_transcription_result(dumped):
             raise InvalidTranscriptionResponse("upstream transcription failed")
         usage = _transcription_usage(dumped)
@@ -268,11 +269,7 @@ class TranscriptionsAdapter(ProtocolAdapter):
         saw_text = False
         finished = False
         async with client.stream("POST", url, **multipart_args(body, files), headers=headers) as resp:
-            if resp.is_error:
-                # 错误体在流关闭前读入缓存（同 chat 面：raise 后再读会
-                # ResponseNotRead，错误落账与上游 4xx 透传原因都拿不到）
-                await resp.aread()
-            resp.raise_for_status()
+            await raise_for_engine_status(resp)
             async for event, data in iter_sse_frames(resp):
                 if data.strip() == "[DONE]":
                     finished = finished or saw_text
@@ -283,14 +280,12 @@ class TranscriptionsAdapter(ProtocolAdapter):
                     # 具名错误事件的内容也可能是纯文本。
                     lines = data.replace("\n", "\ndata: ")
                     wire = f"{prefix}data: {lines}\n\n"
-                    yield StreamEvent(wire=lenient_utf8(wire), upstream_error=data or "error")
+                    yield StreamEvent.from_error(lenient_utf8(wire), parse_error_event(data))
                     return
                 parsed = json.loads(data)
                 if is_audio_error(parsed):
-                    yield StreamEvent(
-                        wire=lenient_utf8(f"{prefix}data: {json.dumps(parsed, ensure_ascii=False)}\n\n"),
-                        upstream_error=str(parsed.get("error") or parsed.get("message") or "error"),
-                    )
+                    wire = lenient_utf8(f"{prefix}data: {json.dumps(parsed, ensure_ascii=False)}\n\n")
+                    yield StreamEvent.from_error(wire, parsed)
                     return
                 raw = parsed.get("usage") if isinstance(parsed, dict) else None
                 if isinstance(raw, dict):
@@ -437,9 +432,12 @@ class SpeechAdapter(ProtocolAdapter):
             return result
         if payload.get("stream") or payload.get("stream_format") == "sse":
             return await eager_stream(self._stream_speech_sse(client, url, body, headers))
-        resp = await client.post(url, content=json_payload(body), headers=headers)
-        resp.raise_for_status()
-        validate_speech_response(resp.headers.get("content-type", ""), resp.content)
+        resp = await post_engine(client, url, content=json_payload(body), headers=headers)
+        try:
+            validate_speech_response(resp.headers.get("content-type", ""), resp.content)
+        except InvalidSpeechResponse:
+            raise_for_payload_error(_json_object(resp.content))
+            raise
         truncated = resp.headers.get(AUDIO_TRUNCATED, "").strip().lower()
         # 二进制音频无 model 字段（体与头都没有）：原样透传
         return ForwardResult(
@@ -459,9 +457,7 @@ class SpeechAdapter(ProtocolAdapter):
         供流式收尾的 interrupted 判定用）。
         """
         async with client.stream("POST", url, content=json_payload(body), headers=headers) as resp:
-            if resp.is_error:
-                await resp.aread()
-            resp.raise_for_status()
+            await raise_for_engine_status(resp)
             saw_audio = False
             async for event, data in iter_sse_frames(resp):
                 if data.strip() == "[DONE]":
@@ -470,16 +466,14 @@ class SpeechAdapter(ProtocolAdapter):
                 lines = data.replace("\n", "\ndata: ")
                 wire = lenient_utf8(f"{prefix}data: {lines}\n\n")
                 if event in ("error", "speech.audio.error"):
-                    yield StreamEvent(wire=wire, upstream_error=data or event)
+                    yield StreamEvent.from_error(wire, parse_error_event(data))
                     return
                 parsed = json.loads(data)
                 if not isinstance(parsed, dict):
                     raise InvalidSpeechResponse("invalid speech event")
                 etype = parsed.get("type") or event
                 if is_audio_error(parsed) or etype == "speech.audio.error":
-                    yield StreamEvent(
-                        wire=wire, upstream_error=str(parsed.get("error") or parsed.get("message") or etype or "error")
-                    )
+                    yield StreamEvent.from_error(wire, parsed)
                     return
                 if etype == "speech.audio.delta":
                     audio = parsed.get("audio", parsed.get("delta"))
@@ -519,9 +513,7 @@ class SpeechAdapter(ProtocolAdapter):
         后补进 ForwardResult 供流式响应构造。
         """
         async with client.stream("POST", url, content=json_payload(body), headers=headers) as resp:
-            if resp.is_error:
-                await resp.aread()
-            resp.raise_for_status()
+            await raise_for_engine_status(resp)
             content_type = resp.headers.get("content-type", "application/octet-stream")
             _check_speech_content_type(content_type)
             meta["content-type"] = content_type

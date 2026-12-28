@@ -377,3 +377,21 @@ class TestResponsesRouteContract:
         assert row.completion_tokens > 0  # 按已交付文本估算（"partial answer"）
         assert row.prompt_tokens > 0  # 输入侧按请求体估算
         assert row.finish_reason is None  # 没收到终态事件
+
+    async def test_empty_eof_does_not_estimate_input_cost(self, client, monkeypatch, tmp_path):
+        c, db, _, app = client
+        _attach_logger(app, db, tmp_path)
+
+        def handler(request):
+            return httpx.Response(200, content=b"", headers={"content-type": "text/event-stream"})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as upstream:
+            monkeypatch.setattr(app_mod, "get_responses_client", lambda *_: upstream)
+            resp = await c.post("/v1/responses", json={**_BODY, "stream": True}, headers=AUTH)
+            assert resp.status_code == 200
+            assert not resp.content
+        await asyncio.gather(*app.state.proxy.log_tasks)
+        (row,) = db.all(RequestLog)
+        assert row.status == "interrupted" and not row.usage_estimated
+        assert not row.prompt_tokens and not row.completion_tokens and not row.cost
+        assert not app.state.proxy.selector.health.active

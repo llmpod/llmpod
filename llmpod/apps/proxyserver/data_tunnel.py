@@ -17,6 +17,7 @@ from fastapi import WebSocket, WebSocketDisconnect
 from h2.exceptions import H2Error
 
 from llmpod.apps.proxyserver.snapshot import EngineTarget
+from llmpod.core.engine_http import raise_for_engine_status
 from llmpod.core.node_auth import authenticate_node_headers, read_node_token
 from llmpod.db import get_redis
 from llmpod.services.node_tunnel import TunnelState, status_key, status_value, tunnel_state
@@ -32,6 +33,7 @@ from llmpod.tunnel.h2_session import (
 log = logging.getLogger(__name__)
 _MAX_PENDING_PROBES = 16
 _RECHECK_SECONDS = 10
+_SUSPECT_INTERVAL = 3.0
 
 
 class TunnelTransport(httpx.AsyncBaseTransport):
@@ -87,17 +89,34 @@ class TunnelChatClient(TunnelTransport):
             response = await self.handle_async_request(request)
             try:
                 response.request = request
-                # Keep 4xx/5xx details for error mapping. A streaming redirect
-                # can have an endless body, so reject it at the response head.
-                if not stream or response.is_error:
+                await raise_for_engine_status(response, stream=stream)
+                if not stream:
                     await response.aread()
-                response.raise_for_status()
                 yield response
             finally:
                 await response.aclose()
         except httpx.RequestError as exc:
             exc.request = request
             raise
+
+
+ProbeFailure = Literal["capacity", "session", "unsupported", "engine"]
+
+
+def _probe_failure(error: Exception) -> ProbeFailure:
+    if isinstance(error, (TunnelBusy, httpx.PoolTimeout)):
+        return "capacity"
+    if isinstance(error, (Unavailable, TunnelDisconnected)):
+        return "session"
+    if isinstance(error, httpx.HTTPStatusError):
+        status = error.response.status_code
+        if status == 429 or (status == 503 and "retry-after" in error.response.headers):
+            return "capacity"
+        if status < 500 or status in (501, 505):
+            # An engine can serve inference without exposing an unauthenticated
+            # health URL. Never follow redirects or send a customer's API key.
+            return "unsupported"
+    return "engine"
 
 
 @dataclass
@@ -108,8 +127,13 @@ class Probe:
     due: float = 0
     last_success: float | None = None
     reason: type[Exception] | None = None
-    failure_scope: Literal["capacity", "session", "engine"] | None = None
+    failure_scope: ProbeFailure | None = None
     recovered_at: float | None = None
+    suspect_after: float = 0
+
+    @property
+    def needs_validation(self) -> bool:
+        return not self.healthy and self.failure_scope == "unsupported"
 
     def success(self):
         self.last_success = time.monotonic()
@@ -149,12 +173,38 @@ class DataTunnels:
         state = self.probes.get(engine)
         if state is None or state.session is not session:
             return engine.mode == "direct"
-        return state.healthy
+        return state.healthy or state.needs_validation
+
+    def requires_validation(self, engine: EngineTarget | None) -> bool:
+        """A restricted health path permits a trial request, not unrestricted traffic."""
+        return self.validation_token(engine) is not None
+
+    def validation_token(self, engine: EngineTarget | None) -> int | None:
+        if engine is None:
+            return None
+        state = self.probes.get(engine)
+        if state and state.needs_validation and state.session is self.session(engine):
+            # The inference handler holds this probe until the attempt finishes.
+            return id(state)
+        return None
+
+    def suspect(self, engine: EngineTarget | None) -> None:
+        """Bring the next managed-engine probe forward once, without bypassing backoff."""
+        if engine not in self.targets or engine in self.pending:
+            return
+        state = self.probes.get(engine)
+        if not state or state.failure_scope or not state.healthy or state.session is not self.session(engine):
+            return
+        now = time.monotonic()
+        if state.due > now >= state.suspect_after:
+            state.due = now
+            state.suspect_after = now + _SUSPECT_INTERVAL
+            self.wake.set()
 
     def succeeded(self, engine):
         # Never reopen a suspended target based on a stale in-flight response.
         state = self.probes.get(engine)
-        if state and state.healthy and state.session is self.session(engine):
+        if state and (state.healthy or state.needs_validation) and state.session is self.session(engine):
             state.success()
             state.due = state.last_success + self.cfg.engine_probe_interval
 
@@ -225,7 +275,7 @@ class DataTunnels:
         if task is None:
             if len(self.pending) >= _MAX_PENDING_PROBES:
                 raise TunnelBusy("端点探测并发已满")
-            task = self._start_probe(target, Probe(session, False), None)
+            task = self._start_probe(target, Probe(session, False), None, unbound=True)
         try:
             state = await asyncio.shield(task)
         except asyncio.CancelledError:
@@ -238,8 +288,8 @@ class DataTunnels:
             raise Unavailable("原服务实例不可用")
         return session
 
-    def _start_probe(self, target, state, direct):
-        task = asyncio.create_task(self._probe(target, state, direct))
+    def _start_probe(self, target, state, direct, *, unbound=False):
+        task = asyncio.create_task(self._probe(target, state, direct, unbound=unbound))
         self.pending[target] = task
         task.add_done_callback(lambda t: self._done(target, t))
         return task
@@ -252,18 +302,21 @@ class DataTunnels:
             log.error("引擎探测任务异常", exc_info=task.exception())
         self.wake.set()
 
-    async def _probe(self, target, state, direct):
+    async def _probe(self, target, state, direct, *, unbound=False):
+        if state.session is not self.session(target) or (not unbound and self.probes.get(target) is not state):
+            return None
         started = time.monotonic()
-        tracked = self.probes.get(target) is state
         client = direct if state.session is None else self.client(target, self.cfg.engine_probe_timeout, probe=True)
         failure = None
         try:
-            url = httpx.URL(target.base).copy_with(path=target.health_path, query=None)
+            url = httpx.URL(target.base).copy_with(path=target.health_path, query=None, fragment=None, userinfo=b"")
+            request = httpx.Request("GET", url)
             async with asyncio.timeout(self.cfg.engine_probe_timeout):
-                async with client.stream("GET", url) as resp:
+                resp = await client.send(request, stream=True, follow_redirects=False, auth=None)
+                try:
                     resp.raise_for_status()
-                    if resp.status_code != 200:
-                        raise ValueError("unexpected health status")
+                finally:
+                    await resp.aclose()
         except Exception as exc:
             failure = exc
         finally:
@@ -271,8 +324,9 @@ class DataTunnels:
                 await client.aclose()
 
         # Independent probes for unbound voice deletion are not in self.probes.
-        if state.session is not self.session(target) or (tracked and self.probes.get(target) is not state):
+        if state.session is not self.session(target) or (not unbound and self.probes.get(target) is not state):
             return None
+        interval = self.cfg.engine_probe_interval
         if failure is None:
             if not state.healthy:
                 log.info("引擎探测通过 instance=%s", target.instance_id)
@@ -281,19 +335,16 @@ class DataTunnels:
             return state
         else:
             state.reason = type(failure)
-            if isinstance(failure, (TunnelBusy, httpx.PoolTimeout)):
-                state.failure_scope = "capacity"
-            elif isinstance(failure, (Unavailable, TunnelDisconnected)):
-                state.failure_scope = "session"
-            else:
-                state.failure_scope = "engine"
+            state.failure_scope = _probe_failure(failure)
+            if state.failure_scope == "engine":
                 state.failures += 1
                 if state.failures >= self.cfg.engine_probe_failures and state.healthy:
                     state.healthy = False
                     log.warning("暂停向引擎转发请求 instance=%s reason=%s", target.instance_id, state.reason.__name__)
-        interval = self.cfg.engine_probe_interval
-        if state.failures:
-            interval = min(interval, 2 ** min(6, state.failures - 1))
+                # Refused connections merit prompt confirmation. A slow engine
+                # or a 5xx during load should not be tested in a tight loop.
+                if isinstance(failure, httpx.ConnectError):
+                    interval = min(interval, 2 ** min(6, state.failures - 1))
         state.due = time.monotonic() + interval * random.uniform(0.9, 1.1)
         return state
 

@@ -22,12 +22,16 @@ from llmpod.apps.proxyserver.protocol.base import (
     ProtocolAdapter,
     StreamEvent,
     UploadPart,
+    UpstreamResponseError,
     bearer_headers,
     eager_stream,
+    is_error_payload,
     json_payload,
+    parse_error_event,
+    raise_for_payload_error,
 )
 from llmpod.apps.proxyserver.snapshot import RouteTarget
-from llmpod.core.engine_http import EngineBody, aiter_utf8, open_json
+from llmpod.core.engine_http import EngineBody, aiter_utf8, open_json, post_engine
 from llmpod.core.encoding import lenient_utf8, parse_wire_json
 
 
@@ -40,6 +44,7 @@ class OpenAIAdapterBase(ProtocolAdapter):
 
     def _shape_top_level(self, dumped: Any, alias_name: str) -> Any:
         """透传，仅 model 回写别名；非对象响应（标量/数组）原样透传不重写、不崩溃。"""
+        raise_for_payload_error(dumped)
         if not isinstance(dumped, dict):
             return dumped
         return {**dumped, "model": alias_name}
@@ -53,19 +58,27 @@ def _chat_finish_reason(shaped: Any) -> str | None:
     """
     if not isinstance(shaped, dict):
         return None
+    finish_reason = None
     for choice in shaped.get("choices") or []:
-        if isinstance(choice, dict) and choice.get("finish_reason"):
-            return choice["finish_reason"]
-    return None
+        if not isinstance(choice, dict):
+            continue
+        raise_for_payload_error(choice)
+        reason = choice.get("finish_reason")
+        if reason == "error":
+            raise UpstreamResponseError("upstream chat generation failed")
+        if not finish_reason and isinstance(reason, str):
+            finish_reason = reason or None
+    return finish_reason
 
 
-async def _chat_data(resp: EngineBody | httpx.Response) -> AsyncIterator[tuple[str, bool]]:
+async def _chat_data(resp: EngineBody | httpx.Response) -> AsyncIterator[tuple[str, bool, bool]]:
     """按收到的文本块切分非空行，只保留末尾未完成的一行。
 
     SSE 只认 CR 和 LF，不能用 splitlines 拆开 JSON 字符串里的 U+2028 等。
     Chat 每个 data 行独立成帧，CRLF 多出的空行可直接跳过。
     """
     partial: list[str] = []
+    error_event = False
     if (
         isinstance(resp, httpx.Response)
         and not resp.is_stream_consumed
@@ -89,7 +102,8 @@ async def _chat_data(resp: EngineBody | httpx.Response) -> AsyncIterator[tuple[s
         # 常见的单帧块 "data: ...\n\n" 无需创建帧列表。半行留给下次读取。
         if len(lines) == 2 and not lines[1] and lines[0].startswith("data: "):
             data = lines[0][6:].strip()
-            yield data, False
+            yield data, False, error_event
+            error_event = False
             if data == "[DONE]":
                 return
             continue
@@ -97,14 +111,17 @@ async def _chat_data(resp: EngineBody | httpx.Response) -> AsyncIterator[tuple[s
         frames = []
         for raw in lines:
             line = raw.strip()
-            if line.startswith("data:"):
-                frames.append(line[5:].strip())
-        for i, data in enumerate(frames):
-            yield data, i + 1 < len(frames) and frames[i + 1] != "[DONE]"
+            if line.startswith("event:"):
+                error_event = line[6:].strip() == "error"
+            elif line.startswith("data:"):
+                frames.append((line[5:].strip(), error_event))
+                error_event = False
+        for i, (data, is_error) in enumerate(frames):
+            yield data, i + 1 < len(frames) and frames[i + 1][0] != "[DONE]", is_error
             if data == "[DONE]":
                 return
     if partial and (line := "".join(partial).strip()).startswith("data:"):
-        yield line[5:].strip(), False
+        yield line[5:].strip(), False, error_event
 
 
 def _open_chat(client: httpx.AsyncClient | TunnelChatClient, url: str, body: dict, headers: dict, *, stream: bool):
@@ -146,9 +163,15 @@ class OpenAIChatAdapter(OpenAIAdapterBase):
         self, client: httpx.AsyncClient | TunnelChatClient, url: str, body: dict, headers: dict, alias_name: str
     ) -> AsyncIterator[StreamEvent]:
         """流式 SSE 逐 chunk 整形 → StreamEvent（model 回写别名），[DONE] 收尾。"""
+        finished = False
         async with _open_chat(client, url, body, headers, stream=True) as resp:
-            async for data, more_buffered in _chat_data(resp):
+            async for data, more_buffered, error_event in _chat_data(resp):
+                if error_event:
+                    wire = lenient_utf8(f"event: error\ndata: {data}\n\n")
+                    yield StreamEvent.from_error(wire, parse_error_event(data))
+                    return
                 if data == "[DONE]":
+                    finished = True
                     break
                 try:
                     parsed = from_json(data, cache_strings="keys")
@@ -159,14 +182,24 @@ class OpenAIChatAdapter(OpenAIAdapterBase):
                     # 畸形上游（data 非对象）：原样透传，不重写 model、不崩溃
                     yield StreamEvent(wire=lenient_utf8(f"data: {json.dumps(parsed, ensure_ascii=False)}\n\n"))
                     continue
+                if is_error_payload(parsed):
+                    if "model" in parsed:
+                        parsed["model"] = alias_name
+                    yield StreamEvent.from_error(b"data: " + json_payload(parsed) + b"\n\n", parsed)
+                    return
                 parsed["model"] = alias_name
                 parts = []
                 extra_parts = []
                 finish_reason = None
                 for choice in parsed.get("choices") or ():
+                    reason = choice.get("finish_reason")
+                    if reason == "error" or choice.get("error"):
+                        wire = b"data: " + json_payload(parsed) + b"\n\n"
+                        yield StreamEvent.from_error(wire, choice, finish_reason="error")
+                        return
                     delta = choice.get("delta") or {}
-                    if not finish_reason:
-                        finish_reason = choice.get("finish_reason") or None
+                    if not finish_reason and isinstance(reason, str):
+                        finish_reason = reason or None
                     if content := delta.get("content"):
                         parts.append(content)
                         if len(delta) == 1:
@@ -180,6 +213,8 @@ class OpenAIChatAdapter(OpenAIAdapterBase):
                         arguments = (tool.get("function") or {}).get("arguments")
                         if arguments:
                             extra_parts.append(arguments)
+                if finish_reason:
+                    finished = True
                 yield StreamEvent(
                     wire=b"data: " + json_payload(parsed) + b"\n\n",
                     usage=parsed.get("usage"),
@@ -188,7 +223,11 @@ class OpenAIChatAdapter(OpenAIAdapterBase):
                     finish_reason=finish_reason,
                     more_buffered=more_buffered,
                 )
-        yield StreamEvent(wire=b"data: [DONE]\n\n")
+        # 部分兼容引擎只发带 finish_reason 的尾帧。两种终态都没有时不能补造成功。
+        if finished:
+            yield StreamEvent(wire=b"data: [DONE]\n\n")
+        else:
+            yield StreamEvent(wire=b"", upstream_error="upstream chat stream ended before completion")
 
 
 class OpenAIEmbeddingsAdapter(OpenAIAdapterBase):
@@ -207,8 +246,7 @@ class OpenAIEmbeddingsAdapter(OpenAIAdapterBase):
         body = dict(payload)
         body["model"] = target.served_model
         url = self._url(target, "/embeddings")
-        resp = await client.post(url, content=json_payload(body), headers=self._auth_headers(target.api_key))
-        resp.raise_for_status()
+        resp = await post_engine(client, url, content=json_payload(body), headers=self._auth_headers(target.api_key))
         shaped = self._shape_top_level(parse_wire_json(resp.content), alias_name)
         usage = shaped.get("usage") if isinstance(shaped, dict) else None
         return ForwardResult(body=shaped, usage=usage)

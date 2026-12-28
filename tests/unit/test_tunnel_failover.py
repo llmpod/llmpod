@@ -12,9 +12,10 @@ from llmpod.apps.proxyserver.app import ProxyRuntime
 from llmpod.apps.proxyserver.authn import ApiKeyContext
 from llmpod.apps.proxyserver.bodystore import LocalFileBodyStore
 from llmpod.apps.proxyserver.data_tunnel import Probe
-from llmpod.apps.proxyserver.inference_handler import _forward_with_failover
+from llmpod.apps.proxyserver.inference_handler import _forward_with_failover, _note_endpoint_success, _note_failure
 from llmpod.apps.proxyserver.protocol import ADAPTERS
 from llmpod.apps.proxyserver.request_logger import RequestLogger
+from llmpod.apps.proxyserver.routing.health import Caller
 from llmpod.apps.proxyserver.routing.selector import EndpointSelector
 from llmpod.apps.proxyserver.snapshot import EngineTarget, RouteEntry, RouteTarget
 from llmpod.config.operations import OPENAI_CHAT
@@ -86,7 +87,9 @@ async def test_tunnel_failover_and_accounting(tmp_path, error, with_backup, retr
     if retries:
         assert direct.call_args.args[0].url.host == "engine.test"
     assert runtime.tunnels.available(primary.engine)
-    assert (runtime.selector.select((primary,)) is None) is cooldown
+    caller = Caller(1, None, entry.route_id, OPENAI_CHAT)
+    assert (runtime.selector.select((primary,), caller=caller) is None) is cooldown
+    assert runtime.selector.select((primary,)) is not None
 
     await asyncio.gather(*runtime.log_tasks)
     runtime.log_db.add.assert_called_once()
@@ -201,9 +204,41 @@ async def test_temporary_client_closes_independently_of_responses_stream(monkeyp
         )
         assert temp.is_closed and not direct.is_closed
         assert not released.is_set()
+        assert runtime.selector.health.active
         assert b"response.created" in await anext(response.body_iterator)
         if cancel:
             await response.body_iterator.aclose()
         else:
             assert b"response.completed" in b"".join([part async for part in response.body_iterator])
         assert released.is_set()
+        assert not runtime.selector.health.active
+
+
+@pytest.mark.parametrize("outcome", ["success", "connect_error"])
+def test_delayed_inference_result_does_not_change_replacement_session(outcome):
+    runtime = ProxyRuntime()
+    runtime.selector.health.threshold = 1
+    target = _route(False).targets[0]
+    caller = Caller(1, None, 1, OPENAI_CHAT)
+
+    def reconnect():
+        session = SimpleNamespace(draining=False, ready=asyncio.Event())
+        session.ready.set()
+        runtime.tunnels.sessions[target.engine.node_id] = session
+        probe = Probe(session, False, failure_scope="unsupported")
+        runtime.tunnels.probes[target.engine] = probe
+        return probe
+
+    previous = reconnect()
+    attempt = runtime.selector.health.begin(target, caller, probe=previous)
+    assert not runtime.selector.select((target,), caller=caller)
+    replacement = reconnect()
+    assert runtime.selector.select((target,), caller=caller)
+    if outcome == "success":
+        _note_endpoint_success(runtime, attempt, None, "")
+    else:
+        _note_failure(runtime, attempt, httpx.ConnectError("stale"))
+    attempt.release()
+    assert runtime.selector.select((target,), caller=caller)
+    assert replacement.needs_validation and not replacement.healthy
+    assert not runtime.selector.health.active and not runtime.selector.health.validating

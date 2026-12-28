@@ -133,9 +133,7 @@ class Settings(BaseSettings):
     upstream_nonstream_timeout: float = 300.0
     # 图片生成和编辑单独限时，非流式等完整响应，流式等首个事件。
     upstream_image_timeout: float = Field(default=1200.0, gt=0, allow_inf_nan=False)
-    # 端点熔断：连续 N 次上游失败进入冷却窗口。连接失败/超时/断流属端点级故障，单候选也
-    # 熔断；上游 5xx 仅多候选时才冷却。HTTP 4xx（请求本身被拒）、连接池排队超时、平台墙钟
-    # 超时与端点无关，不计入（见 inference_handler._failure_counts_toward_cooldown）。
+    # 建连失败按端点冷却。其他上游故障按操作和调用者隔离，详见 routing.health。
     upstream_failure_threshold: int = 10
     upstream_cooldown_seconds: int = 60
 

@@ -19,6 +19,7 @@ import httpx
 from llmpod.apps.proxyserver.image_size import MAX_HEADER_BYTES, header_size, normalized_size
 from llmpod.apps.proxyserver.pricing import image_request_count
 from llmpod.core.encoding import parse_wire_json
+from llmpod.core.engine_http import raise_for_engine_status
 from llmpod.apps.proxyserver.protocol.base import (
     ForwardResult,
     ProtocolAdapter,
@@ -28,10 +29,12 @@ from llmpod.apps.proxyserver.protocol.base import (
     bearer_headers,
     eager_stream,
     face_url,
+    is_error_payload,
     iter_sse_frames,
     json_payload,
     lenient_utf8,
     multipart_args,
+    raise_for_payload_error,
     rewrite_model_if_present,
 )
 from llmpod.apps.proxyserver.snapshot import RouteTarget
@@ -269,6 +272,7 @@ class ImagesAdapter(ProtocolAdapter):
         timeout.read = timeout.write = settings.upstream_image_timeout + 30.0
         request = client.build_request("POST", url, **request_args, headers=headers, timeout=timeout)
         resp = await client.send(request, stream=True)
+        await raise_for_engine_status(resp)
         content_type = resp.headers.get("content-type", "")
         mime = content_type.partition(";")[0].strip().lower()
         declared = resp.headers.get("content-length", "")
@@ -276,7 +280,7 @@ class ImagesAdapter(ProtocolAdapter):
         if "content-encoding" not in resp.headers and declared.isdecimal() and int(declared) > self.max_response_bytes:
             await resp.aclose()
             raise ImageResponseTooLarge(f"image response content-length {declared} exceeds {self.max_response_bytes}")
-        if resp.is_success and self.is_streaming(payload) and mime == "text/event-stream":
+        if self.is_streaming(payload) and mime == "text/event-stream":
             return await eager_stream(self._stream_images_sse(resp, payload, alias_name))
 
         # 上游可能忽略 stream，按真实响应形态校验、改写、结算。
@@ -287,18 +291,14 @@ class ImagesAdapter(ProtocolAdapter):
                 content = buffer.getvalue()
         finally:
             await resp.aclose()
-        if not resp.is_success:
-            # 保留上游错误原文，供拒绝原因解析与日志记录。
-            httpx.Response(
-                resp.status_code, request=request, headers={"content-type": content_type}, content=content
-            ).raise_for_status()
         delivery = _ImageDelivery(payload)
         if mime == "application/json" or mime.endswith("+json"):
             try:
                 dumped = parse_wire_json(content)
             except (ValueError, RecursionError) as exc:
                 raise InvalidImageResponse("invalid upstream image JSON") from exc
-            if not isinstance(dumped, dict) or dumped.get("error") is not None:
+            raise_for_payload_error(dumped)
+            if not isinstance(dumped, dict):
                 raise InvalidImageResponse("upstream image response failed")
             if not delivery.add_batch(dumped.get("data"), dumped.get("size")):
                 raise InvalidImageResponse("no image in upstream response")
@@ -365,13 +365,8 @@ class ImagesAdapter(ProtocolAdapter):
                     event = etype
                 prefix = f"event: {event}\n" if event else ""
                 wire = lenient_utf8(f"{prefix}data: {json.dumps(parsed, ensure_ascii=False)}\n\n")
-                if (
-                    event in _FAILED
-                    or etype in _FAILED
-                    or parsed.get("error") is not None
-                    or parsed.get("object") == "error"
-                ):
-                    yield StreamEvent(wire=wire, upstream_error=str(parsed.get("error") or etype or "error"))
+                if event in _FAILED or etype in _FAILED or is_error_payload(parsed):
+                    yield StreamEvent.from_error(wire, parsed)
                     return
                 terminal = etype in _COMPLETED or (etype == "image" and parsed.get("object") == "image.edit.chunk")
                 if not terminal:

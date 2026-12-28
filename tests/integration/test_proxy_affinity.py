@@ -135,7 +135,7 @@ def _seeded_db() -> FakeSession:
 
 
 class _Upstream:
-    """假上游：记录每次实际打到的 host 与请求，可动态指定哪些 host 返回 500。"""
+    """假上游：记录每次实际打到的 host 与请求，可动态指定哪些 host 连接失败。"""
 
     def __init__(self):
         self.hosts: list[str] = []
@@ -146,7 +146,7 @@ class _Upstream:
         self.hosts.append(request.url.host)
         self.requests.append(request)
         if request.url.host in self.failing:
-            return httpx.Response(500, json={"type": "error", "error": {"type": "api_error", "message": "boom"}})
+            raise httpx.ConnectError("connection refused", request=request)
         if json.loads(request.content).get("stream"):
             return httpx.Response(200, text=_SSE, headers={"content-type": "text/event-stream"})
         return httpx.Response(
@@ -376,11 +376,11 @@ class TestFailoverPolicies:
         """strict 的「不换端」在端点熔断后同样成立：冷却窗口内快速失败（503），
         不把会话甩给别的端点。"""
         monkeypatch.setattr(settings, "affinity_failover_policy", AffinityFailoverPolicy.STRICT.value)
-        # 阈值 2：两轮上游 500 把端点送进冷却。只改阈值、不重建选择器——重建会丢掉亲和表，
+        # 阈值 2：两轮连接失败 把端点送进冷却。只改阈值、不重建选择器——重建会丢掉亲和表，
         # 而没有亲和表时 strict 策略不生效
         monkeypatch.setattr(settings, "upstream_failure_threshold", 2)
         c, upstream, app, _db = env
-        app.state.proxy.selector._failure_threshold = 2
+        app.state.proxy.selector.health.threshold = 2
         bound_host = await self._bind_first_turn(c, upstream)
 
         upstream.failing.add(bound_host)
@@ -458,7 +458,7 @@ class TestStreamingHealthAccounting:
         # 阈值 2：两次断流后进冷却。只改阈值、不重建选择器——本用例要沿用第一轮流式
         # 请求绑好的亲和
         monkeypatch.setattr(settings, "upstream_failure_threshold", 2)
-        app.state.proxy.selector._failure_threshold = 2
+        app.state.proxy.selector.health.threshold = 2
         resp = await c.post("/v1/messages", json={**_turn(1), "stream": True}, headers={"x-api-key": CLIENT_KEY})
         assert resp.status_code == 200
         await resp.aread()
@@ -487,8 +487,9 @@ class TestStreamingHealthAccounting:
                 )
                 await resp.aread()
 
-        state = selector._states.get(endpoint_id)
-        assert state is not None and state.cooldown_until > 0  # 冷却被触发
+        # 只影响当前 Key 的该操作，其他用户仍能选择这个端点。
+        assert _endpoint_ids_in_cooldown(app) == {endpoint_id}
+        assert (endpoint_id,) not in selector.health.circuits
 
         # 冷却窗口内该端点不再被选：亲和查表答不出（被熔断），下一轮落另一端点
         monkeypatch.undo()
@@ -511,14 +512,14 @@ class TestStreamingHealthAccounting:
 
 
 def _endpoint_ids_in_cooldown(app) -> set[int]:
-    return {endpoint_id for endpoint_id, state in app.state.proxy.selector._states.items() if state.cooldown_until > 0}
+    return {key[0] for key, state in app.state.proxy.selector.health.circuits.items() if state.cooldown_until > 0}
 
 
 class TestCooldownOnlyForEndpointLevelFailures:
     """多候选时，请求本身的错误与网关自己的连接池超时都不熔断端点。
 
     这两类失败换哪个端点结果都一样：请求不合法两个端点都会回 400，连接池饱和是本进程
-    的问题、引擎活着。一次坏请求失败后还会换端重试，每个端点各记一笔——若计入熔断，
+    的问题、引擎活着。若计入熔断，
     几次超限请求就能把全部端点同时摘掉，之后所有人的请求都是 503。
     """
 
@@ -526,7 +527,7 @@ class TestCooldownOnlyForEndpointLevelFailures:
     def _set_threshold(app, threshold: int) -> None:
         # 本组用例验证的是「哪些失败该计入」，与阈值是多少无关。显式设成 2 并多发几次，
         # 保证旧的错误逻辑一旦回来，这里一定熔断、用例一定报红
-        app.state.proxy.selector._failure_threshold = threshold
+        app.state.proxy.selector.health.threshold = threshold
 
     async def test_bad_request_does_not_open_cooldown_with_multiple_candidates(self, env, monkeypatch):
         c, upstream, app, _db = env
@@ -539,7 +540,7 @@ class TestCooldownOnlyForEndpointLevelFailures:
 
         monkeypatch.setattr(app_mod, "get_anthropic_client", lambda *a, **k: _cut_client(reject_handler))
 
-        for _ in range(4):  # 每次 400 后换端重试，每个端点各记 2 笔，达到阈值 2
+        for _ in range(4):  # 超过故障阈值也不能误熔断
             resp = await _post(c, 1)
             assert resp.status_code == 400, "请求本身的错误原样返回给客户端"
 

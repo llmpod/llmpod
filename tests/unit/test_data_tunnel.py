@@ -371,6 +371,26 @@ async def test_chat_tunnel_errors_close_without_replay(status, stream, monkeypat
         assert failed.value.response.json()["error"]["message"] == "invalid model"
 
 
+@pytest.mark.parametrize("stream", [False, True])
+async def test_chat_tunnel_limits_error_body_and_keeps_retry_hint(monkeypatch, stream):
+    class Body(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b"x" * (32 * 1024)
+            pytest.fail("error body read past the diagnostic limit")
+
+    target = EngineTarget("node", "instance", "tunnel", "http://engine/v1", "/health")
+    client = DataTunnels(Settings(_env_file=None)).chat_client(target, 5)
+    response = httpx.Response(429, headers={"retry-after": "7"}, stream=Body())
+    monkeypatch.setattr(client, "handle_async_request", AsyncMock(return_value=response))
+    with pytest.raises(httpx.HTTPStatusError) as failed:
+        async with client.open_json(target.base + "/chat/completions", b"{}", {}, stream=stream):
+            pytest.fail("failed status yielded a response")
+    assert response.is_closed
+    assert failed.value.response.status_code == 429
+    assert failed.value.response.headers["retry-after"] == "7"
+    assert len(failed.value.response.content) == 16 * 1024
+
+
 async def test_chat_tunnel_timeout_retains_request_without_retry(monkeypatch):
     target = EngineTarget("node", "instance", "tunnel", "http://engine/v1", "/health")
     client = DataTunnels(Settings(_env_file=None)).chat_client(target, 5)

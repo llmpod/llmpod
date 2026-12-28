@@ -1315,7 +1315,7 @@ class TestImages:
     @pytest.mark.parametrize("stream", [False, True])
     async def test_image_error_does_not_remove_only_endpoint(self, client, monkeypatch, stream):
         c, _, _, app = client
-        app.state.proxy.selector._failure_threshold = 1
+        app.state.proxy.selector.health.threshold = 1
         responses = iter(
             [
                 httpx.Response(
