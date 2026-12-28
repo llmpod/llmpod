@@ -113,7 +113,8 @@ class ProxyRuntime:
         # 重建 = 现在生效：清全局设置的进程 TTL 缓存（否则维护开关要再等一个 TTL 才
         # 拦得住），并作废回源旁路的旧结论（否则已删路由还能被缓存顶回来一个 TTL）
         clear_settings_cache()
-        snap = await build_config_snapshot(db)
+        previous = self._snapshot.unresolved_endpoints if self._snapshot is not None else frozenset()
+        snap = await build_config_snapshot(db, previously_unresolved=previous)
         self.tunnels.update(snap.routes.values(), replace=True)
         self._snapshot = snap  # 引用替换即原子切换（frozen dataclass）
         self._resolved.clear()

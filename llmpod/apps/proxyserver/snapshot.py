@@ -90,13 +90,6 @@ async def engine_targets(db, endpoints) -> dict[int, EngineTarget]:
             head = legacy.get((e.instance_id, e.deployment_id))
         if head:
             result[e.id] = EngineTarget(*head, e.api_base, engine_health_path(e.engine_type))
-        else:
-            log.warning(
-                "无法确定服务实例，暂停端点 endpoint=%s deployment=%s replica=%s",
-                e.id,
-                e.deployment_id,
-                e.model_deployment_replica_id,
-            )
     return result
 
 
@@ -169,6 +162,8 @@ class ConfigSnapshot:
     body_retention_mode: str | None = None
     body_retention_days: int | None = None
     body_max_bytes: int | None = None
+    # 只保留本轮应接流量却找不到唯一主实例的端点，用于下一轮对比。
+    unresolved_endpoints: frozenset[int] = frozenset()
 
     def get(self, name: str) -> RouteEntry | None:
         return self.routes.get(name)
@@ -176,6 +171,29 @@ class ConfigSnapshot:
 
 async def _load_all(db: AsyncSession, entity) -> list:
     return list((await db.execute(select(entity))).scalars())
+
+
+def _candidate(binding: RouteBinding, endpoints: dict[int, ModelEndpoint]) -> ModelEndpoint | None:
+    endpoint = endpoints.get(binding.endpoint_id)
+    if not binding.enabled or endpoint is None or not endpoint.enabled or endpoint.health_status != "healthy":
+        return None
+    return endpoint
+
+
+async def _route_engines(
+    db: AsyncSession,
+    bindings_by_route: dict[int, list[RouteBinding]],
+    endpoints: dict[int, ModelEndpoint],
+) -> tuple[dict[int, EngineTarget], frozenset[int]]:
+    """只解析能参与转发的本地端点，同一端点绑定多个路由时只解析一次。"""
+    local: dict[int, ModelEndpoint] = {}
+    for bindings in bindings_by_route.values():
+        for binding in bindings:
+            endpoint = _candidate(binding, endpoints)
+            if endpoint is not None and endpoint.deployment_id is not None:
+                local[endpoint.id] = endpoint
+    engines = await engine_targets(db, local.values()) if local else {}
+    return engines, frozenset(local.keys() - engines.keys())
 
 
 def build_route_entry(
@@ -191,10 +209,8 @@ def build_route_entry(
     """
     targets: list[RouteTarget] = []
     for b in bindings:
-        if not b.enabled:
-            continue
-        e = endpoints_by_id.get(b.endpoint_id)
-        if e is None or not e.enabled or e.health_status != "healthy":
+        e = _candidate(b, endpoints_by_id)
+        if e is None:
             continue
         engine = engines.get(e.id)
         if e.deployment_id is not None and engine is None:
@@ -231,7 +247,9 @@ def build_route_entry(
     )
 
 
-async def build_config_snapshot(db: AsyncSession, *, version: int = 0) -> ConfigSnapshot:
+async def build_config_snapshot(
+    db: AsyncSession, *, version: int = 0, previously_unresolved: frozenset[int] = frozenset()
+) -> ConfigSnapshot:
     """全量读配置态并装配快照（单机规模配置态，全量拉取 + Python 装配）。"""
     routes = await _load_all(db, Route)
     bindings = await _load_all(db, RouteBinding)
@@ -241,12 +259,24 @@ async def build_config_snapshot(db: AsyncSession, *, version: int = 0) -> Config
     maintenance = await get_maintenance(db)
     settings = await get_settings(db)
 
-    bindings_by_route: dict[int, list[RouteBinding]] = {}
+    bindings_by_route: dict[int, list[RouteBinding]] = {r.id: [] for r in routes if r.status == "published"}
     for b in bindings:
-        bindings_by_route.setdefault(b.route_id, []).append(b)
+        if b.route_id in bindings_by_route:
+            bindings_by_route[b.route_id].append(b)
 
     ep_by_id = {e.id: e for e in endpoints}
-    engines = await engine_targets(db, endpoints)
+    engines, unresolved = await _route_engines(db, bindings_by_route, ep_by_id)
+    # 全量快照负责告警。单条回源不重复报警，停用、解绑也不误报为恢复。
+    for endpoint_id in sorted(unresolved - previously_unresolved):
+        e = ep_by_id[endpoint_id]
+        log.warning(
+            "无法确定服务实例，暂停端点 endpoint=%s deployment=%s replica=%s",
+            e.id,
+            e.deployment_id,
+            e.model_deployment_replica_id,
+        )
+    for endpoint_id in sorted(previously_unresolved.intersection(engines)):
+        log.info("服务实例已恢复 endpoint=%s", endpoint_id)
 
     entries: dict[str, RouteEntry] = {}
     for route in routes:
@@ -262,6 +292,7 @@ async def build_config_snapshot(db: AsyncSession, *, version: int = 0) -> Config
     return ConfigSnapshot(
         version=version,
         routes=entries,
+        unresolved_endpoints=unresolved,
         tenant_blocked_routes=tenant_blocked_routes,
         tenant_statuses=tenant_statuses,
         maintenance=maintenance,
@@ -282,6 +313,8 @@ async def load_route_entry(db: AsyncSession, name: str) -> RouteEntry | None:
     route = await get_route_by_name(db, name)
     if route is None:
         return None
+    if route.status != "published":
+        return build_route_entry(route, [], {}, {})
 
     bindings = await list_bindings(db, route_id=route.id)
     endpoints_by_id: dict[int, ModelEndpoint] = {}
@@ -289,4 +322,5 @@ async def load_route_entry(db: AsyncSession, name: str) -> RouteEntry | None:
         endpoint_ids = [b.endpoint_id for b in bindings]
         endpoints = list((await db.execute(select(ModelEndpoint).where(ModelEndpoint.id.in_(endpoint_ids)))).scalars())
         endpoints_by_id = {e.id: e for e in endpoints}
-    return build_route_entry(route, bindings, endpoints_by_id, await engine_targets(db, endpoints_by_id.values()))
+    engines, _ = await _route_engines(db, {route.id: bindings}, endpoints_by_id)
+    return build_route_entry(route, bindings, endpoints_by_id, engines)

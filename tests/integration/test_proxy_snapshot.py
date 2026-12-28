@@ -8,12 +8,18 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timezone
 from decimal import Decimal
+from unittest.mock import AsyncMock
 
 from _fakes import FakeSession
+import pytest
 
-from llmpod.apps.proxyserver.snapshot import build_config_snapshot, load_route_entry
+from llmpod.apps.proxyserver import snapshot
+from llmpod.apps.proxyserver.app import ProxyRuntime
+from llmpod.apps.proxyserver.snapshot import EngineTarget, build_config_snapshot, load_route_entry
+from llmpod.config.settings import Settings
 from llmpod.config.operations import OPENAI_CHAT
 from llmpod.models import ModelEndpoint, Route, RouteBinding
 
@@ -84,6 +90,58 @@ def _seed(db, *, route=None, bindings=(), endpoints=()):
 
 
 class TestBuildConfigSnapshot:
+    @pytest.mark.parametrize(
+        "inactive", ["stopped", "down", "degraded", "disabled", "unbound", "binding", "unpublished"]
+    )
+    async def test_inactive_local_endpoint_never_requires_a_head(self, inactive, monkeypatch, caplog):
+        db = FakeSession()
+        route = _route(status="unpublished" if inactive == "unpublished" else "published")
+        endpoint = _endpoint(enabled=inactive != "disabled")
+        endpoint.deployment_id = "old"
+        endpoint.model_deployment_replica_id = "old-replica"
+        if inactive in {"stopped", "down", "degraded"}:
+            endpoint.health_status = inactive
+        bindings = [] if inactive == "unbound" else [_binding(enabled=inactive != "binding")]
+        _seed(db, route=route, bindings=bindings, endpoints=[endpoint])
+        resolve = AsyncMock(return_value={})
+        monkeypatch.setattr(snapshot, "engine_targets", resolve)
+
+        entry = (await build_config_snapshot(db)).routes[route.name]
+        assert entry.status == route.status and entry.targets == ()
+        assert await load_route_entry(db, route.name) == entry
+        resolve.assert_not_awaited()
+        assert "无法确定服务实例" not in caplog.text
+
+    async def test_missing_active_head_warns_once_until_recovery(self, monkeypatch, caplog):
+        db = FakeSession()
+        endpoint = _endpoint()
+        endpoint.deployment_id = "dep"
+        endpoint.model_deployment_replica_id = "replica"
+        _seed(db, route=_route(), bindings=[_binding()], endpoints=[endpoint])
+        db.preload(_route(id=2, name="alias"))
+        db.preload(_binding(id=2, route_id=2))
+        runtime = ProxyRuntime(Settings(_env_file=None))
+        resolve = AsyncMock(return_value={})
+        monkeypatch.setattr(snapshot, "engine_targets", resolve)
+        caplog.set_level(logging.INFO, logger=snapshot.__name__)
+        for _ in range(3):
+            snap = await runtime.rebuild(db)
+            assert all(not route.targets for route in snap.routes.values())
+            assert not (await runtime.resolve(db, "alias")).targets
+        assert caplog.text.count("无法确定服务实例") == 1
+
+        resolve.return_value = {10: EngineTarget("node", "head", "direct", endpoint.api_base, "/health")}
+        for _ in range(2):
+            snap = await runtime.rebuild(db)
+            assert all(route.targets[0].endpoint_id == 10 for route in snap.routes.values())
+        assert caplog.text.count("服务实例已恢复") == 1
+        resolve.return_value = {}
+        await runtime.rebuild(db)
+        assert caplog.text.count("无法确定服务实例") == 2
+        endpoint.health_status = "stopped"
+        assert not (await runtime.rebuild(db)).unresolved_endpoints
+        assert caplog.text.count("服务实例已恢复") == 1
+
     async def test_binding_yields_healthy_endpoint(self):
         db = FakeSession()
         _seed(db, route=_route(), bindings=[_binding(weight=3, priority=2)], endpoints=[_endpoint()])
