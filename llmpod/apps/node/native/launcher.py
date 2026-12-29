@@ -33,7 +33,11 @@ def _load_state():
     return module
 
 
-_state = _load_state()
+if __package__:
+    from . import state as _state
+else:
+    # 运行包独立启动时 src 可能正在恢复，只从 bin 读取原有的 native_state.py。
+    _state = _load_state()
 SWITCH = 75
 _RENAME_EXCHANGE = 2
 VERSION = re.compile(r"[0-9]{1,4}(?:\.[0-9]{1,4}){2,3}(?:-(?:test|beta))?")
@@ -247,7 +251,7 @@ class Installation:
         _write(self.request, json.dumps(info))
 
     def check_programs(self):
-        from llmpod.apps.node.native_cli import ENTRY_PROGRAMS, check_program_paths
+        from llmpod.apps.node.native.cli import ENTRY_PROGRAMS, check_program_paths
 
         names = ["src", "runtime"]
         if not (self.home / "bin/.dedicated").exists():

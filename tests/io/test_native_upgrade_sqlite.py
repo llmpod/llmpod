@@ -8,8 +8,8 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 import llmpod
-from llmpod.apps.node import native_upgrade as upgrade
-from llmpod.apps.node.native_launcher import Installation
+from llmpod.apps.node.native import upgrade
+from llmpod.apps.node.native.launcher import Installation
 from _native_installation import NEW, OLD, make_installation
 
 PATCH = "26.10.1.1"

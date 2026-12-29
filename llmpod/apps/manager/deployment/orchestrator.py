@@ -82,7 +82,8 @@ from llmpod.models.model_deployment_instance import ModelDeploymentInstance
 from llmpod.models.model_deployment_replica import ModelDeploymentReplica
 from llmpod.models.model_endpoint import ModelEndpoint
 from llmpod.models.task import Task
-from llmpod.services import ascend_deployment, deploy_log_service, deployment_projection, deployment_service
+from llmpod.apps.manager.deployment import ascend_inventory
+from llmpod.services import deploy_log_service, deployment_projection, deployment_service
 from llmpod.services.publish_service import ensure_binding, ensure_route, republish_route
 from llmpod.tunnel.schemas import DeploySpec
 from llmpod.utils.crypto import generate_uuid
@@ -1054,7 +1055,7 @@ class DeploymentOrchestrator:
             util=util,
             local_taken=_local_taken,
         )
-        await ascend_deployment.mark_old_nodes(db, dep, instances)
+        await ascend_inventory.mark_old_nodes(db, dep, instances)
         _stamp_engine_arch(engines, instances, arch)
 
         # 持久化四层（replica/engine 先于容器行——容器挂引擎）+ DeploymentGpuAssignment

@@ -15,8 +15,8 @@ import httpx
 import pytest
 
 import llmpod
-from llmpod.apps.node import native_upgrade as upgrade
-from llmpod.apps.node import native_cli, native_launcher, native_retire
+from llmpod.apps.node.native import upgrade
+from llmpod.apps.node.native import cli, launcher, retire
 
 from _native_installation import NEW, OLD, make_installation
 
@@ -29,14 +29,14 @@ def install(tmp_path):
 def test_stale_owner_cannot_control_an_unrelated_lock_holder(install):
     with install.lock.open("w+b") as lock:
         install.record(lock.fileno(), os.getpid(), True)
-        assert native_cli.manage(install, ["status"]) == 3
-        assert native_cli.manage(install, ["stop"]) == 0
+        assert cli.manage(install, ["status"]) == 3
+        assert cli.manage(install, ["stop"]) == 0
         fcntl.flock(lock, fcntl.LOCK_EX)
         for command in ("status", "stop", "restart"):
             with pytest.raises(SystemExit, match="无法核实"):
-                native_cli.manage(install, [command])
+                cli.manage(install, [command])
         with pytest.raises(SystemExit, match="先停止"):
-            native_cli.manage(install, ["uninstall", "--yes"])
+            cli.manage(install, ["uninstall", "--yes"])
 
 
 @pytest.mark.parametrize("marker", ["request", "pending"])
@@ -44,7 +44,7 @@ def test_uninstall_does_not_remove_recovery_files(install, marker):
     path = getattr(install, marker)
     path.touch()
     with pytest.raises(SystemExit, match="升级或安装恢复"):
-        native_cli.manage(install, ["uninstall", "--yes"])
+        cli.manage(install, ["uninstall", "--yes"])
     assert path.is_file() and install.src.is_dir()
 
 
@@ -53,9 +53,9 @@ def test_uninstall_protects_nested_bind_mounts(install, monkeypatch):
     mount = str(install.src / "mounted models").replace(" ", r"\040")
     mountinfo = install.data / "mountinfo"
     mountinfo.write_text(f"1 2 0:3 / {mount} rw - tmpfs tmpfs rw")
-    monkeypatch.setattr(native_cli, "_MOUNTINFO", mountinfo)
+    monkeypatch.setattr(cli, "_MOUNTINFO", mountinfo)
     with pytest.raises(SystemExit, match="挂载点"):
-        native_cli.check_program_paths(install.home, ["src", "runtime"])
+        cli.check_program_paths(install.home, ["src", "runtime"])
 
 
 def test_guard_only_obeys_current_process_stop_message(install, monkeypatch):
@@ -64,41 +64,41 @@ def test_guard_only_obeys_current_process_stop_message(install, monkeypatch):
     control.__enter__.return_value = control
     pid = os.getpid()
     control.recv.side_effect = [install.stop_message(pid, 0), install.stop_message(pid, install.start_ticks(pid))]
-    monkeypatch.setattr(native_launcher, "socket", SimpleNamespace(socket=lambda *_: control, AF_UNIX=1, SOCK_DGRAM=2))
-    monkeypatch.setattr(native_launcher, "signal", SimpleNamespace(signal=Mock(), SIGTERM=15))
+    monkeypatch.setattr(launcher, "socket", SimpleNamespace(socket=lambda *_: control, AF_UNIX=1, SOCK_DGRAM=2))
+    monkeypatch.setattr(launcher, "signal", SimpleNamespace(signal=Mock(), SIGTERM=15))
     child = Mock(pid=123, returncode=0)
     child.poll.return_value = None
-    monkeypatch.setattr(native_launcher, "subprocess", SimpleNamespace(Popen=Mock(return_value=child)))
+    monkeypatch.setattr(launcher, "subprocess", SimpleNamespace(Popen=Mock(return_value=child)))
 
-    native_launcher.guard(install, 4)
+    launcher.guard(install, 4)
     assert control.recv.call_count == 2
     child.terminate.assert_called_once()
     child.wait.assert_called_once()
-    assert native_cli._state.load_guardian(install.data / "guardian.json").pid is None
+    assert cli._state.load_guardian(install.data / "guardian.json").pid is None
 
 
 def test_retire_preflight_explains_unsafe_paths(install, monkeypatch):
-    monkeypatch.setattr(native_retire, "os", SimpleNamespace(geteuid=lambda: 0))
+    monkeypatch.setattr(retire, "os", SimpleNamespace(geteuid=lambda: 0))
     with pytest.raises(RuntimeError, match="普通账号"):
-        native_retire.check_installation(install)
+        retire.check_installation(install)
     monkeypatch.setattr(
-        native_retire,
+        retire,
         "os",
         SimpleNamespace(geteuid=lambda: 1234, path=os.path, access=os.access, W_OK=os.W_OK, X_OK=os.X_OK),
     )
     (install.home / "tmp/install").mkdir(parents=True)
     with pytest.raises(RuntimeError, match="tmp/install"):
-        native_retire.check_installation(install)
+        retire.check_installation(install)
     (install.home / "tmp/install").rmdir()
     install.src.rename(install.home / "other")
     install.src.symlink_to(install.home / "other")
     with pytest.raises(RuntimeError, match="软链接.*src"):
-        native_retire.check_installation(install)
+        retire.check_installation(install)
 
 
 def test_retire_keeps_user_settings_and_data_but_removes_credentials(install, monkeypatch):
     monkeypatch.setenv("HOME", str(install.home / "user"))
-    monkeypatch.setattr(native_retire, "check_installation", Mock())
+    monkeypatch.setattr(retire, "check_installation", Mock())
     (install.home / "bin").mkdir()
     (install.home / "tmp").mkdir()
     install.db.write_bytes(b"preserve")
@@ -107,8 +107,8 @@ def test_retire_keeps_user_settings_and_data_but_removes_credentials(install, mo
     config.write_text(
         "LLMPOD_NODE_ID=a\nexport LLMPOD_NODE_TOKEN=b\nLLMPOD_NODE_BOOTSTRAP_TOKEN=c\nLLMPOD_NODE_IP=10.1.2.3\n"
     )
-    native_retire.uninstall_programs(install)
-    native_retire.check_installation.assert_called_once_with(install)
+    retire.uninstall_programs(install)
+    retire.check_installation.assert_called_once_with(install)
     assert config.read_text() == "LLMPOD_NODE_IP=10.1.2.3\n"
     assert install.db.read_bytes() == b"preserve"
     assert not (install.data / "node_token").exists()
@@ -368,7 +368,7 @@ def test_auto_probe_falls_back_if_p1_did_not_accelerate(install, monkeypatch, ma
         return SimpleNamespace(returncode=0, stdout="Seccomp_filters: 0", stderr="")
 
     monkeypatch.setattr(subprocess, "run", run)
-    mode, reasons = native_launcher.probe_mode(install.home, install.data)
+    mode, reasons = launcher.probe_mode(install.home, install.data)
     assert mode == "P2"
     assert "P1 失败" in reasons[0]
 

@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 import llmpod
 from llmpod.apps.manager import app, dispatch
 from llmpod.models import Base, Node, NodeUpgrade
-from llmpod.services import node_upgrade
+from llmpod.apps.manager import node_upgrade_service
 from llmpod.tunnel.core.hub import Hub
 from llmpod.tunnel.entity.errors import NodeOffline
 from llmpod.tunnel.schemas import NodeReport
@@ -34,7 +34,7 @@ async def sessions(pg_engine):
 async def test_only_one_auto_proposal_survives_concurrent_managers(sessions):
     async def claim():
         async with sessions.begin() as db:
-            return await node_upgrade.reserve_upgrade(db, "n", SOURCE, TARGET, auto=True)
+            return await node_upgrade_service.reserve_upgrade(db, "n", SOURCE, TARGET, auto=True)
 
     claims = await asyncio.gather(*(claim() for _ in range(8)))
     assert sum(claim is not None for claim in claims) == 1
@@ -43,7 +43,7 @@ async def test_only_one_auto_proposal_survives_concurrent_managers(sessions):
         record.proposed_at -= timedelta(days=1)
     assert await claim() is None
     async with sessions.begin() as db:
-        assert await node_upgrade.reserve_upgrade(db, "n", SOURCE, "26.12.24", auto=True)
+        assert await node_upgrade_service.reserve_upgrade(db, "n", SOURCE, "26.12.24", auto=True)
 
 
 async def test_reconnect_after_failed_send_keeps_reservation(sessions, monkeypatch):
@@ -79,13 +79,13 @@ async def test_reconnect_after_failed_send_keeps_reservation(sessions, monkeypat
 
 async def test_reported_rollback_persists_and_confirmation_does_not_rearm(sessions):
     async with sessions.begin() as db:
-        await node_upgrade.record_rollback(db, "n", SOURCE, TARGET)
-        await node_upgrade.record_rollback(db, "n", SOURCE, TARGET)
+        await node_upgrade_service.record_rollback(db, "n", SOURCE, TARGET)
+        await node_upgrade_service.record_rollback(db, "n", SOURCE, TARGET)
     async with sessions.begin() as db:
-        assert await node_upgrade.reserve_upgrade(db, "n", SOURCE, TARGET, auto=True) is None
-        assert await node_upgrade.reserve_upgrade(db, "n", SOURCE, TARGET, auto=False)
+        assert await node_upgrade_service.reserve_upgrade(db, "n", SOURCE, TARGET, auto=True) is None
+        assert await node_upgrade_service.reserve_upgrade(db, "n", SOURCE, TARGET, auto=False)
     async with sessions.begin() as db:
-        await node_upgrade.confirm_upgrade(db, "n", TARGET)
+        await node_upgrade_service.confirm_upgrade(db, "n", TARGET)
     async with sessions.begin() as db:
         assert (await db.get(NodeUpgrade, ("n", TARGET))).status == "confirmed"
-        assert await node_upgrade.reserve_upgrade(db, "n", SOURCE, TARGET, auto=True) is None
+        assert await node_upgrade_service.reserve_upgrade(db, "n", SOURCE, TARGET, auto=True) is None

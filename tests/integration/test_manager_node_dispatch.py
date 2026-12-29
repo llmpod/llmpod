@@ -513,7 +513,7 @@ async def test_native_uninstall_disconnect_without_ack_is_not_success(stub_node)
 async def test_uninstall_with_cleanup_requires_live_capability_and_reports_before_close(stub_node):
     from llmpod.apps.manager import dispatch
     from llmpod.core.exceptions import Conflict
-    from llmpod.core.node_cleanup import NodeCleanup
+    from llmpod.tunnel.schemas.cleanup import NodeCleanup
 
     _, manager, worker, hub = stub_node
     cleanup = NodeCleanup(node_id=NODE_ID, model_dirs={7: "/data/models/m"}, images=True)
@@ -540,7 +540,7 @@ async def test_uninstall_with_cleanup_requires_live_capability_and_reports_befor
 async def test_purge_requires_live_capability_and_docker_disconnect(stub_node, docker):
     from llmpod.apps.manager import dispatch
     from llmpod.core.exceptions import Conflict
-    from llmpod.core.node_cleanup import NodeCleanup
+    from llmpod.tunnel.schemas.cleanup import NodeCleanup
 
     _, manager, worker, hub = stub_node
     capabilities = hub.get(NODE_ID).info.capabilities

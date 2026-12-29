@@ -118,7 +118,7 @@ class _FakeClient:
 
 def _patch_client(monkeypatch, chunks=(), error=None, present=True):
     client = _FakeClient(chunks, error, present=present)
-    monkeypatch.setattr(dmod, "_get_client", lambda: client)
+    monkeypatch.setattr(dmod, "get_docker_client", lambda: client)
     return client
 
 

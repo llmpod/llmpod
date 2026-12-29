@@ -37,7 +37,7 @@ def api_error(status):
 @pytest.fixture
 def client(monkeypatch):
     c = Mock()
-    monkeypatch.setattr(dmod, "_get_client", lambda: c)
+    monkeypatch.setattr(dmod, "get_docker_client", lambda: c)
     return c
 
 

@@ -18,10 +18,10 @@ import httpx
 
 import llmpod
 from llmpod.apps.node.agent import resume_node_after_upgrade
-from llmpod.apps.node.native_cli import ENTRY_PROGRAMS
-from llmpod.apps.node.native_launcher import Installation, VERSION
-from llmpod.apps.node.native_state import required_runtime, runtime_arch
-from llmpod.apps.node.udocker_env import download_env
+from llmpod.apps.node.native.cli import ENTRY_PROGRAMS
+from llmpod.apps.node.native.launcher import Installation, VERSION
+from llmpod.apps.node.native.state import required_runtime, runtime_arch
+from llmpod.apps.node.native.environment import download_env
 from llmpod.apps.node.upgrader import UpgradeOutcome
 from llmpod.core.async_cleanup import finish_cleanup
 from llmpod.services.version_service import parse_version
@@ -123,7 +123,7 @@ def stage_runtime(install, digest, base, ca):
     if (install.home / "bin/.dedicated").is_file():
         entry.rename(runtime / "bin")
     subprocess.run(
-        [runtime / "python/bin/python3", "-I", "-B", "-c", "import udocker, llmpod.apps.node.native_upgrade"],
+        [runtime / "python/bin/python3", "-I", "-B", "-c", "import udocker, llmpod.apps.node.native.upgrade"],
         check=True,
         timeout=30,
     )

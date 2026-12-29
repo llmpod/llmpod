@@ -61,8 +61,8 @@ import uuid
 from pathlib import Path
 
 import llmpod
-from llmpod.apps.node.deployers.docker import get_docker_client
-from llmpod.apps.node.native_state import RollbackRecord, load_rollbacks, save_rollbacks
+from llmpod.apps.node.deployers.docker_client import get_docker_client
+from llmpod.apps.node.native.state import RollbackRecord, load_rollbacks, save_rollbacks
 from llmpod.config.settings import Settings
 from llmpod.core.async_cleanup import finish_cleanup
 from llmpod.services.version_service import parse_version

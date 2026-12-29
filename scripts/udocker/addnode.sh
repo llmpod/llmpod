@@ -544,7 +544,9 @@ runtime_id=$(<tmp/install/new/src/$LLMPOD_RUNTIME_MARKER)
 [[ $runtime_id =~ ^[0-9a-f]{64}$ ]] || fail '无效的运行环境版本'
 runtime_file="llmpod-runtime-$runtime_id-linux-$LLMPOD_RUNTIME_ARCH.tar.gz"
 step 3 "下载 Linux $LLMPOD_RUNTIME_ARCH 运行环境"
-downloader=tmp/install/new/src/llmpod/apps/node/runtime_download.sh
+downloader=tmp/install/new/src/llmpod/apps/node/native/runtime_download.sh
+# 管理端和安装包可独立更新，旧源码包仍把下载器放在 node 目录。
+if [[ ! -f $downloader ]]; then downloader=tmp/install/new/src/llmpod/apps/node/runtime_download.sh; fi
 if [[ $base == https://llmpod.ai/src/download/node && -f $downloader ]]; then
     source "$downloader"
     download_runtime "$runtime_file" "$runtime_id" "tmp/install/$runtime_file"

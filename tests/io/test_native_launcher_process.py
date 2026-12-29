@@ -9,8 +9,8 @@ import tempfile
 
 import pytest
 
-from llmpod.apps.node import native_launcher
-from llmpod.apps.node.native_launcher import Installation
+from llmpod.apps.node.native import launcher
+from llmpod.apps.node.native.launcher import Installation
 from _native_installation import make_installation
 
 
@@ -66,12 +66,12 @@ def test_background_start_transfers_lock_and_detaches(tmp_path, monkeypatch):
 
     monkeypatch.setattr(subprocess, "Popen", spawn_probe)
     try:
-        native_launcher.main()
+        launcher.main()
         (child,) = children
         assert os.getsid(child.pid) == child.pid
         assert (install.home / "logs/node.log").is_file()
         with pytest.raises(SystemExit, match="already running"):
-            native_launcher.main()
+            launcher.main()
     finally:
         for child in children:
             child.terminate()

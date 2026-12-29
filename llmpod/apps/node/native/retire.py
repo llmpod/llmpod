@@ -15,11 +15,11 @@ import subprocess
 import tempfile
 from typing import TYPE_CHECKING
 
-from llmpod.apps.node.native_cli import remove_programs
-from llmpod.apps.node.native_launcher import Installation
-from llmpod.apps.node.native_state import required_runtime
+from llmpod.apps.node.native.cli import remove_programs
+from llmpod.apps.node.native.launcher import Installation
+from llmpod.apps.node.native.state import required_runtime
 from llmpod.config.settings import settings
-from llmpod.core.node_cleanup import NodeCleanup, NodeCleanupReport
+from llmpod.tunnel.schemas.cleanup import NodeCleanup, NodeCleanupReport
 
 if TYPE_CHECKING:
     from llmpod.apps.node.deployers.udocker import UDockerDeployer
@@ -65,7 +65,7 @@ def _has_mount(root: Path) -> bool:
 
 def _check_cache(home: Path, root: Path, configured: Path, repo: Path) -> None:
     """外部目录、独立挂载、存在其他实例或未完成创建的仓库一律保留。"""
-    from llmpod.apps.node.native_upgrade import check_idle
+    from llmpod.apps.node.native.upgrade import check_idle
 
     if configured != root or root.resolve(strict=True) != root or not root.is_dir():
         raise ValueError("数据目录并非本安装的专用目录")
@@ -86,7 +86,7 @@ async def cleanup_downloads(
 ) -> NodeCleanupReport:
     """尽力清理已授权的下载数据。保留原因随卸载回执返回，不能因此中断程序卸载。"""
     from llmpod.apps.node.ops.model_cleanup import remove_downloaded_models
-    from llmpod.apps.node.ops.udocker_cleanup import remove_installed_tools
+    from llmpod.apps.node.native.cleanup import remove_installed_tools
 
     home = install.home
     report = NodeCleanupReport()

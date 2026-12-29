@@ -122,7 +122,7 @@ async def load_online_gpus(db: AsyncSession) -> list[GpuCandidate]:
     分片不得横跨 amd64/arm64，内核组合与手选校验都按它分组。
     """
     from llmpod.apps.manager.deployment.feasibility import load_used_vram_by_uuid
-    from llmpod.services.ascend_deployment import unverified_devices
+    from llmpod.services.ascend_deployment_service import unverified_devices
 
     used = load_used_vram_by_uuid()
     gpus = list((await db.execute(select(Gpu).where(Gpu.status == GpuStatus.ONLINE))).scalars())

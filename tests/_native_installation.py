@@ -1,6 +1,6 @@
 """安装程序测试共用的本地目录，只有升级切换用例需要初始化 SQLite。"""
 
-from llmpod.apps.node.native_launcher import Installation
+from llmpod.apps.node.native.launcher import Installation
 
 OLD = "26.9.30"
 NEW = "26.10.1"

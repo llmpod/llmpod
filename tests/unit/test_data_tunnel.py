@@ -418,7 +418,7 @@ def test_tunnel_limits_match_wire_capability():
 
 def test_data_tunnel_url():
     from llmpod.core.exceptions import ConfigError
-    from llmpod.services.node_tunnel import tunnel_url
+    from llmpod.core.advertise import tunnel_url
 
     settings = Settings(_env_file=None, proxy_advertise_url="https://api.example.org", proxy_tunnel_url="")
     assert tunnel_url(settings) == "wss://api.example.org/ws/tunnel"
@@ -428,7 +428,7 @@ def test_data_tunnel_url():
 
 
 async def test_tunnel_state_follows_maintenance_and_cluster_without_control(monkeypatch):
-    from llmpod.services import node_tunnel
+    from llmpod.apps.proxyserver import tunnel_state as node_tunnel
 
     node = SimpleNamespace(cluster_id=3, network_mode="tunnel", status="offline")
 
@@ -543,7 +543,7 @@ async def test_global_buffer_budget_covers_upload_and_releases_after_cancel():
 
 
 async def test_status_timestamp_and_legacy_gateways(monkeypatch):
-    from llmpod.services import node_tunnel
+    from llmpod.services import node_tunnel_service as node_tunnel
 
     nodes = [SimpleNamespace(id=str(i), network_mode="tunnel") for i in range(3)]
     states = ["online|1234", "offline", None]

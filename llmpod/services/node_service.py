@@ -11,7 +11,7 @@ from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from llmpod.core.exceptions import Conflict, NotFound
-from llmpod.core.node_cleanup import NodeCleanup, NodeCleanupReport
+from llmpod.tunnel.schemas.cleanup import NodeCleanup, NodeCleanupReport as NodeCleanupReport
 from llmpod.apps.manager.deployment.constants import DeploymentStatus, NodeModelState
 from llmpod.config.enums import ModelSource
 from llmpod.models.instance import Instance

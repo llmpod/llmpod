@@ -27,9 +27,9 @@ from pydantic import BaseModel, Field
 
 from llmpod.config.settings import settings
 from llmpod.core.exceptions import Conflict, LLMPodError, NotFound
-from llmpod.core.node_cleanup import NodeCleanup, UninstallAck
+from llmpod.tunnel.schemas.cleanup import NodeCleanup, UninstallAck
 from llmpod.db import get_db_context
-from llmpod.services import node_upgrade
+from llmpod.apps.manager import node_upgrade_service
 from llmpod.services.node_service import version_status_of
 from llmpod.services.version_service import official_image_ref
 from llmpod.tunnel.contract import ContainerService, NodeService, TaskService, EngineService
@@ -115,7 +115,7 @@ async def send_node_upgrade(
         if target in node.info.rollback_versions:
             return False, "节点已回滚此版本，请手动重试"
         last = _UPGRADE_PROPOSE_AT.get(key)
-        if last is not None and time.monotonic() - last < node_upgrade.REPROPOSE_COOLDOWN:
+        if last is not None and time.monotonic() - last < node_upgrade_service.REPROPOSE_COOLDOWN:
             return False, "升级提议冷却中"
     if node.upgrade_sending:
         return False, "正在下发升级提议"
@@ -128,7 +128,7 @@ async def send_node_upgrade(
         # udocker 会因推理任务未退出而推迟升级，仍由本地启动器管理重试和回滚。
         if "udocker" not in node.info.capabilities:
             async with get_db_context() as db:
-                attempt = await node_upgrade.reserve_upgrade(db, node_id, current_version, target, auto=auto)
+                attempt = await node_upgrade_service.reserve_upgrade(db, node_id, current_version, target, auto=auto)
             if attempt is None:
                 _UPGRADE_PROPOSE_AT[key] = time.monotonic()
                 return False, "节点版本已变更或上次升级结果未确认，请核实后手动重试"

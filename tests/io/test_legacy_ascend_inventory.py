@@ -22,7 +22,8 @@ from llmpod.models import (
     ModelEndpoint,
     Node,
 )
-from llmpod.services import ascend_deployment, deployment_service
+from llmpod.apps.manager.deployment import ascend_inventory
+from llmpod.services import deployment_service
 from llmpod.tunnel.schemas.system import GpuInfo
 
 pytestmark = pytest.mark.postgres
@@ -222,7 +223,7 @@ async def test_stopped_deployment_keeps_binding_until_deleted_and_recreated(inve
         instance = InstanceSpec(gpu_arch="cann", assigned_node="n", assigned_gpu_uuids=["B-chip0", "B-chip1"])
         pool = await deployment_service.load_online_gpus(db)
         orchestrator._stamp_ascend_devices(instance, {g.uuid: g for g in pool})
-        await ascend_deployment.mark_old_nodes(db, dep, [instance])
+        await ascend_inventory.mark_old_nodes(db, dep, [instance])
         assert not dep.legacy_ascend and not instance.legacy_ascend
         assert instance.assigned_gpus == [0, 1] and instance.ascend_device_ids == [2, 3]
 
@@ -237,8 +238,8 @@ async def test_legacy_only_for_docker_without_physical_ids(inventory):
         modern = InstanceSpec(gpu_arch="cann", assigned_node="n", ascend_phy_ids=[0])
         native = InstanceSpec(gpu_arch="cann", assigned_node="native")
         cuda = InstanceSpec(gpu_arch="nvidia", assigned_node="n")
-        await ascend_deployment.mark_old_nodes(db, dep, [modern, native, cuda])
+        await ascend_inventory.mark_old_nodes(db, dep, [modern, native, cuda])
         assert not dep.legacy_ascend and not any(i.legacy_ascend for i in (modern, native, cuda))
         old = InstanceSpec(gpu_arch="cann", assigned_node="n")
-        await ascend_deployment.mark_old_nodes(db, dep, [old])
+        await ascend_inventory.mark_old_nodes(db, dep, [old])
         assert old.legacy_ascend and dep.legacy_ascend

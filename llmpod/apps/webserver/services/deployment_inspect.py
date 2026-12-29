@@ -85,7 +85,7 @@ from llmpod.apps.webserver.schemas.deployment_inspect import (
     Recommendation,
     ResolvedSpec,
 )
-from llmpod.services import ascend_deployment, deployment_service
+from llmpod.services import ascend_deployment_service, deployment_service
 from llmpod.apps.webserver.services.deployment_inspect_placement import build_recommended_placement
 from llmpod.config.constants import ClusterStatus, GpuStatus, NodeStatus
 from llmpod.config.enums import ModelSource
@@ -367,7 +367,7 @@ async def _pick_cluster(db: AsyncSession, c: InspectState) -> None:
         )
         if not gpu_rows:
             continue
-        blocked = await ascend_deployment.unverified_devices(db, gpu_rows)
+        blocked = await ascend_deployment_service.unverified_devices(db, gpu_rows)
         entries = []
         for g in gpu_rows:
             if g.uuid in blocked:
@@ -524,7 +524,7 @@ async def _load_gpu_pool(db: AsyncSession, c: InspectState) -> None:
     node_cpu_archs = {n.id: (n.cpu_arch or "") for n in c.node_rows}
     raw: list[ClusterGpuInfo] = []
     gpu_rows = list((await db.execute(select(Gpu).where(Gpu.node_id.in_(nids)))).scalars())
-    blocked = await ascend_deployment.unverified_devices(db, gpu_rows)
+    blocked = await ascend_deployment_service.unverified_devices(db, gpu_rows)
     for g in gpu_rows:
         used = c.realtime.get(g.uuid, 0.0)
         raw.append(

@@ -4,6 +4,7 @@
 + ``$hello``/``$heartbeat`` payload。与 ``tunnel/contract.py``（IDL）配套，构成 wire 层
 完整类型契约。
 
+- ``cleanup``: 节点注销的清理范围和卸载回执
 - ``deploy``: ContainerService.deploy 形参（DeploySpec，入参）
 - ``container``: ContainerService 返回值（DeployResult / StopResult / ...）
 - ``model_store``: 文件服务 manifest 契约（ManifestFile / Manifest）

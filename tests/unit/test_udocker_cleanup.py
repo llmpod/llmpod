@@ -8,7 +8,7 @@ import tarfile
 
 import pytest
 
-from llmpod.apps.node.ops.udocker_cleanup import remove_installed_tools
+from llmpod.apps.node.native.cleanup import remove_installed_tools
 
 
 @pytest.fixture

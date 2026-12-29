@@ -5,7 +5,7 @@ from datetime import timedelta
 import pytest
 
 from llmpod.models import Node, NodeUpgrade
-from llmpod.services import node_upgrade
+from llmpod.apps.manager import node_upgrade_service
 
 SOURCE = "26.12.18"
 TARGET = "26.12.23-beta"
@@ -30,22 +30,22 @@ class _UpgradeDB:
 @pytest.mark.parametrize("result", [None, "create_failed", "start_failed", "not_ready", "unknown_error", "success"])
 async def test_rollback_or_unconfirmed_attempt_blocks_same_target_even_after_manual_retry(result):
     db = _UpgradeDB()
-    attempt = await node_upgrade.reserve_upgrade(db, "n", SOURCE, TARGET, auto=True)
+    attempt = await node_upgrade_service.reserve_upgrade(db, "n", SOURCE, TARGET, auto=True)
     assert attempt
     if result:
-        await node_upgrade.record_upgrade_result(db, "n", TARGET, attempt, result, "")
+        await node_upgrade_service.record_upgrade_result(db, "n", TARGET, attempt, result, "")
     record = db.records["n", TARGET]
     record.proposed_at -= timedelta(days=1)
-    assert await node_upgrade.reserve_upgrade(db, "n", SOURCE, TARGET, auto=True) is None
+    assert await node_upgrade_service.reserve_upgrade(db, "n", SOURCE, TARGET, auto=True) is None
 
-    retry = await node_upgrade.reserve_upgrade(db, "n", SOURCE, TARGET, auto=False)
+    retry = await node_upgrade_service.reserve_upgrade(db, "n", SOURCE, TARGET, auto=False)
     assert retry and retry != attempt
-    await node_upgrade.record_upgrade_result(db, "n", TARGET, attempt, "pull_failed", "")
+    await node_upgrade_service.record_upgrade_result(db, "n", TARGET, attempt, "pull_failed", "")
     assert record.attempt_id == retry
-    await node_upgrade.record_upgrade_result(db, "n", TARGET, retry, "pull_failed", "")
+    await node_upgrade_service.record_upgrade_result(db, "n", TARGET, retry, "pull_failed", "")
     record.proposed_at -= timedelta(days=1)
-    assert await node_upgrade.reserve_upgrade(db, "n", SOURCE, TARGET, auto=True) is None
-    assert await node_upgrade.reserve_upgrade(db, "n", SOURCE, "26.12.24", auto=True)
+    assert await node_upgrade_service.reserve_upgrade(db, "n", SOURCE, TARGET, auto=True) is None
+    assert await node_upgrade_service.reserve_upgrade(db, "n", SOURCE, "26.12.24", auto=True)
 
 
 @pytest.mark.parametrize(
@@ -59,21 +59,21 @@ async def test_rollback_or_unconfirmed_attempt_blocks_same_target_even_after_man
 )
 async def test_failure_before_replacement_retries_after_durable_cooldown(result, error_class):
     db = _UpgradeDB()
-    attempt = await node_upgrade.reserve_upgrade(db, "n", SOURCE, TARGET, auto=False)
-    await node_upgrade.record_upgrade_result(db, "n", TARGET, attempt, result, error_class)
+    attempt = await node_upgrade_service.reserve_upgrade(db, "n", SOURCE, TARGET, auto=False)
+    await node_upgrade_service.record_upgrade_result(db, "n", TARGET, attempt, result, error_class)
     record = db.records["n", TARGET]
     assert record.status == "retryable"
-    assert await node_upgrade.reserve_upgrade(db, "n", SOURCE, TARGET, auto=True) is None
-    record.proposed_at -= timedelta(seconds=node_upgrade.REPROPOSE_COOLDOWN + 1)
-    retry = await node_upgrade.reserve_upgrade(db, "n", SOURCE, TARGET, auto=True)
+    assert await node_upgrade_service.reserve_upgrade(db, "n", SOURCE, TARGET, auto=True) is None
+    record.proposed_at -= timedelta(seconds=node_upgrade_service.REPROPOSE_COOLDOWN + 1)
+    retry = await node_upgrade_service.reserve_upgrade(db, "n", SOURCE, TARGET, auto=True)
     assert retry and retry != attempt
-    await node_upgrade.record_upgrade_result(db, "n", TARGET, attempt, "pull_failed", "")
+    await node_upgrade_service.record_upgrade_result(db, "n", TARGET, attempt, "pull_failed", "")
     assert record.status == "pending" and record.attempt_id == retry
 
 
 async def test_stale_node_version_cannot_propose_upgrade():
     db = _UpgradeDB()
     db.nodes["n"].version = TARGET
-    assert await node_upgrade.reserve_upgrade(db, "n", SOURCE, TARGET, auto=True) is None
-    assert await node_upgrade.reserve_upgrade(db, "removed", SOURCE, TARGET, auto=False) is None
+    assert await node_upgrade_service.reserve_upgrade(db, "n", SOURCE, TARGET, auto=True) is None
+    assert await node_upgrade_service.reserve_upgrade(db, "removed", SOURCE, TARGET, auto=False) is None
     assert not db.records

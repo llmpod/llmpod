@@ -15,11 +15,11 @@ from docker.errors import NotFound
 
 from llmpod.apps.node.deployers.docker import (
     STREAM_DONE,
-    get_docker_client,
     image_present_sync,
     iter_pull_chunks,
     next_stream_chunk,
 )
+from llmpod.apps.node.deployers.docker_client import get_docker_client
 from llmpod.apps.node.exceptions import TaskExecutionError
 from llmpod.config.settings import Settings
 from llmpod.tunnel.contract import NodeService

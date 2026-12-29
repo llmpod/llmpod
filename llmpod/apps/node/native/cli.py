@@ -15,7 +15,7 @@ import time
 
 
 if __package__:
-    from . import native_state as _state
+    from . import state as _state
 else:
     # 独立入口由 launcher 将 bin 置于 sys.path 首位，恢复期间 src 可能不存在。
     import native_state as _state

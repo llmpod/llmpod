@@ -8,7 +8,7 @@ import subprocess
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-HELPER = ROOT / "llmpod/apps/node/source_download.sh"
+HELPER = ROOT / "llmpod/apps/node/native/source_download.sh"
 NAME = "llmpod-node-26.12.23-beta-src.tar.gz"
 DIGEST = hashlib.sha256(b"verified").hexdigest()
 CURL = r"""#!/bin/bash

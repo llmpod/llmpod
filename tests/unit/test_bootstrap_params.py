@@ -231,24 +231,3 @@ def test_render_items_join_and_safe_charset():
             assert all(re.fullmatch(_SAFE_RE, m) for m in value.split(" ")), value
         else:
             assert re.fullmatch(_SAFE_RE, value), f"{key} 未过白名单: {value!r}"
-
-
-@pytest.mark.parametrize("mount,expected", [("/var/lib/docker/overlay2/abc/merged", "docker"), ("/", "udocker")])
-def test_auto_installer_only_considers_container_mounts_at_root(tmp_path, mount, expected):
-    from pathlib import Path
-    import subprocess
-
-    script = Path("scripts/addnode_auto.sh").read_text()
-    mountinfo = tmp_path / "mountinfo"
-    mountinfo.write_text(f"1 2 0:3 / {mount} rw - overlay overlay rw,lowerdir=/var/lib/docker/overlay2/abc/diff\n")
-    for path in ("/.dockerenv", "/run/.containerenv", "/proc/1/cgroup"):
-        script = script.replace(path, "/dev/null")
-    script = script.replace("/proc/1/mountinfo", str(mountinfo))
-    script = script.replace("{{docker_script}}", "echo docker").replace("{{native_script}}", "echo udocker")
-    for cmd, body in (("docker", "[[ $1 == info ]]"), ("systemd-detect-virt", "exit 1")):
-        binary = tmp_path / cmd
-        binary.write_text("#!/bin/bash\n" + body + "\n")
-        binary.chmod(0o755)
-    env = dict(PATH=f"{tmp_path}:/usr/bin:/bin", LLMPOD_HOME=str(tmp_path), LLMPOD_BOOTSTRAP_ASSUME_YES="1")
-    result = subprocess.run(["bash"], input=script, env=env, capture_output=True, text=True, check=True)
-    assert result.stdout.splitlines()[-1] == expected

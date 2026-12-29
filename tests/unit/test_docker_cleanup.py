@@ -7,12 +7,11 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from llmpod.apps.node.deployers import docker
+from llmpod.apps.node.deployers import docker, docker_cleanup
 from llmpod.apps.node.executors.ensure_model import EnsureModelExecutor
 from llmpod.apps.node.models import LocalTask
-from llmpod.apps.node.ops import docker_cleanup
 from llmpod.config.settings import settings
-from llmpod.core.node_cleanup import NodeCleanup
+from llmpod.tunnel.schemas.cleanup import NodeCleanup
 from llmpod.tunnel.schemas import MANIFEST_FILE_NAME
 from llmpod.utils.docker_naming import LABEL_MANAGED, LABEL_NODE_ID
 
@@ -75,7 +74,8 @@ def node(tmp_path, monkeypatch):
     cli.api.pull.return_value = PULL
     cli.images.get.return_value = image
     cli.containers.list.return_value = [me]
-    monkeypatch.setattr(docker, "_get_client", lambda: cli)
+    monkeypatch.setattr(docker, "get_docker_client", lambda: cli)
+    monkeypatch.setattr(docker_cleanup, "get_docker_client", lambda: cli)
     monkeypatch.setattr(docker_cleanup, "self_container_id", lambda _: me.id)
     cleanup = NodeCleanup(node_id="n1", model_dirs={1: str(root / "example")}, images=True)
     return SimpleNamespace(data=data, root=root, image=image, me=me, cli=cli, cleanup=cleanup, mountinfo=mountinfo)

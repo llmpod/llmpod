@@ -1,8 +1,7 @@
 """DockerDeployer：基于 docker SDK 的部署执行器。
 
 把 ``DeploySpec`` 翻译成 docker SDK 调用（``client.containers.create/start/stop/remove/...``）。
-按 spec 做 spec 字段→SDK kwargs 映射（非全直传）。逻辑从原 ``apps/node/ops/docker.py``
-整体搬入，零行为改动；``_get_client`` 保留模块级单例。
+按 spec 做字段到 SDK 参数的映射。
 
 设备选择由 Manager 适配器 ``build_device_config`` 在 spec
 里组装好。节点在创建前校验昇腾 UUID 与物理设备的对应关系。
@@ -27,6 +26,7 @@ from docker.types import DeviceRequest
 
 from llmpod.apps.node.deployers.ascend import check_docker_devices
 from llmpod.apps.node.deployers.base import Deployer
+from llmpod.apps.node.deployers.docker_client import get_docker_client
 from llmpod.apps.node.deployers.image_size import probe_image_layers
 from llmpod.apps.node.exceptions import ContainerGone, TaskCancelled, TaskExecutionError
 from llmpod.config.settings import settings
@@ -41,26 +41,8 @@ from llmpod.tunnel.schemas import (
 
 log = logging.getLogger("llmpod.apps.node.deployers.docker")
 
-_client: docker.DockerClient | None = None
 _CREATE_CONFIRM_TIMEOUT = 300.0
 _CREATE_CONFIRM_INTERVAL = 2.0
-
-
-def _get_client() -> docker.DockerClient:
-    """惰性获取 docker SDK 客户端（进程内单例）。"""
-    global _client
-    if _client is None:
-        _client = docker.from_env()
-    return _client
-
-
-def get_docker_client() -> docker.DockerClient:
-    """docker 客户端唯一入口（node 侧各服务共用）。
-
-    生产拓扑只把 docker.sock 挂进容器、容器内没有 docker CLI——所有 docker 操作
-    必须走 SDK 经 sock，不允许起 ``docker`` 命令子进程。
-    """
-    return _get_client()
 
 
 # ---- pull_image 流式消费（SDK stream chunk 的线程跳与 layer 聚合）----
@@ -78,7 +60,7 @@ def open_pull_stream(image: str):
     iterable)``），流式进度拿不到。部署路径（DockerDeployer.pull_image）与
     RPC 侧（services/node.docker_pull）共用本入口，「pull 只能走低层」只此一份。
     """
-    client = _get_client()
+    client = get_docker_client()
     return iter(client.api.pull(image, stream=True, decode=True))
 
 
@@ -165,7 +147,7 @@ def fetch_image(image: str):
     存在性探测的唯一底层（``image_present_sync`` / ``verify_image_present`` 共用），
     「不存在」（ImageNotFound）与「daemon 错误」由各调用方按自己的语义映射。
     """
-    return _get_client().images.get(image)
+    return get_docker_client().images.get(image)
 
 
 def image_present_sync(image: str) -> bool:
@@ -567,7 +549,7 @@ class DockerDeployer(Deployer):
         def _do() -> Any:
             if spec.runtime == "ascend":
                 check_docker_devices(spec)
-            client = _get_client()
+            client = get_docker_client()
             return self._create_or_replace(client, kwargs, cancel_event)
 
         async with _deploy_lock(name):
@@ -606,7 +588,7 @@ class DockerDeployer(Deployer):
         log.info("Stopping container name=%s", name)
 
         def _do() -> StopResult:
-            client = _get_client()
+            client = get_docker_client()
             try:
                 container = client.containers.get(name)
             except NotFound:
@@ -625,7 +607,7 @@ class DockerDeployer(Deployer):
         log.info("Removing container name=%s force=%s", name, force)
 
         def _do() -> RemoveResult:
-            client = _get_client()
+            client = get_docker_client()
             try:
                 container = client.containers.get(name)
             except NotFound:
@@ -644,7 +626,7 @@ class DockerDeployer(Deployer):
         filters = {"label": label_filter} if label_filter else None
 
         def _do() -> list[ContainerSummary]:
-            client = _get_client()
+            client = get_docker_client()
             containers = client.containers.list(all=all, filters=filters)
             return [
                 ContainerSummary(
@@ -662,7 +644,7 @@ class DockerDeployer(Deployer):
         """查容器 State（gate 用）。返回 docker State 子树（PascalCase 字段）。"""
 
         def _do() -> ContainerState:
-            client = _get_client()
+            client = get_docker_client()
             try:
                 container = client.containers.get(name)
             except NotFound:
@@ -688,7 +670,7 @@ class DockerDeployer(Deployer):
         """
 
         def _do() -> str:
-            client = _get_client()
+            client = get_docker_client()
             try:
                 container = client.containers.get(name)
             except NotFound:
@@ -718,7 +700,7 @@ class DockerDeployer(Deployer):
         """
 
         def _daemon_reg_config() -> tuple[list[str], set[str]]:
-            client = _get_client()
+            client = get_docker_client()
             rc = client.info().get("RegistryConfig") or {}
             mirrors = list(rc.get("Mirrors") or [])
             insecure = {
@@ -789,7 +771,7 @@ class DockerDeployer(Deployer):
 
         pull = None
         if os.environ.get("LLMPOD_NODE_CONTAINER_NAME"):
-            from llmpod.apps.node.ops.docker_cleanup import ImagePull
+            from llmpod.apps.node.deployers.docker_cleanup import ImagePull
 
             pull = await asyncio.to_thread(ImagePull.begin, image)
         layers: dict[str, tuple[int, int]] = {}

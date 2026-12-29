@@ -15,16 +15,15 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from llmpod.apps.manager import dispatch
-from llmpod.services.node_tunnel import enrich_tunnel_status, tunnel_url
+from llmpod.services.node_tunnel_service import enrich_tunnel_status
 from llmpod.apps.webserver.app import get_settings
 from llmpod.apps.webserver.auth.deps import get_current_user, require_permission
 from llmpod.apps.webserver.auth.session import SessionData
 from llmpod.apps.webserver.utils.bootstrap_params import BootstrapNodeParams
 from llmpod.apps.webserver.utils.bootstrap_token import mint_bootstrap_token, bootstrap_signing_key
 from llmpod.apps.webserver.schemas import Result, success
-from llmpod.core.advertise import manager_http_origin
+from llmpod.core.advertise import manager_http_origin, tunnel_url
 from llmpod.core.exceptions import ConfigError, LLMPodValidationError, NotFound
-from llmpod.core.node_cleanup import NodeCleanupReport
 from llmpod.db import get_db
 from llmpod.models.node import Node
 from llmpod.apps.webserver.schemas.response import PaginatedResponse
@@ -33,6 +32,7 @@ from llmpod.config.constants import NodeStatus
 from llmpod.permission.permissions import MODEL_DELETE, NODE_BOOTSTRAP, NODE_DELETE, NODE_READ, NODE_UPDATE
 from llmpod.services.audit_service import audit_action
 from llmpod.services.node_service import (
+    NodeCleanupReport,
     decommission_node,
     udocker_deployments,
     enrich_nodes,

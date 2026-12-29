@@ -16,7 +16,7 @@ from llmpod.apps.manager.nodehub import NodeHub
 from llmpod.apps.node.engine_proxy import DataLink, EngineProxyService, LocalEngine
 from llmpod.apps.proxyserver import data_tunnel
 from llmpod.config.settings import Settings
-from llmpod.services.node_tunnel import TunnelState
+from llmpod.apps.proxyserver.tunnel_state import TunnelState
 from llmpod.tunnel.client import TunnelClient
 from llmpod.tunnel.schemas.system import DATA_TUNNEL_VERSION
 from tests.io.test_data_tunnel_loopback import serve, until

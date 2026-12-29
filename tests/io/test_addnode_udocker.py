@@ -4,6 +4,8 @@ import os
 from pathlib import Path
 import subprocess
 
+import pytest
+
 
 def _download_functions():
     template = (Path(__file__).resolve().parents[2] / "scripts/udocker/addnode.sh").read_text()
@@ -107,7 +109,7 @@ test "$(readlink "$HOME/bin/llmpod-node")" = /nonexistent
 
 
 def test_uninstall_only_removes_link_to_this_install(tmp_path, monkeypatch):
-    from llmpod.apps.node.native_cli import remove_programs
+    from llmpod.apps.node.native.cli import remove_programs
 
     monkeypatch.setenv("HOME", str(tmp_path))
     home = tmp_path / "node"
@@ -247,3 +249,21 @@ def test_unsupported_image_filesystem_returns_to_menu():
         assert result.stdout.count("2/4  确认配置") >= 2
         assert not (work / "node/.env").exists()
         assert not list(work.rglob(".llmpod-check.*"))
+
+
+@pytest.mark.parametrize("mount,expected", [("/var/lib/docker/overlay2/abc/merged", "docker"), ("/", "udocker")])
+def test_auto_installer_only_considers_container_mounts_at_root(tmp_path, mount, expected):
+    script = Path("scripts/addnode_auto.sh").read_text()
+    mountinfo = tmp_path / "mountinfo"
+    mountinfo.write_text(f"1 2 0:3 / {mount} rw - overlay overlay rw,lowerdir=/var/lib/docker/overlay2/abc/diff\n")
+    for path in ("/.dockerenv", "/run/.containerenv", "/proc/1/cgroup"):
+        script = script.replace(path, "/dev/null")
+    script = script.replace("/proc/1/mountinfo", str(mountinfo))
+    script = script.replace("{{docker_script}}", "echo docker").replace("{{native_script}}", "echo udocker")
+    for cmd, body in (("docker", "[[ $1 == info ]]"), ("systemd-detect-virt", "exit 1")):
+        binary = tmp_path / cmd
+        binary.write_text("#!/bin/bash\n" + body + "\n")
+        binary.chmod(0o755)
+    env = dict(PATH=f"{tmp_path}:/usr/bin:/bin", LLMPOD_HOME=str(tmp_path), LLMPOD_BOOTSTRAP_ASSUME_YES="1")
+    result = subprocess.run(["bash"], input=script, env=env, capture_output=True, text=True, check=True)
+    assert result.stdout.splitlines()[-1] == expected

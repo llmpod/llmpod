@@ -17,8 +17,9 @@ from llmpod.core.exceptions import ConfigError
 from llmpod.core.node_auth import NodeAdmission, authenticate_node_headers
 from llmpod.db import get_db_context
 from llmpod.models.node import Node
-from llmpod.services import ascend_deployment, node_upgrade
-from llmpod.services.node_tunnel import tunnel_url
+from llmpod.apps.manager.deployment import ascend_inventory
+from llmpod.apps.manager import node_upgrade_service
+from llmpod.core.advertise import tunnel_url
 from llmpod.services.node_service import (
     node_tombstone_hit,
     register_node,
@@ -78,7 +79,7 @@ def _ascend_inventory(gpus: list[GpuInfo]):
 
 async def _sync_gpu_inventory(node_id: str, gpus: list[GpuInfo]) -> None:
     async with AsyncExitStack() as reservations, get_db_context() as db:
-        moves = await ascend_deployment.reconcile_inventory(db, node_id, gpus)
+        moves = await ascend_inventory.reconcile_inventory(db, node_id, gpus)
         await sync_gpus(node_id, gpus, db)
         if moves:
             from llmpod.apps.manager.deployment.orchestrator import get_orchestrator
@@ -235,7 +236,7 @@ def setup_callbacks(channel: RpcChannel, hub: NodeHub, lifespan):
         if "udocker" not in info.capabilities and llmpod.__version__ in info.rollback_versions:
             try:
                 async with get_db_context() as db:
-                    await node_upgrade.record_rollback(db, node_id, info.version, llmpod.__version__)
+                    await node_upgrade_service.record_rollback(db, node_id, info.version, llmpod.__version__)
                 live.upgrade_rollback_recorded = True
             except Exception:
                 log.warning("无法记录节点 %s 的回滚版本，将在心跳重试", node_id, exc_info=True)
@@ -278,9 +279,9 @@ def setup_callbacks(channel: RpcChannel, hub: NodeHub, lifespan):
             async with get_db_context() as db:
                 await touch_node_heartbeat(node_id, db, version=info.version or None)
                 if rollback:
-                    await node_upgrade.record_rollback(db, node_id, info.version, llmpod.__version__)
+                    await node_upgrade_service.record_rollback(db, node_id, info.version, llmpod.__version__)
                 if confirm:
-                    await node_upgrade.confirm_upgrade(db, node_id, info.version)
+                    await node_upgrade_service.confirm_upgrade(db, node_id, info.version)
             if rollback:
                 node.upgrade_rollback_recorded = True
             if confirm:
@@ -373,7 +374,7 @@ def setup_callbacks(channel: RpcChannel, hub: NodeHub, lifespan):
                 live.upgrade_attempt = None
                 try:
                     async with get_db_context() as db:
-                        await node_upgrade.record_upgrade_result(
+                        await node_upgrade_service.record_upgrade_result(
                             db, node_id, target, attempt_id, result, str(params.get("error_class") or "")
                         )
                 except Exception:

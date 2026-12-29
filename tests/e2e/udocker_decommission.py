@@ -16,8 +16,8 @@ import websockets
 from llmpod.apps.node.deployers.udocker import UDockerDeployer
 from llmpod.apps.node.executors.ensure_model import EnsureModelExecutor
 from llmpod.apps.node.models import LocalTask
-from llmpod.apps.node.native_state import runtime_arch
-from llmpod.core.node_cleanup import NodeCleanupReport
+from llmpod.apps.node.native.state import runtime_arch
+from llmpod.tunnel.schemas.cleanup import NodeCleanupReport
 from llmpod.tunnel.schemas import MANIFEST_FILE_NAME, DeploySpec
 from llmpod.utils.docker_naming import LABEL_MANAGED, LABEL_NODE_ID
 

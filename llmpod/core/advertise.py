@@ -22,7 +22,7 @@ from __future__ import annotations
 from ipaddress import IPv6Address
 import re
 from typing import Never
-from urllib.parse import ParseResult, urlparse
+from urllib.parse import ParseResult, urlparse, urlsplit
 
 from llmpod.config.settings import settings
 from llmpod.core.exceptions import ConfigError
@@ -138,3 +138,32 @@ def manager_http_origin() -> str:
     """Manager 的 HTTP(S) origin：引导 curl 命令、文件服务端点前缀都用它。"""
     scheme, netloc = _resolve(settings.node_manager_ip, _HTTP_SCHEMES, "http")
     return f"{scheme}://{netloc}"
+
+
+def tunnel_url(settings):
+    url = settings.proxy_tunnel_url.strip()
+    if not url:
+        base = settings.proxy_advertise_url.strip().rstrip("/")
+        if base:
+            url = base.replace("https://", "wss://", 1).replace("http://", "ws://", 1) + "/ws/tunnel"
+        else:
+            manager = urlsplit(manager_ws_url())
+            host = manager.hostname
+            if host and ":" in host:
+                host = f"[{host}]"
+            url = f"{manager.scheme}://{host}:{settings.proxy_port}/ws/tunnel"
+    try:
+        parsed = urlsplit(url)
+        if (
+            parsed.scheme not in {"ws", "wss"}
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.query
+            or parsed.fragment
+            or not parsed.path
+            or parsed.port == 0
+        ):
+            raise ValueError
+    except ValueError as exc:
+        raise ConfigError("请配置节点可达的 LLMPOD_PROXY_TUNNEL_URL（ws:// 或 wss://）") from exc
+    return url

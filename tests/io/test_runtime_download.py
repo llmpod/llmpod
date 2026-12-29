@@ -8,7 +8,7 @@ import pytest
 
 
 ROOT = Path(__file__).resolve().parents[2]
-HELPER = ROOT / "llmpod/apps/node/runtime_download.sh"
+HELPER = ROOT / "llmpod/apps/node/native/runtime_download.sh"
 DIGEST = hashlib.sha256(b"verified").hexdigest()
 NAME = f"llmpod-runtime-{DIGEST}-linux-arm64.tar.gz"
 
@@ -92,10 +92,12 @@ def test_runtime_mirrors(tmp_path, scenario, expected):
 
 
 @pytest.mark.parametrize("custom", [True, False])
-def test_installer_keeps_custom_server_private(tmp_path, custom):
+@pytest.mark.parametrize("legacy", [True, False])
+def test_installer_keeps_custom_server_private(tmp_path, custom, legacy):
     template = (ROOT / "scripts/udocker/addnode.sh").read_text()
     body = template[template.index("downloader=tmp/install/") : template.index('step 4 "校验')]
-    script = tmp_path / "tmp/install/new/src/llmpod/apps/node/runtime_download.sh"
+    node = tmp_path / "tmp/install/new/src/llmpod/apps/node"
+    script = (node if legacy else node / "native") / "runtime_download.sh"
     script.parent.mkdir(parents=True)
     script.write_text('download_runtime() { echo "mirrors $1"; }')
     base = "https://local.example" if custom else "https://llmpod.ai/src/download/node"

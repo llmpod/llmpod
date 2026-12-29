@@ -20,7 +20,7 @@ from _fakes import FakeSession, admin_session
 from llmpod.apps.webserver.auth.deps import get_current_user
 from llmpod.config.constants import InstanceStatus, NodeStatus
 from llmpod.core.exceptions import ErrorCode
-from llmpod.core.node_cleanup import NodeCleanupReport, UninstallAck
+from llmpod.tunnel.schemas.cleanup import NodeCleanupReport, UninstallAck
 from llmpod.db import get_db
 from llmpod.models.gpu import Gpu
 from llmpod.models.instance import Instance
@@ -102,7 +102,7 @@ def _fake_hub(monkeypatch, dispatch_mod):
 
     monkeypatch.setattr(dispatch_mod, "_require_node", lambda node_id: (hub, node))
     monkeypatch.setattr(dispatch_mod, "get_db_context", upgrade_db)
-    monkeypatch.setattr(dispatch_mod.node_upgrade, "reserve_upgrade", AsyncMock(return_value="manual"))
+    monkeypatch.setattr(dispatch_mod.node_upgrade_service, "reserve_upgrade", AsyncMock(return_value="manual"))
     return channel
 
 
@@ -148,7 +148,7 @@ class TestUpgradeEndpoint:
         response = await client.post("/api/v1/admin/nodes/n1/upgrade")
         data = response.json()["data"]
         assert data["dispatched"] is True and data["reason"] is None
-        assert dispatch.node_upgrade.reserve_upgrade.await_args.kwargs == {"auto": False}
+        assert dispatch.node_upgrade_service.reserve_upgrade.await_args.kwargs == {"auto": False}
         # 真实策略链跑通：官方镜像 + 当前版本推导（无部署配置）
         assert channel.sent == [
             (
@@ -174,7 +174,7 @@ class TestUpgradeBatch:
         response = await client.post("/api/v1/admin/nodes/upgrade-batch", json={})
         data = response.json()["data"]
         assert data["dispatched_count"] == 1
-        assert dispatch.node_upgrade.reserve_upgrade.await_args.kwargs == {"auto": False}
+        assert dispatch.node_upgrade_service.reserve_upgrade.await_args.kwargs == {"auto": False}
         by_id = {i["id"]: i for i in data["items"]}
         assert by_id["n1"]["dispatched"] is True
         assert by_id["n2"]["dispatched"] is False

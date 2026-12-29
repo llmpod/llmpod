@@ -16,7 +16,7 @@ from llmpod.core.async_cleanup import finish_cleanup
 from llmpod.core.exceptions import ConfigError
 from llmpod.core.logging import setup_logging
 from llmpod.core.node_auth import read_node_token
-from llmpod.core.node_cleanup import NodeCleanup, NodeCleanupReport, UninstallAck
+from llmpod.tunnel.schemas.cleanup import NodeCleanup, NodeCleanupReport, UninstallAck
 from llmpod.core.taskwatch import BackgroundTaskManager
 from llmpod.tunnel import TunnelClient
 from llmpod.tunnel.core.registry import ServiceRegistry
@@ -51,8 +51,8 @@ async def _finish_decommission(
         await store.close()
     report = None
     if os.environ.get("LLMPOD_NATIVE_LAUNCHER") == "1":
-        from llmpod.apps.node.native_launcher import Installation
-        from llmpod.apps.node.native_retire import cleanup_downloads, purge_installation, uninstall_programs
+        from llmpod.apps.node.native.launcher import Installation
+        from llmpod.apps.node.native.retire import cleanup_downloads, purge_installation, uninstall_programs
 
         install = Installation(Path(os.environ["LLMPOD_HOME"]))
         if id_path != install.data / "node_id" or Path(__file__).resolve() != install.src / "llmpod/apps/node/app.py":
@@ -161,7 +161,7 @@ async def main():
             report_result=_report_upgrade_result,
         )
     elif os.environ.get("LLMPOD_NATIVE_LAUNCHER") == "1":
-        from llmpod.apps.node.native_upgrade import NativeUpgrader
+        from llmpod.apps.node.native.upgrade import NativeUpgrader
 
         native = NativeUpgrader(settings, node_agent, _report_upgrade_result, _switch, data_link=data_link)
 
@@ -236,7 +236,7 @@ async def main():
                 main_task.cancel()
             return
         if native is not None:
-            from llmpod.apps.node.native_retire import check_installation
+            from llmpod.apps.node.native.retire import check_installation
 
             try:
                 async with checking_install:
@@ -266,7 +266,7 @@ async def main():
             main_task.cancel()
 
     async def _retire_docker(cleanup: NodeCleanup, acknowledge) -> None:
-        from llmpod.apps.node.ops.docker_cleanup import cleanup_docker_downloads
+        from llmpod.apps.node.deployers.docker_cleanup import cleanup_docker_downloads
 
         await data_link.stop()
         await background_tasks.stop()
@@ -407,7 +407,7 @@ async def main():
         if not decommissioned and native is not None:
             await task_store.close()
     if switching and not decommissioned:
-        from llmpod.apps.node.native_launcher import SWITCH
+        from llmpod.apps.node.native.launcher import SWITCH
 
         raise SystemExit(SWITCH)
 

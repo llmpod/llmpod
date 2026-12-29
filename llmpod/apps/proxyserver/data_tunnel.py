@@ -20,7 +20,8 @@ from llmpod.apps.proxyserver.snapshot import EngineTarget
 from llmpod.core.engine_http import raise_for_engine_status
 from llmpod.core.node_auth import authenticate_node_headers, read_node_token
 from llmpod.db import get_redis
-from llmpod.services.node_tunnel import TunnelState, status_key, status_value, tunnel_state
+from llmpod.apps.proxyserver.tunnel_state import TunnelState, tunnel_state
+from llmpod.services.node_tunnel_service import status_key, status_value
 from llmpod.tunnel.h2_session import (
     DRAIN_TIMEOUT_SECONDS,
     BufferBudget,

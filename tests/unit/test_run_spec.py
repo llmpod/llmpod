@@ -434,7 +434,7 @@ async def test_ascend_docker_maps_chips_and_rechecks_before_create(engine, monke
     assert spec.extra_devices == ascend_devices([9, 8])
     assert ascend.assigned_uuids(spec) == inst.assigned_gpu_uuids
     monkeypatch.setattr(ascend.AscendCollector, "collect", lambda self: cards)
-    monkeypatch.setattr(docker, "_get_client", Mock())
+    monkeypatch.setattr(docker, "get_docker_client", Mock())
     deployer = docker.DockerDeployer()
     create = Mock()
     monkeypatch.setattr(deployer, "_create_or_replace", create)

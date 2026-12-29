@@ -91,7 +91,8 @@ from llmpod.models.model_deployment import ModelDeployment
 from llmpod.models.model_deployment_instance import ModelDeploymentInstance
 from llmpod.models.model_deployment_replica import ModelDeploymentReplica
 from llmpod.models.model_endpoint import ModelEndpoint
-from llmpod.services import ascend_deployment, deploy_log_service, deployment_projection, deployment_service
+from llmpod.apps.manager.deployment import ascend_inventory
+from llmpod.services import deploy_log_service, deployment_projection, deployment_service
 from llmpod.utils.crypto import generate_uuid
 from llmpod.utils.docker_naming import deployment_container_name
 
@@ -223,7 +224,7 @@ async def _scale_candidates(
             if spec.get("legacy_ascend"):
                 occupied.update(spec.get("assigned_gpu_uuids") or [])
                 occupied.update(spec.get("ascend_chip_uuids") or [])
-        docker = await ascend_deployment.docker_pool(db, pool)
+        docker = await ascend_inventory.docker_pool(db, pool)
         pool = []
         for card in legacy_pool(docker, occupied_uuids=occupied):
             if card.arch == "cann":
@@ -691,7 +692,7 @@ async def _scale_up(deployment_id: str, target: int, trigger: str) -> None:
                 local_taken=_local_taken,
             )
 
-            await ascend_deployment.mark_old_nodes(db, dep, insts)
+            await ascend_inventory.mark_old_nodes(db, dep, insts)
             for inst in insts:
                 if inst.gpu_arch == "cann" and legacy_images:
                     # legacy_pool 已用实际挂载编号作 index。保持旧环境变量语义，
