@@ -1,13 +1,19 @@
 <script setup lang="ts">
 import {
   nodeStatusMap,
+  networkModeMap,
+  controlStateMap,
+  tunnelStateMap,
+  resolveNetworkMode,
+  resolveControlState,
+  resolveTunnelState,
   gpuSummary,
   formatPercent,
   formatGbPair,
   progressColor,
   type ComputeNode,
 } from '../useStore'
-import { ChevronDown } from '@vicons/ionicons5'
+import { AlertCircleOutline, ChevronDown } from '@vicons/ionicons5'
 
 const props = defineProps<{
   node: ComputeNode
@@ -22,6 +28,10 @@ const emit = defineEmits<{
 const statusConf = computed(
   () => nodeStatusMap[props.node.status] ?? { label: props.node.status, type: 'default' },
 )
+const networkModeConf = computed(() => networkModeMap[resolveNetworkMode(props.node)])
+const controlConf = computed(() => controlStateMap[resolveControlState(props.node.control_online)])
+const tunnelState = computed(() => resolveTunnelState(props.node))
+const tunnelConf = computed(() => (tunnelState.value ? tunnelStateMap[tunnelState.value] : null))
 const summary = computed(() => gpuSummary(props.node.gpus))
 
 /** 离线节点 runtime 为 null,各字段渲染 —,不把 0 当真实值 */
@@ -101,15 +111,58 @@ function onActionSelect(key: string) {
 
 <template>
   <div class="border border-line rounded-lg p-[1.2rem] flex flex-col gap-[.8rem]">
-    <!-- 头部:主机名 + IP + 状态 -->
+    <!-- 头部:主机名 + IP + 状态 + 接入模式 -->
     <div class="flex items-start justify-between gap-[.8rem]">
       <div class="flex flex-col gap-[.2rem] min-w-0">
         <span class="text-lg font-bold truncate">{{ node.hostname }}</span>
         <span class="text-base text-secondary">{{ node.ip }}</span>
       </div>
-      <n-tag size="small" :type="statusConf.type" :bordered="false">
-        {{ statusConf.label }}
-      </n-tag>
+      <div class="flex items-center gap-[.4rem] shrink-0">
+        <n-tag size="small" :type="networkModeConf.type" :bordered="false">
+          {{ networkModeConf.label }}
+        </n-tag>
+        <n-tag size="small" :type="statusConf.type" :bordered="false">
+          {{ statusConf.label }}
+        </n-tag>
+      </div>
+    </div>
+
+    <!-- 连接状态:区分控制连接与数据隧道(直连不涉及数据隧道) -->
+    <div class="flex flex-wrap items-center gap-[.8rem] text-small">
+      <span class="inline-flex items-center gap-[.4rem]">
+        <span class="text-secondary">控制连接</span>
+        <n-tag size="small" :type="controlConf.type" :bordered="false">
+          {{ controlConf.label }}
+        </n-tag>
+      </span>
+      <span v-if="tunnelConf" class="inline-flex items-center gap-[.4rem]">
+        <span class="text-secondary">数据隧道</span>
+        <n-tag size="small" :type="tunnelConf.type" :bordered="false">
+          {{ tunnelConf.label }}
+        </n-tag>
+        <n-tooltip v-if="node.tunnel_error" trigger="hover">
+          <template #trigger>
+            <n-icon :size="15" class="text-error cursor-help">
+              <AlertCircleOutline />
+            </n-icon>
+          </template>
+          {{ node.tunnel_error }}
+        </n-tooltip>
+      </span>
+    </div>
+
+    <div
+      v-if="node.tunnel_error"
+      class="rounded-md bg-fill-2 px-[.8rem] py-[.6rem] text-small text-error break-all"
+    >
+      {{ node.tunnel_error }}
+    </div>
+
+    <div
+      v-if="node.upgrade_message"
+      class="rounded-md bg-fill-2 px-[.8rem] py-[.6rem] text-small text-secondary break-all"
+    >
+      升级说明：{{ node.upgrade_message }}
     </div>
 
     <!-- GPU 汇总(可点击打开 GPU 信息弹窗) -->

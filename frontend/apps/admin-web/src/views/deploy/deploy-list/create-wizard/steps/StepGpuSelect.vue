@@ -530,6 +530,12 @@ defineExpose({
     <LmAlert v-else-if="recommendSummary" :show-icon="false" type="primary">
       {{ recommendSummary }}
     </LmAlert>
+    <!-- 预检提醒(黄灯 warnings,如候选设备启动配置不同无统一命令,不阻断部署) -->
+    <LmAlert v-if="store.inspect.value?.warnings?.length" type="warning">
+      <div v-for="warning in store.inspect.value.warnings" :key="warning">
+        {{ warning }}
+      </div>
+    </LmAlert>
 
     <!-- 部署规格:副本卡片(切换编辑目标/增删份)直接驱动选卡,变更防抖重检 -->
     <div class="flex items-center gap-[1.2rem] flex-wrap">

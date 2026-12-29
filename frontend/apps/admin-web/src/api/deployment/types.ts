@@ -230,25 +230,30 @@ export interface InspectRecommendedPlacement {
 
 /** 三层解析回显(传了 engine+topology 才返回;仅 model_id 阶段为 null) */
 export interface InspectResolved {
-  image: string
-  /** 最终命令行参数预览 */
+  /** 三层选中最终镜像;候选设备配置不同或驱动不兼容时可能为 null */
+  image: string | null
+  /** 最终命令行参数预览（可能以入口如 vllm serve 与模型位置参数开头） */
   args: string[]
   env: Record<string, string>
   /** 用户 extra_args 撞系统必控项(已被忽略) */
   protected_overlap: string[]
   /**
    * 按当前配置会跑的那条完整命令(带平台占位符);用户传了 command 时原样回显。
-   * 前端直接拿来预填命令框,并把用户手改后的文本回传做占位符校验。
+   * 候选设备启动配置不同时可能为 null（此时由后端按实例生成）。
    */
   command?: string | null
+  /** 生效显存利用率（可选） */
+  gpu_memory_utilization?: number | null
 }
 
 /** 部署预检响应(POST /api/v1/admin/model-deployments/inspect) */
 export interface InspectDeploymentResult {
   /** 以该字段为准;issues 非空时仍可能为 true(纯告警) */
   deployable: boolean
-  /** 校验/告警文案,直接展示 */
+  /** 阻断项/校验文案,直接展示 */
   issues: string[]
+  /** 提醒项（黄灯，不影响 deployable；如候选设备启动配置不同无统一命令时的提示） */
+  warnings?: string[]
   recommended_cluster_id: number | null
   /** true 提示「将跨机部署」 */
   cross_node: boolean

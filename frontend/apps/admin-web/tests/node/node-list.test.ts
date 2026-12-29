@@ -12,13 +12,19 @@ vi.mock('@/api/gpu', () => ({ listGpus: vi.fn() }))
 import { deleteNode, getNode, listNodes, updateNode, upgradeNode } from '@/api/node'
 import { listGpus } from '@/api/gpu'
 import {
+  buildMaintenanceConfirmText,
+  buildUpgradeConfirmText,
   formatDateTime,
   formatGbPair,
   formatPercent,
   gpuStatusMap,
   gpuSummary,
+  isUdockerNode,
   nodeStatusMap,
   progressColor,
+  resolveControlState,
+  resolveNetworkMode,
+  resolveTunnelState,
   useStore,
 } from '@/views/node-list/useStore'
 
@@ -286,5 +292,59 @@ describe('node-list useStore', () => {
     expect(formatDateTime(new Date(2025, 0, 2, 3, 4).toISOString())).toBe('2025-01-02 03:04')
     expect(Object.keys(nodeStatusMap).sort()).toEqual(['busy', 'drained', 'maintenance', 'offline', 'online'])
     expect(gpuStatusMap.stale).toEqual({ label: '心跳过期', type: 'warning' })
+  })
+
+  it('接入模式、安装方式、控制连接与数据隧道独立解析（旧节点缺接入模式按直连，控制在线时隧道仍可断开）', () => {
+    expect(resolveNetworkMode({})).toBe('direct')
+    expect(resolveNetworkMode({ network_mode: null })).toBe('direct')
+    expect(resolveNetworkMode({ network_mode: 'direct' })).toBe('direct')
+    expect(resolveNetworkMode({ network_mode: 'tunnel' })).toBe('tunnel')
+
+    expect(isUdockerNode({ capabilities: ['docker'] })).toBe(false)
+    expect(isUdockerNode({ capabilities: ['udocker', 'udocker_uninstall'] })).toBe(true)
+
+    expect(resolveControlState(true)).toBe('online')
+    expect(resolveControlState(false)).toBe('offline')
+    expect(resolveControlState(null)).toBe('unknown')
+    expect(resolveControlState(undefined)).toBe('unknown')
+
+    // 直连不涉及数据隧道
+    expect(resolveTunnelState({ network_mode: 'direct', tunnel_status: 'offline' })).toBeNull()
+    expect(resolveTunnelState({ network_mode: null, tunnel_status: null })).toBeNull()
+    // 隧道按状态解析，缺失按未知处理
+    expect(resolveTunnelState({ network_mode: 'tunnel', tunnel_status: 'online' })).toBe('online')
+    expect(resolveTunnelState({ network_mode: 'tunnel', tunnel_status: 'offline' })).toBe('offline')
+    expect(resolveTunnelState({ network_mode: 'tunnel', tunnel_status: 'unknown' })).toBe('unknown')
+    expect(resolveTunnelState({ network_mode: 'tunnel', tunnel_status: null })).toBe('unknown')
+  })
+
+  it('维护与升级确认文案区分隧道影响与回滚重试说明', () => {
+    const tunnelMaint = buildMaintenanceConfirmText({ hostname: 't1', network_mode: 'tunnel' }, true)
+    expect(tunnelMaint).toContain('停止接收新请求')
+    expect(tunnelMaint).toContain('15 秒')
+
+    const directMaint = buildMaintenanceConfirmText({ hostname: 'd1', network_mode: 'direct' }, true)
+    expect(directMaint).not.toContain('15 秒')
+
+    const upgradeText = buildUpgradeConfirmText({ hostname: 't1', network_mode: 'tunnel' })
+    expect(upgradeText).toContain('短暂离线')
+    expect(upgradeText).toContain('隧道推理会中断')
+    expect(upgradeText).toContain('手动重试')
+  })
+
+  it('remove 支持清理选项与 deleted=false 不触发 notify', async () => {
+    const listener = vi.fn()
+    const unsubscribe = store.subscribe(listener)
+    vi.mocked(deleteNode).mockResolvedValueOnce({
+      id: 'n1',
+      deleted: false,
+      notified: false,
+      cleaned: false,
+      deleted_deployments: [],
+    })
+    await store.remove('n1', { delete_models: true }, { silentError: true })
+    expect(deleteNode).toHaveBeenCalledWith('n1', { delete_models: true }, { silentError: true })
+    expect(listener).not.toHaveBeenCalled()
+    unsubscribe()
   })
 })

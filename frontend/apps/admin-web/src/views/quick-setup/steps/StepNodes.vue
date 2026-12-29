@@ -1,8 +1,14 @@
 <script setup lang="ts">
 import { AddOutline, ServerOutline, TimeOutline } from '@vicons/ionicons5'
 import { message, copyToClipboard } from '@repo/hooks'
-import { buildRegisterCommand, createBootstrapToken } from '@/api/node'
+import { buildRegisterCommand, createBootstrapToken, type NodeNetworkMode } from '@/api/node'
 import { isSetupMock } from '@/api/quick-setup'
+import {
+  DEFAULT_NETWORK_MODE,
+  NETWORK_MODE_HINTS,
+  NETWORK_MODE_OPTIONS,
+  buildQuickSetupBootstrapPayload,
+} from '@/views/node-list/registerHelper'
 import { formatDateTime, nodeStatusMap } from '@/views/node-list/useStore'
 import { useStore } from '../useStore'
 import ClusterCreate from '../ClusterCreate.vue'
@@ -23,17 +29,18 @@ function onClusterSelect(value: string | number | null): void {
 }
 
 /**
- * 注册命令:与节点列表「注册节点」一致,调 /admin/nodes/bootstrap-token 以表单默认配置
- * (只传 cluster_id,ttl/容器名/数据卷等留空走后端缺省)签发,展示后端拼好的完整命令;
+ * 注册命令:与节点列表「注册节点」一致,调 /admin/nodes/bootstrap-token 提交
+ * cluster_id + deployer=auto + allow_mode_switch=true + network_mode，原样展示返回的 command;
  * mock 模式(无后端)保留演示命令兜底
  */
+const networkMode = ref<NodeNetworkMode>(DEFAULT_NETWORK_MODE)
 const command = ref('')
 /** 签发中/失败状态(失败给重试入口,不阻塞下方节点列表展示) */
 const commandLoading = ref(false)
 const commandError = ref(false)
 /** 令牌过期时间(展示提示用;mock 无) */
 const expiresAt = ref<string | null>(null)
-/** 竞态守卫:慢响应回来前集群已切换则丢弃 */
+/** 竞态守卫:慢响应回来前集群或接入模式已切换则丢弃 */
 let issueSeq = 0
 
 async function issueCommand(): Promise<void> {
@@ -49,8 +56,9 @@ async function issueCommand(): Promise<void> {
   commandLoading.value = true
   commandError.value = false
   try {
-    // 默认配置:仅 cluster_id,其余字段留空不传(与 NodeRegisterModal 默认表单一致)
-    const data = await createBootstrapToken({ cluster_id: target.id })
+    const data = await createBootstrapToken(
+      buildQuickSetupBootstrapPayload(target.id, networkMode.value),
+    )
     if (seq !== issueSeq) return
     command.value = data.command ?? ''
     expiresAt.value = data.expires_at
@@ -66,9 +74,9 @@ async function issueCommand(): Promise<void> {
   }
 }
 
-/** 集群就绪/切换/新建后重新签发(令牌面向当前集群,旧命令随之失效) */
+/** 集群或接入模式切换后重新签发 */
 watch(
-  () => cluster.value?.id,
+  [() => cluster.value?.id, networkMode],
   () => void issueCommand(),
   { immediate: true },
 )
@@ -190,11 +198,26 @@ defineExpose({ canNext, nextDisabledTip, validate })
     <template v-if="!showClusterForm">
       <!-- 注册命令:在目标节点上执行即可加入当前集群 -->
       <div class="rounded-[1.2rem] border border-line bg-fill-1 p-[2rem]">
-        <div class="text-strong font-semibold">
-          注册节点
+        <div class="flex flex-wrap items-center justify-between gap-[1rem]">
+          <div class="text-strong font-semibold">
+            注册节点
+          </div>
+          <div class="flex items-center gap-[.8rem]">
+            <span class="text-small text-secondary">接入模式</span>
+            <n-radio-group v-model:value="networkMode" size="small">
+              <n-radio-button
+                v-for="item in NETWORK_MODE_OPTIONS"
+                :key="item.value"
+                :value="item.value"
+              >
+                {{ item.label }}
+              </n-radio-button>
+            </n-radio-group>
+          </div>
         </div>
-        <p class="text-small text-secondary my-[.8rem]">
-          在要加入集群的节点上执行以下命令,注册成功后自动出现在下方列表:
+        <p class="text-small text-secondary my-[.8rem] leading-[1.6]">
+          在要加入集群的节点上整行执行以下命令，注册成功后自动出现在下方列表。{{ NETWORK_MODE_HINTS[networkMode] }}
+          udocker 支持普通用户或 root 安装，安装目录需持久化。
         </p>
         <div class="cmd">
           <pre

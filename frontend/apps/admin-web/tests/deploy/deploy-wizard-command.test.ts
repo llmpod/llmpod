@@ -415,3 +415,129 @@ describe('逐行参数边界回归(逐字输入/必控自锁/清空/引号/校�
     expect(store.commandIssues.value).toEqual(['最新校验告警'])
   })
 })
+
+describe('昇腾部署：入口裁剪、模板占位符保留、不重传 extra_args 与无统一命令', () => {
+  it('resolved.args 以 vllm serve 和模型路径开头时，只从第一个选项开始参与参数编辑，改选项后完整保留入口/位置参数/占位符与受保护参数', async () => {
+    const ascendCmd =
+      'vllm serve {model_path} --served-model-name {served_model_name} --host 0.0.0.0 --port {port} --tensor-parallel-size {tp} --max-model-len 8192 --enforce-eager'
+    vi.mocked(inspectDeployment).mockResolvedValue(
+      makeInspect({
+        preview_topology: {
+          engines: [
+            {
+              engine: 'vllm',
+              protected_flags: ['--model', '--served-model-name', '--host', '--port', '--tensor-parallel-size'],
+            },
+          ],
+        } as unknown as InspectDeploymentResult['preview_topology'],
+        resolved: {
+          image: 'quay.example.invalid/ascend/vllm-ascend:0.9.1',
+          args: [
+            'vllm',
+            'serve',
+            '/data/models/Qwen2.5-7B',
+            '--served-model-name',
+            'Qwen2.5-7B',
+            '--host',
+            '0.0.0.0',
+            '--port',
+            '8000',
+            '--tensor-parallel-size',
+            '2',
+            '--max-model-len',
+            '8192',
+            '--enforce-eager',
+          ],
+          env: {},
+          protected_overlap: [],
+          command: ascendCmd,
+        },
+      }),
+    )
+
+    await store.runFinalInspect()
+
+    // 只从第一个选项 --served-model-name 开始进入 editArgs，不含 vllm / serve / 模型路径
+    expect(store.editArgs.value).toEqual([
+      '--served-model-name Qwen2.5-7B',
+      '--host 0.0.0.0',
+      '--port 8000',
+      '--tensor-parallel-size 2',
+      '--max-model-len 8192',
+      '--enforce-eager',
+    ])
+    expect(store.isArgRowProtected(0)).toBe(true)
+    expect(store.isArgRowProtected(3)).toBe(true)
+    expect(store.isArgRowProtected(4)).toBe(false)
+
+    // 修改非受保护选项 --max-model-len，并尝试误改受保护行
+    store.setArg(0, '--served-model-name hacked')
+    store.setArg(4, '--max-model-len 16384')
+
+    expect(store.editCommand.value).toBe(
+      'vllm serve {model_path} --served-model-name {served_model_name} --host 0.0.0.0 --port {port} --tensor-parallel-size {tp} --max-model-len 16384 --enforce-eager',
+    )
+
+    // 提交时只发 spec.command，不再重复提交 spec.engine_params.extra_args
+    createDeploy.mockResolvedValue({ deployment_id: 'd-ascend' })
+    await store.submitCreate()
+    const spec = vi.mocked(createDeploy).mock.calls[0][0].spec
+    expect(spec?.command).toBe(store.editCommand.value)
+    expect(spec?.engine_params?.extra_args).toBeUndefined()
+  })
+
+  it('validateCommand 校验完整命令时剥离 engine_params.extra_args，不与 command 同时提交', async () => {
+    store.engines.value = [
+      {
+        engine: 'vllm',
+        display_name: 'vLLM',
+        deployable: true,
+        kv_cache_dtype_options: [
+          { value: 'fp8', label: 'FP8', kv_ratio: 0.5, args: ['--kv-cache-dtype', 'fp8'] },
+        ],
+      },
+    ] as unknown as EngineOut[]
+    store.form.kvCacheDtype = 'fp8'
+    await enterConfirmStep()
+
+    store.editCommand.value = `${PLATFORM_COMMAND} --enforce-eager`
+    store.markCommandDirty()
+    vi.mocked(inspectDeployment).mockClear()
+    vi.mocked(inspectDeployment).mockResolvedValue(makeInspect())
+
+    await store.validateCommand()
+    const payload = vi.mocked(inspectDeployment).mock.calls[0][0]
+    expect(payload.command).toBe(`${PLATFORM_COMMAND} --enforce-eager`)
+    expect(payload.engine_params?.extra_args).toBeUndefined()
+  })
+
+  it('候选设备启动配置不同：预检只给 warnings 而无统一命令时，不锁参数区且提交不固化 spec.command（由后端按实例生成）', async () => {
+    vi.mocked(inspectDeployment).mockResolvedValue(
+      makeInspect({
+        deployable: true,
+        issues: [],
+        warnings: ['候选设备启动配置不同，未生成统一启动命令，将由后端按实例生成'],
+        resolved: {
+          image: null,
+          args: [],
+          env: {},
+          protected_overlap: [],
+          command: null,
+        },
+      }),
+    )
+
+    await store.runFinalInspect()
+    expect(store.platformCommand.value).toBe('')
+    expect(store.editCommand.value).toBe('')
+    expect(store.hasNoUnifiedCommand.value).toBe(true)
+    expect(store.commandLocked.value).toBe(false)
+
+    // 直接提交：不传 spec.command，由后端按实例生成
+    createDeploy.mockResolvedValue({ deployment_id: 'd-hetero' })
+    await store.submitCreate()
+    const spec = vi.mocked(createDeploy).mock.calls[0][0].spec
+    expect(spec?.command).toBeUndefined()
+    expect(spec?.engine_params?.extra_args).toBeUndefined()
+  })
+})

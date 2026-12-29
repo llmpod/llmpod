@@ -258,6 +258,33 @@ describe('StepConfirm 启动命令与逐行参数区', () => {
     expect(text).toContain('命令缺少 {port} 占位符')
     wrapper.unmount()
   })
+
+  it('候选设备启动配置不同(预检仅给 warnings 且无统一命令)时展示 warnings 与按实例生成说明，不误锁参数区', async () => {
+    store.inspect.value = makeInspect({
+      deployable: true,
+      issues: [],
+      warnings: ['候选设备启动配置不同，将由后端按实例分别生成启动命令'],
+      resolved: {
+        image: null,
+        args: [],
+        env: {},
+        protected_overlap: [],
+        command: null,
+      },
+    })
+    store.platformCommand.value = ''
+    store.editCommand.value = ''
+    const wrapper = mount(StepConfirm, {
+      attachTo: document.body,
+      global: { stubs: collapseStubs },
+    })
+    await nextTick()
+    const text = document.body.textContent ?? ''
+    expect(text).toContain('候选设备启动配置不同，将由后端按实例分别生成启动命令')
+    expect(text).toContain('预检未生成统一启动命令')
+    expect(text).not.toContain('已回退为平台自动生成')
+    wrapper.unmount()
+  })
 })
 
 describe('StepConfirm 高级参数 镜像地址(自 Step1 迁入)', () => {

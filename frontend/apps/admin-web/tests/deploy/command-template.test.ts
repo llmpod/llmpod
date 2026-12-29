@@ -154,6 +154,20 @@ describe('writeFlagGroup 按 flag 名写入', () => {
       '32',
     ])
   })
+
+  it('昇腾位置模型参数与扩展模板占位符({model_path_json}/{device_ids}等)在编辑往返中完整保留', () => {
+    const ascendCmd = `vllm serve {model_path} --served-model-name {served_model_name} --port {port} --tensor-parallel-size {tp} --override-config '{"modelPath": {model_path_json}, "name": {served_model_name_json}}' --max-model-len 8192`
+    const next = writeFlagGroup(ascendCmd, ['--max-model-len', '16384'], ['--max-model-len'])
+    expect(next.startsWith('vllm serve {model_path} ')).toBe(true)
+    expect(next).toContain('--served-model-name {served_model_name}')
+    expect(next).toContain('--port {port}')
+    expect(next).toContain('--tensor-parallel-size {tp}')
+    expect(next).toContain(`--override-config '{"modelPath": {model_path_json}, "name": {served_model_name_json}}'`)
+    expect(next).toContain('--max-model-len 16384')
+    // 扩展占位符受参数区写入保护，不能被参数区直接覆盖写入
+    expect(writeFlagGroup(ascendCmd, ['--devices', '{device_ids}'], ['--devices'])).toBe(ascendCmd)
+    expect(writeFlagGroup(ascendCmd, ['--mgmt', '{management_port}'], ['--mgmt'])).toBe(ascendCmd)
+  })
 })
 
 describe('isCustomEntry 默认入口前缀判定', () => {

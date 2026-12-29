@@ -6,7 +6,16 @@ import { useWizardStore } from '../useStore'
 
 const store = useWizardStore()
 // 模板里使用的成员必须解构为顶层 ref(store 是普通对象,嵌套 ref 在模板不会自动解包)
-const { editArgs, editEnv, editCommand, platformCommand, commandDirty, commandIssues } = store
+const {
+  editArgs,
+  editEnv,
+  editCommand,
+  platformCommand,
+  commandDirty,
+  hasNoUnifiedCommand,
+  commandIssues,
+  commandWarnings,
+} = store
 
 /** 引擎展示文案:auto 时附 inspect 推荐结果 */
 const engineLabel = computed(() => {
@@ -153,6 +162,22 @@ const canResetCommand = computed(
 const commandUniqueIssues = computed(() => {
   const preflight = new Set(store.inspect.value?.issues ?? [])
   return commandIssues.value.filter((issue) => !preflight.has(issue))
+})
+
+/** 预检 warnings（去重掉与 issues 相同的文案；候选设备启动配置不同无统一命令时在此展示） */
+const uniqueWarnings = computed(() => {
+  const issues = new Set(store.inspect.value?.issues ?? [])
+  return (store.inspect.value?.warnings ?? []).filter((item) => !issues.has(item))
+})
+
+/** 命令校验返回的 warnings（去重掉预检 warnings 与 issues） */
+const commandUniqueWarnings = computed(() => {
+  const shown = new Set([
+    ...(store.inspect.value?.issues ?? []),
+    ...(store.inspect.value?.warnings ?? []),
+    ...commandUniqueIssues.value,
+  ])
+  return commandWarnings.value.filter((item) => !shown.has(item))
 })
 
 /** 命令框失焦:回传校验(只取 issues 展示,不用返回的 resolved.command 覆盖用户文本) */
@@ -512,6 +537,12 @@ defineExpose({
                     </n-button>
                   </div>
                 </div>
+                <div
+                  v-if="hasNoUnifiedCommand"
+                  class="text-base text-secondary"
+                >
+                  候选设备启动配置不同，预检未生成统一启动命令；保持留空将由后端按实例自动生成（填写完整命令时将不再重复提交额外启动参数）
+                </div>
                 <n-input
                   v-model:value="editCommand"
                   type="textarea"
@@ -524,6 +555,9 @@ defineExpose({
                 <LmAlert v-if="commandUniqueIssues.length" type="warning">
                   <div v-for="issue in commandUniqueIssues" :key="issue">{{ issue }}</div>
                 </LmAlert>
+                <LmAlert v-if="commandUniqueWarnings.length" type="warning">
+                  <div v-for="warning in commandUniqueWarnings" :key="warning">{{ warning }}</div>
+                </LmAlert>
               </div>
             </div>
           </n-collapse-item>
@@ -535,6 +569,12 @@ defineExpose({
     <LmAlert v-if="inspectResult?.issues.length" type="warning">
       <div v-for="issue in inspectResult.issues" :key="issue">
         {{ issue }}
+      </div>
+    </LmAlert>
+    <!-- 预检提醒:warnings（如候选设备启动配置不同无统一命令，由后端按实例生成） -->
+    <LmAlert v-if="uniqueWarnings.length" type="warning">
+      <div v-for="warning in uniqueWarnings" :key="warning">
+        {{ warning }}
       </div>
     </LmAlert>
     <LmAlert v-if="inspectResult?.cross_node" type="primary">

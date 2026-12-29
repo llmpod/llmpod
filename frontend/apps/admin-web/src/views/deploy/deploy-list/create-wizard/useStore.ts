@@ -45,16 +45,30 @@ import { useStore as useDeployStore } from '../useStore'
 
 /**
  * 扁平 argv → 参数行(与后端三层合并器解析规则同口径):
- * token 以 `-` 开头即 flag,下一 token 存在、不以 `-` 开头且非独立平台占位符({headless})则为其值,
- * 合并一行(`--model <path>`);否则为无值布尔 flag 或 `--k=v` 形式,独占一行。
+ * 1) resolved.args 可能以入口命令与模型位置参数开头(如 `vllm serve /data/models/qwen` 或
+ *    `python3 -m vllm.entrypoints.openai.api_server`),只从第一个选项(flag)开始参与参数编辑;
+ * 2) token 以 `-` 开头且非 `--k=v` 时,若下一 token 存在、不以 `-` 开头且非独立占位符({headless}),
+ *    合并一行(`--model <path>`);否则独占一行;
+ * 3) 独立模板占位符({headless})保留在命令模板中,不进入可编辑参数行。
  */
 export function toArgLines(argv: string[]): string[] {
+  const searchFrom =
+    /^python3?$/.test(argv[0] ?? '') && argv[1] === '-m' && argv.length >= 3 ? 3 : 0
+  let start = -1
+  for (let i = searchFrom; i < argv.length; i++) {
+    if (isFlagToken(argv[i])) {
+      start = i
+      break
+    }
+  }
+  if (start === -1) return []
   const lines: string[] = []
-  for (let i = 0; i < argv.length; i++) {
+  for (let i = start; i < argv.length; i++) {
     const token = argv[i]
     const next = argv[i + 1]
     if (
       token.startsWith('-') &&
+      !token.includes('=') &&
       next !== undefined &&
       !next.startsWith('-') &&
       next !== HEADLESS_PLACEHOLDER
@@ -433,6 +447,8 @@ const platformCommand = ref('')
 const commandDirty = ref(false)
 /** 命令校验未通过项(本地占位符阻断 + 后端 issues),展示在输入框下方 */
 const commandIssues = ref<string[]>([])
+/** 命令校验返回的后端提醒项(warnings,不阻断提交) */
+const commandWarnings = ref<string[]>([])
 /** 强制部署标记(Step2→3 预检存在 issues 且用户确认「强制部署」后置位,提交时带 force) */
 const forced = ref(false)
 /** 最近一次创建成功的部署记录(提交成功后暂存,退出向导时携带供列表层直接打开部署详情) */
@@ -670,12 +686,26 @@ export function useWizardStore() {
   const commandActive = computed(() => editCommand.value.trim() !== '')
 
   /**
+   * 候选设备启动配置不同时,预检已完成(resolved 非空或返回 warnings)但无统一命令
+   * (resolved.command 为空),此时交由后端按实例分别生成,不按「用户清空回退」误锁参数区。
+   */
+  const hasNoUnifiedCommand = computed(
+    () =>
+      !commandActive.value &&
+      !platformCommand.value &&
+      (Boolean(inspect.value?.resolved) || (inspect.value?.warnings?.length ?? 0) > 0),
+  )
+
+  /**
    * 逐行参数区锁定原因;空串 = 可用。
-   * 锁定即不做解析与写入:命令为空/粘贴自定义程序/带 shell 语法时,逐行编辑无处落地,
-   * 往上追加 vLLM 风格 flag 也可能被拒。
+   * 锁定即不做解析与写入:命令为空(且非无统一命令态)/粘贴自定义程序/带 shell 语法时,
+   * 逐行编辑无处落地,往上追加引擎风格 flag 也可能被拒。
    */
   const commandLockReason = computed(() => {
-    if (!commandActive.value) return '已回退为平台自动生成;如需调参请先点「重置为平台生成」'
+    if (!commandActive.value) {
+      if (hasNoUnifiedCommand.value) return ''
+      return '已回退为平台自动生成;如需调参请先点「重置为平台生成」'
+    }
     if (!tokenize(editCommand.value)) return '命令引号不配对,参数区不解析'
     if (hasShellSyntax(editCommand.value)) {
       return '命令含 shell 语法(管道/重定向/变量展开),请直接在命令里改'
@@ -720,10 +750,10 @@ export function useWizardStore() {
 
   /**
    * 参数区写入命令的唯一入口(逐行 args / 显存占比 / KV 精度 / chip 都走这里)。
-   * 返回 false 表示被锁定或写入被忽略(含平台占位符),调用方据此决定是否更新控件态。
+   * 返回 false 表示被锁定、当前无统一命令(由后端按实例生成)或写入被忽略(含平台占位符)。
    */
   function writeCommandGroup(group: string[], relatedFlags: string[]): boolean {
-    if (commandLocked.value) return false
+    if (!commandActive.value || commandLocked.value) return false
     const next = writeFlagGroup(editCommand.value, group, relatedFlags)
     if (next === editCommand.value) return false
     editCommand.value = next
@@ -742,6 +772,7 @@ export function useWizardStore() {
   function markCommandDirty() {
     commandDirty.value = true
     commandIssues.value = []
+    commandWarnings.value = []
   }
 
   /** 重置为平台生成:把预检基线写回命令框(命令手改后拓扑变更时的唯一显式同步入口) */
@@ -749,16 +780,19 @@ export function useWizardStore() {
     editCommand.value = platformCommand.value
     commandDirty.value = false
     commandIssues.value = []
+    commandWarnings.value = []
   }
 
   /**
    * 命令校验(失焦/提交前):本地占位符检查 + 后端 issues。
+   * 传 command 校验时不再重复提交 engine_params.extra_args（昇腾引导脚本引擎会拒绝该组合）；
    * 只取校验结果展示,**不**用返回的 resolved.command 覆盖用户已手改的文本。
    */
   async function validateCommand(): Promise<CommandValidation> {
     const command = editCommand.value.trim()
     if (!command) {
       commandIssues.value = []
+      commandWarnings.value = []
       return { blocking: [], issues: [] }
     }
     const blocking = commandPlaceholderIssues(
@@ -768,19 +802,31 @@ export function useWizardStore() {
     )
     const payload = finalInspectPayload()
     let remote: string[] = []
+    let remoteWarnings: string[] = []
     if (payload) {
       const seq = ++commandValidateSeq
+      const { engine_params: rawEngineParams, ...restPayload } = payload
+      const envOnly =
+        rawEngineParams?.env && Object.keys(rawEngineParams.env).length
+          ? { env: rawEngineParams.env }
+          : undefined
       try {
-        const result = await inspectDeployment({ ...payload, command })
+        const result = await inspectDeployment({
+          ...restPayload,
+          ...(envOnly ? { engine_params: envOnly } : {}),
+          command,
+        })
         // 竞态守卫:滞后响应不得用空 remote 覆盖更新一次的校验告警
         if (seq !== commandValidateSeq) return { blocking, issues: commandIssues.value }
         remote = result.issues ?? []
+        remoteWarnings = result.warnings ?? []
       } catch {
         // 接口异常已由 HTTP 层统一提示:保留本地校验结果,不覆盖已有 issues
         if (seq !== commandValidateSeq) return { blocking, issues: commandIssues.value }
       }
     }
     commandIssues.value = [...new Set([...blocking, ...remote])]
+    commandWarnings.value = [...new Set(remoteWarnings)]
     return { blocking, issues: commandIssues.value }
   }
 
@@ -1058,8 +1104,11 @@ export function useWizardStore() {
       inspect.value = result
       // 最终解析回显进可编辑列表(按约定口径配对成行:flag 与值合并一行),Step3 逐行增删改
       editArgs.value = result.resolved ? toArgLines(result.resolved.args) : []
-      // 仅预检回显命中的必控行标为只读不可删;用户新增行逐字输入路过必控 flag 不会自锁
-      editArgProtected.value = editArgs.value.map((line) => isArgProtected(line))
+      // 仅预检回显命中的必控行(以及独立模板占位符 {headless})标为只读不可删;
+      // 用户新增行逐字输入路过必控 flag 不会自锁
+      editArgProtected.value = editArgs.value.map(
+        (line) => isArgProtected(line) || line.trim() === HEADLESS_PLACEHOLDER,
+      )
       // 记录基线 = 系统生成项(如 --model 占位路径/--port):提交时只回传用户新增/改过的行。
       // 剔除本轮由前端注入的 KV 精度 flag 行——后端三层合并会把它回显进 resolved.args,
       // 但它是用户选项(须随提交回传),混入基线会被差集过滤掉(该功能端到端失效)。
@@ -1074,6 +1123,7 @@ export function useWizardStore() {
       if (!commandDirty.value) {
         editCommand.value = platformCommand.value
         commandIssues.value = []
+        commandWarnings.value = []
       }
       return result
     } catch {
@@ -1891,6 +1941,7 @@ export function useWizardStore() {
     platformCommand.value = ''
     commandDirty.value = false
     commandIssues.value = []
+    commandWarnings.value = []
   }
 
   function addArg() {
@@ -2149,7 +2200,9 @@ export function useWizardStore() {
     platformCommand,
     commandDirty,
     commandActive,
+    hasNoUnifiedCommand,
     commandIssues,
+    commandWarnings,
     commandLocked,
     commandLockReason,
     markCommandDirty,

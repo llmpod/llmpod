@@ -12,58 +12,50 @@ import {
   TimeOutline,
   TrashOutline,
 } from '@vicons/ionicons5'
-import { FormCustom, FormInput, FormSelect, message, useDialog, useDialogClose, useForm, copyToClipboard } from '@repo/hooks'
+import {
+  FormCustom,
+  FormInput,
+  FormRadioGroup,
+  FormSelect,
+  message,
+  useDialog,
+  useDialogClose,
+  useForm,
+  copyToClipboard,
+} from '@repo/hooks'
 import { LmSelect } from '@repo/naive-ui'
 import { listClusters } from '@/api/cluster'
 import {
   createBootstrapToken,
   listNodes,
   type BootstrapTokenData,
-  type BootstrapTokenPayload,
   type NodeData,
 } from '@/api/node'
 import PoolForm from '@/views/node-pool/PoolForm.vue'
-import { formatDateTime, notify } from '../useStore'
+import {
+  BOOTSTRAP_TTL_DEFAULT,
+  DEFAULT_NETWORK_MODE,
+  MAX_MOUNTS,
+  NETWORK_MODE_HINTS,
+  NETWORK_MODE_OPTIONS,
+  buildRegisterBootstrapPayload,
+  isValidAbsPath,
+  isValidImageRef,
+  isValidIpv4,
+  isValidVolumeOrPath,
+  type MountRow,
+  type RegisterFormValues,
+} from '../registerHelper'
+import { formatDateTime, networkModeMap, notify, resolveNetworkMode } from '../useStore'
 
 /** 弹窗内自关(useDialog 挂载,无底部按钮) */
 const close = useDialogClose()
 
 /* ---------------- 校验规则(与后端白名单对齐,非法值直接 422) ---------------- */
 
-/** IPv4(逐段 0-255)或宽松 IPv6(仅 hex 与冒号,至少一个冒号);空=自动探测 */
-function isValidIp(value: string): boolean {
-  if (/^(\d{1,3})(\.\d{1,3}){3}$/.test(value)) {
-    return value.split('.').every((seg) => Number(seg) <= 255)
-  }
-  return value.includes(':') && /^[0-9a-fA-F:]+$/.test(value)
-}
-
-/** docker 具名卷(同容器名规则)或宿主绝对路径(路径段仅 [A-Za-z0-9._-],拒 .. 段与裸 /) */
-function isValidVolumeOrPath(value: string): boolean {
-  if (/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/.test(value)) return true
-  if (!value.startsWith('/') || value === '/') return false
-  if (!/^[A-Za-z0-9._/-]+$/.test(value)) return false
-  return value.split('/').slice(1).every((seg) => seg !== '' && seg !== '..')
-}
-
-/** 绝对路径(容器内目录/宿主侧目录通用;段仅 [A-Za-z0-9._-],拒 .. 段,允许可选尾斜杠) */
-function isValidAbsPath(value: string): boolean {
-  if (!/^\/[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*\/?$/.test(value)) return false
-  return value
-    .replace(/\/+$/, '')
-    .split('/')
-    .slice(1)
-    .every((seg) => seg !== '..')
-}
-
-/** 镜像 ref 全形态(registry/repo:tag@digest,不含 +) */
-function isValidImageRef(value: string): boolean {
-  return /^[a-zA-Z0-9][a-zA-Z0-9._/:@-]{0,255}$/.test(value)
-}
-
-const ipRule = {
-  validator: (_rule: unknown, value: string) => !value || isValidIp(value),
-  message: '须为合法 IPv4/IPv6 地址',
+const ipv4Rule = {
+  validator: (_rule: unknown, value: string) => !value || isValidIpv4(value.trim()),
+  message: '须为合法 IPv4 地址（节点间互通地址）',
   trigger: 'blur' as const,
 }
 const containerNameRule = {
@@ -94,31 +86,9 @@ const imageRule = {
 const TTL_OPTIONS: SelectOption[] = [
   { label: '1 小时', value: 3600 },
   { label: '4 小时', value: 14400 },
-  { label: '8 小时(默认)', value: 28800 },
+  { label: '8 小时(默认)', value: BOOTSTRAP_TTL_DEFAULT },
   { label: '24 小时', value: 86400 },
 ]
-const TTL_DEFAULT = 28800
-
-/** 额外挂载上限(后端限制 16 条) */
-const MAX_MOUNTS = 16
-
-/** 额外挂载行:src 宿主目录/具名卷 + dst 容器内绝对路径 + mode(ro/rw/z,空=不指定) */
-interface MountRow {
-  src: string
-  dst: string
-  mode: string
-}
-
-interface RegisterFormValues {
-  cluster_id: number | null
-  ttl: number
-  node_ip: string
-  container_name: string
-  data_volume: string
-  image: string
-  model_host_dir: string
-  mounts: MountRow[]
-}
 
 /** 启用中集群下拉选项(inactive 集群签发会 404,只拉 active) */
 const clusterOptions = ref<SelectOption[]>([])
@@ -311,29 +281,48 @@ const mountsRule = {
   trigger: ['change', 'blur'],
 }
 
-/** 只传用户明确修改过的字段(空值不上传,保持引导命令 URL 干净) */
-function buildPayload(model: RegisterFormValues): BootstrapTokenPayload {
-  const mounts = model.mounts
-    .filter((row) => row.src.trim() && row.dst.trim())
-    .map((row) =>
-      row.mode ? `${row.src.trim()}:${row.dst.trim()}:${row.mode}` : `${row.src.trim()}:${row.dst.trim()}`,
-    )
-  return {
-    cluster_id: model.cluster_id!,
-    ...(model.ttl !== TTL_DEFAULT && { ttl: model.ttl }),
-    ...(model.node_ip.trim() && { node_ip: model.node_ip.trim() }),
-    ...(model.container_name.trim() && { container_name: model.container_name.trim() }),
-    ...(model.data_volume.trim() && { data_volume: model.data_volume.trim() }),
-    ...(model.image.trim() && { image: model.image.trim() }),
-    ...(model.model_host_dir.trim() && { model_host_dir: model.model_host_dir.trim() }),
-    ...(mounts.length > 0 && { extra_mounts: mounts }),
-  }
-}
+/** 接入模式说明块（随选中模式切换提示内容） */
+const renderNetworkModeHint = (ctx: { model: RegisterFormValues }) =>
+  h(
+    'div',
+    { class: 'mb-[1.2rem] -mt-[.6rem] rounded-md bg-fill-2 px-[1.2rem] py-[.8rem] text-small text-secondary leading-[1.6]' },
+    NETWORK_MODE_HINTS[ctx.model.network_mode] ?? NETWORK_MODE_HINTS.direct,
+  )
+
+/** 节点互联 IP 补充说明 */
+const renderNodeIpHint = () =>
+  h(
+    'div',
+    { class: 'mb-[1.2rem] -mt-[.8rem] text-small text-secondary leading-[1.5]' },
+    '交互安装可在终端选择，无人值守安装必填；多机部署即使使用隧道也需要节点间互通。',
+  )
+
+/** Docker 专属高级配置分组说明 */
+const renderDockerOnlyHint = () =>
+  h(
+    'div',
+    {
+      class:
+        'mb-[1.2rem] rounded-md border border-line bg-fill-2 px-[1.2rem] py-[.8rem] text-small text-secondary leading-[1.6]',
+    },
+    [
+      h('div', { class: 'font-medium text-default' }, '以下选项仅适用于 Docker 安装'),
+      h(
+        'div',
+        null,
+        '容器名、数据卷、镜像、宿主机模型目录与额外挂载在 udocker 安装时不生效；udocker 支持普通用户或 root 安装，安装目录需持久化。',
+      ),
+    ],
+  )
+
+/** 本次签发使用的 Docker 容器名（超时排障展示用，默认 llmpod-node） */
+const lastContainerName = ref('llmpod-node')
 
 const { LmForm, submit, submitting, setValues } = useForm<RegisterFormValues>({
   data: () => ({
     cluster_id: null as number | null,
-    ttl: TTL_DEFAULT,
+    network_mode: DEFAULT_NETWORK_MODE,
+    ttl: BOOTSTRAP_TTL_DEFAULT,
     node_ip: '',
     container_name: '',
     data_volume: '',
@@ -361,36 +350,40 @@ const { LmForm, submit, submitting, setValues } = useForm<RegisterFormValues>({
           ),
       },
     }),
+    FormRadioGroup('接入模式', 'network_mode', NETWORK_MODE_OPTIONS),
+    FormCustom(renderNetworkModeHint),
     FormSelect('令牌有效期', 'ttl', TTL_OPTIONS, { attrs: { clearable: false } }),
     FormCustom(renderAdvancedToggle),
-    // ---- 高级配置:默认收起;placeholder 只放默认值/留空语义,详细说明见对接文档 ----
-    FormInput('节点互联 IP', 'node_ip', {
+    // ---- 高级配置:默认收起 ----
+    FormInput('节点互联 IP（IPv4）', 'node_ip', {
       visible: showAdvanced,
-      rules: [ipRule],
-      attrs: { placeholder: '留空自动探测(bridge 网络须填)' },
+      rules: [ipv4Rule],
+      attrs: { placeholder: '节点间互通的 IPv4 地址（留空交互安装时在终端选择）' },
     }),
-    FormInput('容器名', 'container_name', {
+    FormCustom(renderNodeIpHint, { visible: showAdvanced }),
+    FormCustom(renderDockerOnlyHint, { visible: showAdvanced }),
+    FormInput('容器名（仅 Docker）', 'container_name', {
       visible: showAdvanced,
       rules: [containerNameRule],
       attrs: { placeholder: '默认 llmpod-node' },
     }),
-    FormInput('数据卷', 'data_volume', {
+    FormInput('数据卷（仅 Docker）', 'data_volume', {
       visible: showAdvanced,
       rules: [volumeRule],
-      attrs: { placeholder: '默认 llmpod-node-data' },
+      attrs: { placeholder: '默认 llmpod-node-data（卷名或宿主机绝对路径）' },
     }),
-    FormInput('镜像', 'image', {
+    FormInput('镜像（仅 Docker）', 'image', {
       visible: showAdvanced,
       rules: [imageRule],
-      attrs: { placeholder: '默认 llmpod:latest' },
+      attrs: { placeholder: '默认使用管理端当前版本' },
     }),
-    FormInput('模型目录(宿主)', 'model_host_dir', {
+    FormInput('模型目录（宿主，仅 Docker）', 'model_host_dir', {
       visible: showAdvanced,
       rules: [absPathRule],
-      attrs: { placeholder: '留空 = 与 Manager 配置一致(/data/models)' },
+      attrs: { placeholder: '留空使用管理端配置的路径，自定义目录需已存在' },
     }),
     FormCustom(renderMounts, {
-      label: '额外挂载',
+      label: '额外挂载（仅 Docker）',
       field: 'mounts',
       wrapFormItem: true,
       visible: showAdvanced,
@@ -401,12 +394,13 @@ const { LmForm, submit, submitting, setValues } = useForm<RegisterFormValues>({
   submit: async (model, validate) => {
     // 校验失败 throw → 保留表单;HTTP 错误由全局中间件提示,同样保留表单
     await validate()
-    const payload = buildPayload(model)
+    const payload = buildRegisterBootstrapPayload(model)
+    lastContainerName.value = model.container_name.trim() || 'llmpod-node'
     const data = await createBootstrapToken(payload)
     bootstrap.value = data
     // 用 expires_at - ttl 估算服务端签发时刻(规避客户端时钟偏差),留 1s 容差
     const issuedAtMs = data.expires_at
-      ? new Date(data.expires_at).getTime() - (payload.ttl ?? TTL_DEFAULT) * 1000 - 1000
+      ? new Date(data.expires_at).getTime() - (payload.ttl ?? BOOTSTRAP_TTL_DEFAULT) * 1000 - 1000
       : Date.now()
     phase.value = 'result'
     startPolling(model.cluster_id!, model.node_ip.trim(), issuedAtMs)
@@ -564,7 +558,9 @@ onBeforeUnmount(() => {
         </span>
         <div class="flex flex-col gap-[.2rem]">
           <span class="text-strong font-semibold">复制并执行引导命令</span>
-          <span class="text-base text-secondary">在目标 GPU 机器的 shell 中整行执行</span>
+          <span class="text-base text-secondary">
+            在目标机器的 shell 中整行执行；首次安装可在终端选择 Docker 或 udocker 及切换接入模式（udocker 支持普通用户或 root 安装，安装目录需持久化；已有节点重连沿用原模式）
+          </span>
         </div>
         <div class="cmd mt-[1rem]">
           <pre class="cmd__text">{{ bootstrap?.command }}</pre>
@@ -614,7 +610,7 @@ onBeforeUnmount(() => {
           class="mt-[1rem] flex items-start gap-[.5rem] text-small text-secondary"
         >
           <n-icon :component="InformationCircleOutline" :size="14" class="mt-[.3rem] shrink-0" />
-          <span>容器已启动但 WebSocket 未连上 Manager,请检查目标机能否访问 Manager 服务端口。</span>
+          <span>节点已登记但控制连接尚未连上管理端，请检查目标机能否访问管理端服务端口。</span>
         </div>
 
         <!-- 注册成功:节点信息直接内联展示,不再套成功告警 -->
@@ -625,13 +621,20 @@ onBeforeUnmount(() => {
           <span class="text-strong font-semibold">{{ matchedNode.hostname }}</span>
           <span class="font-mono text-small text-secondary">{{ matchedNode.ip }}</span>
           <n-tag size="small" type="success" :bordered="false"> 在线 </n-tag>
+          <n-tag
+            size="small"
+            :type="networkModeMap[resolveNetworkMode(matchedNode)].type"
+            :bordered="false"
+          >
+            {{ networkModeMap[resolveNetworkMode(matchedNode)].label }}
+          </n-tag>
           <span class="text-small text-secondary">GPU × {{ matchedNode.runtime?.gpu_count ?? '—' }}</span>
           <span v-if="matchedNode.cpu_arch" class="text-small text-secondary">
             {{ matchedNode.cpu_arch }}
           </span>
         </div>
 
-        <!-- 超时:唯一的告警态,排障指引前置 -->
+        <!-- 超时:唯一的告警态,区分 Docker 与 udocker 排障指引 -->
         <n-alert
           v-if="pollStatus === 'timeout'"
           class="mt-[1rem]"
@@ -639,8 +642,20 @@ onBeforeUnmount(() => {
           :bordered="false"
           title="超时未检测到新节点"
         >
-          引导脚本可能没有执行成功,请到目标机排查:① 执行 docker logs llmpod-node 查看容器日志;
-          ② 无外网环境先 docker save | docker load 预置镜像;③ 确认命令已整行复制并执行。
+          <div class="flex flex-col gap-[.4rem]">
+            <div>引导脚本可能未执行成功，请按实际安装方式到目标机排查：</div>
+            <div>
+              ① Docker 安装：执行
+              <code class="font-mono">docker logs {{ lastContainerName }}</code>
+              查看容器日志（无外网环境先 <code class="font-mono">docker save | docker load</code> 预置镜像）；
+            </div>
+            <div>
+              ② udocker 安装：在安装目录下执行
+              <code class="font-mono">bin/llmpod-node doctor</code> 诊断环境，或执行
+              <code class="font-mono">bin/llmpod-node logs</code> 查看节点日志；
+            </div>
+            <div>③ 确认命令已整行复制执行，且目标机网络与节点互联 IP 配置正确。</div>
+          </div>
         </n-alert>
       </li>
     </ol>

@@ -2327,6 +2327,23 @@ describe('toArgLines 扁平 argv → 配对行', () => {
     ])
     expect(toArgLines([])).toEqual([])
   })
+
+  it('以 vllm serve / 模型位置参数或 python3 -m 开头时，只从第一个选项开始参与参数编辑', () => {
+    expect(
+      toArgLines(['vllm', 'serve', '/data/models/qwen', '--port', '8000', '--enforce-eager']),
+    ).toEqual(['--port 8000', '--enforce-eager'])
+    expect(
+      toArgLines([
+        'python3',
+        '-m',
+        'vllm.entrypoints.openai.api_server',
+        '--port',
+        '8000',
+        '--dtype=bfloat16',
+      ]),
+    ).toEqual(['--port 8000', '--dtype=bfloat16'])
+    expect(toArgLines(['vllm', 'serve', '/data/models/qwen'])).toEqual([])
+  })
 })
 
 describe('argLineToTokens 参数行 → 扁平 token', () => {

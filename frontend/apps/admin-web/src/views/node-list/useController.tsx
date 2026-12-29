@@ -1,5 +1,6 @@
 import { onBeforeUnmount } from 'vue'
-import { NTag } from 'naive-ui'
+import { NIcon, NTag, NTooltip } from 'naive-ui'
+import { AlertCircleOutline, InformationCircleOutline } from '@vicons/ionicons5'
 import { LmTableGroup } from '@repo/naive-ui'
 import type { LmSelectAction } from '@repo/naive-ui'
 import {
@@ -17,6 +18,13 @@ import {
   useStore,
   nodeStatusMap,
   nodeVersionStatusMap,
+  networkModeMap,
+  controlStateMap,
+  tunnelStateMap,
+  resolveNetworkMode,
+  resolveControlState,
+  resolveTunnelState,
+  buildUpgradeConfirmText,
   gpuSummary,
   formatPercent,
   formatGbPair,
@@ -123,7 +131,7 @@ export function useController() {
     try {
       await useConfirm({
         title: '升级节点',
-        content: `确定将节点「${row.hostname}」升级到与管理端一致的版本吗?不影响已部署的推理服务。`,
+        content: buildUpgradeConfirmText(row),
         confirmText: '升级',
         cancelText: '取消',
       })
@@ -134,9 +142,13 @@ export function useController() {
     }
     try {
       const result = await upgrade(row.id)
-      // reason 由后端给出中文原因,直接透出不改写
-      if (result.dispatched) message.success(`已下发升级:${row.hostname}`)
-      else message.warning(result.reason ?? '升级下发失败')
+      // dispatched 仅表示指令是否下发；未下发时原样透出后端 reason
+      if (result.dispatched) {
+        message.success(`已下发升级指令:${row.hostname}，结果请以版本状态、升级说明与系统审计为准`)
+      }
+      else {
+        message.warning(result.reason ?? '升级下发失败')
+      }
     }
     finally {
       upgradingId.value = null
@@ -233,19 +245,38 @@ export function useController() {
       {
         title: '版本',
         key: 'version',
-        minWidth: 150,
+        minWidth: 160,
         render: (row) => {
           // 未上报/存量节点:version 为 null → 显示 —;同版只显示版本号,落后/超前附小标签
           if (!row.version) return h('span', { class: 'text-secondary' }, '—')
+          const upgradeTipNode = row.upgrade_message
+            ? h(
+                NTooltip,
+                { trigger: 'hover' },
+                {
+                  trigger: () =>
+                    h(
+                      NIcon,
+                      { size: 15, class: 'text-warning cursor-help shrink-0' },
+                      { default: () => h(InformationCircleOutline) },
+                    ),
+                  default: () => row.upgrade_message,
+                },
+              )
+            : null
           if (row.version_status === 'ok') {
-            return h('span', { class: 'tabular-nums' }, row.version)
+            if (!upgradeTipNode) return h('span', { class: 'tabular-nums' }, row.version)
+            return h('div', { class: 'flex items-center gap-[.4rem]' }, [
+              h('span', { class: 'tabular-nums' }, row.version),
+              upgradeTipNode,
+            ])
           }
           const conf = nodeVersionStatusMap[row.version_status] ?? nodeVersionStatusMap.unknown
           // 落后节点:标签本身即升级入口(primary 高亮 + 可点),点击等同行操作「升级」;
           // 升级下发中降级为禁用态,避免同一节点重复确认
           const outdated = row.version_status === 'outdated'
           const upgrading = outdated && upgradingId.value === row.id
-          return h('div', { class: 'flex items-center gap-[.4rem]' }, [
+          const items = [
             h('span', { class: 'tabular-nums' }, row.version),
             h(
               NTag,
@@ -266,13 +297,15 @@ export function useController() {
               },
               { default: () => conf.label },
             ),
-          ])
+          ]
+          if (upgradeTipNode) items.push(upgradeTipNode)
+          return h('div', { class: 'flex items-center gap-[.4rem]' }, items)
         },
       },
       {
         title: '状态',
         key: 'status',
-        width: 100,
+        width: 90,
         render: (row) => {
           const conf = nodeStatusMap[row.status] ?? { label: row.status, type: 'default' }
           return h(
@@ -280,6 +313,70 @@ export function useController() {
             { type: conf.type, size: 'small', bordered: false },
             { default: () => conf.label },
           )
+        },
+      },
+      {
+        title: '接入模式',
+        key: 'network_mode',
+        width: 90,
+        render: (row) => {
+          const mode = resolveNetworkMode(row)
+          const conf = networkModeMap[mode]
+          return h(
+            NTag,
+            { type: conf.type, size: 'small', bordered: false },
+            { default: () => conf.label },
+          )
+        },
+      },
+      {
+        title: '连接状态',
+        key: 'connection',
+        minWidth: 180,
+        render: (row) => {
+          const controlState = resolveControlState(row.control_online)
+          const controlConf = controlStateMap[controlState]
+          const tunnelState = resolveTunnelState(row)
+          const items = [
+            h('span', { class: 'inline-flex items-center gap-[.4rem]' }, [
+              h('span', { class: 'text-small text-secondary' }, '控制'),
+              h(
+                NTag,
+                { type: controlConf.type, size: 'small', bordered: false },
+                { default: () => controlConf.label },
+              ),
+            ]),
+          ]
+          if (tunnelState !== null) {
+            const tunnelConf = tunnelStateMap[tunnelState]
+            const tunnelNodes = [
+              h('span', { class: 'text-small text-secondary' }, '隧道'),
+              h(
+                NTag,
+                { type: tunnelConf.type, size: 'small', bordered: false },
+                { default: () => tunnelConf.label },
+              ),
+            ]
+            if (row.tunnel_error) {
+              tunnelNodes.push(
+                h(
+                  NTooltip,
+                  { trigger: 'hover' },
+                  {
+                    trigger: () =>
+                      h(
+                        NIcon,
+                        { size: 15, class: 'text-error cursor-help shrink-0' },
+                        { default: () => h(AlertCircleOutline) },
+                      ),
+                    default: () => row.tunnel_error,
+                  },
+                ),
+              )
+            }
+            items.push(h('span', { class: 'inline-flex items-center gap-[.4rem]' }, tunnelNodes))
+          }
+          return h('div', { class: 'flex flex-wrap items-center gap-[.6rem]' }, items)
         },
       },
       {

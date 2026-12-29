@@ -9,6 +9,10 @@ export interface UserInfoData {
   /** 访问域：platform=管理员端，tenant=租户端 */
   access_domain: string
   is_superuser: boolean
+  /** 角色编码列表（可选） */
+  role_codes?: string[]
+  /** 当前用户权限码列表（如 platform:node:delete / platform:model:delete，后端下发时启用前端细粒度控制） */
+  permissions?: string[]
 }
 
 /** 获取当前用户信息 */

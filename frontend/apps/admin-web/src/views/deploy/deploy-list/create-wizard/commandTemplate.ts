@@ -13,11 +13,17 @@ export const PLATFORM_PLACEHOLDERS = [
   '{port}',
   '{tp}',
   '{pp}',
+  '{total_gpus}',
   '{nnodes}',
   '{node_rank}',
   '{master_addr}',
   '{master_port}',
   '{headless}',
+  '{management_port}',
+  '{metrics_port}',
+  '{device_ids}',
+  '{model_path_json}',
+  '{served_model_name_json}',
 ] as const
 
 /** 就绪探活用它分配服务端口:命令里必须保留,否则后端拒绝创建(422) */
@@ -170,13 +176,13 @@ function tokenNeedsQuote(token: string): boolean {
 }
 
 /**
- * token 拼回命令文本时的引号规则:平台占位符原样;必须加引号的值整体包成单引号
- * (值内单引号按 POSIX 写成 '\'');其余 token(含 $VAR 等依赖 shell 展开的写法)原样。
- * 不恢复引号的话,含空白的值(如 --compilation-config 的 JSON 配置)会在下一轮编辑
- * 或部署期解析时被拆碎,引擎拿到半截 JSON 直接拒启。
+ * token 拼回命令文本时的引号规则:不含空白/引号/反斜杠且不以 # 开头的 token(含裸占位符如
+ * {model_path}/{port}/{headless} 及 $VAR)原样保留;含空白或引号的复合值(如带
+ * {model_path_json}/{served_model_name_json} 或 --compilation-config 的 JSON 配置)
+ * 整体包成单引号(值内单引号按 POSIX 写成 '\''),避免编辑往返中丢引号被拆碎。
  */
 function quoteToken(token: string): string {
-  if (tokenHasPlaceholder(token) || !tokenNeedsQuote(token)) return token
+  if (!tokenNeedsQuote(token)) return token
   return `'${token.replaceAll("'", "'\\''")}'`
 }
 

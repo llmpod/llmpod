@@ -1,3 +1,4 @@
+import type { HttpRequestMeta } from '@repo/http-client'
 import type { TableRequestContext } from '@repo/hooks'
 import {
   listNodes,
@@ -5,26 +6,37 @@ import {
   updateNode,
   deleteNode,
   upgradeNode,
+  type DeleteNodeOptions,
+  type NodeCleanupReport,
   type NodeData,
   type NodeDeleteData,
+  type NodeNetworkMode,
   type NodeRuntime,
   type NodeStatus,
+  type NodeTunnelStatus,
   type NodeUpgradeItem,
   type NodeVersionStatus,
 } from '@/api/node'
 import { listGpus, type GpuData, type GpuRuntime, type GpuStatus } from '@/api/gpu'
 
 export type {
+  DeleteNodeOptions,
+  NodeCleanupReport,
   NodeData,
   NodeDeleteData,
+  NodeNetworkMode,
   NodeRuntime,
   NodeStatus,
+  NodeTunnelStatus,
   NodeUpgradeItem,
   NodeVersionStatus,
   GpuData,
   GpuRuntime,
   GpuStatus,
 }
+
+/** 节点控制连接三态（对应 control_online: true | false | null） */
+export type NodeControlState = 'online' | 'offline' | 'unknown'
 
 /** 列表行:节点 + 该节点的 GPU 列表(由 GPU 接口按 node_id 聚合) */
 export type ComputeNode = NodeData & { gpus: GpuData[] }
@@ -39,6 +51,95 @@ export const nodeStatusMap: Record<
   maintenance: { label: '维护', type: 'warning' },
   busy: { label: '繁忙', type: 'info' },
   drained: { label: '已排空', type: 'default' },
+}
+
+/** 接入模式文案与标签类型映射（旧节点缺省按直连处理） */
+export const networkModeMap: Record<
+  NodeNetworkMode,
+  { label: string; type: 'default' | 'info' }
+> = {
+  direct: { label: '直连', type: 'default' },
+  tunnel: { label: '隧道', type: 'info' },
+}
+
+/** 控制连接状态文案与标签类型映射（true=在线 | false=断开 | null=未知） */
+export const controlStateMap: Record<
+  NodeControlState,
+  { label: string; type: 'success' | 'error' | 'default' }
+> = {
+  online: { label: '在线', type: 'success' },
+  offline: { label: '断开', type: 'error' },
+  unknown: { label: '未知', type: 'default' },
+}
+
+/** 数据隧道状态文案与标签类型映射（仅隧道节点适用；缺少状态按未知处理） */
+export const tunnelStateMap: Record<
+  NodeTunnelStatus,
+  { label: string; type: 'success' | 'error' | 'warning' }
+> = {
+  online: { label: '在线', type: 'success' },
+  offline: { label: '断开', type: 'error' },
+  unknown: { label: '未知', type: 'warning' },
+}
+
+/** 解析节点接入模式：旧节点缺少 network_mode 时按直连（direct）处理 */
+export function resolveNetworkMode(node: Pick<NodeData, 'network_mode'>): NodeNetworkMode {
+  return node.network_mode === 'tunnel' ? 'tunnel' : 'direct'
+}
+
+/** 区分安装方式：按 capabilities 是否包含 udocker 判断 */
+export function isUdockerNode(node: Pick<NodeData, 'capabilities'>): boolean {
+  return Array.isArray(node.capabilities) && node.capabilities.includes('udocker')
+}
+
+/** 解析控制连接三态：true=online, false=offline, null/undefined=unknown */
+export function resolveControlState(controlOnline: boolean | null | undefined): NodeControlState {
+  if (controlOnline === true) return 'online'
+  if (controlOnline === false) return 'offline'
+  return 'unknown'
+}
+
+/**
+ * 解析数据隧道状态：直连不涉及数据隧道，返回 null；
+ * 隧道节点按 tunnel_status 返回 online | offline | unknown，缺少状态按 unknown 处理。
+ */
+export function resolveTunnelState(
+  node: Pick<NodeData, 'network_mode' | 'tunnel_status'>,
+): NodeTunnelStatus | null {
+  if (resolveNetworkMode(node) !== 'tunnel') return null
+  if (node.tunnel_status === 'online' || node.tunnel_status === 'offline') return node.tunnel_status
+  return 'unknown'
+}
+
+/** Unix 秒级时间戳格式化为 YYYY-MM-DD HH:mm；空值显示 — */
+export function formatUnixTimestamp(seconds: number | null | undefined): string {
+  if (seconds == null || !Number.isFinite(seconds)) return '—'
+  return formatDateTime(new Date(seconds * 1000).toISOString())
+}
+
+/** 构造维护模式二次确认文案（隧道节点补充网关停收与 15 秒中断说明） */
+export function buildMaintenanceConfirmText(
+  node: Pick<NodeData, 'hostname' | 'network_mode'>,
+  entering: boolean,
+): string {
+  if (!entering) {
+    return `确定将节点「${node.hostname}」退出维护模式吗？退出后节点恢复参与调度。`
+  }
+  if (resolveNetworkMode(node) === 'tunnel') {
+    return `确定将隧道节点「${node.hostname}」切换为维护模式吗？维护期间节点将停止调度新任务；网关检测到维护后将停止接收新请求，最多等待 15 秒后中断未完成的推理。`
+  }
+  return `确定将节点「${node.hostname}」切换为维护模式吗？维护期间节点将停止调度新任务。`
+}
+
+/** 构造升级节点二次确认文案（区分隧道中断风险，并提示结果口径与回滚重试） */
+export function buildUpgradeConfirmText(
+  node: Pick<NodeData, 'hostname' | 'network_mode'>,
+): string {
+  const interruptTip =
+    resolveNetworkMode(node) === 'tunnel'
+      ? '升级期间节点可能短暂离线，隧道推理会中断。'
+      : '升级期间节点可能短暂离线，如经隧道接入则推理会中断。'
+  return `确定将节点「${node.hostname}」升级到与管理端一致的版本吗？${interruptTip}升级结果以版本状态、升级说明和系统审计为准；若发生回滚，同一版本需手动重试。`
 }
 
 /** GPU 状态文案与标签类型映射(供 GPU 抽屉/弹窗渲染) */
@@ -213,23 +314,32 @@ export function useStore() {
   }
 
   /**
-   * 注销节点(在线节点会被后端拒绝,需先维护/离线)。
-   * 返回后端回执:普通注销不级联删部署,deleted_deployments 恒为空数组。
+   * 注销节点（支持普通注销与清理数据参数，或传入 meta 如 silentError）。
+   * 仅在回执 deleted !== false 时触发列表刷新通知。
    */
-  const remove = async (id: string): Promise<NodeDeleteData> => {
-    const result = await deleteNode(id)
-    notify()
+  const remove = async (
+    id: string,
+    options?: DeleteNodeOptions,
+    meta?: HttpRequestMeta,
+  ): Promise<NodeDeleteData> => {
+    const result =
+      options === undefined && meta === undefined
+        ? await deleteNode(id)
+        : await deleteNode(id, options, meta)
+    if (result?.deleted !== false) notify()
     return result
   }
 
   /**
-   * 强制移除节点(仅离线节点可用,给机器报废/长期失联用)。
-   * 跳过「存在未停止的推理实例」守卫,连带删除该节点上的部署;机器上的容器与数据卷
-   * 无法触达需人工清理,source=node 的模型记录保留但已无法部署。
+   * 强制移除节点（仅控制离线时可用，单独传 force=true）。
+   * 级联删除该节点上有实例的部署（含多机分片），原节点身份 7 天内无法重新接入。
    */
-  const forceRemove = async (id: string): Promise<NodeDeleteData> => {
-    const result = await deleteNode(id, { force: true })
-    notify()
+  const forceRemove = async (id: string, meta?: HttpRequestMeta): Promise<NodeDeleteData> => {
+    const result =
+      meta === undefined
+        ? await deleteNode(id, { force: true })
+        : await deleteNode(id, { force: true }, meta)
+    if (result?.deleted !== false) notify()
     return result
   }
 

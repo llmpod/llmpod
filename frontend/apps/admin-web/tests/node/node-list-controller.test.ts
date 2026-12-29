@@ -325,4 +325,39 @@ describe('node-list useController 表格列', () => {
     expect(controller.activeNode.value).toMatchObject({ id: 'n1' })
     expect(controller.detailDrawerShow.value).toBe(true)
   })
+
+  it('接入模式与连接状态列：区分直连/隧道、控制三态与隧道断开（含 tunnel_error 提示）', () => {
+    mountController()
+    const columns = tableOptions().columns
+    const modeCol = columns.find(
+      (col) => (col as unknown as Record<string, unknown>).key === 'network_mode',
+    ) as unknown as { render: (row: ComputeNode) => VNode }
+    const connCol = columns.find(
+      (col) => (col as unknown as Record<string, unknown>).key === 'connection',
+    ) as unknown as { render: (row: ComputeNode) => VNode }
+
+    expect(modeCol).toBeTruthy()
+    expect(connCol).toBeTruthy()
+
+    // 旧节点缺 network_mode 按直连处理，连接状态只展示控制连接（1 组）
+    const directModeVNode = modeCol.render({ id: 'n1' } as ComputeNode)
+    expect((directModeVNode.children as { default: () => string }).default()).toBe('直连')
+    const directConn = connCol.render({ id: 'n1', control_online: true } as ComputeNode)
+    expect(directConn.children as VNode[]).toHaveLength(1)
+
+    // 隧道节点：控制在线时隧道仍可断开并附 tunnel_error tooltip（2 组）
+    const tunnelModeVNode = modeCol.render({ id: 'n2', network_mode: 'tunnel' } as ComputeNode)
+    expect((tunnelModeVNode.children as { default: () => string }).default()).toBe('隧道')
+    const tunnelConn = connCol.render({
+      id: 'n2',
+      network_mode: 'tunnel',
+      control_online: true,
+      tunnel_status: 'offline',
+      tunnel_error: '协议握手失败',
+    } as ComputeNode)
+    const groups = tunnelConn.children as VNode[]
+    expect(groups).toHaveLength(2)
+    // 隧道组包含：文案 + NTag + NTooltip(tunnel_error)
+    expect(groups[1].children as VNode[]).toHaveLength(3)
+  })
 })

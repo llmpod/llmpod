@@ -4,6 +4,15 @@ import { request } from './request'
 /** 节点状态：online=在线 | offline=离线 | maintenance=维护 | busy=繁忙 | drained=已排空 */
 export type NodeStatus = 'online' | 'offline' | 'maintenance' | 'busy' | 'drained'
 
+/** 推理接入模式：direct=直连 | tunnel=隧道 */
+export type NodeNetworkMode = 'direct' | 'tunnel'
+
+/** 节点安装方式：docker | udocker | auto（交互自动选择） */
+export type NodeDeployer = 'docker' | 'udocker' | 'auto'
+
+/** 数据隧道状态：online=在线 | offline=断开 | unknown=未知 */
+export type NodeTunnelStatus = 'online' | 'offline' | 'unknown'
+
 /** 节点版本状态（比对基准是 manager 版本，后端已比较，前端只管渲染四态）：ok=同版 | outdated=落后 | newer=超前 | unknown=未上报 */
 export type NodeVersionStatus = 'ok' | 'outdated' | 'newer' | 'unknown'
 
@@ -37,10 +46,14 @@ export interface NodeData {
   id: string
   /** 所属集群ID */
   cluster_id: number
+  /** 推理接入模式：direct | tunnel（旧节点可能缺失，缺省按 direct 直连处理） */
+  network_mode?: NodeNetworkMode | null
   /** 节点主机名 */
   hostname: string
   /** 节点 IP 地址 */
   ip: string
+  /** 持有 ip 的物理网卡名（多机分布式通信 SOCKET_IFNAME 注入用；空=节点未上报） */
+  net_ifname?: string | null
   /** 备注（可空） */
   remark: string | null
   status: NodeStatus
@@ -52,10 +65,26 @@ export interface NodeData {
   cpu_arch: string | null
   /** 内存总量 GB（可空） */
   memory_gb: number | null
+  /** 节点上报的能力标签列表（如 docker_cleanup / udocker / udocker_uninstall / udocker_cleanup / udocker_purge） */
+  capabilities?: string[] | null
+  /** 允许该节点使用的能力标签列表 */
+  allowed_capabilities?: string[] | null
   created_at: string
   updated_at: string
   /** 所属集群名（派生字段，无关联时为 null） */
   cluster_name: string | null
+  /** 节点详情中的 udocker 关联部署 ID 列表（含已停止部署） */
+  udocker_deployments?: string[] | null
+  /** 节点控制 WebSocket 是否已连接：true=在线 | false=断开 | null=未知 */
+  control_online?: boolean | null
+  /** 最近一次升级结果说明（由节点升级回传装配） */
+  upgrade_message?: string | null
+  /** 数据隧道状态：online | offline | unknown（直连为空/不涉及） */
+  tunnel_status?: NodeTunnelStatus | null
+  /** 数据隧道地址配置或协议协商错误及处理建议 */
+  tunnel_error?: string | null
+  /** 网关最后观测数据隧道状态的 Unix 时间戳（秒） */
+  tunnel_observed_at?: number | null
   /** 节点运行的 llmpod 版本（null = 未上报/存量节点） */
   version: string | null
   /** 版本状态（比对基准是 manager 版本，前端不比较，直接渲染） */
@@ -112,41 +141,95 @@ export function updateNode(nodeId: string, data: UpdateNodePayload): Promise<Nod
   return request({ url: `/admin/nodes/${nodeId}/update`, method: 'POST', data })
 }
 
+/** 注销数据清理回执（对应后端 NodeCleanupReport） */
+export interface NodeCleanupReport {
+  /** 已删除的模型副本数 */
+  models_removed: number
+  /** 已保留的模型副本数 */
+  models_retained: number
+  /** 已删除的推理镜像数 */
+  images_removed: number
+  /** 已保留的推理镜像数 */
+  images_retained: number
+  /** 清理过程中的告警信息 */
+  warnings: string[]
+}
+
 /**
- * 注销回执（对应后端 NodeDeleteData）。成功返回即删除完成；
- * force 强制移除时 notified/cleaned 恒为 false（节点已离线，既不发自清理通知也等不到确认）。
+ * 注销回执（对应后端 NodeDeleteData）。
+ * deleted 表示管理端记录是否已删除；cleaned=false 表示机器上的卸载未确认；
+ * 请求清理时 cleanup 返回模型/镜像删除与保留计数及 warnings。
  */
 export interface NodeDeleteData {
   /** 节点ID */
   id: string
-  /** 删除是否生效（成功返回即已完成） */
+  /** 管理端节点记录是否已删除 */
   deleted: boolean
   /** 是否向在线节点下发过自清理通知（强制移除恒为 false） */
   notified: boolean
-  /** 节点是否确认自清理（离线节点/超时为 false） */
+  /** udocker 已回执卸载成功或 Docker 节点已断开控制连接（false 表示机器侧卸载未确认） */
   cleaned: boolean
+  /** 勾选数据清理时节点返回的实际结果（缺失/null 表示未收到清理回执） */
+  cleanup?: NodeCleanupReport | null
   /** 本次连带删除的部署ID；普通注销恒为空数组 */
   deleted_deployments: string[]
 }
 
-/** 注销节点参数：缺省即原来的注销行为 */
+/** 注销节点查询参数：普通注销不传清理参数；force 与清理参数互斥；delete_all 单独传 */
 export interface DeleteNodeOptions {
-  /** 强制移除：跳过「存在未停止的推理实例」守卫，级联删除该节点上的部署；仅离线节点生效 */
+  /** 强制移除：仅控制离线时可用，单独传 force=true；级联删除该节点上的部署 */
   force?: boolean
+  /** 删除当前节点下载且可确认归属的模型副本（需控制在线 + docker_cleanup/udocker_cleanup + platform:model:delete） */
+  delete_models?: boolean
+  /** 删除当前节点拉取且未使用的推理镜像（需控制在线 + docker_cleanup/udocker_cleanup） */
+  delete_images?: boolean
+  /** 清理全部节点数据，已包含模型和推理镜像（只传 delete_all=true；需控制在线 + docker_cleanup/udocker_purge + platform:model:delete） */
+  delete_all?: boolean
 }
 
+/** 普通/udocker 卸载最长等待 45s，前端超时留余量到 60s */
+export const DELETE_NODE_TIMEOUT_MS = 60_000
+/** 含数据清理时后端最长等待 150s，前端超时留余量到 165s */
+export const DELETE_NODE_CLEANUP_TIMEOUT_MS = 165_000
+
 /**
- * 注销节点（POST /api/v1/admin/nodes/{node_id}/delete?force=）。
- * 普通注销：在线节点先收 $node_decommission 自清理再删，节点带未停止实例时后端 409。
- * force=true：给机器报废/长期失联的节点用，不看实例状态直接删，并级联删除该节点上的部署；
- * 节点仍在线时后端 409（活着就该走普通注销，让节点清掉自己的容器与数据卷）。
+ * 注销节点（POST /api/v1/admin/nodes/{node_id}/delete）。
+ * 参数均为查询参数：
+ * - 普通注销：不传清理参数，保留模型和推理镜像；
+ * - force=true：仅控制离线时可用，单独传 force=true；
+ * - delete_all=true：只传 delete_all=true（已包含模型和推理镜像）；
+ * - delete_models=true / delete_images=true：可单独或同时授权。
  */
-export function deleteNode(nodeId: string, options?: DeleteNodeOptions): Promise<NodeDeleteData> {
+export function deleteNode(
+  nodeId: string,
+  options?: DeleteNodeOptions,
+  meta?: HttpRequestMeta,
+): Promise<NodeDeleteData> {
+  let params: Record<string, boolean> | undefined
+  let hasCleanup = false
+  if (options?.force) {
+    params = { force: true }
+  } else if (options?.delete_all) {
+    params = { delete_all: true }
+    hasCleanup = true
+  } else {
+    const next: Record<string, boolean> = {}
+    if (options?.delete_models) {
+      next.delete_models = true
+      hasCleanup = true
+    }
+    if (options?.delete_images) {
+      next.delete_images = true
+      hasCleanup = true
+    }
+    if (Object.keys(next).length > 0) params = next
+  }
   return request({
     url: `/admin/nodes/${nodeId}/delete`,
     method: 'POST',
-    // force 只在强制移除时带上：不带该参数与旧行为完全一致
-    params: options?.force ? { force: true } : undefined,
+    params,
+    timeout: hasCleanup ? DELETE_NODE_CLEANUP_TIMEOUT_MS : DELETE_NODE_TIMEOUT_MS,
+    ...(meta ? { meta } : {}),
   })
 }
 
@@ -173,19 +256,25 @@ export function upgradeNode(nodeId: string): Promise<NodeUpgradeItem> {
 export interface BootstrapTokenPayload {
   /** 目标集群 ID（必填，须存在且 active，否则 404） */
   cluster_id: number
+  /** 安装方式：docker | udocker | auto（提交 auto 允许首次安装时在终端选择 Docker 或 udocker；不传则沿用旧版 Docker 流程） */
+  deployer?: NodeDeployer
+  /** 推理接入模式：direct（直连，默认）| tunnel（隧道） */
+  network_mode?: NodeNetworkMode
+  /** 允许在交互安装时选择/切换直连或隧道 */
+  allow_mode_switch?: boolean
   /** 令牌有效期（秒），后端 clamp 到 [60, 86400]，缺省 28800（8h） */
   ttl?: number
-  /** 节点互联 IP（IPv4/IPv6；其他节点访问本机的地址，bridge 网络必填，host 网络留空自动探测） */
+  /** 节点间互通的 IPv4 地址；交互安装可在终端选择，无人值守安装必填；多机部署即使使用隧道也需要节点互通 */
   node_ip?: string
-  /** 节点容器名（缺省 llmpod-node，同机多节点时才需要改） */
+  /** 节点容器名（仅适用于 Docker；缺省 llmpod-node，同机多节点时才需要改） */
   container_name?: string
-  /** 节点数据卷：docker 具名卷或宿主绝对路径（节点身份持久化于此，重装复用；缺省 llmpod-node-data） */
+  /** 节点数据卷（仅适用于 Docker；docker 具名卷或宿主绝对路径，缺省 llmpod-node-data） */
   data_volume?: string
-  /** 宿主侧模型目录（大盘挂在别处时才需要填；容器内路径恒为 Manager 配置，留空与其对齐） */
+  /** 宿主侧模型目录（仅适用于 Docker；留空与 Manager 配置对齐） */
   model_host_dir?: string
-  /** 额外挂载列表，每条 src:dst[:mode]，最多 16 条不可重复（典型：Ascend NPU 驱动目录） */
+  /** 额外挂载列表（仅适用于 Docker；每条 src:dst[:mode]，最多 16 条不可重复） */
   extra_mounts?: string[]
-  /** 节点镜像 ref（私有 registry 时填全；缺省 llmpod:latest） */
+  /** 节点镜像 ref（仅适用于 Docker；缺省使用管理端当前版本） */
   image?: string
 }
 

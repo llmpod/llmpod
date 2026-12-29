@@ -1,15 +1,29 @@
 <script setup lang="ts">
-import { message, useConfirm } from '@repo/hooks'
+import { getActivePinia } from 'pinia'
+import { message, useConfirm, useDialog } from '@repo/hooks'
+import { useAuthStore } from '@/store/auth'
+import { PERM_NODE_DELETE, resolveDecommissionPermissions } from '../decommission'
 import {
   useStore,
   nodeStatusMap,
   nodeVersionStatusMap,
+  networkModeMap,
+  controlStateMap,
+  tunnelStateMap,
+  resolveNetworkMode,
+  resolveControlState,
+  resolveTunnelState,
+  isUdockerNode,
   formatDateTime,
+  formatUnixTimestamp,
   formatPercent,
   formatGbPair,
+  buildMaintenanceConfirmText,
+  buildUpgradeConfirmText,
   type ComputeNode,
   type NodeData,
 } from '../useStore'
+import NodeDecommissionDialog from './NodeDecommissionDialog.vue'
 
 const props = defineProps<{
   show: boolean
@@ -17,7 +31,8 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{ 'update:show': [value: boolean] }>()
 
-const { getDetail, toggleMaintenance, upgrade, remove, forceRemove } = useStore()
+const authStore = getActivePinia() ? useAuthStore() : null
+const { getDetail, toggleMaintenance, upgrade } = useStore()
 
 const innerShow = computed({
   get: () => props.show,
@@ -26,7 +41,7 @@ const innerShow = computed({
 
 const detail = ref<NodeData>()
 const loading = ref(false)
-/** 操作进行中(升级/维护模式切换/注销/强制移除),防止重复点击 */
+/** 操作进行中(升级/维护模式切换),防止重复点击 */
 const operating = ref(false)
 
 watch(
@@ -34,10 +49,20 @@ watch(
   async (visible) => {
     if (!visible || !props.node) return
     loading.value = true
-    detail.value = await getDetail(props.node.id)
-    loading.value = false
+    try {
+      detail.value = await getDetail(props.node.id)
+    }
+    finally {
+      loading.value = false
+    }
   },
 )
+
+const networkMode = computed(() => (detail.value ? resolveNetworkMode(detail.value) : 'direct'))
+const controlState = computed(() => resolveControlState(detail.value?.control_online))
+const tunnelState = computed(() => (detail.value ? resolveTunnelState(detail.value) : null))
+const installerLabel = computed(() => (detail.value && isUdockerNode(detail.value) ? 'udocker' : 'Docker'))
+const canDeleteNode = computed(() => resolveDecommissionPermissions(authStore?.userInfo).canDeleteNode)
 
 /** CPU 文案:核数 + 架构;空值显示 — */
 const cpuText = computed(() => {
@@ -80,9 +105,7 @@ async function onToggleMaintenance() {
   try {
     await useConfirm({
       title: entering ? '进入维护模式' : '退出维护模式',
-      content: entering
-        ? '确定将节点「' + detail.value.hostname + '」切换为维护模式吗?维护期间节点将停止调度新任务。'
-        : '确定将节点「' + detail.value.hostname + '」退出维护模式吗?退出后节点恢复参与调度。',
+      content: buildMaintenanceConfirmText(detail.value, entering),
       confirmText: entering ? '进入维护' : '退出维护',
       cancelText: '取消',
     })
@@ -103,17 +126,16 @@ async function onToggleMaintenance() {
 
 /**
  * 升级节点:二次确认后下发升级指令,完成后刷新详情。
- * 返回只代表指令送达 —— version_status 要等节点真正换版后才翻 ok(镜像预载 <30s,需拉取则分钟级),
- * 期间 status 全程 online 没有「升级中」态,故只提示下发结果,不阻塞、不展示进度条;
- * 节点侧失败(拉取失败/回滚/存量节点不支持)不在响应里,只落审计页($node_upgrade_result)。
+ * dispatched 仅表示指令是否下发；结果以 version_status、upgrade_message 和系统审计为准；
+ * 回滚后同一版本需手动重试。
  */
 async function onUpgrade() {
   if (!detail.value) return
-  const { id, hostname } = detail.value
+  const { id } = detail.value
   try {
     await useConfirm({
       title: '升级节点',
-      content: `确定将节点「${hostname}」升级到与管理端一致的版本吗?不影响已部署的推理服务。`,
+      content: buildUpgradeConfirmText(detail.value),
       confirmText: '升级',
       cancelText: '取消',
     })
@@ -125,8 +147,12 @@ async function onUpgrade() {
   try {
     const result = await upgrade(id)
     // reason 由后端给出中文原因,直接透出不改写
-    if (result.dispatched) message.success('升级指令已下发,版本状态稍后自动更新')
-    else message.warning(result.reason ?? '升级下发失败')
+    if (result.dispatched) {
+      message.success('升级指令已下发，请以版本状态、升级说明和系统审计为准')
+    }
+    else {
+      message.warning(result.reason ?? '升级下发失败')
+    }
     detail.value = await getDetail(id)
   }
   finally {
@@ -134,63 +160,26 @@ async function onUpgrade() {
   }
 }
 
-/** 离线节点才提供强制移除(在线节点必须走普通注销,由节点自己清容器与数据卷) */
-const canForceRemove = computed(() => detail.value?.status === 'offline')
-
 /**
- * 注销节点:唯一入口,强制移除是确认框里的勾选项而非独立按钮。
- * 在线节点:原样注销 —— 通知节点自清理后再删,带未停止实例时后端 409。
- * 离线节点(机器报废/长期失联):实例永远停在运行/崩溃态,不勾 force 会被「存在未停止的推理实例」
- * 永久拦死,故确认框内置必勾的「强制移除」;勾选后请求带 force=true,连带删除该节点上有实例的
- * 部署(含多机部署在其它节点上的分片),机器上的容器与数据卷无法触达需人工清理。
+ * 注销节点:打开自治注销弹窗（内部重新获取最新详情，按 control_online 与 capabilities
+ * 区分普通注销、清理模型/镜像、清理全部节点数据与离线强制移除）。
  */
-async function onRemove() {
-  if (!detail.value) return
-  const { id, hostname } = detail.value
-  const forceOption = canForceRemove.value
-  let checked: boolean | void
-  try {
-    checked = await useConfirm({
-      title: '注销节点',
-      area: 46,
-      content: forceOption
-        ? () =>
-            h('div', { class: 'flex flex-col gap-[.4rem]' }, [
-              h('div',{class: 'mb-[1rem]'}, `该节点「${hostname}」已离线，但节点上存在模型部署，暂无法注销`),
-            ])
-        : `确定注销节点「${hostname}」吗?节点记录及其 GPU 记录将被删除,不可恢复。`,
-      // 必勾:未勾选时确认按钮禁用,点不动「注销」
-      checkbox: forceOption
-        ? { label: '强制移除，可能导致数据残留（模型权重、相关部署）', required: true }
-        : undefined,
-      confirmText: '注销',
-      cancelText: '取消',
-    })
-  }
-  catch {
-    return
-  }
-  const forced = checked === true
-  operating.value = true
-  try {
-    if (forced) {
-      const result = await forceRemove(id)
-      const count = result.deleted_deployments?.length ?? 0
-      message.success(
-        count ? `已强制移除:${hostname},连带删除 ${count} 个部署` : `已强制移除:${hostname}`,
-      )
-      // 机器侧不可达:容器/数据卷与 source=node 的模型记录都要人工收尾
-      message.warning('机器上的容器与数据卷需人工清理;source=node 的模型需到模型页删除')
-    }
-    else {
-      await remove(id)
-      message.success(`已注销:${hostname}`)
-    }
-    innerShow.value = false
-  }
-  finally {
-    operating.value = false
-  }
+function onRemove() {
+  if (!detail.value || !canDeleteNode.value) return
+  useDialog({
+    title: '注销节点',
+    component: NodeDecommissionDialog,
+    area: 58,
+    btn: false,
+    dialogProps: { maskClosable: false },
+    props: {
+      nodeId: detail.value.id,
+      initialNode: detail.value,
+      onDeleted: () => {
+        innerShow.value = false
+      },
+    },
+  })
 }
 </script>
 
@@ -227,9 +216,9 @@ async function onRemove() {
                 {{ detail.ip }}
               </n-descriptions-item>
               <n-descriptions-item label="所属集群">
-                {{ detail.cluster_id }}
+                {{ detail.cluster_name ?? detail.cluster_id }}
               </n-descriptions-item>
-              <n-descriptions-item label="状态">
+              <n-descriptions-item label="节点状态">
                 <n-tag
                   size="small"
                   :type="(nodeStatusMap[detail.status] ?? { label: detail.status, type: 'default' }).type"
@@ -238,23 +227,81 @@ async function onRemove() {
                   {{ (nodeStatusMap[detail.status] ?? { label: detail.status, type: 'default' }).label }}
                 </n-tag>
               </n-descriptions-item>
-              <n-descriptions-item label="版本">
-                <span v-if="detail.version">
-                  <span class="tabular-nums">{{ detail.version }}</span>
-                  <n-tag
-                    v-if="detail.version_status !== 'ok'"
-                    size="small"
+              <n-descriptions-item label="安装方式">
+                <n-tag size="small" :type="installerLabel === 'udocker' ? 'info' : 'default'" :bordered="false">
+                  {{ installerLabel }}
+                </n-tag>
+              </n-descriptions-item>
+              <n-descriptions-item label="接入模式">
+                <n-tag
+                  size="small"
+                  :type="networkModeMap[networkMode].type"
+                  :bordered="false"
+                >
+                  {{ networkModeMap[networkMode].label }}
+                </n-tag>
+              </n-descriptions-item>
+              <n-descriptions-item label="控制连接">
+                <n-tag
+                  size="small"
+                  :type="controlStateMap[controlState].type"
+                  :bordered="false"
+                >
+                  {{ controlStateMap[controlState].label }}
+                </n-tag>
+              </n-descriptions-item>
+              <n-descriptions-item v-if="tunnelState !== null" label="数据隧道">
+                <div class="flex flex-col gap-[.4rem]">
+                  <div class="flex items-center gap-[.8rem]">
+                    <n-tag
+                      size="small"
+                      :type="tunnelStateMap[tunnelState].type"
+                      :bordered="false"
+                    >
+                      {{ tunnelStateMap[tunnelState].label }}
+                    </n-tag>
+                    <span
+                      v-if="detail.tunnel_observed_at != null"
+                      class="text-small text-secondary"
+                    >
+                      最近观测：{{ formatUnixTimestamp(detail.tunnel_observed_at) }}
+                    </span>
+                  </div>
+                  <n-alert
+                    v-if="detail.tunnel_error"
+                    type="error"
                     :bordered="false"
-                    :type="nodeVersionStatusMap[detail.version_status]?.type ?? 'default'"
-                    class="ml-[.4rem]"
+                    class="mt-[.2rem]"
                   >
-                    {{ nodeVersionStatusMap[detail.version_status]?.label ?? detail.version_status }}
-                  </n-tag>
-                </span>
-                <span
-                  v-else
-                  class="text-secondary"
-                >—</span>
+                    {{ detail.tunnel_error }}
+                  </n-alert>
+                </div>
+              </n-descriptions-item>
+              <n-descriptions-item label="版本">
+                <div class="flex flex-col gap-[.4rem]">
+                  <span v-if="detail.version">
+                    <span class="tabular-nums">{{ detail.version }}</span>
+                    <n-tag
+                      v-if="detail.version_status !== 'ok'"
+                      size="small"
+                      :bordered="false"
+                      :type="nodeVersionStatusMap[detail.version_status]?.type ?? 'default'"
+                      class="ml-[.4rem]"
+                    >
+                      {{ nodeVersionStatusMap[detail.version_status]?.label ?? detail.version_status }}
+                    </n-tag>
+                  </span>
+                  <span
+                    v-else
+                    class="text-secondary"
+                  >—</span>
+                  <div
+                    v-if="detail.upgrade_message"
+                    class="text-small text-secondary break-all"
+                  >
+                    最近升级说明：{{ detail.upgrade_message }}
+                  </div>
+                </div>
               </n-descriptions-item>
               <!-- 备注:暂无此功能,先隐藏
               <n-descriptions-item label="备注">
@@ -331,11 +378,13 @@ async function onRemove() {
               >
                 {{ detail.status === 'maintenance' ? '退出维护' : '维护模式' }}
               </n-button>
-              <!-- 强制移除不是独立按钮:离线节点在注销的二次确认里勾选,普通注销路径保持不变 -->
+              <!-- 注销节点：打开自治注销弹窗（内部重拉详情，区分普通注销/清理/离线强制移除） -->
               <n-button
                 tertiary
                 type="error"
                 :loading="operating"
+                :disabled="!canDeleteNode"
+                :title="canDeleteNode ? undefined : `缺少权限 ${PERM_NODE_DELETE}`"
                 @click="onRemove"
               >
                 注销节点
