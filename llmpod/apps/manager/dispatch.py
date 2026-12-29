@@ -27,7 +27,7 @@ from pydantic import BaseModel, Field
 
 from llmpod.config.settings import settings
 from llmpod.core.exceptions import Conflict, LLMPodError, NotFound
-from llmpod.core.node_cleanup import UDOCKER_CLEANUP, NodeCleanup, UninstallAck
+from llmpod.core.node_cleanup import NodeCleanup, UninstallAck
 from llmpod.db import get_db_context
 from llmpod.services import node_upgrade
 from llmpod.services.node_service import version_status_of
@@ -147,7 +147,9 @@ async def send_node_upgrade(
     return True, None
 
 
-async def uninstall_udocker_node(node_id: str, timeout: float, *, cleanup: NodeCleanup | None = None) -> UninstallAck:
+async def uninstall_node(
+    node_id: str, timeout: float, *, cleanup: NodeCleanup | None = None, docker: bool = False
+) -> UninstallAck:
     """只接受本次请求在原控制连接上返回的卸载结果。断连不能替代回执。"""
     _, node = _require_node(node_id)
     channel = node.channel
@@ -158,7 +160,7 @@ async def uninstall_udocker_node(node_id: str, timeout: float, *, cleanup: NodeC
     command: dict = {"request": request}
     if cleanup is not None:
         # 读库到下发期间节点可能已重连，必须按实际接收命令的连接复核。
-        if cleanup.node_id != node_id or UDOCKER_CLEANUP not in node.info.capabilities:
+        if cleanup.node_id != node_id or cleanup.required_capability(docker=docker) not in node.info.capabilities:
             raise Conflict("当前节点连接不支持注销时清理数据，请刷新节点后重试")
         command["cleanup"] = cleanup.model_dump(mode="json", exclude_defaults=True)
     result = asyncio.get_running_loop().create_future()
@@ -171,7 +173,11 @@ async def uninstall_udocker_node(node_id: str, timeout: float, *, cleanup: NodeC
     try:
         async with asyncio.timeout(timeout):
             await channel.send_notification("$node_decommission", command)
-            return await result
+            ack = await result
+            if docker and ack.cleaned:
+                # Docker 需要在删除自身容器前发回数据清理结果，再等待同一连接断开。
+                await channel.wait_closed()
+            return ack
     finally:
         channel.notification_handlers.pop(method, None)
 

@@ -210,7 +210,9 @@ class EnsureModelExecutor(Executor):
             )
             return
         # 已就位、手动预置及续传的目录都不能直接认领为本次下载产物。
-        if not dir_had_content and os.environ.get("LLMPOD_NATIVE_LAUNCHER") == "1":
+        if not dir_had_content and (
+            os.environ.get("LLMPOD_NATIVE_LAUNCHER") == "1" or os.environ.get("LLMPOD_NODE_CONTAINER_NAME")
+        ):
             await asyncio.to_thread(record_downloaded_model, task.node_id, payload, local_dir)
         await _report(TaskStatus.SUCCESS, 100, stage=EnsureModelStage.FINISHED, extra={"model_path": verified})
 

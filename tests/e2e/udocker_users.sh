@@ -32,6 +32,9 @@ async def main():
     async with _locked(work / "lock") as lock:
         if sys.argv[1] == "stop":
             await deployer._stop(work, 5)
+            # The probe used _launch directly, so it has no workload for remove().
+            (work / "run.json").unlink()
+            (work / "run.log").unlink()
         else:
             await deployer._launch(work, lock, [
                 sys.executable, "-I", "-m", "http.server", "8765", "--bind", "127.0.0.1", "--directory", "models"
@@ -225,10 +228,12 @@ expect_error 1 llmpod-node restart
 llmpod-node stop
 wait "$foreground" || test "$?" = 143
 expect_error 3 llmpod-node status
-if (( EUID == 1000 || EUID == 0 )); then
-    PATH="$dir/runtime/tools/bin:$PATH" LLMPOD_DEPLOYER_TYPE=udocker LLMPOD_MODEL_STORE_DIR="$dir/models" \
-        "${worker[@]}" runtime/python/bin/python3 -I -B /fixture/udocker_decommission.py || { tail -60 logs/node.log; exit 1; }
-fi
+decommission() {
+    PATH="$PWD/runtime/tools/bin:$PWD/bin:$PATH" LLMPOD_DEPLOYER_TYPE=udocker LLMPOD_MODEL_STORE_DIR="$PWD/models" \
+        "${worker[@]}" runtime/python/bin/python3 -I -B /fixture/udocker_decommission.py "$@" ||
+        { if [[ -f logs/node.log ]]; then tail -60 logs/node.log; fi; exit 1; }
+}
+if (( EUID == 1000 || EUID == 0 )); then decommission; fi
 if (( EUID == 1000 )); then
     # 旧版在线注销只清身份。即使 VERSION 与本次发布相同，也应替换残留的旧源码。
     mv data/node_id data/decommissioned
@@ -238,6 +243,18 @@ if (( EUID == 1000 )); then
     test ! -e src/llmpod/old-source && test ! -e data/decommissioned
     grep -Fx model models/test
     llmpod-node stop
+    # Use a fresh installation with no retained model or shared layer.
+    cd /
+    export HOME=/tmp/fresh-user
+    mkdir -p "$HOME"
+    export LLMPOD_HOME="$HOME/llmpod" PATH="$HOME/.local/bin:/fixture:/usr/bin:/bin"
+    bash < /fixture/install > /tmp/fresh-node.log
+    test -L "$HOME/.local/bin/llmpod-node"
+    cd "$LLMPOD_HOME"
+    bin/llmpod-node stop
+    decommission --fresh
+    cd /
+    test ! -e "$LLMPOD_HOME"
 fi
 if (( EUID == 0 )); then
     cd /

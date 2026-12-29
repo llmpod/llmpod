@@ -471,8 +471,8 @@ async def test_native_uninstall_ack_is_scoped_to_one_request(stub_node):
         )
 
     worker.on_notification("$node_decommission", receive)
-    assert not (await dispatch.uninstall_udocker_node(NODE_ID, 1)).cleaned
-    assert (await dispatch.uninstall_udocker_node(NODE_ID, 1)).cleaned
+    assert not (await dispatch.uninstall_node(NODE_ID, 1)).cleaned
+    assert (await dispatch.uninstall_node(NODE_ID, 1)).cleaned
     assert len(set(requests)) == 2
     assert "$node_decommission_ack" not in manager.notification_handlers
 
@@ -490,7 +490,7 @@ async def test_native_uninstall_ack_before_immediate_disconnect(stub_node, clean
         await worker.close()
 
     worker.on_notification("$node_decommission", receive)
-    assert (await dispatch.uninstall_udocker_node(NODE_ID, 1)).cleaned is cleaned
+    assert (await dispatch.uninstall_node(NODE_ID, 1)).cleaned is cleaned
     assert manager.closed
     assert "$node_decommission_ack" not in manager.notification_handlers
 
@@ -505,7 +505,7 @@ async def test_native_uninstall_disconnect_without_ack_is_not_success(stub_node)
 
     worker.on_notification("$node_decommission", receive)
     with pytest.raises(TimeoutError):
-        await dispatch.uninstall_udocker_node(NODE_ID, 0.1)
+        await dispatch.uninstall_node(NODE_ID, 0.1)
     assert manager.closed
     assert "$node_decommission_ack" not in manager.notification_handlers
 
@@ -518,7 +518,7 @@ async def test_uninstall_with_cleanup_requires_live_capability_and_reports_befor
     _, manager, worker, hub = stub_node
     cleanup = NodeCleanup(node_id=NODE_ID, model_dirs={7: "/data/models/m"}, images=True)
     with pytest.raises(Conflict):
-        await dispatch.uninstall_udocker_node(NODE_ID, 1, cleanup=cleanup)
+        await dispatch.uninstall_node(NODE_ID, 1, cleanup=cleanup)
     assert "$node_decommission_ack" not in manager.notification_handlers
     hub.get(NODE_ID).info.capabilities.append("udocker_cleanup")
     sent = []
@@ -530,7 +530,40 @@ async def test_uninstall_with_cleanup_requires_live_capability_and_reports_befor
         await worker.close()
 
     worker.on_notification("$node_decommission", receive)
-    ack = await dispatch.uninstall_udocker_node(NODE_ID, 1, cleanup=cleanup)
+    ack = await dispatch.uninstall_node(NODE_ID, 1, cleanup=cleanup)
     assert sent == [{"node_id": NODE_ID, "model_dirs": {"7": "/data/models/m"}, "images": True}]
     assert ack.cleaned and ack.cleanup.models_removed == 1 and ack.cleanup.images_retained == 2
     assert manager.closed
+
+
+@pytest.mark.parametrize("docker", [False, True])
+async def test_purge_requires_live_capability_and_docker_disconnect(stub_node, docker):
+    from llmpod.apps.manager import dispatch
+    from llmpod.core.exceptions import Conflict
+    from llmpod.core.node_cleanup import NodeCleanup
+
+    _, manager, worker, hub = stub_node
+    capabilities = hub.get(NODE_ID).info.capabilities
+    capabilities[:] = ["docker"] if docker else ["udocker", "udocker_cleanup"]
+    cleanup = NodeCleanup(node_id=NODE_ID, model_dirs={}, images=True, purge=True)
+    with pytest.raises(Conflict):
+        await dispatch.uninstall_node(NODE_ID, 1, cleanup=cleanup, docker=docker)
+    capabilities.append("docker_cleanup" if docker else "udocker_purge")
+    commands = []
+    ack_sent = asyncio.Event()
+
+    async def receive(params):
+        commands.append(params["cleanup"])
+        reply = {"request": params["request"], "cleaned": True, "cleanup": {}}
+        await worker.send_notification("$node_decommission_ack", reply)
+        ack_sent.set()
+
+    worker.on_notification("$node_decommission", receive)
+    task = asyncio.create_task(dispatch.uninstall_node(NODE_ID, 2, cleanup=cleanup, docker=docker))
+    await asyncio.wait_for(ack_sent.wait(), 1)
+    if docker:
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(asyncio.shield(task), 0.05)
+        await worker.close()
+    assert (await task).cleaned and manager.closed is docker
+    assert commands == [{"node_id": NODE_ID, "model_dirs": {}, "images": True, "purge": True}]

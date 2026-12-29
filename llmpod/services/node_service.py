@@ -11,7 +11,7 @@ from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from llmpod.core.exceptions import Conflict, NotFound
-from llmpod.core.node_cleanup import UDOCKER_CLEANUP, NodeCleanup, NodeCleanupReport
+from llmpod.core.node_cleanup import NodeCleanup, NodeCleanupReport
 from llmpod.apps.manager.deployment.constants import DeploymentStatus, NodeModelState
 from llmpod.config.enums import ModelSource
 from llmpod.models.instance import Instance
@@ -636,6 +636,7 @@ async def decommission_node(
     force: bool = False,
     delete_models: bool = False,
     delete_images: bool = False,
+    delete_all: bool = False,
 ) -> DecommissionResult:
     """注销节点：守卫 → 通知在线节点自清理（等 WS 断）→ 注销标记 → 级联删节点/GPU。
 
@@ -645,12 +646,9 @@ async def decommission_node(
       自愈循环里时不允许注销，先停止或迁移部署；已停实例不拦，其推理容器随节点
       自清理一并删除（配置在 manager 库，可重建）。
     - udocker 还需解除已停止部署及选卡引用。仅在在线节点返回本次卸载成功回执后删除。
-    - 在线 Docker 节点：发 ``$node_decommission``，node 侧自清理 = 起一次性旁路清理
-      容器后 rm -f 自己；旁路等容器消失后收尾：删本节点推理容器（label
-      node-id 圈定）+ 删具名数据卷（整卷；bind 挂载的宿主路径与模型目录
-      一律不碰）。重活放旁路是为了让 WS 尽快断开（本端等待窗只有 10s），
-      也因为容器 rm 自己后进程即被杀、死后的语句不可靠。等 WS 断开确认
-      （≤10s，超时也继续删）。
+    - 在线 Docker 节点由旁路容器回收本节点的推理容器和空闲具名数据卷。
+      默认等 WS 断开，超时仍移除记录。勾选清理时，节点先核对并清理授权的下载，
+      管理端等到清理回执和原连接断开后再移除记录。
     - 离线 Docker 节点：无法触达，容器/卷留在机器上需手动清理（docker rm +
       docker volume rm）。
     - 注销标记（7 天）：拦住残活旧身份的 $hello，防「删了又自动注册回来」；被
@@ -668,13 +666,13 @@ async def decommission_node(
 
     is_native = "udocker" in (node.capabilities or [])
     cleanup = None
-    if delete_models or delete_images:
+    if delete_models or delete_images or delete_all:
         if force:
             raise Conflict("离线强制移除无法清理机器上的数据")
-        if not is_native or UDOCKER_CLEANUP not in node.capabilities:
-            raise Conflict("当前节点不支持注销时清理数据，请升级 udocker 节点或取消勾选")
-        cleanup = NodeCleanup(node_id=node_id, images=delete_images)
-        if delete_models:
+        cleanup = NodeCleanup(node_id=node_id, images=delete_images or delete_all, purge=delete_all)
+        if cleanup.required_capability(docker=not is_native) not in (node.capabilities or []):
+            raise Conflict("当前节点不支持所选清理方式，请升级节点或取消勾选")
+        if delete_models or delete_all:
             cleanup.model_dirs, cleanup.protected_dirs = await _downloaded_model_dirs(db, node_id)
     if force:
         return await _force_remove_node(node, db)
@@ -703,14 +701,14 @@ async def decommission_node(
     # 在线 → 通知自清理，等 WS 断开（on_close 会把节点标 offline 并移出 hub）
     notified = cleaned = False
     report = None
-    if is_native:
+    if is_native or cleanup is not None:
         if not dispatch.node_online(node_id):
             raise Conflict("节点已离线，无法下发卸载指令，请恢复连接后再注销")
-        if not supports_uninstall:
+        if is_native and not supports_uninstall:
             raise Conflict("当前 udocker 节点不支持自动卸载，请先升级节点")
         try:
             timeout = _UDOCKER_CLEANUP_WAIT_SECONDS if cleanup else _UDOCKER_UNINSTALL_WAIT_SECONDS
-            ack = await dispatch.uninstall_udocker_node(node_id, timeout, cleanup=cleanup)
+            ack = await dispatch.uninstall_node(node_id, timeout, cleanup=cleanup, docker=not is_native)
         except Conflict:
             raise
         except Exception as exc:
@@ -741,7 +739,7 @@ async def decommission_node(
     await set_node_tombstone(node_id)
 
     # 与断连标离线串行，防止一边更新节点、一边先删 GPU 形成死锁。
-    if is_native:
+    if is_native or cleanup is not None:
         await db.execute(select(Node.id).where(Node.id == node_id).with_for_update())
         await db.execute(delete(NodeModel).where(NodeModel.node_id == node_id))
         await db.execute(delete(Task).where(Task.node_id == node_id))

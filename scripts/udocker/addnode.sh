@@ -58,6 +58,10 @@ paths() {
         else
             echo "保留模型和镜像，重新下载节点程序。"
         fi
+    elif [[ -f $root/data/decommissioned && ! -L $root/data/decommissioned &&
+            -f $root/data/launcher.lock && ! -L $root/data/launcher.lock && ! -L $root/data &&
+            ! -e $root/data/node_id && ! -e $root/src && ! -e $root/runtime ]]; then
+        echo "检测到已注销的安装，保留已有数据并重新登记节点。"
     elif [[ -d $root && ! -f $root/tmp/install/pending && ${LLMPOD_REFRESH_RUNTIME:-0} != 1 ]]; then
         if unfinished_install; then
             echo "检测到未完成的安装，将在 $root 重新下载安装包。"

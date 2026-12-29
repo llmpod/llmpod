@@ -243,7 +243,7 @@ def _docker_data_root(cli) -> str:
     return _DATA_ROOT
 
 
-def _self_container_id(cli) -> str | None:
+def self_container_id(cli) -> str | None:
     """本进程所在容器的 Id（64 hex）；读不出返回 None（非 docker 运行时 fail-open）。
 
     前缀优先用 daemon 实报 data-root（挪盘机器上默认前缀恒不匹配），识别不出再
@@ -376,7 +376,7 @@ class NodeUpgrader:
         if outcome is not None:
             await self._report(outcome)
 
-    async def self_destruct(self, detail: str = "") -> None:
+    async def self_destruct(self, detail: str = "", *, before_remove=None) -> None:
         """注销自清理：起旁路清理容器 → 清本地升级残留 → unlink 身份 → rm -f 自己。
 
         清单与分工（重活全部在旁路容器里做——本容器 rm 自己后进程随即被杀
@@ -410,15 +410,28 @@ class NodeUpgrader:
             os._exit(1)
         node_id = self._current_node_id()
         identity_backup = None
+        my_id = await asyncio.to_thread(self_container_id, cli)
+        if before_remove is not None:
+            # 额外清理需要精确定位当前安装。名字可能已被重装后的新容器占用。
+            if not my_id:
+                raise RuntimeError("无法确认当前 Docker 节点容器 ID")
+            me = await asyncio.to_thread(cli.containers.get, my_id)
+            if me.id != my_id or me.name != name or me.labels.get("llmpod.node") != "true":
+                raise RuntimeError("Docker 节点容器身份与安装信息不一致")
         try:
-            my_id = await asyncio.to_thread(_self_container_id, cli)
-            me = await asyncio.to_thread(cli.containers.get, my_id or name)
+            if before_remove is None:
+                me = await asyncio.to_thread(cli.containers.get, my_id or name)
             volume = self._data_volume_name(me)
-            await self._spawn_cleanup_sidecar(cli, name, node_id, volume, own_id=str(me.id))
+            started = await self._spawn_cleanup_sidecar(cli, name, node_id, volume, own_id=str(me.id))
             log.warning("自清理：rm -f %s（%s）", name, detail or "decommission")
             identity_backup = self._read_identity()
             self._purge_upgrade_residue()
             self._drop_identity()
+            if before_remove is not None:
+                try:
+                    await before_remove(started, volume)
+                except Exception:
+                    log.exception("清理回执发送失败，继续完成已接受的注销")
             await asyncio.to_thread(me.remove, force=True)
         except NotFound:
             # 容器已不在（外部删过/上一轮自清理删了容器但进程没死成）：推理容器
@@ -492,15 +505,14 @@ class NodeUpgrader:
         best_dest = ""
         best_name = ""
         for m in me.attrs.get("Mounts") or []:
-            if m.get("Type") != "volume":
-                continue
             dest = str(m.get("Destination", "")).rstrip("/")
             if dest and (dest == target or target.startswith(dest + "/")) and len(dest) > len(best_dest):
                 best_dest = dest
-                best_name = str(m.get("Name") or "")
+                # 必须由最内层挂载决定类型。/app/data 的 bind 会遮住 /app 上的卷。
+                best_name = str(m.get("Name") or "") if m.get("Type") == "volume" else ""
         return best_name
 
-    async def _spawn_cleanup_sidecar(self, cli, name: str, node_id: str, volume: str, own_id: str = "") -> None:
+    async def _spawn_cleanup_sidecar(self, cli, name: str, node_id: str, volume: str, own_id: str = "") -> bool:
         """起一次性旁路清理容器（脚本见 _CLEANUP_SCRIPT，分工见 self_destruct）。
 
         目标 Id 清单在**此刻**一次解析锁定（本进程还活着、名字归属明确）——旁路容器
@@ -516,12 +528,12 @@ class NodeUpgrader:
         image = os.environ.get(_IMAGE_ENV_KEY, "")
         if not image:
             log.warning("注销清理：缺 %s 无法起旁路容器，推理容器/数据卷请手动清理", _IMAGE_ENV_KEY)
-            return
+            return False
         try:
             await asyncio.to_thread(cli.images.get, image)
         except Exception:
             log.warning("注销清理：本地无镜像 %s，旁路容器起不来，请手动清理", image)
-            return
+            return False
         ids: list[str] = []
         for ref in (own_id, name, f"{name}-old"):
             if not ref:
@@ -530,6 +542,16 @@ class NodeUpgrader:
                 holder = await asyncio.to_thread(cli.containers.get, ref)
             except Exception:
                 continue  # 该名字此刻无人认领（或 docker 查不到），交 label 清扫兜底
+            if str(holder.id) != own_id:
+                # 同名或 -old 后缀不足以认领其他容器。只回收同一安装、同一数据卷的升级残留。
+                config = holder.attrs.get("Config") or {}
+                if (
+                    not volume
+                    or self._data_volume_name(holder) != volume
+                    or (config.get("Labels") or {}).get("llmpod.node") != "true"
+                    or f"LLMPOD_NODE_CONTAINER_NAME={name}" not in (config.get("Env") or [])
+                ):
+                    continue
             if str(holder.id) not in ids:
                 ids.append(str(holder.id))
         script = _CLEANUP_SCRIPT % {
@@ -555,8 +577,10 @@ class NodeUpgrader:
                 name,
                 f"与数据卷 {volume}" if volume else "（bind 数据目录，不删卷）",
             )
+            return True
         except Exception as e:
             log.warning("注销旁路清理容器启动失败：%s（推理容器/卷请手动清理）", e)
+            return False
 
     # ---- 升级主流程 ----
 
@@ -595,7 +619,7 @@ class NodeUpgrader:
         # 自己活在 -old 名下）更不能建议 docker rm，那删掉的是活节点
         stale = await _get_or_none(cli, old_name)
         if stale is not None:
-            my_id = await asyncio.to_thread(_self_container_id, cli)
+            my_id = await asyncio.to_thread(self_container_id, cli)
             if stale.status != "running":
                 await asyncio.to_thread(stale.remove, force=True)
                 log.info("已清理残留的已停 %s", old_name)
@@ -976,7 +1000,7 @@ class NodeUpgrader:
         except Exception:
             log.exception("残活前任自检：docker 不可用（fail-open，按正常逻辑继续）")
             return
-        my_id = await asyncio.to_thread(_self_container_id, cli)
+        my_id = await asyncio.to_thread(self_container_id, cli)
         if not name or my_id is None:
             return
         try:
@@ -1060,7 +1084,7 @@ class NodeUpgrader:
         except Exception:
             log.exception("启动恢复：docker 不可用，保留状态文件下次启动再试")
             return True
-        my_id = await asyncio.to_thread(_self_container_id, cli)
+        my_id = await asyncio.to_thread(self_container_id, cli)
         me_old = await _get_or_none(cli, f"{name}-old")
         me_named = await _get_or_none(cli, name)
         if not ((me_old is not None and me_old.id == my_id) or (me_named is not None and me_named.id == my_id)):

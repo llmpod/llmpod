@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import time
 from collections.abc import Iterator
 from contextlib import asynccontextmanager, suppress
@@ -786,11 +787,18 @@ class DockerDeployer(Deployer):
         """
         log.info("pull_image: %s", image)
 
+        pull = None
+        if os.environ.get("LLMPOD_NODE_CONTAINER_NAME"):
+            from llmpod.apps.node.ops.docker_cleanup import ImagePull
+
+            pull = await asyncio.to_thread(ImagePull.begin, image)
         layers: dict[str, tuple[int, int]] = {}
         known_blobs: dict[str, int] | None = None
         # 流消费/错误识别/落盘复核/迭代器关闭统一在 iter_pull_chunks（拉取流的
         # 正确性契约见其 docstring），本方法只做进度聚合与收尾补报
         async for chunk in iter_pull_chunks(image, cancel_event):
+            if pull is not None and isinstance(chunk, dict):
+                pull.observe(chunk)
             if on_progress is None:
                 continue
             # 并行探测的清单惰性衔接：首个完成态 chunk 到来时取一次（此后固定）。
@@ -814,6 +822,8 @@ class DockerDeployer(Deployer):
                 final = max(done, total, entry.unique_total)
                 if final > 0:
                     await on_progress(final, final)
+        if pull is not None:
+            await asyncio.to_thread(pull.record, image)
         log.info("pull_image complete: %s", image)
 
     async def image_exists(self, image: str) -> bool:

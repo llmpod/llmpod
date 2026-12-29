@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tarfile
 from unittest.mock import AsyncMock, patch
 
@@ -21,9 +22,9 @@ from llmpod.tunnel.schemas import MANIFEST_FILE_NAME, DeploySpec
 from llmpod.utils.docker_naming import LABEL_MANAGED, LABEL_NODE_ID
 
 
-def local_image(repo):
+def local_image(repo, tag="v1"):
     """Build a tiny image from the fixture container without a registry or Docker socket."""
-    image = repo / "repos/test/reader/v1"
+    image = repo / "repos/test/reader" / tag
     image.mkdir(parents=True)
     (image / "TAG").touch()
     (image / "v2").touch()
@@ -57,7 +58,7 @@ async def wait_for(predicate):
         await asyncio.sleep(0.1)
 
 
-async def prepare_downloads(deployer, node_id):
+async def prepare_downloads(deployer, node_id, *, shared=True):
     async def offline_model(payload, secrets, directory, report, cancel_event):
         directory.mkdir(exist_ok=True)
         (directory / "config.json").write_text("{}")
@@ -75,13 +76,17 @@ async def prepare_downloads(deployer, node_id):
     with patch.dict(os.environ, LLMPOD_HOME=os.getcwd(), LLMPOD_NATIVE_LAUNCHER="1"):
         await executor.execute(task, None, AsyncMock(), asyncio.Event())
     assert Path("data/downloaded-model-7.json").exists()
-    Path("models/owned/notes").write_text("keep")
-    # Stand in for registry traffic with a local tag. The real udocker rmi must preserve the shared layers.
+    if shared:
+        Path("models/owned/notes").write_text("keep")
+    # Stand in for registry traffic. Keep the actual ownership tracking and udocker rmi.
     cli = deployer._cli
 
     async def offline_pull(command, image, **kwargs):
         assert command == "pull"
-        await cli("tag", "test/reader:v1", image)
+        if shared:
+            await cli("tag", "test/reader:v1", image)
+        else:
+            local_image(deployer.repo, "download")
 
     with patch.object(deployer, "_cli", offline_pull):
         await deployer.pull_image("test/reader:download")
@@ -178,9 +183,97 @@ async def main():
         print("WS decommission and fresh registration OK")
 
 
+async def purge(*, fresh):
+    home = Path.cwd()
+    dedicated = Path("bin/.dedicated").is_file()
+    identity = Path("data/node_id")
+    node_id = "fresh" if fresh else identity.read_text().strip()
+    sockets = asyncio.Queue()
+
+    async def manager(ws):
+        await sockets.put(ws)
+        await ws.wait_closed()
+
+    async def register(new_id, *, new):
+        ws = await sockets.get()
+        hello = json.loads(await ws.recv())
+        assert hello["method"] == "$hello"
+        params = hello["params"]
+        assert "udocker_purge" in params["info"]["capabilities"]
+        if new:
+            assert not params.get("node_id") and params["bootstrap_token"]
+        else:
+            assert params["node_id"] == new_id
+        await ws.send(json.dumps({"method": "$register_ack", "params": {"node_id": new_id}}))
+        await wait_for(lambda: identity.exists() and identity.read_text().strip() == new_id)
+        return ws
+
+    async with websockets.serve(manager, "127.0.0.1", 18765):
+        url = "ws://127.0.0.1:18765/ws/node"
+        env = Path(".env")
+        if fresh:
+            assert not identity.exists() and not dedicated
+            env.write_text(env.read_text().replace("ws://127.0.0.1:1/ws/node", url))
+        subprocess.run(["llmpod-node", "start"], check=True)
+        ws = await register(node_id, new=fresh)
+        models = {}
+        if fresh:
+            deployer = UDockerDeployer(repo_dir="udocker", exec_mode="P2")
+            await prepare_downloads(deployer, node_id, shared=False)
+            models["7"] = "/data/models/owned"
+        command = {
+            "request": "test-purge",
+            "cleanup": {"node_id": node_id, "model_dirs": models, "images": True, "purge": True},
+        }
+        await ws.send(json.dumps({"method": "$node_decommission", "params": command}))
+        async for frame in ws:
+            message = json.loads(frame)
+            if message.get("method") == "$node_decommission_ack":
+                ack = message["params"]
+                assert ack["request"] == command["request"] and ack["cleaned"] is True, ack
+                report = NodeCleanupReport.model_validate(ack["cleanup"])
+                break
+        else:
+            raise AssertionError("WS closed before the purge acknowledgement")
+        await ws.wait_closed()
+        # The background guardian writes its final state after the worker sends the ACK.
+        if fresh:
+            assert report == NodeCleanupReport(models_removed=1, images_removed=1), report
+            await wait_for(lambda: not home.exists())
+            assert not (Path.home() / ".local/bin/llmpod-node").is_symlink()
+            print("Purge removed downloaded model, image, guardian and install directory", flush=True)
+            return
+
+        assert report.warnings, report
+        await wait_for(lambda: not Path("data/guardian.json").exists() and not Path("data/node.sock").exists())
+        assert Path("data/decommissioned").is_file() and Path("data/launcher.lock").is_file()
+        assert not env.exists() and not identity.exists()
+        assert not Path("logs/node.log").exists(), report
+        assert not Path("udocker/lib/VERSION").exists(), report
+        assert Path("models/owned/notes").read_text() == "keep"
+        assert Path("models/test").read_text().strip() == "model"
+        assert Path("udocker/repos/test/reader/v1/manifest").is_file()
+        if dedicated:
+            assert Path("bin/llmpod-node").stat().st_uid == 0
+        else:
+            assert not Path("bin").exists()
+        script = Path("/fixture/install").read_text().replace("ws://127.0.0.1:1/ws/node", url)
+        subprocess.run(["bash"], input=script, text=True, check=True, env=os.environ | {"LLMPOD_HOME": str(home)})
+        await register("after-purge", new=True)
+        assert not Path("data/decommissioned").exists()
+        assert Path("udocker/lib/VERSION").stat().st_size
+        assert Path("models/owned/notes").read_text() == "keep"
+        await asyncio.to_thread(subprocess.run, ["llmpod-node", "stop"], check=True)
+        print("Purge preserved user data and allowed fresh registration", flush=True)
+
+
 async def run():
+    fresh = sys.argv[1:] == ["--fresh"]
+    if not fresh:
+        async with asyncio.timeout(35):
+            await main()
     async with asyncio.timeout(35):
-        await main()
+        await purge(fresh=fresh)
 
 
 if __name__ == "__main__":

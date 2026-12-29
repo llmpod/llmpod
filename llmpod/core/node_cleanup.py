@@ -3,6 +3,8 @@
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 UDOCKER_CLEANUP = "udocker_cleanup"
+UDOCKER_PURGE = "udocker_purge"
+DOCKER_CLEANUP = "docker_cleanup"
 
 
 class NodeCleanup(BaseModel):
@@ -14,6 +16,12 @@ class NodeCleanup(BaseModel):
     model_dirs: dict[int, str] | None = None
     protected_dirs: list[str] = Field(default_factory=list)
     images: StrictBool = False
+    purge: StrictBool = False
+
+    def required_capability(self, *, docker: bool) -> str:
+        if docker:
+            return DOCKER_CLEANUP
+        return UDOCKER_PURGE if self.purge else UDOCKER_CLEANUP
 
 
 class NodeCleanupReport(BaseModel):

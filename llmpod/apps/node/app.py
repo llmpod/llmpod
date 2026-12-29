@@ -52,7 +52,7 @@ async def _finish_decommission(
     report = None
     if os.environ.get("LLMPOD_NATIVE_LAUNCHER") == "1":
         from llmpod.apps.node.native_launcher import Installation
-        from llmpod.apps.node.native_retire import cleanup_downloads, uninstall_programs
+        from llmpod.apps.node.native_retire import cleanup_downloads, purge_installation, uninstall_programs
 
         install = Installation(Path(os.environ["LLMPOD_HOME"]))
         if id_path != install.data / "node_id" or Path(__file__).resolve() != install.src / "llmpod/apps/node/app.py":
@@ -62,6 +62,8 @@ async def _finish_decommission(
         await asyncio.to_thread(uninstall_programs, install)
     completed = pending.replace(id_path.with_name("decommissioned"))
     completed.write_text("")
+    if cleanup is not None and cleanup.purge and report is not None:
+        await asyncio.to_thread(purge_installation, install, report)
     log.info("已注销节点 %s，%s。请使用新添加节点命令重新登记。", node_id, report or "保留模型和镜像层")
     return report
 
@@ -184,13 +186,6 @@ async def main():
 
     async def _on_decommission(params: dict) -> None:
         nonlocal decommissioned
-        if "cleanup" in params and native is None:
-            log.warning("当前节点不支持注销时清理数据，已拒绝注销")
-            return
-        if upgrader is not None:
-            await data_link.suspend()
-            await upgrader.self_destruct("decommission")
-            return
         if decommissioned or checking_install.locked():
             return
         channel = client.channel
@@ -204,18 +199,52 @@ async def main():
                 )
 
         cleanup = None
+        if "cleanup" in params:
+            try:
+                cleanup = NodeCleanup.model_validate(params["cleanup"])
+                if not request or cleanup.node_id != client.node_id:
+                    raise ValueError("清理请求缺少请求标识或节点身份不一致")
+                if cleanup.purge and (not cleanup.images or cleanup.model_dirs is None):
+                    raise ValueError("清理全部数据缺少模型或镜像授权")
+                if node_agent.has_inflight_tasks or switching:
+                    raise RuntimeError("仍有任务或升级正在执行，暂缓清理")
+                if upgrader is None and native is None:
+                    raise RuntimeError("当前节点不支持注销时清理数据")
+            except (ValueError, RuntimeError):
+                log.exception("清理请求检查失败，保留节点")
+                await acknowledge(False)
+                return
+        if upgrader is not None:
+            if cleanup is None:
+                await data_link.suspend()
+                await upgrader.self_destruct("decommission")
+                return
+            if (
+                upgrader.busy
+                or not os.environ.get("LLMPOD_NODE_CONTAINER_NAME")
+                or not os.environ.get("LLMPOD_NODE_IMAGE")
+            ):
+                await acknowledge(False)
+                return
+            decommissioned = True
+            try:
+                await finish_cleanup(_retire_docker(cleanup, acknowledge))
+            except Exception:
+                log.exception("Docker 注销清理未完成")
+                await acknowledge(False)
+            finally:
+                main_task.cancel()
+            return
         if native is not None:
             from llmpod.apps.node.native_retire import check_installation
 
             try:
                 async with checking_install:
                     await asyncio.to_thread(check_installation, native.install)
-                    if "cleanup" in params:
-                        cleanup = NodeCleanup.model_validate(params["cleanup"])
-                        if not request or cleanup.node_id != client.node_id:
-                            raise ValueError("清理请求缺少请求标识或节点身份不一致")
-                        if node_agent.has_inflight_tasks or native.busy:
-                            raise RuntimeError("仍有任务或升级正在执行，暂缓清理")
+                    # 准备升级包时 busy 仍为 False，取消协程也停不下写暂存目录的下载线程。
+                    staging = native.task is not None and not native.task.done()
+                    if cleanup is not None and (node_agent.has_inflight_tasks or native.busy or staging):
+                        raise RuntimeError("仍有任务或升级正在执行，暂缓清理")
                 if switching:
                     await acknowledge(False)
                     return
@@ -235,6 +264,23 @@ async def main():
             await acknowledge(False)
         finally:
             main_task.cancel()
+
+    async def _retire_docker(cleanup: NodeCleanup, acknowledge) -> None:
+        from llmpod.apps.node.ops.docker_cleanup import cleanup_docker_downloads
+
+        await data_link.stop()
+        await background_tasks.stop()
+        await node_agent.suspend_for_upgrade()
+        report = await cleanup_docker_downloads(cleanup)
+
+        async def before_remove(sidecar_started: bool, volume: str) -> None:
+            if not sidecar_started:
+                report.warnings.append("容器清理任务未能启动，请检查节点上的推理容器和数据卷")
+            if cleanup.purge and not volume:
+                report.warnings.append("宿主机挂载的数据目录已保留")
+            await acknowledge(True, report)
+
+        await upgrader.self_destruct("decommission", before_remove=before_remove)
 
     async def _retire_native(cleanup: NodeCleanup | None) -> NodeCleanupReport | None:
         await data_link.stop()

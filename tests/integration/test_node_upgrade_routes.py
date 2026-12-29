@@ -230,7 +230,7 @@ class TestDeleteEndpoint:
         )
         tombstone = AsyncMock()
         monkeypatch.setattr(dispatch, "node_online", lambda nid: outcome != "offline")
-        monkeypatch.setattr(dispatch, "uninstall_udocker_node", send)
+        monkeypatch.setattr(dispatch, "uninstall_node", send)
         monkeypatch.setattr(node_service, "set_node_tombstone", tombstone)
         response = await client.post("/api/v1/admin/nodes/n1/delete")
         if outcome == "success":
@@ -271,7 +271,7 @@ class TestDeleteEndpoint:
         report = NodeCleanupReport(models_removed=int(models), images_retained=int(images))
         send = AsyncMock(return_value=UninstallAck(cleaned=True, cleanup=report))
         monkeypatch.setattr(dispatch, "node_online", lambda nid: True)
-        monkeypatch.setattr(dispatch, "uninstall_udocker_node", send)
+        monkeypatch.setattr(dispatch, "uninstall_node", send)
         monkeypatch.setattr(node_service, "set_node_tombstone", AsyncMock())
         response = await client.post(
             "/api/v1/admin/nodes/n1/delete", params={"delete_models": models, "delete_images": images}
@@ -301,7 +301,7 @@ class TestDeleteEndpoint:
         _setup(client, session, monkeypatch)
         send = AsyncMock(return_value=UninstallAck(cleaned=True))
         tombstone = AsyncMock()
-        monkeypatch.setattr(dispatch, "uninstall_udocker_node", send)
+        monkeypatch.setattr(dispatch, "uninstall_node", send)
         monkeypatch.setattr(dispatch, "node_online", lambda nid: case not in ("offline", "force"))
         monkeypatch.setattr(node_service, "set_node_tombstone", tombstone)
         response = await client.post(
@@ -311,7 +311,52 @@ class TestDeleteEndpoint:
         tombstone.assert_not_awaited()
         assert send.await_count == int(case == "no_report")
 
-    async def test_model_cleanup_needs_model_delete_permission(self, client, monkeypatch):
+    @pytest.mark.parametrize("docker", [True, False])
+    async def test_delete_all_requests_downloads_and_installation(self, client, monkeypatch, docker):
+        from llmpod.apps.manager import dispatch
+        from llmpod.services import node_service
+
+        session = FakeSession()
+        node = session.preload(_node())
+        node.capabilities = (
+            ["docker", "docker_cleanup"]
+            if docker
+            else ["udocker", "udocker_uninstall", "udocker_cleanup", "udocker_purge"]
+        )
+        session.preload(Model(id=3, source="hf"))
+        session.preload(NodeModel(model_id=3, node_id="n1", status="present", local_dir="/store/m"))
+        _setup(client, session, monkeypatch)
+        report = NodeCleanupReport(models_removed=1, warnings=["已保留外部目录"])
+        send = AsyncMock(return_value=UninstallAck(cleaned=True, cleanup=report))
+        monkeypatch.setattr(dispatch, "node_online", lambda nid: True)
+        monkeypatch.setattr(dispatch, "uninstall_node", send)
+        monkeypatch.setattr(node_service, "set_node_tombstone", AsyncMock())
+        response = await client.post("/api/v1/admin/nodes/n1/delete?delete_all=true")
+        assert response.status_code == 200, response.text
+        assert response.json()["data"]["cleanup"] == report.model_dump()
+        command = send.await_args.kwargs
+        assert command["docker"] is docker
+        assert command["cleanup"].purge and command["cleanup"].images
+        assert command["cleanup"].model_dirs == {3: "/store/m"}
+        assert not session.all(Node)
+
+    @pytest.mark.parametrize("caps", [["docker"], ["udocker", "udocker_uninstall", "udocker_cleanup"]])
+    async def test_legacy_node_does_not_receive_delete_all(self, client, monkeypatch, caps):
+        from llmpod.apps.manager import dispatch
+
+        session = FakeSession()
+        node = session.preload(_node())
+        node.capabilities = caps
+        _setup(client, session, monkeypatch)
+        send = AsyncMock()
+        monkeypatch.setattr(dispatch, "node_online", lambda nid: True)
+        monkeypatch.setattr(dispatch, "uninstall_node", send)
+        response = await client.post("/api/v1/admin/nodes/n1/delete?delete_all=true")
+        assert response.status_code == 409 and session.all(Node) == [node]
+        send.assert_not_awaited()
+
+    @pytest.mark.parametrize("option", ["delete_models", "delete_all"])
+    async def test_model_cleanup_needs_model_delete_permission(self, client, monkeypatch, option):
         from llmpod.apps.webserver.auth import deps
 
         _setup(client, FakeSession(), monkeypatch)
@@ -321,7 +366,7 @@ class TestDeleteEndpoint:
             return resource == "node"
 
         monkeypatch.setattr(deps, "user_has_permission", authorized)
-        response = await client.post("/api/v1/admin/nodes/n1/delete?delete_models=true")
+        response = await client.post("/api/v1/admin/nodes/n1/delete", params={option: True})
         assert response.status_code == 403 and "model" in response.text
 
     async def test_delete_not_found(self, client: AsyncClient):

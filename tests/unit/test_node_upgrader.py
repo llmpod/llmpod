@@ -312,7 +312,7 @@ class TestPrecheck:
         me = cli.add(FakeContainer("llmpod-node-old", status="running", cid=_MY_ID))
         cli.add(FakeContainer("llmpod-node", cid=_HOLDER_ID))  # 接管者占住原名
         u, _ = _make_upgrader(env, agent, cli, monkeypatch)
-        monkeypatch.setattr(up, "_self_container_id", lambda cli=None: _MY_ID)
+        monkeypatch.setattr(up, "self_container_id", lambda cli=None: _MY_ID)
         out = await u._dance("99.0.0", "reg.local/a:1")
         assert out.result == "not_supported"
         assert "restart" in (out.detail or "")
@@ -954,8 +954,8 @@ _HOLDER_ID = "b" * 64
 
 
 def _wire_self_id(monkeypatch, my_id: str | None) -> None:
-    """把 _self_container_id 固定为指定 Id（boot 恢复/自检的身份判定都用它）。"""
-    monkeypatch.setattr(up, "_self_container_id", lambda cli=None: my_id)
+    """把 self_container_id 固定为指定 Id（boot 恢复/自检的身份判定都用它）。"""
+    monkeypatch.setattr(up, "self_container_id", lambda cli=None: my_id)
 
 
 class TestRetireIfSuperseded:
@@ -964,7 +964,7 @@ class TestRetireIfSuperseded:
     @staticmethod
     def _wire(monkeypatch, cli, my_id=_MY_ID):
         monkeypatch.setattr(up, "get_docker_client", lambda: cli)
-        monkeypatch.setattr(up, "_self_container_id", lambda cli=None: my_id)
+        monkeypatch.setattr(up, "self_container_id", lambda cli=None: my_id)
 
     async def test_superseded_by_running_holder_self_removes(self, env, monkeypatch, no_exit):
         """名下 running 持有者 Id ≠ 本进程 → 按自身 Id rm -f 自己（不碰接管者）。"""
@@ -1027,7 +1027,7 @@ class TestRetireIfSuperseded:
         def _boom():
             raise RuntimeError("docker down")
 
-        monkeypatch.setattr(up, "_self_container_id", lambda: _MY_ID)
+        monkeypatch.setattr(up, "self_container_id", lambda: _MY_ID)
         monkeypatch.setattr(up, "get_docker_client", _boom)
         u = up.NodeUpgrader(env["settings"])
         await u.retire_if_superseded()
@@ -1309,6 +1309,10 @@ class TestSelfDestruct:
         cli.images_local.add("reg/llmpod:9.9.9")
         stale_old = FakeContainer("llmpod-node-old", status="exited")
         me = cli.add(FakeContainer("llmpod-node"))
+        stale_old.attrs["Config"]["Labels"]["llmpod.node"] = "true"
+        stale_old.attrs["Config"]["Env"].append("LLMPOD_NODE_CONTAINER_NAME=llmpod-node")
+        for container in (me, stale_old):
+            container.attrs["Mounts"] = [{"Type": "volume", "Name": "node-data", "Destination": str(env["data"])}]
         cli.add(stale_old)
         monkeypatch.setenv(up._IMAGE_ENV_KEY, "reg/llmpod:9.9.9")
         monkeypatch.setattr(up, "get_docker_client", lambda: cli)
@@ -1324,6 +1328,47 @@ class TestSelfDestruct:
         monkeypatch.setattr(docker_pkg, "from_env", lambda: cli, raising=True)
         exec(compile(record["entrypoint"][2], "sidecar", "exec"), {})
         assert stale_old.removed is True
+
+    async def test_cleanup_ack_before_self_removal_and_unrelated_old_is_safe(self, env, no_exit, monkeypatch):
+        cli = FakeDockerClient()
+        cli.images_local.add("reg/llmpod:9.9.9")
+        me = cli.add(FakeContainer("llmpod-node"))
+        me.labels = {"llmpod.node": "true"}
+        monkeypatch.setattr(up, "self_container_id", lambda _: me.id)
+        other = cli.add(FakeContainer("llmpod-node-old", status="exited"))
+        me.attrs["Mounts"] = [{"Type": "volume", "Name": "node-data", "Destination": str(env["data"])}]
+        monkeypatch.setenv(up._IMAGE_ENV_KEY, "reg/llmpod:9.9.9")
+        monkeypatch.setattr(up, "get_docker_client", lambda: cli)
+        observed = []
+
+        async def before_remove(started, volume):
+            observed.append((started, volume, me.removed))
+
+        with pytest.raises(SystemExit):
+            await self._upgrader(env, env["data"] / "node_id", "n").self_destruct(before_remove=before_remove)
+        assert observed == [(True, "node-data", False)]
+        assert me.removed
+        self._run_sidecar_script(cli, cli.created[0], monkeypatch)
+        assert not other.removed
+
+    @pytest.mark.parametrize("reason", ["missing_id", "wrong_name", "missing_label"])
+    async def test_optional_cleanup_does_not_fall_back_to_container_name(self, env, no_exit, monkeypatch, reason):
+        cli = FakeDockerClient()
+        me = cli.add(FakeContainer("llmpod-node", cid="self"))
+        me.labels = {} if reason == "missing_label" else {"llmpod.node": "true"}
+        if reason == "wrong_name":
+            me.rename("llmpod-node-old")
+            cli.add(FakeContainer("llmpod-node", cid="replacement"))
+        monkeypatch.setattr(up, "get_docker_client", lambda: cli)
+        monkeypatch.setattr(up, "self_container_id", lambda _: None if reason == "missing_id" else me.id)
+        identity = env["data"] / "node_id"
+        identity.write_text("n")
+        before_remove = AsyncMock()
+        with pytest.raises(RuntimeError, match="容器"):
+            await self._upgrader(env, identity).self_destruct(before_remove=before_remove)
+        before_remove.assert_not_awaited()
+        assert not cli.created and all(not c.removed for c in cli.all_containers)
+        assert identity.read_text() == "n"
 
     async def test_self_destruct_clears_upgrade_residue(self, env, no_exit, monkeypatch):
         """注销作废身份时连数据卷里的升级残留一起清——防同机重装复用数据卷时，
@@ -1369,6 +1414,15 @@ class TestDataVolumeName:
         me = FakeContainer("llmpod-node")
         me.attrs["Mounts"] = [{"Type": "volume", "Name": "llmpod-node-data", "Destination": str(env["data"].resolve())}]
         assert self._upgrader(env)._data_volume_name(me) == "llmpod-node-data"
+
+    @pytest.mark.parametrize("reverse", [True, False])
+    def test_nested_bind_does_not_authorize_deleting_parent_volume(self, env, reverse):
+        mounts = [
+            {"Type": "volume", "Name": "shared", "Destination": str(env["data"].parent)},
+            {"Type": "bind", "Source": "/mnt/node", "Destination": str(env["data"])},
+        ]
+        me = FakeContainer("llmpod-node", mounts=mounts[::-1] if reverse else mounts)
+        assert self._upgrader(env)._data_volume_name(me) == ""
 
 
 class TestDanceCancelled:

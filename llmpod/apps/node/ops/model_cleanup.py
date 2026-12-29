@@ -1,4 +1,4 @@
-"""只回收当前 udocker 节点在专用模型目录内下载、且仍与下载记录一致的文件。"""
+"""只回收当前节点下载且仍与本机记录一致的模型文件。"""
 
 from collections import Counter
 from contextlib import contextmanager, suppress
@@ -18,19 +18,30 @@ log = logging.getLogger(__name__)
 
 
 def _paths(home: Path, model_id: int, local_dir: str) -> tuple[Path, Path]:
-    root = home / "models"
-    if not home.is_absolute() or home == home.parent or Path(settings.model_store_dir).expanduser() != root:
+    if type(model_id) is not int or model_id <= 0 or not home.is_absolute() or home == home.parent:
+        raise ValueError("模型或安装目录无效")
+    root = Path(settings.model_store_dir).expanduser()
+    deployer = settings.deployer_type.strip().lower()
+    if deployer == "docker":
+        # Docker 安装脚本把宿主模型目录挂入集群路径。清理前由节点复核挂载和独占性。
+        if (
+            not root.is_absolute()
+            or root == root.parent
+            or Path(settings.node_id_file).absolute() != home / "data/node_id"
+        ):
+            raise ValueError("Docker 节点目录无效")
+        relative = Path(local_dir).relative_to(root)
+    elif deployer == "udocker" and root == home / "models" and not root.is_mount():
+        relative = Path(local_dir).relative_to(settings.udocker_model_root)
+    else:
         raise ValueError("不是本节点专用的模型目录")
-    if type(model_id) is not int or model_id <= 0 or settings.deployer_type.strip().lower() != "udocker":
-        raise ValueError("模型或部署类型无效")
-    relative = Path(local_dir).relative_to(settings.udocker_model_root)
     directory = Path(model_host_path(local_dir, settings))
     if not relative.parts or ".." in relative.parts or directory != root / relative:
         raise ValueError("模型目录映射不一致")
     record = home / "data" / f"downloaded-model-{model_id}.json"
     if directory.resolve() != directory or record.resolve() != record:
         raise ValueError("模型或下载记录路径含符号链接")
-    if root.is_mount() or directory.is_mount():
+    if directory.is_mount():
         raise ValueError("模型目录是挂载点")
     return directory, record
 
@@ -61,7 +72,10 @@ def _snapshot(directory: Path, node_id: str, model_id: int, local_dir: str) -> d
     device = directory.stat().st_dev
     if any(signature[0] != device for signature in files.values()):
         raise ValueError("模型目录下存在其他文件系统")
-    return {"node_id": node_id, "model_id": model_id, "local_dir": local_dir, "files": files}
+    snapshot = {"node_id": node_id, "model_id": model_id, "local_dir": local_dir, "files": files}
+    if settings.deployer_type.strip().lower() == "docker":
+        snapshot["docker_model_root"] = settings.model_host_store_dir or settings.model_store_dir
+    return snapshot
 
 
 def record_downloaded_model(node_id: str, payload: EnsureModelPayload, directory: Path) -> None:
@@ -69,7 +83,13 @@ def record_downloaded_model(node_id: str, payload: EnsureModelPayload, directory
     if ModelSource.is_node_source(payload.source):
         return
     try:
-        home = Path(os.environ["LLMPOD_HOME"])
+        if settings.deployer_type.strip().lower() == "docker":
+            identity = Path(settings.node_id_file).absolute()
+            if not os.environ.get("LLMPOD_NODE_CONTAINER_NAME") or identity.read_text().strip() != node_id:
+                return
+            home = identity.parent.parent
+        else:
+            home = Path(os.environ["LLMPOD_HOME"])
         target, record = _paths(home, payload.model_id, payload.local_dir)
         if target != directory:
             return
@@ -153,7 +173,10 @@ def remove_downloaded_models(
                 raise ValueError("目录与其他模型重叠")
             if not directory.exists():
                 continue
-            _signature(record.lstat())
+            info = record.lstat()
+            _signature(info)
+            if info.st_mode & 0o077:
+                raise ValueError("下载记录非节点私有文件")
             saved = json.loads(record.read_bytes())
             snapshot = _snapshot(directory, node_id, model_id, local_dir)
             if saved != snapshot:

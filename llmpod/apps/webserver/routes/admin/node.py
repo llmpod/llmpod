@@ -299,8 +299,9 @@ async def delete_node(
         False,
         description="强制移除：跳过未停止实例的守卫，连同该节点上的部署一并删除；仅对离线节点生效",
     ),
-    delete_models: bool = Query(False, description="一并删除当前 udocker 节点下载且可确认归属的模型副本"),
-    delete_images: bool = Query(False, description="一并删除当前 udocker 节点拉取且未使用的推理镜像"),
+    delete_models: bool = Query(False, description="删除当前节点下载且可确认归属的模型副本"),
+    delete_images: bool = Query(False, description="删除当前节点拉取且未使用的推理镜像"),
+    delete_all: bool = Query(False, description="清理本节点的安装数据、可确认归属的模型和推理镜像"),
     db: AsyncSession = Depends(get_db),
     user: SessionData = Depends(get_current_user),
 ):
@@ -308,9 +309,8 @@ async def delete_node(
 
     守卫与编排见 ``services.node_service.decommission_node``：节点带活跃负载时
     硬禁删。udocker 节点还需先解除所有关联部署，并等待在线卸载成功回执。
-    在线 Docker 节点发 ``$node_decommission``（node 侧 rm -f 自己 + 删本节点
-    推理容器 + 回收具名数据卷）等 WS 断开（≤10s）；写 Redis 注销标记拦残活容器
-    重连。挂载进来的宿主路径（模型目录、extra_mounts）不连带删。
+    在线 Docker 节点移除自身容器、本节点的推理容器和空闲的专用数据卷。
+    勾选清理数据时还需等待清理回执。仅删除可确认归属的下载副本，保留宿主机挂载目录。
 
     ``force=true`` = 强制移除，给机器报废/过期这类再也回不来的节点用：报废机器上的
     实例永远停在运行/崩溃态，正常路径等于永久锁死这条记录。这条路径的语义是：
@@ -324,9 +324,11 @@ async def delete_node(
     强制移除后残留在机器上的容器与数据卷无法触达，需人工清理；节点身份由注销标记
     拦住，不会自动注册回来。审计行以 ``force=true`` 参数留痕。
     """
-    if delete_models:
+    if delete_models or delete_all:
         await require_permission(MODEL_DELETE, audit=False)(user=user, db=db)
-    result = await decommission_node(node_id, db, force=force, delete_models=delete_models, delete_images=delete_images)
+    result = await decommission_node(
+        node_id, db, force=force, delete_models=delete_models, delete_images=delete_images, delete_all=delete_all
+    )
     return success(
         NodeDeleteData(
             id=node_id,
