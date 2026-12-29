@@ -17,6 +17,7 @@ import time
 
 from llmpod.apps.node.native_state import load_rollbacks
 from llmpod.config.settings import settings
+from llmpod.core.node_cleanup import UDOCKER_CLEANUP
 from llmpod.tunnel.schemas.system import NodeReport, SystemInfo
 
 log = logging.getLogger("llmpod.apps.node.collectors.system")
@@ -111,7 +112,7 @@ def collect_node_info() -> NodeReport:
     gpu_info = collect_gpu_info()
     capabilities = [settings.deployer_type.strip().lower() or "docker", "shell", "inference"]
     if capabilities[0] == "udocker" and os.environ.get("LLMPOD_NATIVE_LAUNCHER") == "1":
-        capabilities.append("udocker_uninstall")
+        capabilities.extend(("udocker_uninstall", UDOCKER_CLEANUP))
     return NodeReport(
         **sys_info.model_dump(),
         gpus=gpu_info,

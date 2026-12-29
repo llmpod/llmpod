@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 import shutil
 from pathlib import Path, PurePosixPath
@@ -28,6 +29,7 @@ from typing import Awaitable, Callable
 
 from llmpod.apps.node.executors.base import Executor, ReconcileResult, ReportFn, parse_payload
 from llmpod.apps.node.models import LocalTask
+from llmpod.apps.node.ops.model_cleanup import record_downloaded_model
 from llmpod.apps.node.ops.model_dir import model_host_path
 from llmpod.tunnel.schemas import MANIFEST_FILE_NAME, EnsureModelPayload
 from llmpod.config.settings import settings
@@ -207,6 +209,9 @@ class EnsureModelExecutor(Executor):
                 message="下载后 verify 失败（主模型或配套文件缺失/不符合 source_kind）",
             )
             return
+        # 已就位、手动预置及续传的目录都不能直接认领为本次下载产物。
+        if not dir_had_content and os.environ.get("LLMPOD_NATIVE_LAUNCHER") == "1":
+            await asyncio.to_thread(record_downloaded_model, task.node_id, payload, local_dir)
         await _report(TaskStatus.SUCCESS, 100, stage=EnsureModelStage.FINISHED, extra={"model_path": verified})
 
     async def reconcile(self, task: LocalTask) -> ReconcileResult | None:

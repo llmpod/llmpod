@@ -16,6 +16,7 @@ from llmpod.core.async_cleanup import finish_cleanup
 from llmpod.core.exceptions import ConfigError
 from llmpod.core.logging import setup_logging
 from llmpod.core.node_auth import read_node_token
+from llmpod.core.node_cleanup import NodeCleanup, NodeCleanupReport, UninstallAck
 from llmpod.core.taskwatch import BackgroundTaskManager
 from llmpod.tunnel import TunnelClient
 from llmpod.tunnel.core.registry import ServiceRegistry
@@ -26,12 +27,16 @@ from llmpod.apps.node.deployers.udocker import UDockerDeployer
 log = logging.getLogger("llmpod.apps.node")
 
 
-async def _finish_decommission(deployer: UDockerDeployer, store, id_path: Path) -> None:
+async def _finish_decommission(
+    deployer: UDockerDeployer, store, id_path: Path, cleanup: NodeCleanup | None = None
+) -> NodeCleanupReport | None:
     """A pending marker blocks reconnect and makes interrupted cleanup retryable."""
     from llmpod.utils.docker_naming import LABEL_MANAGED, LABEL_NODE_ID
 
     pending = id_path.with_name("decommission-pending")
     node_id = pending.read_text().strip()
+    if cleanup and cleanup.node_id != node_id:
+        raise ValueError("清理请求与节点身份不一致")
     id_path.unlink(missing_ok=True)
     for instance in await deployer.list(label_filter=[f"{LABEL_MANAGED}=true"], all=True):
         owner = instance.labels.get(LABEL_NODE_ID)
@@ -44,17 +49,21 @@ async def _finish_decommission(deployer: UDockerDeployer, store, id_path: Path) 
         await store.forget_node(node_id)
     finally:
         await store.close()
+    report = None
     if os.environ.get("LLMPOD_NATIVE_LAUNCHER") == "1":
         from llmpod.apps.node.native_launcher import Installation
-        from llmpod.apps.node.native_retire import uninstall_programs
+        from llmpod.apps.node.native_retire import cleanup_downloads, uninstall_programs
 
         install = Installation(Path(os.environ["LLMPOD_HOME"]))
         if id_path != install.data / "node_id" or Path(__file__).resolve() != install.src / "llmpod/apps/node/app.py":
             raise RuntimeError("节点身份或源码不属于当前安装目录")
+        if cleanup is not None:
+            report = await cleanup_downloads(install, deployer, cleanup)
         await asyncio.to_thread(uninstall_programs, install)
     completed = pending.replace(id_path.with_name("decommissioned"))
     completed.write_text("")
-    log.info("已注销节点 %s，保留模型和镜像层。请使用新添加节点命令重新登记。", node_id)
+    log.info("已注销节点 %s，%s。请使用新添加节点命令重新登记。", node_id, report or "保留模型和镜像层")
+    return report
 
 
 def _registration_credentials() -> tuple[Path, str]:
@@ -175,6 +184,9 @@ async def main():
 
     async def _on_decommission(params: dict) -> None:
         nonlocal decommissioned
+        if "cleanup" in params and native is None:
+            log.warning("当前节点不支持注销时清理数据，已拒绝注销")
+            return
         if upgrader is not None:
             await data_link.suspend()
             await upgrader.self_destruct("decommission")
@@ -184,16 +196,26 @@ async def main():
         channel = client.channel
         request = params.get("request")
 
-        async def acknowledge(ok: bool) -> None:
+        async def acknowledge(ok: bool, report: NodeCleanupReport | None = None) -> None:
             if request and channel is not None and not channel.closed:
-                await channel.send_notification("$node_decommission_ack", {"request": request, "cleaned": ok})
+                ack = UninstallAck(cleaned=ok, cleanup=report)
+                await channel.send_notification(
+                    "$node_decommission_ack", {"request": request, **ack.model_dump(exclude_none=True)}
+                )
 
+        cleanup = None
         if native is not None:
             from llmpod.apps.node.native_retire import check_installation
 
             try:
                 async with checking_install:
                     await asyncio.to_thread(check_installation, native.install)
+                    if "cleanup" in params:
+                        cleanup = NodeCleanup.model_validate(params["cleanup"])
+                        if not request or cleanup.node_id != client.node_id:
+                            raise ValueError("清理请求缺少请求标识或节点身份不一致")
+                        if node_agent.has_inflight_tasks or native.busy:
+                            raise RuntimeError("仍有任务或升级正在执行，暂缓清理")
                 if switching:
                     await acknowledge(False)
                     return
@@ -206,15 +228,15 @@ async def main():
         decommissioned = True
         try:
             # 保持控制连接直到程序清理完成。断连时也要完成已接受的本地注销。
-            await finish_cleanup(_retire_native())
-            await acknowledge(True)
+            report = await finish_cleanup(_retire_native(cleanup))
+            await acknowledge(True, report)
         except Exception:
             log.exception("udocker 注销清理未完成")
             await acknowledge(False)
         finally:
             main_task.cancel()
 
-    async def _retire_native() -> None:
+    async def _retire_native(cleanup: NodeCleanup | None) -> NodeCleanupReport | None:
         await data_link.stop()
         await background_tasks.stop()
         if native is not None:
@@ -226,7 +248,7 @@ async def main():
             native.install.request.unlink(missing_ok=True)
             native.install.result.unlink(missing_ok=True)
         await node_agent.suspend_for_upgrade()
-        await _finish_decommission(udocker, task_store, id_path)
+        return await _finish_decommission(udocker, task_store, id_path, cleanup)
 
     async def _confirm_upgrade(params: dict):
         if native is not None:
@@ -244,7 +266,8 @@ async def main():
             if upgrader is not None:
                 await upgrader.self_destruct(f"register_nack: {reason}")
             else:
-                await _on_decommission(params)
+                # 注销标记仅允许清除旧身份，不能授权删除缓存。
+                await _on_decommission({})
             return
         log.error("注册被拒：%s，稍后重连重试", reason)
 
@@ -260,7 +283,10 @@ async def main():
 
     registry.register(
         TaskServiceImpl(
-            node_agent, upgrade_busy=lambda: bool((upgrader and upgrader.busy) or (native and native.busy))
+            node_agent,
+            upgrade_busy=lambda: bool(
+                decommissioned or checking_install.locked() or (upgrader and upgrader.busy) or (native and native.busy)
+            ),
         ),
         "TaskService",
     )

@@ -26,7 +26,8 @@ import llmpod
 from pydantic import BaseModel, Field
 
 from llmpod.config.settings import settings
-from llmpod.core.exceptions import LLMPodError, NotFound
+from llmpod.core.exceptions import Conflict, LLMPodError, NotFound
+from llmpod.core.node_cleanup import UDOCKER_CLEANUP, NodeCleanup, UninstallAck
 from llmpod.db import get_db_context
 from llmpod.services import node_upgrade
 from llmpod.services.node_service import version_status_of
@@ -146,7 +147,7 @@ async def send_node_upgrade(
     return True, None
 
 
-async def uninstall_udocker_node(node_id: str, timeout: float) -> bool:
+async def uninstall_udocker_node(node_id: str, timeout: float, *, cleanup: NodeCleanup | None = None) -> UninstallAck:
     """只接受本次请求在原控制连接上返回的卸载结果。断连不能替代回执。"""
     _, node = _require_node(node_id)
     channel = node.channel
@@ -154,16 +155,22 @@ async def uninstall_udocker_node(node_id: str, timeout: float) -> bool:
     if method in channel.notification_handlers:
         raise LLMPodError("节点正在注销")
     request = uuid4().hex
+    command: dict = {"request": request}
+    if cleanup is not None:
+        # 读库到下发期间节点可能已重连，必须按实际接收命令的连接复核。
+        if cleanup.node_id != node_id or UDOCKER_CLEANUP not in node.info.capabilities:
+            raise Conflict("当前节点连接不支持注销时清理数据，请刷新节点后重试")
+        command["cleanup"] = cleanup.model_dump(mode="json", exclude_defaults=True)
     result = asyncio.get_running_loop().create_future()
 
     async def received(params):
         if params.get("request") == request and not result.done():
-            result.set_result(params.get("cleaned") is True)
+            result.set_result(UninstallAck.model_validate(params))
 
     channel.on_notification(method, received)
     try:
         async with asyncio.timeout(timeout):
-            await channel.send_notification("$node_decommission", {"request": request})
+            await channel.send_notification("$node_decommission", command)
             return await result
     finally:
         channel.notification_handlers.pop(method, None)

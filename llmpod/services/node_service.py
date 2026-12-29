@@ -11,8 +11,11 @@ from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from llmpod.core.exceptions import Conflict, NotFound
-from llmpod.apps.manager.deployment.constants import DeploymentStatus
+from llmpod.core.node_cleanup import UDOCKER_CLEANUP, NodeCleanup, NodeCleanupReport
+from llmpod.apps.manager.deployment.constants import DeploymentStatus, NodeModelState
+from llmpod.config.enums import ModelSource
 from llmpod.models.instance import Instance
+from llmpod.models.model import Model
 from llmpod.models.model_deployment import ModelDeployment
 from llmpod.models.node import Node
 from llmpod.models.node_upgrade import NodeUpgrade
@@ -286,7 +289,8 @@ def _tunnel_in_maintenance(node: Node) -> bool:
 
 async def mark_node_offline(node_id: str, db: AsyncSession):
     """将节点及其 GPU 标记为离线。"""
-    stmt = select(Node).where(Node.id == node_id)
+    # 卸载回执后立即断连时，与删除流程按相同顺序锁定节点再操作 GPU。
+    stmt = select(Node).where(Node.id == node_id).with_for_update()
     result = await db.execute(stmt)
     node = result.scalar_one_or_none()
     if node and not _tunnel_in_maintenance(node):
@@ -546,6 +550,7 @@ _ACTIVE_INSTANCE_STATUSES = (
 # Docker 等待控制连接断开，udocker 必须收到卸载完成回执。
 _DECOMMISSION_WAIT_SECONDS = 10.0
 _UDOCKER_UNINSTALL_WAIT_SECONDS = 45.0
+_UDOCKER_CLEANUP_WAIT_SECONDS = 150.0
 
 # 强制移除时等在途部署协程退出的上限（秒）：取消事件已置位，deploy 在 staging 循环
 # 里下一个检查点就会退出；节点离线时 RPC 也不会真发包，等不到就继续删。
@@ -558,6 +563,7 @@ class DecommissionResult(NamedTuple):
     notified: bool
     cleaned: bool
     deleted_deployments: list[str]
+    cleanup: NodeCleanupReport | None = None
 
 
 async def node_tombstone_hit(node_id: str) -> bool:
@@ -603,7 +609,34 @@ async def udocker_deployments(db: AsyncSession, node: Node) -> list[str]:
     return sorted(names)
 
 
-async def decommission_node(node_id: str, db: AsyncSession, *, force: bool = False) -> DecommissionResult:
+async def _downloaded_model_dirs(db: AsyncSession, node_id: str) -> tuple[dict[int, str], list[str]]:
+    """仅授权本节点已就位的下载副本。导入路径可能用宿主机地址，由节点映射后检查重叠。"""
+    rows = list((await db.execute(select(NodeModel).where(NodeModel.node_id == node_id))).scalars())
+    if not rows:
+        return {}, []
+    query = select(Model.id, Model.source).where(Model.id.in_([row.model_id for row in rows]))
+    sources = dict((await db.execute(query)).all())
+    downloads = {}
+    protected = []
+    for row in rows:
+        if not row.local_dir:
+            continue
+        source = sources.get(row.model_id)
+        if row.status == NodeModelState.PRESENT and source and not ModelSource.is_node_source(source):
+            downloads[row.model_id] = row.local_dir
+        else:
+            protected.append(row.local_dir)
+    return downloads, protected
+
+
+async def decommission_node(
+    node_id: str,
+    db: AsyncSession,
+    *,
+    force: bool = False,
+    delete_models: bool = False,
+    delete_images: bool = False,
+) -> DecommissionResult:
     """注销节点：守卫 → 通知在线节点自清理（等 WS 断）→ 注销标记 → 级联删节点/GPU。
 
     注销语义声明：
@@ -633,10 +666,19 @@ async def decommission_node(node_id: str, db: AsyncSession, *, force: bool = Fal
     if node is None:
         raise NotFound("Node", node_id)
 
+    is_native = "udocker" in (node.capabilities or [])
+    cleanup = None
+    if delete_models or delete_images:
+        if force:
+            raise Conflict("离线强制移除无法清理机器上的数据")
+        if not is_native or UDOCKER_CLEANUP not in node.capabilities:
+            raise Conflict("当前节点不支持注销时清理数据，请升级 udocker 节点或取消勾选")
+        cleanup = NodeCleanup(node_id=node_id, images=delete_images)
+        if delete_models:
+            cleanup.model_dirs, cleanup.protected_dirs = await _downloaded_model_dirs(db, node_id)
     if force:
         return await _force_remove_node(node, db)
 
-    is_native = "udocker" in (node.capabilities or [])
     deployments = await udocker_deployments(db, node)
     if deployments:
         raise Conflict(f"节点仍关联部署「{'、'.join(deployments)}」，请先删除或迁移部署后再注销")
@@ -660,19 +702,26 @@ async def decommission_node(node_id: str, db: AsyncSession, *, force: bool = Fal
 
     # 在线 → 通知自清理，等 WS 断开（on_close 会把节点标 offline 并移出 hub）
     notified = cleaned = False
+    report = None
     if is_native:
         if not dispatch.node_online(node_id):
             raise Conflict("节点已离线，无法下发卸载指令，请恢复连接后再注销")
         if not supports_uninstall:
             raise Conflict("当前 udocker 节点不支持自动卸载，请先升级节点")
         try:
-            cleaned = await dispatch.uninstall_udocker_node(node_id, _UDOCKER_UNINSTALL_WAIT_SECONDS)
+            timeout = _UDOCKER_CLEANUP_WAIT_SECONDS if cleanup else _UDOCKER_UNINSTALL_WAIT_SECONDS
+            ack = await dispatch.uninstall_udocker_node(node_id, timeout, cleanup=cleanup)
+        except Conflict:
+            raise
         except Exception as exc:
             log.warning("未收到节点 %s 的卸载回执", node_id, exc_info=True)
             raise Conflict("未收到卸载完成回执，已保留节点记录，请核实机器上的程序目录") from exc
-        if not cleaned:
+        if not ack.cleaned:
             raise Conflict("节点卸载失败，已保留节点记录，请检查节点日志和程序目录")
-        notified = True
+        if cleanup and ack.cleanup is None:
+            raise Conflict("未收到数据清理结果，已保留节点记录，请核实机器上的数据")
+        report = ack.cleanup
+        notified = cleaned = True
     elif dispatch.node_online(node_id):
         try:
             await dispatch.send_node_decommission(node_id)
@@ -691,13 +740,18 @@ async def decommission_node(node_id: str, db: AsyncSession, *, force: bool = Fal
     # 注销标记：自清理失败/老容器残活时拦住 $hello（防「删了又自动注册回来」）
     await set_node_tombstone(node_id)
 
+    # 与断连标离线串行，防止一边更新节点、一边先删 GPU 形成死锁。
+    if is_native:
+        await db.execute(select(Node.id).where(Node.id == node_id).with_for_update())
+        await db.execute(delete(NodeModel).where(NodeModel.node_id == node_id))
+        await db.execute(delete(Task).where(Task.node_id == node_id))
     # 级联清理该节点的 GPU 记录（逻辑外键，无 DB 级联）
     await db.execute(delete(Gpu).where(Gpu.node_id == node_id))
     await db.execute(delete(NodeUpgrade).where(NodeUpgrade.node_id == node_id))
     await db.delete(node)
     await db.flush()
     await db.commit()
-    return DecommissionResult(notified=notified, cleaned=cleaned, deleted_deployments=[])
+    return DecommissionResult(notified=notified, cleaned=cleaned, deleted_deployments=[], cleanup=report)
 
 
 async def _force_remove_node(node: Node, db: AsyncSession) -> DecommissionResult:

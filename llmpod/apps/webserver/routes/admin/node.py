@@ -24,12 +24,13 @@ from llmpod.apps.webserver.utils.bootstrap_token import mint_bootstrap_token, bo
 from llmpod.apps.webserver.schemas import Result, success
 from llmpod.core.advertise import manager_http_origin
 from llmpod.core.exceptions import ConfigError, LLMPodValidationError, NotFound
+from llmpod.core.node_cleanup import NodeCleanupReport
 from llmpod.db import get_db
 from llmpod.models.node import Node
 from llmpod.apps.webserver.schemas.response import PaginatedResponse
 from llmpod.apps.webserver.schemas.out_models import NodeDetailOut
 from llmpod.config.constants import NodeStatus
-from llmpod.permission.permissions import NODE_BOOTSTRAP, NODE_DELETE, NODE_READ, NODE_UPDATE
+from llmpod.permission.permissions import MODEL_DELETE, NODE_BOOTSTRAP, NODE_DELETE, NODE_READ, NODE_UPDATE
 from llmpod.services.audit_service import audit_action
 from llmpod.services.node_service import (
     decommission_node,
@@ -129,7 +130,8 @@ class NodeDeleteData(BaseModel):
     id: str = Field(..., description="被注销节点ID（Manager 分配的 UUID）")
     deleted: bool = Field(True, description="删除是否生效")
     notified: bool = Field(False, description="是否向在线节点下发过自清理通知（$node_decommission）")
-    cleaned: bool = Field(False, description="节点是否确认自清理（WS 已断开）；离线节点/超时为 False")
+    cleaned: bool = Field(False, description="udocker 已回执卸载成功或 Docker 节点已断开控制连接")
+    cleanup: NodeCleanupReport | None = Field(None, description="勾选数据清理时节点返回的实际结果")
     deleted_deployments: list[str] = Field(
         default_factory=list, description="强制移除时连带删除的部署ID（正常注销恒为空列表）"
     )
@@ -286,6 +288,7 @@ async def upgrade_nodes_batch(
 @router.post(
     "/{node_id}/delete",
     response_model=Result[NodeDeleteData],
+    response_model_exclude_none=True,
     summary="注销节点",
     dependencies=[Depends(require_permission(NODE_DELETE))],
 )
@@ -296,6 +299,8 @@ async def delete_node(
         False,
         description="强制移除：跳过未停止实例的守卫，连同该节点上的部署一并删除；仅对离线节点生效",
     ),
+    delete_models: bool = Query(False, description="一并删除当前 udocker 节点下载且可确认归属的模型副本"),
+    delete_images: bool = Query(False, description="一并删除当前 udocker 节点拉取且未使用的推理镜像"),
     db: AsyncSession = Depends(get_db),
     user: SessionData = Depends(get_current_user),
 ):
@@ -319,12 +324,15 @@ async def delete_node(
     强制移除后残留在机器上的容器与数据卷无法触达，需人工清理；节点身份由注销标记
     拦住，不会自动注册回来。审计行以 ``force=true`` 参数留痕。
     """
-    result = await decommission_node(node_id, db, force=force)
+    if delete_models:
+        await require_permission(MODEL_DELETE, audit=False)(user=user, db=db)
+    result = await decommission_node(node_id, db, force=force, delete_models=delete_models, delete_images=delete_images)
     return success(
         NodeDeleteData(
             id=node_id,
             notified=result.notified,
             cleaned=result.cleaned,
+            cleanup=result.cleanup,
             deleted_deployments=result.deleted_deployments,
         )
     )

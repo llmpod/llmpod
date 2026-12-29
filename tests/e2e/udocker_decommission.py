@@ -8,12 +8,16 @@ import os
 from pathlib import Path
 import subprocess
 import tarfile
+from unittest.mock import AsyncMock, patch
 
 import websockets
 
 from llmpod.apps.node.deployers.udocker import UDockerDeployer
+from llmpod.apps.node.executors.ensure_model import EnsureModelExecutor
+from llmpod.apps.node.models import LocalTask
 from llmpod.apps.node.native_state import runtime_arch
-from llmpod.tunnel.schemas import DeploySpec
+from llmpod.core.node_cleanup import NodeCleanupReport
+from llmpod.tunnel.schemas import MANIFEST_FILE_NAME, DeploySpec
 from llmpod.utils.docker_naming import LABEL_MANAGED, LABEL_NODE_ID
 
 
@@ -28,7 +32,7 @@ def local_image(repo):
         digest = "sha256:" + hashlib.sha256(content).hexdigest()
         path = repo / "layers" / digest
         path.write_bytes(content)
-        (image / digest).symlink_to(path)
+        (image / digest).symlink_to(os.path.relpath(path, image))
         return {"digest": digest, "size": len(content)}
 
     arch = runtime_arch()
@@ -53,16 +57,48 @@ async def wait_for(predicate):
         await asyncio.sleep(0.1)
 
 
+async def prepare_downloads(deployer, node_id):
+    async def offline_model(payload, secrets, directory, report, cancel_event):
+        directory.mkdir(exist_ok=True)
+        (directory / "config.json").write_text("{}")
+        (directory / "model.safetensors").write_bytes(b"test")
+        (directory / MANIFEST_FILE_NAME).write_text(json.dumps({"files": ["config.json", "model.safetensors"]}))
+
+    task = LocalTask("download", "ENSURE_MODEL", "MODEL_PLACEMENT", f"model:7:{node_id}", node_id, "PENDING")
+    task.payload = {
+        "model_id": 7,
+        "source": "modelscope",
+        "source_kind": "transformers_folder",
+        "local_dir": "/data/models/owned",
+    }
+    executor = EnsureModelExecutor(downloader=offline_model, min_free_gb=0)
+    with patch.dict(os.environ, LLMPOD_HOME=os.getcwd(), LLMPOD_NATIVE_LAUNCHER="1"):
+        await executor.execute(task, None, AsyncMock(), asyncio.Event())
+    assert Path("data/downloaded-model-7.json").exists()
+    Path("models/owned/notes").write_text("keep")
+    # Stand in for registry traffic with a local tag. The real udocker rmi must preserve the shared layers.
+    cli = deployer._cli
+
+    async def offline_pull(command, image, **kwargs):
+        assert command == "pull"
+        await cli("tag", "test/reader:v1", image)
+
+    with patch.object(deployer, "_cli", offline_pull):
+        await deployer.pull_image("test/reader:download")
+    assert await deployer.image_exists("test/reader:download")
+
+
 async def main():
     dedicated = Path("bin/.dedicated").exists()
     deployer = UDockerDeployer(repo_dir="udocker", exec_mode="P2")
     local_image(deployer.repo)
     identity = Path("data/node_id")
     old = identity.read_text().strip()
+    await prepare_downloads(deployer, old)
     spec = DeploySpec(
         name="reader",
-        image="test/reader:v1",
-        args=["/data/models/test"],
+        image="test/reader:download",
+        args=["/data/models/owned/model.safetensors"],
         volumes={"/data/models": "/data/models"},
         labels={LABEL_MANAGED: "true", LABEL_NODE_ID: old},
     )
@@ -70,7 +106,7 @@ async def main():
     while (await deployer.inspect(spec.name)).Running:
         await asyncio.sleep(0.1)
     output = await deployer.logs(spec.name)
-    assert "model" in output.splitlines(), output
+    assert "test" in output.splitlines(), output
     assert (await deployer.inspect(spec.name)).ExitCode == 0
     print("udocker create, setup, run and model mount OK", flush=True)
 
@@ -85,11 +121,23 @@ async def main():
             assert params["node_id"] == old
             await ws.send(json.dumps({"method": "$register_ack", "params": {"node_id": old}}))
             assert "udocker_uninstall" in params["info"]["capabilities"]
-            await ws.send(json.dumps({"method": "$node_decommission", "params": {"request": "test-retire"}}))
+            command = {"request": "test-retire"}
+            expected = {"request": "test-retire", "cleaned": True}
+            if not dedicated:
+                assert "udocker_cleanup" in params["info"]["capabilities"]
+                command["cleanup"] = {
+                    "node_id": old,
+                    "model_dirs": {"7": "/data/models/owned", "8": "/data/models/test"},
+                    "images": True,
+                }
+                expected["cleanup"] = NodeCleanupReport(
+                    models_removed=1, models_retained=1, images_removed=1
+                ).model_dump()
+            await ws.send(json.dumps({"method": "$node_decommission", "params": command}))
             async for frame in ws:
                 message = json.loads(frame)
                 if message.get("method") == "$node_decommission_ack":
-                    assert message["params"] == {"request": "test-retire", "cleaned": True}
+                    assert message["params"] == expected, message["params"]
                     uninstalled.set()
                     break
         else:
@@ -113,8 +161,12 @@ async def main():
         assert "LLMPOD_NODE_TOKEN=" not in env.read_text() and "BOOTSTRAP_TOKEN=" not in env.read_text()
         assert not identity.exists() and not await deployer.list()
         assert not list((deployer.repo / "containers").iterdir())
-        assert await deployer.image_exists(spec.image)
+        assert await deployer.image_exists("test/reader:v1")
+        assert await deployer.image_exists(spec.image) is dedicated
+        assert Path("models/owned/model.safetensors").exists() is dedicated
+        assert Path("models/owned/notes").read_text() == "keep"
         assert Path("models/test").read_text().strip() == "model"
+        print("Default retention OK" if dedicated else "Optional model and image cleanup OK", flush=True)
         await asyncio.to_thread(subprocess.run, ["flock", "-w", "5", "data/launcher.lock", "true"], check=True)
         script = Path("/fixture/install").read_text().replace("ws://127.0.0.1:1/ws/node", url)
         script = script.replace("BOOTSTRAP_TOKEN=test-only", "BOOTSTRAP_TOKEN=new-test-token")

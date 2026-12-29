@@ -16,6 +16,7 @@ import asyncio
 import json
 from typing import AsyncIterator
 
+import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
 
@@ -462,6 +463,7 @@ async def test_native_uninstall_ack_is_scoped_to_one_request(stub_node):
     requests = []
 
     async def receive(params):
+        assert set(params) == {"request"}
         requests.append(params["request"])
         await worker.send_notification("$node_decommission_ack", {"request": "stale", "cleaned": True})
         await worker.send_notification(
@@ -469,7 +471,66 @@ async def test_native_uninstall_ack_is_scoped_to_one_request(stub_node):
         )
 
     worker.on_notification("$node_decommission", receive)
-    assert not await dispatch.uninstall_udocker_node(NODE_ID, 1)
-    assert await dispatch.uninstall_udocker_node(NODE_ID, 1)
+    assert not (await dispatch.uninstall_udocker_node(NODE_ID, 1)).cleaned
+    assert (await dispatch.uninstall_udocker_node(NODE_ID, 1)).cleaned
     assert len(set(requests)) == 2
     assert "$node_decommission_ack" not in manager.notification_handlers
+
+
+@pytest.mark.parametrize("cleaned", [True, False])
+async def test_native_uninstall_ack_before_immediate_disconnect(stub_node, cleaned):
+    """回执和断连同时到达时，应先处理本次卸载的结果。"""
+    from llmpod.apps.manager import dispatch
+
+    _, manager, worker, _ = stub_node
+
+    async def receive(params):
+        # 内存管道写入无界队列，连续发送和关闭之间不会让出事件循环。
+        await worker.send_notification("$node_decommission_ack", {"request": params["request"], "cleaned": cleaned})
+        await worker.close()
+
+    worker.on_notification("$node_decommission", receive)
+    assert (await dispatch.uninstall_udocker_node(NODE_ID, 1)).cleaned is cleaned
+    assert manager.closed
+    assert "$node_decommission_ack" not in manager.notification_handlers
+
+
+async def test_native_uninstall_disconnect_without_ack_is_not_success(stub_node):
+    from llmpod.apps.manager import dispatch
+
+    _, manager, worker, _ = stub_node
+
+    async def receive(params):
+        await worker.close()
+
+    worker.on_notification("$node_decommission", receive)
+    with pytest.raises(TimeoutError):
+        await dispatch.uninstall_udocker_node(NODE_ID, 0.1)
+    assert manager.closed
+    assert "$node_decommission_ack" not in manager.notification_handlers
+
+
+async def test_uninstall_with_cleanup_requires_live_capability_and_reports_before_close(stub_node):
+    from llmpod.apps.manager import dispatch
+    from llmpod.core.exceptions import Conflict
+    from llmpod.core.node_cleanup import NodeCleanup
+
+    _, manager, worker, hub = stub_node
+    cleanup = NodeCleanup(node_id=NODE_ID, model_dirs={7: "/data/models/m"}, images=True)
+    with pytest.raises(Conflict):
+        await dispatch.uninstall_udocker_node(NODE_ID, 1, cleanup=cleanup)
+    assert "$node_decommission_ack" not in manager.notification_handlers
+    hub.get(NODE_ID).info.capabilities.append("udocker_cleanup")
+    sent = []
+
+    async def receive(params):
+        sent.append(params["cleanup"])
+        reply = {"request": params["request"], "cleaned": True, "cleanup": {"models_removed": 1, "images_retained": 2}}
+        await worker.send_notification("$node_decommission_ack", reply)
+        await worker.close()
+
+    worker.on_notification("$node_decommission", receive)
+    ack = await dispatch.uninstall_udocker_node(NODE_ID, 1, cleanup=cleanup)
+    assert sent == [{"node_id": NODE_ID, "model_dirs": {"7": "/data/models/m"}, "images": True}]
+    assert ack.cleaned and ack.cleanup.models_removed == 1 and ack.cleanup.images_retained == 2
+    assert manager.closed

@@ -2,14 +2,25 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import os
 from pathlib import Path
 import re
 import tempfile
+from typing import TYPE_CHECKING
 
 from llmpod.apps.node.native_cli import remove_programs
 from llmpod.apps.node.native_launcher import Installation
 from llmpod.apps.node.native_state import required_runtime
+from llmpod.config.settings import settings
+from llmpod.core.node_cleanup import NodeCleanup, NodeCleanupReport
+
+if TYPE_CHECKING:
+    from llmpod.apps.node.deployers.udocker import UDockerDeployer
+
+log = logging.getLogger(__name__)
+_MOUNTINFO = Path("/proc/self/mountinfo")
 
 
 def check_installation(install: Installation) -> None:
@@ -36,6 +47,62 @@ def check_installation(install: Installation) -> None:
     if not re.fullmatch("[0-9a-f]{64}", runtime_id) or runtime_id != required_runtime(install.src):
         raise RuntimeError(f"运行环境标识无效或与源码不匹配 {home / 'runtime/ID'}")
     install.check_programs()
+
+
+def _check_cache(home: Path, root: Path, configured: Path, repo: Path) -> None:
+    """外部目录、独立挂载、存在其他实例或未完成创建的仓库一律保留。"""
+    from llmpod.apps.node.native_upgrade import check_idle
+
+    if configured != root or root.resolve(strict=True) != root or not root.is_dir():
+        raise ValueError("数据目录并非本安装的专用目录")
+    if root.stat().st_uid != os.geteuid():
+        raise ValueError("数据目录不属于当前用户")
+    # is_mount 无法识别同设备上的 bind 挂载。
+    for line in _MOUNTINFO.read_text(errors="surrogateescape").splitlines():
+        mount = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), line.split()[4])
+        if Path(mount).is_relative_to(root):
+            raise ValueError("数据目录中存在挂载点")
+    containers = repo / "containers"
+    if containers.is_symlink() or (containers.exists() and any(containers.iterdir())):
+        raise ValueError("仍有其他实例")
+    if any((repo / ".llmpod/tmp").glob("create-*")):
+        raise ValueError("仍有实例正在创建")
+    check_idle(home)
+
+
+async def cleanup_downloads(
+    install: Installation, deployer: UDockerDeployer, cleanup: NodeCleanup
+) -> NodeCleanupReport:
+    """尽力清理已授权的下载数据。保留原因随卸载回执返回，不能因此中断程序卸载。"""
+    from llmpod.apps.node.ops.model_cleanup import remove_downloaded_models
+
+    home = install.home
+    report = NodeCleanupReport()
+    if cleanup.model_dirs is not None:
+        try:
+            store = Path(settings.model_store_dir).expanduser()
+            await asyncio.to_thread(_check_cache, home, home / "models", store, deployer.repo)
+            report.models_removed, report.models_retained = await asyncio.to_thread(
+                remove_downloaded_models,
+                home,
+                cleanup.node_id,
+                cleanup.model_dirs,
+                cleanup.protected_dirs,
+                warnings=report.warnings,
+            )
+        except Exception:
+            log.exception("注销时未能安全清理模型副本")
+            report.warnings.append("未能安全清理模型，请检查目录挂载、实例占用及节点日志")
+    if cleanup.images:
+        try:
+            await asyncio.to_thread(_check_cache, home, home / "udocker", deployer.repo, deployer.repo)
+            report.images_removed, report.images_retained = await deployer.remove_downloaded_images(
+                cleanup.node_id, warnings=report.warnings
+            )
+        except Exception:
+            log.exception("注销时未能安全清理镜像")
+            report.warnings.append("未能安全清理镜像，请检查仓库挂载、实例占用及节点日志")
+    return report
 
 
 def uninstall_programs(install: Installation) -> None:

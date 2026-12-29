@@ -20,11 +20,15 @@ from _fakes import FakeSession, admin_session
 from llmpod.apps.webserver.auth.deps import get_current_user
 from llmpod.config.constants import InstanceStatus, NodeStatus
 from llmpod.core.exceptions import ErrorCode
+from llmpod.core.node_cleanup import NodeCleanupReport, UninstallAck
 from llmpod.db import get_db
 from llmpod.models.gpu import Gpu
 from llmpod.models.instance import Instance
 from llmpod.models.node import Node
 from llmpod.models.model_deployment import ModelDeployment
+from llmpod.models.model import Model
+from llmpod.models.node_model import NodeModel
+from llmpod.models.task import Task
 
 _admin = admin_session()
 
@@ -220,7 +224,10 @@ class TestDeleteEndpoint:
         node.capabilities = ["udocker"] if outcome == "legacy" else ["udocker", "udocker_uninstall"]
         session.preload(node)
         _setup(client, session, monkeypatch)
-        send = AsyncMock(return_value=outcome == "success", side_effect=TimeoutError if outcome == "timeout" else None)
+        send = AsyncMock(
+            return_value=UninstallAck(cleaned=outcome == "success"),
+            side_effect=TimeoutError if outcome == "timeout" else None,
+        )
         tombstone = AsyncMock()
         monkeypatch.setattr(dispatch, "node_online", lambda nid: outcome != "offline")
         monkeypatch.setattr(dispatch, "uninstall_udocker_node", send)
@@ -238,6 +245,84 @@ class TestDeleteEndpoint:
             assert session.all(Node) == [node]
             tombstone.assert_not_awaited()
         assert send.await_count == int(outcome not in {"offline", "legacy"})
+        if send.await_count:
+            assert send.await_args.kwargs["cleanup"] is None
+
+    @pytest.mark.parametrize("models,images", [(True, False), (False, True), (True, True)])
+    async def test_optional_cleanup_only_scopes_current_downloads(self, client, monkeypatch, models, images):
+        from llmpod.apps.manager import dispatch
+        from llmpod.services import node_service
+
+        session = FakeSession()
+        node = session.preload(_node())
+        node.capabilities = ["udocker", "udocker_uninstall", "udocker_cleanup"]
+        for mid, source, local_dir in [
+            (1, "hf", "/store/a"),
+            (2, "node", "/store/manual"),
+            (3, "modelscope", "/store/shared"),
+            (4, "node", "/store/shared/other"),
+        ]:
+            session.preload(Model(id=mid, source=source))
+            session.preload(NodeModel(model_id=mid, node_id="n1", status="present", local_dir=local_dir))
+        other = session.preload(NodeModel(model_id=1, node_id="other", status="present", local_dir="/store/b"))
+        session.preload(Task(id="old", node_id="n1"))
+        other_task = session.preload(Task(id="keep", node_id="other"))
+        _setup(client, session, monkeypatch)
+        report = NodeCleanupReport(models_removed=int(models), images_retained=int(images))
+        send = AsyncMock(return_value=UninstallAck(cleaned=True, cleanup=report))
+        monkeypatch.setattr(dispatch, "node_online", lambda nid: True)
+        monkeypatch.setattr(dispatch, "uninstall_udocker_node", send)
+        monkeypatch.setattr(node_service, "set_node_tombstone", AsyncMock())
+        response = await client.post(
+            "/api/v1/admin/nodes/n1/delete", params={"delete_models": models, "delete_images": images}
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["data"]["cleanup"] == report.model_dump()
+        cleanup = send.await_args.kwargs["cleanup"]
+        assert cleanup.node_id == "n1" and cleanup.images is images
+        assert cleanup.model_dirs == ({1: "/store/a", 3: "/store/shared"} if models else None)
+        assert set(cleanup.protected_dirs) == ({"/store/manual", "/store/shared/other"} if models else set())
+        assert session.all(NodeModel) == [other] and len(session.all(Model)) == 4
+        assert session.all(Task) == [other_task]
+        assert not session.all(Node)
+
+    @pytest.mark.parametrize("case", ["force", "offline", "old", "docker", "no_report"])
+    async def test_cleanup_cannot_silently_fall_back_to_plain_delete(self, client, monkeypatch, case):
+        from llmpod.apps.manager import dispatch
+        from llmpod.services import node_service
+
+        session = FakeSession()
+        node = session.preload(_node())
+        node.capabilities = ["udocker", "udocker_uninstall", "udocker_cleanup"]
+        if case == "old":
+            node.capabilities.remove("udocker_cleanup")
+        elif case == "docker":
+            node.capabilities = ["docker"]
+        _setup(client, session, monkeypatch)
+        send = AsyncMock(return_value=UninstallAck(cleaned=True))
+        tombstone = AsyncMock()
+        monkeypatch.setattr(dispatch, "uninstall_udocker_node", send)
+        monkeypatch.setattr(dispatch, "node_online", lambda nid: case not in ("offline", "force"))
+        monkeypatch.setattr(node_service, "set_node_tombstone", tombstone)
+        response = await client.post(
+            "/api/v1/admin/nodes/n1/delete", params={"force": case == "force", "delete_images": True}
+        )
+        assert response.status_code == 409 and session.all(Node) == [node]
+        tombstone.assert_not_awaited()
+        assert send.await_count == int(case == "no_report")
+
+    async def test_model_cleanup_needs_model_delete_permission(self, client, monkeypatch):
+        from llmpod.apps.webserver.auth import deps
+
+        _setup(client, FakeSession(), monkeypatch)
+        app.dependency_overrides[get_current_user] = lambda: admin_session(is_superuser=False)
+
+        async def authorized(db, user_id, scope, resource, action):
+            return resource == "node"
+
+        monkeypatch.setattr(deps, "user_has_permission", authorized)
+        response = await client.post("/api/v1/admin/nodes/n1/delete?delete_models=true")
+        assert response.status_code == 403 and "model" in response.text
 
     async def test_delete_not_found(self, client: AsyncClient):
         session = FakeSession()

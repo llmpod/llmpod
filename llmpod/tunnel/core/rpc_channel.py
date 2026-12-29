@@ -5,7 +5,7 @@ Master 和 worker 各持有一个 RpcChannel 实例,共享此实现:
 - Worker: 接收调用并通过反射分发;发送 $hello/$heartbeat 通知。
 
 单个 WebSocket,通过 id 多路复用: 一元调用挂起 Future,流式挂起 StreamContext。
-每个帧生成独立任务,因此单个连接上的多个调用/流互不阻塞。
+同一连接上的多个调用通过独立任务并发处理。
 """
 
 from __future__ import annotations
@@ -161,7 +161,7 @@ class RpcChannel:
         return self._closed.is_set()
 
     async def start(self):
-        """启动读取循环(后台任务,每帧生成独立的处理任务)。"""
+        """在后台启动读取循环。"""
         asyncio.create_task(self._read_loop())
 
     async def wait_closed(self):
@@ -178,8 +178,8 @@ class RpcChannel:
         流帧的入队反压必须作用在读取循环上，而不是派生任务：每帧起独立任务、
         队列满时阻塞的是任务本身，慢消费者下读取循环照常收帧起新任务，
         _bg_tasks 无界增长（内存撑爆）且反压名存实亡。因此流帧（stream:true）
-        在读取循环内直接 await 入队；非流帧（请求/通知/响应，处理轻）仍走
-        并发任务，避免单帧处理慢拖慢整条连接的读节奏。
+        在读取循环内直接 await 入队。卸载回执也在读取循环内确认，其余帧
+        由并发任务处理，避免单帧处理慢拖慢整条连接的读节奏。
         """
         try:
             while True:
@@ -196,6 +196,10 @@ class RpcChannel:
                 if isinstance(msg, dict) and msg.get("stream") is True and "method" not in msg:
                     # worker → master 的流数据帧：入队阻塞即反压，读到 TCP 背压
                     await self._stream_push(msg.get("id"), msg.get("result"))
+                    continue
+                if isinstance(msg, dict) and msg.get("method") == "$node_decommission_ack" and "id" not in msg:
+                    # 节点发完回执会立即断连。先匹配请求并唤醒等待者，避免关闭通道时取消回执任务。
+                    await self._handle(msg)
                     continue
                 task = asyncio.create_task(self._handle(msg))
                 self._bg_tasks.add(task)

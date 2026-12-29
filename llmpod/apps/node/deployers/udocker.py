@@ -7,6 +7,7 @@ from contextvars import ContextVar
 import fcntl
 import hashlib
 import json
+import logging
 import os
 import platform
 import re
@@ -37,6 +38,8 @@ from llmpod.config.settings import settings
 from llmpod.core.async_cleanup import finish_cleanup
 from llmpod.core.exceptions import ConfigError
 from llmpod.tunnel.schemas import ContainerState, ContainerSummary, DeployResult, DeploySpec, RemoveResult, StopResult
+
+log = logging.getLogger(__name__)
 
 _ProgressCallback = Callable[[str, int, int], Awaitable[None]]
 _progress: ContextVar[_ProgressCallback | None] = ContextVar("udocker_progress", default=None)
@@ -73,6 +76,12 @@ class _Run(BaseModel):
     exit_code: int | None = None
 
 
+class _DownloadedImage(BaseModel):
+    node_id: str
+    image: str
+    fingerprint: str
+
+
 def _write_json(path: Path, model: BaseModel) -> None:
     tmp = path.with_suffix(".tmp")
     with tmp.open("w") as stream:
@@ -95,8 +104,12 @@ def _read_record(path: Path, model: type[_Record]) -> _Record | None:
 
 
 @asynccontextmanager
-async def _locked(path: Path, cancel_event: asyncio.Event | None = None, *, shared: bool = False) -> AsyncIterator[int]:
+async def _locked(
+    path: Path, cancel_event: asyncio.Event | None = None, *, shared: bool = False, wait: bool = True
+) -> AsyncIterator[int]:
     mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+    if not wait and path.resolve() != path:
+        raise ValueError("清理锁路径含软链接")
     with path.open("a+b") as lock:
         while True:
             _cancelled(cancel_event)
@@ -104,6 +117,8 @@ async def _locked(path: Path, cancel_event: asyncio.Event | None = None, *, shar
                 fcntl.flock(lock, mode | fcntl.LOCK_NB)
                 break
             except BlockingIOError:
+                if not wait:
+                    raise
                 await asyncio.sleep(0.05)
         yield lock.fileno()
         # 关闭 fd 释放锁。启动器在登记其 PID 前保有同一 fd，可覆盖 Node 中途退出。
@@ -236,7 +251,8 @@ class UDockerDeployer(Deployer):
     reports_preparation = True
 
     def __init__(self, *, repo_dir: str | Path, executable: str = "udocker", exec_mode: str = "F3") -> None:
-        self.repo = Path(repo_dir).expanduser().resolve()
+        self._repo_path = Path(repo_dir).expanduser().absolute()
+        self.repo = self._repo_path.resolve()
         self.executable = executable
         self.exec_mode = exec_mode.upper()
         if self.exec_mode not in _EXEC_MODES:
@@ -444,6 +460,7 @@ class UDockerDeployer(Deployer):
             async with _locked(self._image_lock_path(image), cancel_event):
                 _cancelled(cancel_event)
                 if await asyncio.to_thread(self._read_image, image) is None:
+                    new_tag = not os.path.lexists(self.repo / "repos" / repo / tag)
 
                     async def progress(stage, done, total):
                         if on_progress and stage == "download":
@@ -458,7 +475,104 @@ class UDockerDeployer(Deployer):
                         _progress.reset(token)
                     if await asyncio.to_thread(self._read_image, image) is None:
                         raise TaskExecutionError(f"udocker 镜像 {image} 缺少完整的镜像配置或内容失败校验")
+                    if new_tag:
+                        await asyncio.to_thread(self._record_download, f"{repo}:{tag}")
                 _cancelled(cancel_event)
+
+    def _tag_fingerprint(self, directory: Path) -> str:
+        """只接受 udocker 拉取的 v2 标签。rmi 会递归删除标签及其指向的未共享层。"""
+        layers = self.repo / "layers"
+        for path in (directory, layers, self.image_locks_dir):
+            if path.resolve(strict=True) != path:
+                raise ValueError("镜像仓库含软链接")
+        # 注销时不重新读取数 GB 镜像层。原始内容已在拉取完成后由 _read_image 校验。
+        fingerprint = hashlib.sha256()
+
+        def record_file(path: Path):
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1:
+                raise ValueError("镜像文件归属异常")
+            fingerprint.update(f"{info.st_dev}:{info.st_ino}:{info.st_size}:{info.st_ctime_ns}\n".encode())
+
+        metadata = ("TAG", "v2", "manifest")
+        for filename in metadata:
+            record_file(directory / filename)
+        manifest = directory / "manifest"
+        content = manifest.read_bytes()
+        data = json.loads(content)
+        blobs = {item["digest"] for item in [data["config"], *data["layers"]]}
+        if set(os.listdir(directory)) != set(metadata) | blobs:
+            raise ValueError("镜像受保护或包含未知文件")
+        for digest in sorted(blobs):
+            if not re.fullmatch(r"sha256:[a-f0-9]{64}", digest):
+                raise ValueError("镜像层名称异常")
+            target = layers / digest
+            expected = Path(os.path.relpath(target, directory))
+            if (directory / digest).readlink() != expected:
+                raise ValueError("镜像层链接异常")
+            record_file(target)
+        fingerprint.update(content)
+        return fingerprint.hexdigest()
+
+    def _record_download(self, image: str) -> None:
+        try:
+            identity = Path(settings.node_id_file)
+            if identity.is_symlink():
+                return
+            node_id = identity.read_text().strip() if identity.is_file() else settings.node_id
+            if not node_id or (settings.node_id and settings.node_id != node_id) or self._repo_path != self.repo:
+                return
+            repo, tag = self._image_parts(image)
+            fingerprint = self._tag_fingerprint(self.repo / "repos" / repo / tag)
+            marker = self._image_lock_path(image).with_suffix(".json")
+            if not os.path.lexists(marker.with_suffix(".tmp")):
+                _write_json(marker, _DownloadedImage(node_id=node_id, image=image, fingerprint=fingerprint))
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+            log.warning("无法记录镜像 %s 的归属，注销时将保留该镜像", image, exc_info=True)
+
+    async def remove_downloaded_images(self, node_id: str, *, warnings: list[str] | None = None) -> tuple[int, int]:
+        """仅回收本节点拉取且未被替换的镜像，返回删除和跳过的数量。"""
+        removed = skipped = 0
+        if not node_id or self._repo_path != self.repo or self.image_locks_dir.resolve() != self.image_locks_dir:
+            return 0, 0
+        for marker in sorted(self.image_locks_dir.glob("*.json")):
+            removing = False
+            try:
+                if not stat.S_ISREG(marker.lstat().st_mode):
+                    raise ValueError("镜像归属记录异常")
+                owner = _DownloadedImage.model_validate_json(marker.read_bytes())
+                if owner.node_id != node_id:
+                    continue
+                repo, tag = self._image_parts(owner.image)
+                lock = self._image_lock_path(owner.image)
+                if owner.image != f"{repo}:{tag}" or marker != lock.with_suffix(".json"):
+                    raise ValueError("镜像归属记录不匹配")
+                # 与 pull_image 和随包 udocker 的共享层传输保持同一加锁顺序，遇忙保留。
+                async with (
+                    _locked(self.state_dir / "pull.lock", wait=False),
+                    _locked(lock, wait=False),
+                    _locked(self.repo / "layers/.llmpod-download.lock", wait=False),
+                ):
+                    directory = self.repo / "repos" / repo / tag
+                    if await asyncio.to_thread(self._tag_fingerprint, directory) != owner.fingerprint:
+                        raise ValueError("镜像已变化")
+                    containers = self.repo / "containers"
+                    if containers.is_symlink() or (containers.exists() and any(containers.iterdir())):
+                        raise ValueError("仍有 udocker 实例")
+                    # udocker rmi 检查其他标签的引用，只删除不再共享的镜像层。
+                    removing = True
+                    await self._cli("rmi", owner.image)
+                    if os.path.lexists(directory):
+                        raise ValueError("镜像删除未完成")
+                    marker.unlink()
+                    removed += 1
+            except (OSError, ValueError, TypeError, KeyError, RuntimeError, TaskExecutionError) as exc:
+                if removing and warnings is not None:
+                    warnings.append(f"镜像 {owner.image} 清理可能不完整，请核对节点日志")
+                else:
+                    skipped += 1
+                log.warning("镜像未能完成清理 %s，%s", marker.name, exc)
+        return removed, skipped
 
     def _validate_spec(self, spec: DeploySpec) -> list[int]:
         indices = []
