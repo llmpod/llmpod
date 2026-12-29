@@ -12,6 +12,8 @@ import type { DataTableColumn, DataTableRowData } from 'naive-ui'
 export interface LmTableContext<Row extends DataTableRowData = DataTableRowData> {
   // === 数据/加载 ===
   data: ShallowRef<Row[]>
+  /** 当前页展示数据(local 模式为过滤+分页切片,remote 模式同 data;供 LmTableBatch 全选对齐当前页) */
+  displayData?: ComputedRef<Row[]>
   loading: Ref<boolean>
 
   // === 选择(checkedRows 由 NDataTable 的 update:checked-row-keys 第二参提供) ===

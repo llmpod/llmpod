@@ -505,6 +505,7 @@ export function useTable<
   // === provide 上下文(供 LmTablePage/Refresh/Column/Batch 经 inject 消费) ===
   const ctx: LmTableContext<Row> = {
     data,
+    displayData,
     loading,
     checkedRowKeys,
     checkedRows,

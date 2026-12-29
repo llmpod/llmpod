@@ -691,4 +691,155 @@ describe('useTable 搜索组件与 local 过滤', () => {
     expect(api.selectedKeys.value).toHaveLength(0)
     wrapper.unmount()
   })
+
+  it('LmBatch:全选过滤行级禁用项、全行禁用时禁选,并展示「已选 N 项」与清空按钮', async () => {
+    const rows: Row[] = [
+      { id: 1, name: 'a', status: 'ok' },
+      { id: 2, name: 'b', status: 'deleting' },
+      { id: 3, name: 'c', status: 'ok' },
+    ]
+    let currentRows = rows
+    const request = vi.fn().mockImplementation(async () => ({
+      data: currentRows,
+      total: currentRows.length,
+    }))
+    let api!: TableApi
+    const wrapper = mount(
+      {
+        setup() {
+          api = useTable({
+            request,
+            columns: [
+              {
+                type: 'selection',
+                multiple: true,
+                disabled: (row: Row) => row.status === 'deleting',
+              },
+              { title: '名称', key: 'name' },
+            ],
+            immediate: false,
+            extension: [{ type: 'batch', actions: [{ label: '批量删除', value: 'delete', danger: true }] }],
+          }) as TableApi
+          return () => h('div', [h(api.LmTable), h(api.LmBatch)])
+        },
+      },
+      { attachTo: document.body },
+    )
+
+    await api.refresh()
+    await nextTick()
+
+    // 未勾选时不展示计数摘要
+    expect(wrapper.find('.lm-table-batch__summary').exists()).toBe(false)
+
+    const batchComp = wrapper.findComponent({ name: 'LmTableBatch' })
+    const batchCheckbox = batchComp.findComponent({ name: 'Checkbox' })
+    expect(batchCheckbox.props('disabled')).toBe(false)
+
+    // 触发全选:仅勾选可选项(1、3),跳过 deleting 禁用行(2)
+    batchCheckbox.vm.$emit('update:checked', true)
+    await nextTick()
+    expect(api.selectedKeys.value).toEqual([1, 3])
+    expect(api.selectedRows.value.map((r) => r.id)).toEqual([1, 3])
+    expect(batchCheckbox.props('checked')).toBe(true)
+    expect(batchCheckbox.props('indeterminate')).toBe(false)
+
+    // 摘要显示「已选 2 项」并可点击清空
+    const summary = wrapper.find('.lm-table-batch__summary')
+    expect(summary.exists()).toBe(true)
+    expect(summary.text()).toContain('已选 2 项')
+
+    // 仅选 1 项时为半选态且计数更新为 1
+    api.selectedKeys.value = [1]
+    api.selectedRows.value = [rows[0]]
+    await nextTick()
+    expect(batchCheckbox.props('checked')).toBe(false)
+    expect(batchCheckbox.props('indeterminate')).toBe(true)
+    expect(wrapper.find('.lm-table-batch__summary').text()).toContain('已选 1 项')
+
+    // 点击「清空」按钮重置选中态并隐藏摘要
+    const clearBtn = [...wrapper.find('.lm-table-batch__summary').element.querySelectorAll('button')].find(
+      (b) => b.textContent?.includes('清空'),
+    )!
+    clearBtn.click()
+    await nextTick()
+    expect(api.selectedKeys.value).toHaveLength(0)
+    expect(wrapper.find('.lm-table-batch__summary').exists()).toBe(false)
+
+    // 当前页全为禁用行时,全选框禁用且不可选中
+    currentRows = [{ id: 2, name: 'b', status: 'deleting' }]
+    await api.refresh()
+    await nextTick()
+    expect(batchCheckbox.props('disabled')).toBe(true)
+    expect(batchCheckbox.props('checked')).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('LmBatch:local 模式下全选仅作用当前页可选项,跨页勾选互不覆盖', async () => {
+    const rows: Row[] = [
+      { id: 1, name: 'a', status: 'ok' },
+      { id: 2, name: 'b', status: 'deleting' },
+      { id: 3, name: 'c', status: 'ok' },
+    ]
+    const request = vi.fn().mockResolvedValue({ data: rows, total: rows.length })
+    let api!: TableApi
+    const wrapper = mount(
+      {
+        setup() {
+          api = useTable({
+            request,
+            columns: [
+              {
+                type: 'selection',
+                multiple: true,
+                disabled: (row: Row) => row.status === 'deleting',
+              },
+              { title: '名称', key: 'name' },
+            ],
+            immediate: false,
+            config: {
+              pagination: { pageSize: 2 },
+              filter: { mode: 'local', fields: ['name'] },
+            },
+            extension: [{ type: 'batch', actions: [{ label: '批量删除', value: 'delete' }] }],
+          }) as TableApi
+          return () => h('div', [h(api.LmTable), h(api.LmBatch), h(api.LmPage)])
+        },
+      },
+      { attachTo: document.body },
+    )
+
+    await api.refresh()
+    await nextTick()
+
+    const batchComp = wrapper.findComponent({ name: 'LmTableBatch' })
+    const batchCheckbox = batchComp.findComponent({ name: 'Checkbox' })
+
+    // 第 1 页含 [1(ok), 2(deleting)]:全选只选 [1],不含禁用项 2 与第 2 页的 3
+    batchCheckbox.vm.$emit('update:checked', true)
+    await nextTick()
+    expect(api.selectedKeys.value).toEqual([1])
+    expect(wrapper.find('.lm-table-batch__summary').text()).toContain('已选 1 项')
+
+    // 切到第 2 页 [3(ok)]:本页未选,已选总数保持 1
+    const pageComp = wrapper.findComponent({ name: 'LmTablePage' })
+    const pagination = pageComp.findComponent({ name: 'Pagination' })
+    pagination.vm.$emit('update:page', 2)
+    await nextTick()
+    expect(batchCheckbox.props('checked')).toBe(false)
+    expect(wrapper.find('.lm-table-batch__summary').text()).toContain('已选 1 项')
+
+    // 第 2 页全选:合并为 [1, 3],总计 2 项
+    batchCheckbox.vm.$emit('update:checked', true)
+    await nextTick()
+    expect(api.selectedKeys.value).toEqual([1, 3])
+    expect(wrapper.find('.lm-table-batch__summary').text()).toContain('已选 2 项')
+
+    // 取消第 2 页全选:仅移除本页 3,保留第 1 页的 1
+    batchCheckbox.vm.$emit('update:checked', false)
+    await nextTick()
+    expect(api.selectedKeys.value).toEqual([1])
+    expect(wrapper.find('.lm-table-batch__summary').text()).toContain('已选 1 项')
+    wrapper.unmount()
+  })
 })

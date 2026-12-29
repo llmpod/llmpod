@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { NButton, NCheckbox } from 'naive-ui'
-import type { SelectOption } from 'naive-ui'
+import type { DataTableRowData, SelectOption } from 'naive-ui'
 import LmSelect from '../form/LmSelect.vue'
 import { useLmTableContext } from './context'
 import type { LmBatchAction, LmTableBatchSelectPayload } from './types'
@@ -33,32 +33,57 @@ const props = withDefaults(defineProps<Props>(), {
 const ctx = useLmTableContext()
 
 const selectedKeys = computed(() => ctx?.checkedRowKeys.value ?? [])
-const hasRows = computed(() => (ctx?.data.value.length ?? 0) > 0)
-const hasSelection = computed(() => selectedKeys.value.length > 0)
+const selectedCount = computed(() => selectedKeys.value.length)
+const hasSelection = computed(() => selectedCount.value > 0)
 
-/** 当前页全部行 keys(与 NDataTable 表头全选同范围) */
-const pageKeys = computed<Array<string | number>>(() => {
+/** 当前页展示行(与 NDataTable 当前页同范围:local 模式取 displayData 切片,remote 模式同 data) */
+const pageRows = computed<DataTableRowData[]>(() => ctx?.displayData?.value ?? ctx?.data.value ?? [])
+
+/** 复选列(selection 插件或手写 selection 列):读取行级 disabled 配置 */
+const selectionCol = computed(() =>
+  ctx?.rawColumns.value.find((col) => (col as { type?: string }).type === 'selection'),
+)
+
+/** 行级勾选禁用判定(与 NDataTable / LmTableCard 复选列语义一致,禁用行不参与全选) */
+function isRowDisabled(row: DataTableRowData): boolean {
+  const disabled = (
+    selectionCol.value as { disabled?: boolean | ((row: DataTableRowData) => boolean) } | undefined
+  )?.disabled
+  if (typeof disabled === 'function') return disabled(row)
+  return disabled === true
+}
+
+/** 当前页可勾选行 keys(排除行级禁用项,与 NDataTable 表头全选同范围) */
+const selectablePageKeys = computed<Array<string | number>>(() => {
   if (!ctx) return []
-  return ctx.data.value.map((row) => ctx.rowKey(row))
+  return pageRows.value.filter((row) => !isRowDisabled(row)).map((row) => ctx.rowKey(row))
 })
+const hasSelectableRows = computed(() => selectablePageKeys.value.length > 0)
 
 const selectedKeySet = computed(() => new Set(selectedKeys.value))
 
 const isChecked = computed(() => {
-  if (!hasRows.value) return false
-  return pageKeys.value.every((k) => selectedKeySet.value.has(k))
+  if (!hasSelectableRows.value) return false
+  return selectablePageKeys.value.every((k) => selectedKeySet.value.has(k))
 })
 const isIndeterminate = computed(() => {
-  if (!hasRows.value || isChecked.value) return false
-  return pageKeys.value.some((k) => selectedKeySet.value.has(k))
+  if (!hasSelectableRows.value || isChecked.value) return false
+  return selectablePageKeys.value.some((k) => selectedKeySet.value.has(k))
 })
 
 function toggleAll(checked: boolean) {
   if (!ctx) return
   if (checked) {
-    ctx.setSelection(pageKeys.value)
+    const next = [...new Set([...selectedKeys.value, ...selectablePageKeys.value])]
+    ctx.setSelection(next)
   } else {
-    ctx.clearSelection()
+    const pageKeySet = new Set(selectablePageKeys.value)
+    const remaining = selectedKeys.value.filter((k) => !pageKeySet.has(k))
+    if (remaining.length === 0) {
+      ctx.clearSelection()
+    } else {
+      ctx.setSelection(remaining)
+    }
   }
 }
 
@@ -123,12 +148,13 @@ watch(hasSelection, (value) => {
 </script>
 
 <template>
-  <div v-bind="$attrs" class="flex items-center gap-[.8rem]">
+  <div v-bind="$attrs" class="flex flex-wrap items-center gap-[.8rem]">
     <n-checkbox
       class="w-[4rem] flex justify-center"
       :checked="isChecked"
       :indeterminate="isIndeterminate"
-      :disabled="!hasRows"
+      :disabled="!hasSelectableRows || executing"
+      aria-label="全选当前页"
       @update:checked="toggleAll"
     />
     <LmSelect
@@ -137,7 +163,7 @@ watch(hasSelection, (value) => {
       :placeholder="placeholder"
       :disabled="!hasSelection || executing"
       size="small"
-      style="width: 160px"
+      class="w-[16rem]"
     />
     <n-button
       size="small"
@@ -148,5 +174,21 @@ watch(hasSelection, (value) => {
     >
       {{ confirmText }}
     </n-button>
+    <div
+      v-if="hasSelection"
+      class="lm-table-batch__summary flex items-center gap-[.6rem] text-xs text-default tabular-nums whitespace-nowrap"
+      aria-live="polite"
+    >
+      <span>已选 <strong class="font-semibold text-strong">{{ selectedCount }}</strong> 项</span>
+      <n-button
+        text
+        size="tiny"
+        type="primary"
+        :disabled="executing"
+        @click="resetBatchSelection"
+      >
+        清空
+      </n-button>
+    </div>
   </div>
 </template>

@@ -219,6 +219,52 @@ describe('LmLayout 移动端抽屉导航(useBreakpoint 驱动)', () => {
     expect(desktopWrapper.find('.mobile-search-btn').exists()).toBe(false)
     desktopWrapper.unmount()
   })
+
+  it('窄屏展开抽屉后点击「菜单显示设置」:跳转到目标页并自动收起抽屉(已在目标页也收起)', async () => {
+    mockMatchMedia(true)
+    const { wrapper, router } = mountLayout({
+      menus: testMenus,
+      menuSettingTo: { name: 'config', query: { tab: 'menu' } },
+    })
+    await nextTick()
+
+    await wrapper.find('[aria-label="打开菜单"]').trigger('click')
+    await nextTick()
+    expect(wrapper.find('.lm-layout-mask').exists()).toBe(true)
+
+    await wrapper.find('[aria-label="菜单显示设置"]').trigger('click')
+    await vi.waitFor(() => expect(router.currentRoute.value.name).toBe('config'))
+    expect(router.currentRoute.value.query.tab).toBe('menu')
+    expect(wrapper.find('.lm-layout-mask').exists()).toBe(false)
+    expect(wrapper.find('.n-layout-sider').attributes('inert')).toBeDefined()
+
+    // 已在目标页时再次展开并点击设置入口,抽屉同样立即收起
+    await wrapper.find('[aria-label="打开菜单"]').trigger('click')
+    await nextTick()
+    expect(wrapper.find('.lm-layout-mask').exists()).toBe(true)
+
+    await wrapper.find('[aria-label="菜单显示设置"]').trigger('click')
+    await nextTick()
+    expect(wrapper.find('.lm-layout-mask').exists()).toBe(false)
+    expect(wrapper.find('.n-layout-sider').attributes('inert')).toBeDefined()
+    wrapper.unmount()
+  })
+
+  it('窄屏抽屉展开期间路由变化(如搜索跳页或后退)自动收起抽屉', async () => {
+    mockMatchMedia(true)
+    const { wrapper, router } = mountLayout({ menus: testMenus })
+    await nextTick()
+
+    await wrapper.find('[aria-label="打开菜单"]').trigger('click')
+    await nextTick()
+    expect(wrapper.find('.lm-layout-mask').exists()).toBe(true)
+
+    await router.push({ name: 'page-a' })
+    await nextTick()
+    expect(wrapper.find('.lm-layout-mask').exists()).toBe(false)
+    expect(wrapper.find('.n-layout-sider').attributes('inert')).toBeDefined()
+    wrapper.unmount()
+  })
 })
 
 describe('LmLayout 减弱动效与切页滚动复位', () => {

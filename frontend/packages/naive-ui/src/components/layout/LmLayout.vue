@@ -197,6 +197,14 @@ watch(isMobile, (mobile) => {
   if (!mobile) drawerOpen.value = false
 })
 
+// 窄屏抽屉下发生路由切换(点底部设置入口/浏览器后退/搜索跳页等)自动收起抽屉
+watch(
+  () => route.fullPath,
+  () => {
+    if (isMobile.value && drawerOpen.value) drawerOpen.value = false
+  },
+)
+
 // 窄屏抽屉展开时把焦点送入侧栏,收起时归还给汉堡按钮(仅移动端生效)
 watch(drawerOpen, (open) => {
   if (!isMobile.value) return
@@ -253,7 +261,10 @@ function onSiderCollapsedChange(value: boolean) {
 
 /** 菜单显示设置入口:跳转设置页菜单子 tab(平台开关/按成员开关在各自设置页内管理) */
 function openMenuSetting() {
-  if (props.menuSettingTo) void router.push(props.menuSettingTo)
+  if (!props.menuSettingTo) return
+  void router.push(props.menuSettingTo)
+  // 窄屏抽屉:即便当前已在目标页(fullPath 不变),点击入口也应立即收起抽屉
+  if (isMobile.value) drawerOpen.value = false
 }
 
 // 当前路由所在分组自动展开:路由切换时把目标分组并入展开集合,用户在当前路由内手动折叠不强制还原
