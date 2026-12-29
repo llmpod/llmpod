@@ -36,6 +36,7 @@ PY
 for os in ${UBUNTU_VERSIONS:-20.04 22.04 24.04}; do
     echo "Testing ubuntu:$os"
     docker run --rm --network none --user 1000:1000 --cap-drop=ALL --security-opt=no-new-privileges \
+        --tmpfs /usr/local/bin:exec,uid=1000,mode=0755,size=1m \
         -v "$work:/fixture:ro" -v "$dist:/dist:ro" -e INITIAL_VERSION="$version" -e UBUNTU_VERSION="$os" -e HOME=/tmp/user -e LLMPOD_NODE_RELEASE_CA=/fixture/cert.pem \
         -e NODE_ARCH="$arch" "ubuntu:$os" /fixture/runtime/python/bin/python3 -B /fixture/udocker_matrix.py
 done

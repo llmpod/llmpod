@@ -30,6 +30,7 @@ from llmpod.apps.node.deployers.ascend import assigned_uuids
 from llmpod.apps.node.deployers.base import Deployer
 from llmpod.apps.node.exceptions import ContainerGone, TaskCancelled, TaskExecutionError
 from llmpod.apps.node.ops.model_dir import model_host_path
+from llmpod.apps.node.udocker_env import download_env
 from llmpod.config.ascend import ASCEND_DRIVER, ASCEND_DRIVER_MOUNTS, ASCEND_TOOLS, ascend_devices
 from llmpod.config.constants import InstanceStage, PullImageStage
 from llmpod.config.settings import settings
@@ -252,15 +253,7 @@ class UDockerDeployer(Deployer):
         self._verified_lock = threading.Lock()
 
     def _env(self, *, pull: bool = False) -> dict[str, str]:
-        # CANNLab 预加载的 glibc libgomp 会导致随包 musl curl 在拉镜像前退出。
-        env = os.environ.copy()
-        if pull and env.get("LD_PRELOAD"):
-            libs = re.split(r"[ :]+", env["LD_PRELOAD"])
-            keep = [lib for lib in libs if not re.fullmatch(r"libgomp\.so(?:\.\d+)*", Path(lib).name)]
-            if not keep:
-                env.pop("LD_PRELOAD")
-            elif len(keep) != len(libs):
-                env["LD_PRELOAD"] = ":".join(keep)
+        env = download_env() if pull else os.environ.copy()
         return env | {
             "UDOCKER_DIR": str(self.repo),
             "UDOCKER_REPOS": str(self.repo / "repos"),

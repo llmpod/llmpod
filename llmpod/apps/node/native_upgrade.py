@@ -21,6 +21,7 @@ from llmpod.apps.node.agent import resume_node_after_upgrade
 from llmpod.apps.node.native_cli import ENTRY_PROGRAMS
 from llmpod.apps.node.native_launcher import Installation, VERSION
 from llmpod.apps.node.native_state import required_runtime, runtime_arch
+from llmpod.apps.node.udocker_env import download_env
 from llmpod.apps.node.upgrader import UpgradeOutcome
 from llmpod.core.async_cleanup import finish_cleanup
 from llmpod.services.version_service import parse_version
@@ -71,9 +72,11 @@ def check_idle(home: Path):
 
 
 def _download_official(helper: str, archive: Path, expected: str, ca: str):
+    env = download_env()
+    env["LLMPOD_NODE_RELEASE_CA"] = ca or ""
     subprocess.run(
         ["bash", Path(__file__).with_name(helper), archive.name, expected, archive],
-        env={**os.environ, "LLMPOD_NODE_RELEASE_CA": ca or ""},
+        env=env,
         check=True,
     )
     with archive.open("rb") as stream:

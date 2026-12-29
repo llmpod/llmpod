@@ -376,6 +376,8 @@ def test_auto_probe_falls_back_if_p1_did_not_accelerate(install, monkeypatch, ma
 def test_official_runtime_uses_shared_mirrors_and_rechecks_digest(install, monkeypatch):
     install.stage.mkdir(parents=True)
     monkeypatch.setattr(upgrade, "check_idle", lambda home: None)
+    preload = "/lib/aarch64-linux-gnu/libgomp.so.1"
+    monkeypatch.setenv("LD_PRELOAD", preload)
     digest = "a" * 64
     name = f"llmpod-runtime-{digest}-linux-{upgrade.runtime_arch()}.tar.gz"
 
@@ -383,15 +385,19 @@ def test_official_runtime_uses_shared_mirrors_and_rechecks_digest(install, monke
         helper = Path(upgrade.__file__).with_name("runtime_download.sh")
         assert command == ["bash", helper, name, digest, install.stage / name]
         assert helper.is_file() and env["LLMPOD_NODE_RELEASE_CA"] == "custom.pem" and check
+        assert "LD_PRELOAD" not in env
         command[-1].write_bytes(b"invalid")
 
     monkeypatch.setattr(subprocess, "run", run)
     with pytest.raises(ValueError, match="校验失败"):
         upgrade.stage_runtime(install, digest, "https://llmpod.ai/src/download/node/", "custom.pem")
+    assert os.environ["LD_PRELOAD"] == preload
 
 
 @pytest.mark.parametrize("corrupt", [True, False])
 def test_official_source_uses_origin_digest_before_unpacking(install, monkeypatch, corrupt):
+    preload = "/opt/trace.so:libgomp.so.1 /other/libgomp.so.backup"
+    monkeypatch.setenv("LD_PRELOAD", preload)
     payload = archive(NEW)
     digest = hashlib.sha256(payload).hexdigest()
     name = f"llmpod-node-{NEW}-src.tar.gz"
@@ -404,6 +410,7 @@ def test_official_source_uses_origin_digest_before_unpacking(install, monkeypatc
         helper = Path(upgrade.__file__).with_name("source_download.sh")
         assert command == ["bash", helper, name, digest, install.stage / name]
         assert helper.is_file() and check
+        assert env["LD_PRELOAD"] == "/opt/trace.so:/other/libgomp.so.backup"
         command[-1].write_bytes(archive(OLD) if corrupt else payload)
 
     client = httpx.Client(transport=httpx.MockTransport(handle))
@@ -417,3 +424,4 @@ def test_official_source_uses_origin_digest_before_unpacking(install, monkeypatc
     else:
         upgrade.stage_release(*args)
         assert (install.stage / "src/VERSION").read_text() == NEW
+    assert os.environ["LD_PRELOAD"] == preload

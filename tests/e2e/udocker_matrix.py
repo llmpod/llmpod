@@ -16,6 +16,37 @@ import threading
 import websockets
 
 
+def verify_tools():
+    # Ubuntu 自带的 glibc 库也能复现昇腾平台的预加载冲突。
+    libm = Path(f"/lib/{os.uname().machine}-linux-gnu/libm.so.6")
+    system = Path("/usr/local/bin")
+    assert libm.is_file() and system.is_mount()
+    env = {**os.environ, "LD_PRELOAD": str(libm)}
+
+    def run(name, *args):
+        return subprocess.check_output([f"runtime/tools/bin/{name}", *args], env=env, timeout=5)
+
+    def check_bundled():
+        assert b"musl" in run("curl", "--version")
+        assert b"ELF" in run("file", "runtime/python/bin/python3.12")
+
+    check_bundled()
+    # 在容器专用的 tmpfs 中模拟已安装但缺少 HTTPS 或 magic 数据库的系统工具。
+    curl, file = system / "curl", system / "file"
+    curl.write_text("#!/bin/sh\necho 'Protocols: http'\n")
+    file.write_text("#!/bin/sh\necho 'data'\n")
+    curl.chmod(0o755)
+    file.chmod(0o755)
+    check_bundled()
+    curl.write_text('#!/bin/sh\nif [ "$1" = -q ]; then echo "Protocols: http https"; else echo "curl $*"; fi\n')
+    file.write_text('#!/bin/sh\nif [ "$1" = -Lb ]; then echo ELF; else echo "file $*"; fi\n')
+    assert run("curl", "--version") == b"curl --version\n"
+    assert run("file", "model") == b"file model\n"
+    curl.unlink()
+    file.unlink()
+    print("System curl/file selection and bundled fallback OK", flush=True)
+
+
 def upgrade_fixtures():
     """Build test-only candidates without changing the distribution under test."""
     root = Path("/tmp/releases")
@@ -153,7 +184,7 @@ async def main():
                 await asyncio.to_thread(subprocess.run, ["bin/llmpod-node", "restart"], check=True)
                 ws, _ = await asyncio.wait_for(connected.get(), 40)
             assert Path("data/proot.json").is_file()
-            assert b"ELF" in subprocess.check_output(["runtime/tools/bin/file", "runtime/python/bin/python3.12"])
+            verify_tools()
             subprocess.run(["bin/llmpod-node", "doctor"], check=True)
             os.environ.update(
                 UDOCKER_DIR="/tmp/images",

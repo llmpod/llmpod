@@ -61,14 +61,32 @@ chmod 644 "$tools/$name"
 (cd "$tools" && echo "$sha256  $name" | sha256sum -c -)
 [[ "$(tar -xOf "$tools/$name" udocker_dir/lib/VERSION)" == 1.2.11 ]]
 tar --no-same-owner --no-same-permissions -xzf "$tools/$name" -C "$notices/englib" --strip-components=2 udocker_dir/doc
+# 节点的 PATH 把这两个入口排在最前。用系统路径探测，避免再次调用自己。
+# 只在回退到内置 musl 工具时隔离宿主 glibc 的预加载库。
 cat > "$tools/bin/curl" <<'EOF'
 #!/bin/sh
 lib="$(CDPATH= cd -- "$(dirname -- "$0")/../lib" && pwd)" || exit 1
 export CURL_CA_BUNDLE="${CURL_CA_BUNDLE:-$lib/ca-certificates.crt}"
+for tool in /usr/bin/curl /usr/local/bin/curl /bin/curl; do
+    [ -x "$tool" ] && [ ! "$tool" -ef "$0" ] || continue
+    info=$("$tool" -q --proto '=https' --proto-redir '=https' --max-filesize 67108864 --version 2>/dev/null) || continue
+    if printf '%s\n' "$info" | grep -Eq '^Protocols:.*[[:space:]]https([[:space:]]|$)'; then
+        exec "$tool" "$@"
+    fi
+done
+unset LD_PRELOAD
 exec "$lib/ld-musl.so.1" --library-path "$lib" "$lib/curl.bin" "$@"
 EOF
 cat > "$tools/bin/file" <<'EOF'
 #!/bin/sh
+for tool in /usr/bin/file /usr/local/bin/file /bin/file; do
+    [ -x "$tool" ] && [ ! "$tool" -ef "$0" ] || continue
+    kind=$("$tool" -Lb /bin/sh 2>/dev/null) || continue
+    case "$kind" in
+        ELF*) exec "$tool" "$@" ;;
+    esac
+done
+unset LD_PRELOAD
 lib="$(CDPATH= cd -- "$(dirname -- "$0")/../lib" && pwd)" || exit 1
 export MAGIC="$lib/magic.mgc"
 exec "$lib/ld-musl.so.1" --library-path "$lib" "$lib/file.bin" "$@"
@@ -109,8 +127,10 @@ docker run --rm --platform "linux/$host" --network "${LLMPOD_BUILD_NETWORK:-brid
 cat /usr/share/ca-certificates/mozilla/*.crt > "$tools/lib/ca-certificates.crt"
 cp /usr/share/doc/ca-certificates/copyright "$notices/ubuntu/ca-certificates.copyright"
 if [[ $target == "$host" ]]; then
-    "$tools/bin/curl" --version
-    "$tools/bin/file" "$tools/lib/curl.bin" | grep ELF
+    # 构建机已安装系统工具，直接验证随包二进制，避免漏掉缺失的依赖。
+    loader=(env -u LD_PRELOAD "$tools/lib/ld-musl.so.1" --library-path "$tools/lib")
+    "${loader[@]}" "$tools/lib/curl.bin" --version
+    MAGIC="$tools/lib/magic.mgc" "${loader[@]}" "$tools/lib/file.bin" "$tools/lib/curl.bin" | grep ELF
 fi
 (cd "$tools" && sha256sum bin/* lib/* *.tar.gz) > "$notices/SHA256SUMS"
 cat > "$notices/README.md" <<'EOF'
