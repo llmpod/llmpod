@@ -48,7 +48,7 @@ scripts/bench_idle_hello.py
 .logs/
 llmpod/static
 
-# 正式文档按分类纳入版本控制，保留其他本地工作笔记的忽略状态
+# 正式文档和公开素材
 /docs/*
 !/docs/README.md
 !/docs/usage/
@@ -58,7 +58,7 @@ llmpod/static
 !/docs/images/readme/
 /human-docs/
 
-# 压测 / 端到端套件（本地工作笔记与运行产物：报告、logs/、results/、.coverage，不入库）
+# 压测与端到端测试套件
 chaos-test/
 e2e-suite/
 
