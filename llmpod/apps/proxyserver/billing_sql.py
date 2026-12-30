@@ -9,7 +9,8 @@ from typing import cast
 from sqlalchemy import Integer, Interval, String, Table, bindparam, exists, func, literal, or_, select
 from sqlalchemy.dialects.postgresql import JSONB
 
-from llmpod.models import ApiKey, BalanceHold, BalanceTransaction, Wallet
+from llmpod.apps.proxyserver.models.balance_hold import BalanceHold
+from llmpod.models import ApiKey, BalanceTransaction, Wallet
 
 _key = cast(Table, ApiKey.__table__)
 _wallet = cast(Table, Wallet.__table__)

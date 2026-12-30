@@ -20,7 +20,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from llmpod.apps.manager.deployment.constants import DeploymentStatus
 from llmpod.config.constants import PLATFORM_TENANT_ID
-from llmpod.models import Instance, MetricRollup, ModelDeployment, Tenant
+from llmpod.apps.webserver.models.metric_rollup import MetricRollup
+from llmpod.models import Instance, ModelDeployment, Tenant
 from llmpod.apps.webserver.services.dashboard import dashboard_screen_service as screen_svc
 from llmpod.apps.webserver.services.dashboard import metric_query_service as mq
 from llmpod.apps.webserver.services.dashboard.dashboard_realtime_service import _delta_pct

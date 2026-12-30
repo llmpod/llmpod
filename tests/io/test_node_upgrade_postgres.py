@@ -9,7 +9,8 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 
 import llmpod
 from llmpod.apps.manager import app, dispatch
-from llmpod.models import Base, Node, NodeUpgrade
+from llmpod.apps.manager.nodes.models import NodeUpgrade
+from llmpod.models import Base, Node
 from llmpod.apps.manager import node_upgrade_service
 from llmpod.tunnel.core.hub import Hub
 from llmpod.tunnel.entity.errors import NodeOffline

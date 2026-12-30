@@ -32,7 +32,7 @@ from llmpod.apps.manager.deployment.schemas.topology import (
 )
 from llmpod.models.model_deployment_replica import ModelDeploymentReplica
 from llmpod.models.cluster import Cluster
-from llmpod.models.deployment_gpu_assignment import DeploymentGpuAssignment
+from llmpod.apps.manager.deployment.models import DeploymentGpuAssignment
 from llmpod.models.gpu import Gpu
 from llmpod.models.instance import Instance
 from llmpod.models.model import Model

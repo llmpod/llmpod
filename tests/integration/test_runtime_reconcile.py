@@ -24,7 +24,7 @@ from llmpod.config.constants import TaskStatus, TaskType
 from llmpod.models.instance import Instance
 from llmpod.models.model import Model
 from llmpod.models.model_deployment import ModelDeployment
-from llmpod.models.task import Task
+from llmpod.apps.manager.tasks.task import Task
 from llmpod.apps.manager.deployment import crashlog
 from llmpod.core.docker_naming import LABEL_ASCEND_UUIDS, deployment_container_name
 
@@ -795,7 +795,7 @@ class TestCrashLogCaptureOrdering:
 
     def _wire(self, monkeypatch, session, *, log_text=_LOG, boom=False):
         from llmpod.apps.manager import dispatch as dispatch_mod
-        from llmpod.models.deploy_log import DeployLog
+        from llmpod.apps.manager.deployment.models import DeployLog
         from llmpod.apps.manager.deployment import deploy_log_service as dls_mod
 
         order: list[str] = []

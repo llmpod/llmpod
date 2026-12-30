@@ -2,21 +2,23 @@
 
 from __future__ import annotations
 
+import json
+import subprocess
+import sys
+
 from llmpod.db.base import Base
+from llmpod.apps.manager.deployment.models import DeploymentGpuAssignment
+from llmpod.apps.webserver.models.user import User
+from llmpod.permission.models import Permission, Role, UserRole
 from llmpod.models import (
     Cluster,
     Node,
     Gpu,
-    Role,
-    Permission,
-    User,
-    UserRole,
     SystemConfig,
     AuditLog,
     Model,
     ModelDeployment,
     Instance,
-    DeploymentGpuAssignment,
     ModelEndpoint,
     ApiKey,
     Route,
@@ -64,7 +66,25 @@ class TestModelRegistration:
         新增表时必须同步加进来——这个用例就是为了让漏登记在测试阶段报红，而不是等到
         建表时才发现。
         """
-        table_names = set(Base.metadata.tables.keys())
+        # 独立进程避免 pytest 收集阶段导入的模型掩盖漏登记。
+        output = subprocess.check_output(
+            [
+                sys.executable,
+                "-c",
+                """
+import json
+import sys
+from llmpod.db.model_registry import register_models
+
+metadata = register_models()
+assert register_models() is metadata
+assert not any(name.startswith("llmpod.apps.") and name.endswith(".app") for name in sys.modules)
+print(json.dumps(sorted(metadata.tables)))
+""",
+            ],
+            timeout=30,
+        )
+        table_names = set(json.loads(output))
         expected = {
             # 基础
             "cluster",

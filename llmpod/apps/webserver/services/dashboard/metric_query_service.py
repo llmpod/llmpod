@@ -16,7 +16,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from llmpod.config.constants import NodeStatus
 from llmpod.core.exceptions import LLMPodValidationError
 from llmpod.core.proxy_stats import LATENCY_BUCKETS
-from llmpod.models import MetricRollup, Node, RequestLog, Tenant
+from llmpod.apps.webserver.models.metric_rollup import MetricRollup
+from llmpod.models import Node, RequestLog, Tenant
 from llmpod.utils.time import now_local
 
 # 分位数插值、业务汇总与 Proxy 打点共用同一组边界。

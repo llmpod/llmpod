@@ -15,9 +15,7 @@ import pytest
 import llmpod.permission.platform
 import llmpod.permission.tenant
 from llmpod.config.constants import PLATFORM_TENANT_ID
-from llmpod.models.permission import Permission
-from llmpod.models.role import Role
-from llmpod.models.role_permission import RolePermission
+from llmpod.permission.models import Permission, Role, RolePermission
 from llmpod.permission import seed as seed_mod
 from llmpod.permission.permissions import BUILTIN_ROLE_PERMISSIONS
 from llmpod.permission.registry import PermSpec, _reset_for_test, registered_permissions

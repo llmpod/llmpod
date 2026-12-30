@@ -26,7 +26,8 @@ from llmpod.apps.proxyserver import billing_sql
 from llmpod.apps.proxyserver.authn import ApiKeyContext
 from llmpod.apps.proxyserver.snapshot import RouteEntry
 from llmpod.config.settings import settings
-from llmpod.models import ApiKey, BalanceHold, Wallet
+from llmpod.apps.proxyserver.models.balance_hold import BalanceHold
+from llmpod.models import ApiKey, Wallet
 
 log = logging.getLogger("llmpod.proxyserver.billing")
 

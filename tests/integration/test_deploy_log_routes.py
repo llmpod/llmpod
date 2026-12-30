@@ -19,7 +19,7 @@ from _fakes import admin_session
 
 from llmpod.apps.webserver.auth.deps import get_current_user
 from llmpod.apps.webserver.auth.session import SessionData
-from llmpod.models.deploy_log import DeployLog
+from llmpod.apps.manager.deployment.models import DeployLog
 
 _NOW = datetime.datetime(2026, 8, 14, 12, tzinfo=datetime.timezone.utc)
 

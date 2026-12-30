@@ -8,7 +8,7 @@ from __future__ import annotations
 from _fakes import FakeSession
 
 from llmpod.apps.manager.deployment.task_ops import MAX_AUTO_ATTEMPTS, ensure_task_row, task_to_payload
-from llmpod.models.task import Task
+from llmpod.apps.manager.tasks.task import Task
 
 
 def _terminal(session, attempt, status="FAILED"):

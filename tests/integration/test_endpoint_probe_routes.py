@@ -31,7 +31,8 @@ from llmpod.config.operations import (
 from llmpod.config.settings import settings
 from llmpod.core.exceptions import ErrorCode
 from llmpod.db import get_db
-from llmpod.models import ModelEndpoint, VoiceMapping
+from llmpod.apps.proxyserver.models.voice_mapping import VoiceMapping
+from llmpod.models import ModelEndpoint
 
 from _endpoint_probe_helpers import endpoint_row, install_probe_transport, models_payload, replies, unreachable
 from _fakes import admin_session

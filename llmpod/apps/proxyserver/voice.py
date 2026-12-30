@@ -39,7 +39,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from llmpod.apps.proxyserver.snapshot import RouteTarget
-from llmpod.models import VoiceMapping
+from llmpod.apps.proxyserver.models.voice_mapping import VoiceMapping
 
 # 平台 id 与引擎名的随机段长度（注册时生成；形状守卫按同形状识别）
 _PLATFORM_ID_PREFIX = "voice_"

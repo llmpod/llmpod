@@ -52,8 +52,8 @@ from llmpod.apps.proxyserver.voice import (
 )
 from llmpod.config.operations import OPENAI_AUDIO_SPEECH
 from llmpod.config.settings import settings
-from llmpod.models import ModelEndpoint, VoiceMapping
-from llmpod.models.voice_mapping import VOICE_NAME_MAX_CHARS
+from llmpod.models import ModelEndpoint
+from llmpod.apps.proxyserver.models.voice_mapping import VOICE_NAME_MAX_CHARS, VoiceMapping
 from llmpod.services.audit_service import build_audit_row
 
 log = logging.getLogger("llmpod.proxyserver.voices")

@@ -25,7 +25,7 @@ from llmpod.apps.manager.deployment.constants import (
 )
 from llmpod.apps.manager.deployment.resource_ledger import ReservationMove
 from llmpod.apps.manager.deployment.schemas import GpuCandidate
-from llmpod.models.deployment_gpu_assignment import DeploymentGpuAssignment
+from llmpod.apps.manager.deployment.models import DeployLog, DeploymentGpuAssignment
 from llmpod.models.instance import Instance
 from llmpod.models.model import Model
 from llmpod.models.model_deployment import ModelDeployment
@@ -353,7 +353,6 @@ class TestRequestScale:
     async def test_same_copies_is_noop(self, scale_stack):
         """目标份数 == 实际行数：短路返回——不写意图、不闪 SCALING、不记日志。"""
         session, dep, model = scale_stack
-        from llmpod.models.deploy_log import DeployLog
 
         await scale_mod.request_scale(session, dep.deployment_id, 2, trigger="test")
         dep2 = await session.get(ModelDeployment, dep.deployment_id)
@@ -669,7 +668,6 @@ class TestScaleUpRollbackOnFailure:
         dep2 = await session.get(ModelDeployment, dep.deployment_id)
         assert dep2.spec["topology"]["replicas"] == 2
         # 失败日志落了一条 scale 步骤
-        from llmpod.models.deploy_log import DeployLog
 
         logs = list(session._store.get(DeployLog, {}).values())
         assert any(row.step == DeployStep.SCALE and row.status == "failed" for row in logs)
@@ -993,7 +991,7 @@ class TestScaleDown:
         """被摘份有在途 START（自愈重启中）→ 先取消再停，防 STOP 后 START 把容器重新拉起。"""
         session, dep, model = scale_stack
         from llmpod.apps.manager.deployment import task_ops
-        from llmpod.models.task import Task
+        from llmpod.apps.manager.tasks.task import Task
 
         # r2（seq=1）分片的 START 在途（PENDING）
         shard = session._store[Instance]["i-1"]

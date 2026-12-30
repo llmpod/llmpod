@@ -18,9 +18,7 @@ import logging
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from llmpod.models.permission import Permission
-from llmpod.models.role import Role
-from llmpod.models.role_permission import RolePermission
+from llmpod.permission.models import Permission, Role, RolePermission
 from llmpod.permission.registry import registered_permissions
 from llmpod.permission.service import get_role_permission_ids_map
 

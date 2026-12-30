@@ -1564,7 +1564,7 @@ class TestVoices:
     async def test_external_voice_protects_endpoint_until_deleted(self, client, monkeypatch, action):
         from llmpod.apps.proxyserver import voices_api
         from llmpod.core.exceptions import Conflict
-        from llmpod.models import VoiceMapping
+        from llmpod.apps.proxyserver.models.voice_mapping import VoiceMapping
         from llmpod.apps.webserver.services.endpoint_service import delete_endpoint, update_endpoint
 
         c, db, *_ = client
@@ -1605,7 +1605,8 @@ class TestVoices:
     )
     async def test_unconfirmed_voice_delete_keeps_mapping(self, client, monkeypatch, action):
         from llmpod.apps.proxyserver import voices_api
-        from llmpod.models import AuditLog, VoiceMapping
+        from llmpod.apps.proxyserver.models.voice_mapping import VoiceMapping
+        from llmpod.models import AuditLog
 
         c, db, *_ = client
         endpoint = db.all(ModelEndpoint)[0]
@@ -1646,7 +1647,8 @@ class TestVoices:
 
     async def test_failed_registration_does_not_create_mapping(self, client, monkeypatch):
         from llmpod.apps.proxyserver import voices_api
-        from llmpod.models import AuditLog, VoiceMapping
+        from llmpod.apps.proxyserver.models.voice_mapping import VoiceMapping
+        from llmpod.models import AuditLog
 
         c, db, *_ = client
         transport = httpx.MockTransport(lambda _: httpx.Response(200, json={"success": False}))
@@ -1658,7 +1660,7 @@ class TestVoices:
 
     async def test_stale_external_registration_is_not_forwarded(self, client, monkeypatch):
         from llmpod.apps.proxyserver import voices_api
-        from llmpod.models import VoiceMapping
+        from llmpod.apps.proxyserver.models.voice_mapping import VoiceMapping
 
         c, db, _, app = client
         endpoint = db.all(ModelEndpoint)[0]
@@ -1753,7 +1755,7 @@ class TestVoices:
     async def test_list_only_own_voices(self, client):
         """list 只回本 Key 的映射行（不透传引擎全量）。"""
         c, db, *_ = client
-        from llmpod.models import VoiceMapping
+        from llmpod.apps.proxyserver.models.voice_mapping import VoiceMapping
 
         now = datetime(2024, 1, 2, tzinfo=timezone.utc)
         db.preload(
@@ -1793,7 +1795,7 @@ class TestVoices:
     @pytest.mark.parametrize("second_down", [True, False])
     async def test_list_voices_for_model(self, client, monkeypatch, second_down):
         from llmpod.apps.proxyserver import voices_api
-        from llmpod.models import VoiceMapping
+        from llmpod.apps.proxyserver.models.voice_mapping import VoiceMapping
 
         c, db, *_ = client
         db.all(ModelEndpoint)[0].engine_type = "vllm-omni"
@@ -1931,7 +1933,8 @@ class TestVoices:
         assert "t0k1" in content  # 引擎名前缀（t{租户}k{key}）
 
         # 映射行已落
-        from llmpod.models import AuditLog, VoiceMapping
+        from llmpod.apps.proxyserver.models.voice_mapping import VoiceMapping
+        from llmpod.models import AuditLog
 
         rows = [r for r in db.all(VoiceMapping) if r.api_key_id == 1]
         assert len(rows) == 1
@@ -1968,7 +1971,7 @@ class TestVoices:
     @pytest.mark.parametrize("voice", ["xiaoming", "voice_aaa111"])
     @pytest.mark.parametrize("deployment, other", [("dep-1", "dep-2"), ("dep-1", "dep-1"), (None, None)])
     async def test_voice_restricts_selection_and_retry(self, client, monkeypatch, voice, deployment, other):
-        from llmpod.models import VoiceMapping
+        from llmpod.apps.proxyserver.models.voice_mapping import VoiceMapping
 
         c, db, *_ = client
         route = db.all(Route)[0]
@@ -2027,7 +2030,7 @@ class TestVoices:
         """speech 的 voice 三级解析：填展示名 → 换引擎名转发。"""
         c, db, redis, app = client
         _attach_logger(app, db, tmp_path)
-        from llmpod.models import VoiceMapping
+        from llmpod.apps.proxyserver.models.voice_mapping import VoiceMapping
 
         now = datetime(2024, 1, 2, tzinfo=timezone.utc)
         db.preload(
@@ -2072,7 +2075,7 @@ class TestVoices:
     async def test_speech_speaker_alias_and_dict_form_resolve(self, client, monkeypatch):
         """speaker 别名与 dict 形态同样过归属解析换引擎名，且收敛到 voice 单键。"""
         c, db, *_ = client
-        from llmpod.models import VoiceMapping
+        from llmpod.apps.proxyserver.models.voice_mapping import VoiceMapping
 
         now = datetime(2024, 1, 2, tzinfo=timezone.utc)
         db.preload(
@@ -2143,7 +2146,7 @@ class TestVoices:
     async def test_speech_voice_not_authorized_unified_message(self, client):
         """别人 Key 的平台 id：与查无此名同一文案（防枚举）。"""
         c, db, *_ = client
-        from llmpod.models import VoiceMapping
+        from llmpod.apps.proxyserver.models.voice_mapping import VoiceMapping
 
         now = datetime(2024, 1, 2, tzinfo=timezone.utc)
         db.preload(
@@ -2178,7 +2181,8 @@ class TestVoices:
     async def test_delete_requires_ownership(self, client):
         """删除别人的音色 → 404（统一文案），映射行不动，归属拒绝落 failed 审计行。"""
         c, db, *_ = client
-        from llmpod.models import AuditLog, VoiceMapping
+        from llmpod.apps.proxyserver.models.voice_mapping import VoiceMapping
+        from llmpod.models import AuditLog
 
         now = datetime(2024, 1, 2, tzinfo=timezone.utc)
         db.preload(
@@ -2206,7 +2210,8 @@ class TestVoices:
     async def test_delete_own_voice(self, client, monkeypatch):
         """删除自己的：上游按引擎名删 + 映射行删除 + success 审计行。"""
         c, db, *_ = client
-        from llmpod.models import AuditLog, VoiceMapping
+        from llmpod.apps.proxyserver.models.voice_mapping import VoiceMapping
+        from llmpod.models import AuditLog
 
         now = datetime(2024, 1, 2, tzinfo=timezone.utc)
         db.preload(
@@ -2253,7 +2258,8 @@ class TestVoices:
     async def test_delete_upstream_status_matrix(self, client, monkeypatch, upstream_status, kept):
         """删除终态只认 404：其余 4xx/5xx 保留映射行回错误，不把权威记录删成孤儿。"""
         c, db, *_ = client
-        from llmpod.models import AuditLog, VoiceMapping
+        from llmpod.apps.proxyserver.models.voice_mapping import VoiceMapping
+        from llmpod.models import AuditLog
 
         db.preload(
             VoiceMapping(
@@ -2292,7 +2298,8 @@ class TestVoices:
         """维护态与 list/create 同门：租户 Key 删除被 503 拒，映射行不动。"""
         c, db, redis, app = client
         from llmpod.apps.proxyserver import snapshot as snap
-        from llmpod.models import ApiKey, Tenant, VoiceMapping
+        from llmpod.apps.proxyserver.models.voice_mapping import VoiceMapping
+        from llmpod.models import ApiKey, Tenant
 
         now = datetime(2024, 1, 2, tzinfo=timezone.utc)
         db.preload(Tenant(id=5, name="t5", status="active", created_at=now, updated_at=now))
@@ -2755,7 +2762,7 @@ class TestVoicesCreateJSON:
         assert "designer" not in content
         assert "t0k1" in content
 
-        from llmpod.models import VoiceMapping
+        from llmpod.apps.proxyserver.models.voice_mapping import VoiceMapping
 
         rows = [r for r in db.all(VoiceMapping) if r.api_key_id == 1]
         assert len(rows) == 1

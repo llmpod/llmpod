@@ -21,7 +21,7 @@ from datetime import datetime
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from llmpod.models import MetricRollup
+from llmpod.apps.webserver.models.metric_rollup import MetricRollup
 from llmpod.apps.webserver.services.dashboard import metric_query_service as mq
 from llmpod.apps.webserver.services.dashboard.metric_query_service import (
     resolve_dashboard_range,

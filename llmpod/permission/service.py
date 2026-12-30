@@ -1,6 +1,6 @@
 """权限检查服务。
 
-权限模型为 ``scope:resource:action`` 三元组（见 :class:`llmpod.models.permission.Permission`）。
+权限模型为 ``scope:resource:action`` 三元组（见 :class:`llmpod.permission.models.permission.Permission`）。
 用户可拥有多个角色（``UserRole``），其有效权限是所有角色权限的并集。数据隔离
 （租户边界）由 access_domain 路由门 + handler 的 ``tenant_id`` 过滤承担，本服务只负责
 "用户是否对某 ``scope:resource:action`` 持有权限"的操作级判定。
@@ -13,10 +13,7 @@ import logging
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from llmpod.models.permission import Permission
-from llmpod.models.role import Role
-from llmpod.models.role_permission import RolePermission
-from llmpod.models.user_role import UserRole
+from llmpod.permission.models import Permission, Role, RolePermission, UserRole
 
 log = logging.getLogger("llmpod.services.permission")
 

@@ -19,7 +19,7 @@ from llmpod.permission.registry import PermSpec
 from llmpod.apps.webserver.services.audit import get_audit_ip, set_audit_ip, tenant_id_for_user
 from llmpod.services.audit_service import write_audit
 from llmpod.permission.service import user_has_permission
-from llmpod.models.user import User
+from llmpod.apps.webserver.models.user import User
 
 log = logging.getLogger("llmpod.apps.webserver.auth.deps")
 

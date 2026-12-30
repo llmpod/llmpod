@@ -16,7 +16,7 @@ from llmpod.apps.manager.benchmark.executor import install_executor
 from llmpod.config.settings import settings
 from llmpod.utils.taskwatch import BackgroundTaskManager
 from llmpod.db import get_db_context
-from llmpod.models.benchmark import RUNNING_STATUSES, BenchmarkRun
+from llmpod.apps.manager.benchmark.models import RUNNING_STATUSES, BenchmarkRun
 from llmpod.utils import now_utc
 
 log = logging.getLogger("llmpod.apps.manager.benchmark.watchdog")

@@ -21,9 +21,8 @@ from sqlalchemy.exc import IntegrityError
 
 from llmpod.app import app
 from llmpod.db import get_db
-from llmpod.models.role import Role
-from llmpod.models.user import User
-from llmpod.models.user_role import UserRole
+from llmpod.permission.models import Role, UserRole
+from llmpod.apps.webserver.models.user import User
 from llmpod.models.wallet import Wallet
 
 from _fakes import PROFILE_MAX_CASES, tenant_session

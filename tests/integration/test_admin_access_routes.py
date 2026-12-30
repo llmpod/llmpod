@@ -22,11 +22,8 @@ from httpx import AsyncClient
 from llmpod.app import app
 from llmpod.config.constants import PLATFORM_TENANT_ID
 from llmpod.db import get_db
-from llmpod.models.permission import Permission
-from llmpod.models.role import Role
-from llmpod.models.role_permission import RolePermission
-from llmpod.models.user import User
-from llmpod.models.user_role import UserRole
+from llmpod.permission.models import Permission, Role, RolePermission, UserRole
+from llmpod.apps.webserver.models.user import User
 
 from _fakes import admin_session
 from _op_session import OpSession

@@ -26,7 +26,7 @@ from llmpod.apps.webserver.services import deployment_inspect as inspect_svc
 from llmpod.apps.webserver.services.deployment_inspect import run_inspect
 from llmpod.apps.webserver.schemas.deployment_inspect import InspectDeploymentRequest
 from llmpod.core.exceptions import LLMPodValidationError
-from llmpod.models.deployment_gpu_assignment import DeploymentGpuAssignment
+from llmpod.apps.manager.deployment.models import DeploymentGpuAssignment
 from llmpod.models.gpu import Gpu
 from llmpod.models.model import Model
 from llmpod.models.model_deployment import ModelDeployment

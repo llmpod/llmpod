@@ -18,9 +18,8 @@ from llmpod.core.security import (
     verify_password,
 )
 from llmpod.db import get_redis
-from llmpod.models.user import User
-from llmpod.models.role import Role
-from llmpod.models.user_role import UserRole
+from llmpod.apps.webserver.models.user import User
+from llmpod.permission.models import Role, UserRole
 
 log = logging.getLogger("llmpod.services.auth")
 

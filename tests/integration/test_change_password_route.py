@@ -12,7 +12,7 @@ from httpx import AsyncClient
 
 from llmpod.app import app
 from llmpod.db import get_db
-from llmpod.models.user import User
+from llmpod.apps.webserver.models.user import User
 from tests.integration._fakes import FakeSession
 
 

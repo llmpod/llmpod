@@ -101,7 +101,9 @@ make dev-proxy
 
 写请求通过 `Depends(get_db)` 获取会话，成功返回前显式执行 `await db.commit()`。请求外使用 `get_db_context()` 时，正常退出会自动提交。两种会话在异常时都会回滚，见 [pg.py](../../llmpod/db/pg.py)。
 
-ORM 列填写 `comment=`，供数据库和接口文档使用。新模型在 [models/__init__.py](../../llmpod/models/__init__.py) 中导入，确保建表和生成迁移时都能发现新表。
+ORM 列填写 `comment=`，供数据库和接口文档使用。模型随业务维护，例如 [用户账号](../../llmpod/apps/webserver/models/user.py) 归 WebServer，[角色与授权关系](../../llmpod/permission/models/) 归权限模块。跨组件共享的数据模型在 [models/__init__.py](../../llmpod/models/__init__.py) 导出。
+
+新增 PostgreSQL 模型时，确保 [register_models](../../llmpod/db/model_registry.py) 直接或通过已注册的模型包导入它，让初始化脚本和 Alembic 使用同一份元数据。新增表同步更新[注册测试](../../tests/unit/test_models.py)的表名清单。Node 本地 SQLite 表使用独立的 `NodeBase`。
 
 [初始化脚本](../../scripts/init_db.py)对空库按当前 ORM 建表并标记为 Alembic 的最新版本，存量库则逐步执行迁移。空库安装不会回放历史迁移，因此需要单独验证升级路径。
 
@@ -133,7 +135,8 @@ llmpod/
 ├── llmpod/                 # Python 后端
 │   ├── apps/               # WebServer、Manager、Node、ProxyServer 的业务实现
 │   ├── core/               # 项目基础设施及认证、容器标签等共享契约
-│   ├── models/             # 数据模型
+│   ├── models/             # 跨组件共享的 ORM 模型
+│   ├── permission/         # 权限声明、授权模型与权限查询
 │   ├── services/           # 跨组件共享的业务规则与服务
 │   ├── tunnel/             # 控制 RPC 契约与数据隧道协议
 │   └── utils/              # 独立于项目的通用工具

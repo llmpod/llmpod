@@ -25,7 +25,7 @@ from llmpod.models.instance import Instance
 from llmpod.models.model import Model
 from llmpod.models.model_deployment import ModelDeployment
 from llmpod.models.node_model import NodeModel
-from llmpod.models.task import Task
+from llmpod.apps.manager.tasks.task import Task
 
 
 # ---- fixtures / helpers ----

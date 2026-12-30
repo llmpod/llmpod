@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 import llmpod
 from llmpod.models.node import Node
-from llmpod.models.node_upgrade import NodeUpgrade
+from llmpod.apps.manager.nodes.models import NodeUpgrade
 from llmpod.utils.version import parse_version
 from llmpod.utils import now_utc
 

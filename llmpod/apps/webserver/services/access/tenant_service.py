@@ -18,9 +18,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from llmpod.config.constants import PLATFORM_TENANT_ID
 from llmpod.core.exceptions import NotFound
 from llmpod.models.balance_transaction import BalanceTransaction
-from llmpod.models.role import Role
+from llmpod.permission.models import Role
 from llmpod.models.tenant import Tenant
-from llmpod.models.user import User
+from llmpod.apps.webserver.models.user import User
 from llmpod.apps.webserver.services.access.model_blocks import get_blocked_models_map
 from llmpod.apps.webserver.services.wallet_service import get_tenant_balance_map
 from llmpod.utils.time import now_local

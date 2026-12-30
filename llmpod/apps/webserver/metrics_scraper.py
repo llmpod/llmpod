@@ -41,7 +41,7 @@ from llmpod.config.settings import Settings
 from llmpod.core.exceptions import LLMPodError
 from llmpod.core.proxy_stats import LATENCY_BUCKETS, STATS_ACK_HEADER, STATS_MEDIA_TYPE, StatsBatch, StatsRow as _Accum
 from llmpod.utils.taskwatch import BackgroundTaskManager
-from llmpod.models import MetricRollup
+from llmpod.apps.webserver.models.metric_rollup import MetricRollup
 from llmpod.utils.time import now_local
 
 log = logging.getLogger("llmpod.apps.webserver.metrics_scraper")
@@ -1320,7 +1320,7 @@ class MetricsScraper:
         cutoff = now - timedelta(days=self._cfg.metrics_retention_days)
 
         from llmpod.db import get_db_context
-        from llmpod.models import MetricEngineRollup
+        from llmpod.apps.webserver.models.metric_engine_rollup import MetricEngineRollup
 
         from sqlalchemy import delete
 
@@ -1425,7 +1425,7 @@ class MetricsScraper:
 
     def _engine_row(self, bucket_start: datetime, acc: _EngineAccum):
         """引擎桶累计 → MetricEngineRollup ORM 行（gauge avg/max 成对）。"""
-        from llmpod.models import MetricEngineRollup
+        from llmpod.apps.webserver.models.metric_engine_rollup import MetricEngineRollup
 
         # 引擎只给命中 / 查询 counter 的（vLLM）：桶内命中率是桶内增量之比，没有「峰值」
         # 可言，avg/max 同值；给 gauge 的引擎（SGLang）照旧走 gauge 统计

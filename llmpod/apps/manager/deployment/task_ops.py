@@ -24,7 +24,7 @@ from sqlalchemy.exc import IntegrityError
 
 from llmpod.apps.manager.deployment.constants import MAX_AUTO_ATTEMPTS
 from llmpod.config.constants import TASK_INCOMPLETE_STATUSES, TaskStatus, TaskType
-from llmpod.models.task import Task
+from llmpod.apps.manager.tasks.task import Task
 from llmpod.tunnel.schemas import TaskPayload
 from llmpod.utils.ids import generate_uuid
 

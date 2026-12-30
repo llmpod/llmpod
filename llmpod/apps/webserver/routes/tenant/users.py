@@ -22,9 +22,8 @@ from llmpod.apps.webserver.constants import AccountStatus
 from llmpod.core.exceptions import Conflict, LLMPodValidationError, NotFound
 from llmpod.core.security import hash_password
 from llmpod.db import get_db
-from llmpod.models.role import Role
-from llmpod.models.user import User
-from llmpod.models.user_role import UserRole
+from llmpod.permission.models import Role, UserRole
+from llmpod.apps.webserver.models.user import User
 from llmpod.apps.webserver.schemas.out_models import UserDetailOut
 from llmpod.permission.permissions import (
     TENANT_USER_CREATE,

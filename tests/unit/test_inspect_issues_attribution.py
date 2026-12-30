@@ -13,7 +13,7 @@ from llmpod.apps.manager.deployment.schemas import GpuSelector, Topology
 from llmpod.apps.webserver.routes.admin import deployment as route_mod
 from llmpod.apps.webserver.services import deployment_inspect as inspect_svc
 from llmpod.apps.webserver.schemas.deployment_inspect import InspectDeploymentRequest
-from llmpod.models.deployment_gpu_assignment import DeploymentGpuAssignment
+from llmpod.apps.manager.deployment.models import DeploymentGpuAssignment
 from llmpod.models.gpu import Gpu
 from llmpod.models.model import Model
 from llmpod.models.model_deployment import ModelDeployment

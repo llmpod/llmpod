@@ -7,7 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import load_only
 
 from llmpod.config.constants import GpuStatus
-from llmpod.models.deployment_gpu_assignment import DeploymentGpuAssignment
+from llmpod.apps.manager.deployment.models import DeploymentGpuAssignment
 from llmpod.models.gpu import Gpu
 from llmpod.models.instance import Instance
 

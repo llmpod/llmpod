@@ -20,12 +20,10 @@ from llmpod.config.constants import PLATFORM_TENANT_ID
 from llmpod.core.exceptions import Conflict, LLMPodError, LLMPodValidationError, NotFound
 from llmpod.core.security import hash_password
 from llmpod.db import get_db
-from llmpod.models.role import Role
-from llmpod.models.role_permission import RolePermission
+from llmpod.permission.models import Role, RolePermission, UserRole
 from llmpod.models.tenant import Tenant
 from llmpod.models.tenant_model_block import TenantModelBlock
-from llmpod.models.user import User
-from llmpod.models.user_role import UserRole
+from llmpod.apps.webserver.models.user import User
 from llmpod.apps.webserver.schemas.response import PaginatedResponse
 from llmpod.apps.webserver.schemas.out_models import TenantDetailOut
 from llmpod.permission.permissions import (

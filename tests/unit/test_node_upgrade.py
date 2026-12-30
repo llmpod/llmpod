@@ -4,7 +4,8 @@ from datetime import timedelta
 
 import pytest
 
-from llmpod.models import Node, NodeUpgrade
+from llmpod.apps.manager.nodes.models import NodeUpgrade
+from llmpod.models import Node
 from llmpod.apps.manager import node_upgrade_service
 
 SOURCE = "26.12.18"

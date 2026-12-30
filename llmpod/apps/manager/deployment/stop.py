@@ -42,7 +42,7 @@ from llmpod.config.constants import (
 from llmpod.db import get_db_context
 from llmpod.tunnel.schemas import StopInstancePayload
 from llmpod.models.instance import Instance
-from llmpod.models.task import Task
+from llmpod.apps.manager.tasks.task import Task
 from llmpod.apps.manager.deployment.task_ops import instance_node_rank as _node_rank
 from llmpod.apps.manager.deployment import deployment_projection, deployment_service
 from llmpod.core.docker_naming import deployment_container_name

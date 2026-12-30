@@ -9,7 +9,7 @@ from __future__ import annotations
 import datetime
 
 
-from llmpod.models.deploy_log import DeployLog
+from llmpod.apps.manager.deployment.models import DeployLog
 from llmpod.apps.manager.deployment import deploy_log_service as svc
 
 from tests.integration._fakes import FakeSession

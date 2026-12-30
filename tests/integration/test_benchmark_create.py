@@ -15,7 +15,8 @@ from llmpod.apps.manager.benchmark.contract import (
 )
 from llmpod.apps.webserver.schemas.out_models import BenchmarkRunDetailOut, BenchmarkRunOut
 from llmpod.core.exceptions import Conflict, LLMPodValidationError
-from llmpod.models import BenchmarkRun, ModelEndpoint, Route, RouteBinding
+from llmpod.apps.manager.benchmark.models import BenchmarkRun
+from llmpod.models import ModelEndpoint, Route, RouteBinding
 from llmpod.apps.manager.benchmark import benchmark_service as svc
 from tests.integration._fakes import FakeSession
 

@@ -10,7 +10,8 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from llmpod.core.exceptions import Conflict, NotFound
-from llmpod.models import ModelEndpoint, RouteBinding, VoiceMapping
+from llmpod.apps.proxyserver.models.voice_mapping import VoiceMapping
+from llmpod.models import ModelEndpoint, RouteBinding
 
 
 async def create_endpoint(

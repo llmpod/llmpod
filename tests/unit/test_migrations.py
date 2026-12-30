@@ -18,7 +18,8 @@ def test_single_head() -> None:
 
 def test_multimodal_column_comments_migration_matches_orm() -> None:
     """ORM 列注释改动必须由迁移显式 alter_column 落到存量库（与 ORM 现值一致）。"""
-    from llmpod.models import ModelEndpoint, RequestLog, VoiceMapping
+    from llmpod.apps.proxyserver.models.voice_mapping import VoiceMapping
+    from llmpod.models import ModelEndpoint, RequestLog
 
     expected = {
         ("model_endpoint", "protocol"): ModelEndpoint.__table__.c.protocol.comment,

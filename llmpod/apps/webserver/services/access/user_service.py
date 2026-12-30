@@ -18,9 +18,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from llmpod.apps.webserver.constants import ADMIN_ROLE_CODES
 from llmpod.core.exceptions import LLMPodError
-from llmpod.models.role import Role
-from llmpod.models.user import User
-from llmpod.models.user_role import UserRole
+from llmpod.permission.models import Role, UserRole
+from llmpod.apps.webserver.models.user import User
 from llmpod.apps.webserver.services.wallet_service import get_tenant_balance_map
 
 log = logging.getLogger("llmpod.services.user")

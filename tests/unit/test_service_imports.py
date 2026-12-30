@@ -35,6 +35,7 @@ import sys
 from llmpod.permission.permissions import CLUSTER_READ
 assert "sqlalchemy" not in sys.modules
 assert "llmpod.models" not in sys.modules
+assert "llmpod.permission.models" not in sys.modules
 """,
         ],
         check=True,

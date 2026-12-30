@@ -19,8 +19,8 @@ from llmpod.models.model import Model
 from llmpod.models.model_deployment import ModelDeployment
 from llmpod.models.node import Node
 from llmpod.models.node_model import NodeModel
-from llmpod.models.node_upgrade import NodeUpgrade
-from llmpod.models.task import Task
+from llmpod.apps.manager.nodes.models import NodeUpgrade
+from llmpod.apps.manager.tasks.task import Task
 from llmpod.tunnel.schemas.cleanup import NodeCleanup, NodeCleanupReport
 
 log = logging.getLogger("llmpod.services.node")

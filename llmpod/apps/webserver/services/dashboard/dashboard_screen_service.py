@@ -20,7 +20,8 @@ from llmpod.apps.manager.deployment.constants import (
     LogLevel,
 )
 from llmpod.config.constants import GpuStatus, NodeStatus
-from llmpod.models import AuditLog, Cluster, DeployLog, ModelDeployment
+from llmpod.apps.manager.deployment.models import DeployLog
+from llmpod.models import AuditLog, Cluster, ModelDeployment
 from llmpod.models.gpu import Gpu
 from llmpod.models.node import Node
 from llmpod.apps.webserver.services.dashboard import metric_query_service

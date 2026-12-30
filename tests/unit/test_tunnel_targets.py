@@ -12,7 +12,8 @@ from llmpod.apps.proxyserver import voices_api
 from llmpod.apps.proxyserver.data_tunnel import DataTunnels, Probe
 from llmpod.apps.proxyserver.snapshot import EngineTarget, RouteTarget, engine_targets
 from llmpod.config.settings import Settings
-from llmpod.models import Instance, ModelEndpoint, Node, VoiceMapping
+from llmpod.apps.proxyserver.models.voice_mapping import VoiceMapping
+from llmpod.models import Instance, ModelEndpoint, Node
 from llmpod.tunnel.h2_session import TunnelBusy, Unavailable
 from tests.integration._fakes import FakeSession
 from tests.unit._minidb import MiniDB

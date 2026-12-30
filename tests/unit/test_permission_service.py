@@ -4,10 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from llmpod.models.permission import Permission
-from llmpod.models.role import Role
-from llmpod.models.role_permission import RolePermission
-from llmpod.models.user_role import UserRole
+from llmpod.permission.models import Permission, Role, RolePermission, UserRole
 from llmpod.permission import service as svc
 from tests.unit._minidb import MiniDB
 

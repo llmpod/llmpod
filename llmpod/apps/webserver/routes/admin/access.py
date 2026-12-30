@@ -32,11 +32,8 @@ from llmpod.apps.webserver.constants import ADMIN_ROLE_CODES
 from llmpod.config.constants import PLATFORM_TENANT_ID
 from llmpod.core.exceptions import Conflict, LLMPodError, LLMPodValidationError, NotFound
 from llmpod.db import get_db
-from llmpod.models.permission import Permission
-from llmpod.models.role import Role
-from llmpod.models.role_permission import RolePermission
-from llmpod.models.user import User
-from llmpod.models.user_role import UserRole
+from llmpod.permission.models import Permission, Role, RolePermission, UserRole
+from llmpod.apps.webserver.models.user import User
 from llmpod.permission import SCOPE_PLATFORM
 from llmpod.permission.permissions import ACCESS_READ, ACCESS_UPDATE
 from llmpod.apps.webserver.services.audit import audit_action

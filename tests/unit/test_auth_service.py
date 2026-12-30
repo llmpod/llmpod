@@ -15,9 +15,8 @@ from llmpod.config.settings import settings
 from llmpod.core.exceptions import AuthError, ErrorCode
 from llmpod.core.security import hash_password
 from llmpod.db import redis as db_redis
-from llmpod.models.role import Role
-from llmpod.models.user import User
-from llmpod.models.user_role import UserRole
+from llmpod.permission.models import Role, UserRole
+from llmpod.apps.webserver.models.user import User
 from llmpod.apps.webserver.services.auth.auth_service import (
     _determine_access_domain,
     authenticate,

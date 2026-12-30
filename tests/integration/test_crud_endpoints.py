@@ -29,7 +29,7 @@ from llmpod.db import get_db
 from llmpod.models.gpu import Gpu
 from llmpod.models.model import Model
 from llmpod.models.model_deployment import ModelDeployment
-from llmpod.models.user import User
+from llmpod.apps.webserver.models.user import User
 
 
 def _admin_user() -> SessionData:

@@ -41,7 +41,7 @@ from llmpod.apps.manager.deployment.constants import (
     MAX_AUTO_ATTEMPTS,
 )
 from llmpod.db import get_db_context
-from llmpod.models.deploy_log import DeployLog
+from llmpod.apps.manager.deployment.models import DeployLog
 from llmpod.models.node import Node
 from llmpod.utils.time import as_utc
 

@@ -16,7 +16,7 @@ from llmpod.apps.manager.deployment.engine import get_adapter
 from llmpod.apps.manager.deployment.orchestrator import DeploymentOrchestrator
 from llmpod.apps.manager.deployment.schemas import InstanceSpec
 from llmpod.core.exceptions import Conflict, LLMPodValidationError
-from llmpod.models.deployment_gpu_assignment import DeploymentGpuAssignment
+from llmpod.apps.manager.deployment.models import DeploymentGpuAssignment
 from llmpod.models.gpu import Gpu
 from llmpod.models.instance import Instance
 from llmpod.models.model import Model
@@ -586,7 +586,7 @@ class TestRestart:
         （假运行部署，/health 不通）。修后：本部署 rank 的旧 START task 被删，reconciler
         按新 cycle 重建并真实拉起容器。
         """
-        from llmpod.models.task import Task
+        from llmpod.apps.manager.tasks.task import Task
         from llmpod.models.model_deployment_replica import ModelDeploymentReplica
 
         session = patched_db
@@ -617,7 +617,7 @@ class TestRestart:
         判超限」配合：后者根治了手动 stop/start 误触 attempt 上限（SUCCESS 不清零编号但
         也不计失败链），前者让 STOP task 的 attempt 每轮 restart 归零、语义清晰。
         """
-        from llmpod.models.task import Task
+        from llmpod.apps.manager.tasks.task import Task
         from llmpod.models.model_deployment_replica import ModelDeploymentReplica
 
         session = patched_db

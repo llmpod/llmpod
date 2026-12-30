@@ -38,10 +38,9 @@ from llmpod.apps.manager.benchmark.session import MESSAGE_OVERHEAD_TOKENS
 from llmpod.config.enums import ModelType
 from llmpod.config.settings import settings
 from llmpod.core.exceptions import Conflict, LLMPodValidationError, NotFound
+from llmpod.apps.manager.deployment.models import DeploymentGpuAssignment
 from llmpod.models import (
-    BenchmarkRun,
     Cluster,
-    DeploymentGpuAssignment,
     Gpu,
     Model,
     ModelDeployment,
@@ -54,7 +53,7 @@ from llmpod.models import (
 )
 
 # 状态集合从 models.benchmark 单点引用：终态可删除；未结束（含排队）存在即不允许再创建
-from llmpod.models.benchmark import TERMINAL_STATUSES, UNFINISHED_STATUSES
+from llmpod.apps.manager.benchmark.models import TERMINAL_STATUSES, UNFINISHED_STATUSES, BenchmarkRun
 from llmpod.utils import now_utc
 
 log = logging.getLogger("llmpod.services.benchmark")

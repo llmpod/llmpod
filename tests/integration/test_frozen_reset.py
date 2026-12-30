@@ -8,7 +8,8 @@ from decimal import Decimal
 from _fakes import FakeSession
 
 from llmpod.apps.proxyserver.billing import reset_frozen_state
-from llmpod.models import ApiKey, BalanceHold, Wallet
+from llmpod.apps.proxyserver.models.balance_hold import BalanceHold
+from llmpod.models import ApiKey, Wallet
 
 
 def _seed(db: FakeSession) -> FakeSession:

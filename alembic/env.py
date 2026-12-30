@@ -2,7 +2,7 @@
 
 - engine 用 llmpod Settings 的 PG URL（LLMPOD_PG_* 环境变量），
   与运行时同一配置来源，不在这里重复维护连接信息；
-- target_metadata 挂 Base.metadata 并导入 llmpod.models 注册全部模型，
+- target_metadata 与初始化脚本使用同一个 PostgreSQL 模型注册入口，
   供 ``alembic revision --autogenerate`` 对比生成迁移；
 - offline/online 两种模式都支持（本仓库只用 online；offline 留标准能力）。
 """
@@ -15,8 +15,7 @@ from alembic import context
 from sqlalchemy.engine import Connection
 
 from llmpod.config.settings import settings as llmpod_settings
-from llmpod.db.base import Base
-import llmpod.models  # noqa: F401 - 导入以注册所有模型到 Base.metadata
+from llmpod.db.model_registry import register_models
 
 config = context.config
 
@@ -26,7 +25,7 @@ if config.config_file_name is not None:
 
     fileConfig(config.config_file_name, disable_existing_loggers=False)
 
-target_metadata = Base.metadata
+target_metadata = register_models()
 
 
 def include_object(obj, name, type_, reflected, compare_to) -> bool:

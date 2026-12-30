@@ -26,7 +26,7 @@ from decimal import Decimal
 from sqlalchemy import select
 
 from llmpod.config.settings import settings
-from llmpod.models.balance_hold import BalanceHold
+from llmpod.apps.proxyserver.models.balance_hold import BalanceHold
 
 log = logging.getLogger("llmpod.apps.proxyserver.hold_reaper")
 

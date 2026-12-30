@@ -308,7 +308,7 @@ async def instance_start_command(db, deployment_id: str, instance_id: str) -> di
     from llmpod.apps.manager.deployment.task_ops import instance_start_key
     from llmpod.models.instance import Instance
     from llmpod.models.model_deployment import ModelDeployment
-    from llmpod.models.task import Task
+    from llmpod.apps.manager.tasks.task import Task
     from llmpod.tunnel.schemas import StartInstancePayload, docker_run_command
 
     empty = {

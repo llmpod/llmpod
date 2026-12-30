@@ -164,7 +164,7 @@ class TestVoiceCache:
 def _voice_row(id: int, display_name: str, engine_name: str, api_key_id: int = 1):
     from datetime import datetime, timezone
 
-    from llmpod.models import VoiceMapping
+    from llmpod.apps.proxyserver.models.voice_mapping import VoiceMapping
 
     now = datetime(2024, 1, 2, tzinfo=timezone.utc)
     return VoiceMapping(

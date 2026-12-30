@@ -15,7 +15,8 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 from llmpod.apps.proxyserver.authn import ApiKeyContext
 from llmpod.apps.proxyserver.billing import BillingService, HeldReservation, InsufficientBalance, KeyBudgetExceeded
 from llmpod.apps.proxyserver.snapshot import RouteEntry
-from llmpod.models import ApiKey, BalanceHold, BalanceTransaction, Base, Wallet
+from llmpod.apps.proxyserver.models.balance_hold import BalanceHold
+from llmpod.models import ApiKey, BalanceTransaction, Base, Wallet
 
 pytestmark = pytest.mark.postgres
 

@@ -6,7 +6,7 @@ import pytest
 
 from llmpod.apps.manager.deployment import scale
 from llmpod.apps.manager.deployment.schemas import DeploymentConfig, GpuCandidate
-from llmpod.models.deployment_gpu_assignment import DeploymentGpuAssignment
+from llmpod.apps.manager.deployment.models import DeploymentGpuAssignment
 from llmpod.models.instance import Instance
 from llmpod.models.model_deployment import ModelDeployment
 from llmpod.models.node import Node

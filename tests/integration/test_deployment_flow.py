@@ -29,11 +29,11 @@ from llmpod.models.node_model import NodeModel
 from llmpod.models.node import Node
 from llmpod.models.gpu import Gpu
 from llmpod.models.instance import Instance
-from llmpod.models.deployment_gpu_assignment import DeploymentGpuAssignment
+from llmpod.apps.manager.deployment.models import DeploymentGpuAssignment
 from llmpod.models.model_endpoint import ModelEndpoint
 from llmpod.models.route import Route
 from llmpod.models.route_binding import RouteBinding
-from llmpod.models.task import Task
+from llmpod.apps.manager.tasks.task import Task
 from llmpod.tunnel.schemas import (
     ContainerState,
     DeployResult,
@@ -2315,7 +2315,7 @@ class TestDeployConcurrency:
         """staging 期 cancel → 清理 VRAM + assignments + 标 failed（容器阶段不在协程内）。"""
         import asyncio as _aio
         from llmpod.apps.manager.deployment.placement import PlacementService
-        from llmpod.models.deployment_gpu_assignment import DeploymentGpuAssignment
+        from llmpod.apps.manager.deployment.models import DeploymentGpuAssignment
 
         session, dep, hub = deployed_stack
         nm = next(iter(session._store.get(NodeModel, {}).values()))

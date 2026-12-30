@@ -21,7 +21,7 @@ from _fakes import _FakeResult
 from tests.integration._op_session import OpSession
 
 from llmpod.config.constants import NodeStatus
-from llmpod.models.metric_rollup import MetricRollup
+from llmpod.apps.webserver.models.metric_rollup import MetricRollup
 from llmpod.models.node import Node
 from llmpod.models.tenant import Tenant
 from llmpod.apps.webserver.services.dashboard import metric_query_service as mqs

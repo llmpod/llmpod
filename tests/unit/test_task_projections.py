@@ -7,11 +7,11 @@ import pytest
 from llmpod.apps.manager.deployment.constants import NodeModelState
 from llmpod.apps.manager.services import task_projections as tp
 from llmpod.config.constants import TaskResourceType, TaskStatus
-from llmpod.models.deploy_log import DeployLog
+from llmpod.apps.manager.deployment.models import DeployLog
 from llmpod.models.instance import Instance
 from llmpod.models.model_deployment import ModelDeployment
 from llmpod.models.node_model import NodeModel
-from llmpod.models.task import Task
+from llmpod.apps.manager.tasks.task import Task
 from llmpod.tunnel.schemas import TaskEventPayload
 
 from tests.integration._fakes import FakeSession

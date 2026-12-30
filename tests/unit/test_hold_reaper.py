@@ -14,7 +14,7 @@ import pytest
 
 from llmpod.apps.proxyserver import hold_reaper
 from llmpod.apps.proxyserver.billing import BillingService
-from llmpod.models.balance_hold import BalanceHold
+from llmpod.apps.proxyserver.models.balance_hold import BalanceHold
 
 
 def _hold(request_id="r1", status="frozen", expires_at=None, est=Decimal("1.5")):

@@ -348,7 +348,7 @@ class ResourceLedger:
         from sqlalchemy import select as _select
 
         from llmpod.db import get_db_context
-        from llmpod.models.deployment_gpu_assignment import DeploymentGpuAssignment
+        from llmpod.apps.manager.deployment.models import DeploymentGpuAssignment
 
         async with self._guard:
             self._reserved.clear()

@@ -11,7 +11,7 @@ from llmpod.apps.manager.deployment import reconciler
 from llmpod.apps.manager.deployment.task_ops import instance_start_key
 from llmpod.config.constants import InstanceStatus, TaskStatus
 from llmpod.models.instance import Instance
-from llmpod.models.task import Task
+from llmpod.apps.manager.tasks.task import Task
 
 
 @pytest.mark.parametrize(

@@ -62,8 +62,8 @@ from llmpod.apps.manager.benchmark.session import SessionPlan, run_session, tool
 from llmpod.apps.manager.benchmark.stats import RunCollector, landing_summary
 from llmpod.config.settings import settings
 from llmpod.db import get_db_context
-from llmpod.models import BenchmarkRun, RequestLog
-from llmpod.models.benchmark import RUNNING_STATUSES, BenchmarkRun as RunRow
+from llmpod.models import RequestLog
+from llmpod.apps.manager.benchmark.models import RUNNING_STATUSES, BenchmarkRun
 from llmpod.services.api_key_service import ensure_active_platform_key
 from llmpod.utils import now_utc
 
@@ -102,9 +102,9 @@ def compute_progress(
     固定并发 / 阶梯按经过时间占计划时长的比例；Coding Agent 按完成请求数占计划请求数
     的比例。已停止的定格在定稿那一刻的值；失败的沿用最后一次落库的值（由调用方保留）。
     """
-    if status == RunRow.STATUS_COMPLETED:
+    if status == BenchmarkRun.STATUS_COMPLETED:
         return 100
-    if status == RunRow.STATUS_QUEUED:
+    if status == BenchmarkRun.STATUS_QUEUED:
         return 0
     ratio: float | None = None
     if planned_requests is not None and planned_requests > 0:
@@ -140,7 +140,7 @@ async def claim_next_run(db) -> ClaimedRun | None:
     """
     row = (
         await db.execute(
-            select(BenchmarkRun).where(BenchmarkRun.status == RunRow.STATUS_QUEUED).order_by(BenchmarkRun.id).limit(1)
+            select(BenchmarkRun).where(BenchmarkRun.status == BenchmarkRun.STATUS_QUEUED).order_by(BenchmarkRun.id).limit(1)
         )
     ).scalar_one_or_none()
     if row is None:
@@ -155,8 +155,8 @@ async def claim_next_run(db) -> ClaimedRun | None:
     now = now_utc()
     result = await db.execute(
         update(BenchmarkRun)
-        .where(BenchmarkRun.id == row.id, BenchmarkRun.status == RunRow.STATUS_QUEUED)
-        .values(status=RunRow.STATUS_RUNNING, started_at=now, heartbeat_at=now, executor_info=info.model_dump())
+        .where(BenchmarkRun.id == row.id, BenchmarkRun.status == BenchmarkRun.STATUS_QUEUED)
+        .values(status=BenchmarkRun.STATUS_RUNNING, started_at=now, heartbeat_at=now, executor_info=info.model_dump())
     )
     claimed = changed_rows(result) == 1
     if not claimed:
@@ -189,7 +189,7 @@ async def _mark_failed(db, run_id: int, error_kind: str, message: str) -> bool:
     result = await db.execute(
         update(BenchmarkRun)
         .where(BenchmarkRun.id == run_id, BenchmarkRun.status.in_(RUNNING_STATUSES))
-        .values(status=RunRow.STATUS_FAILED, error_kind=error_kind, error_message=message, finished_at=now_utc())
+        .values(status=BenchmarkRun.STATUS_FAILED, error_kind=error_kind, error_message=message, finished_at=now_utc())
     )
     return changed_rows(result) == 1
 
@@ -230,8 +230,8 @@ class FinalOutcome:
 # 每个终态只允许从哪个状态迁移过来。执行器只写 completed 与 stopped 两个终态
 # （failed 由启动扫描与看门狗写）。
 _FINALIZE_FROM = {
-    RunRow.STATUS_COMPLETED: RunRow.STATUS_RUNNING,
-    RunRow.STATUS_STOPPED: RunRow.STATUS_STOPPING,
+    BenchmarkRun.STATUS_COMPLETED: BenchmarkRun.STATUS_RUNNING,
+    BenchmarkRun.STATUS_STOPPED: BenchmarkRun.STATUS_STOPPING,
 }
 
 
@@ -404,7 +404,7 @@ async def _flush_loop(state: _RunState, run_id: int, flush_seconds: float) -> No
     """
     while True:
         await asyncio.sleep(flush_seconds)
-        summary = _build_summary(state, status=RunRow.STATUS_RUNNING)
+        summary = _build_summary(state, status=BenchmarkRun.STATUS_RUNNING)
         timeline = state.collector.timeline(state.now_ms())
         try:
             async with get_db_context() as db:
@@ -433,9 +433,9 @@ async def _finalize(state: _RunState, run_id: int, *, stopped: bool) -> bool:
             # 调度自然结束。停止请求可能恰好在这之后落库：读一次当前状态，
             # 已是 stopping 就按停止出（用户确实点了停止，不该显示成「已完成」）
             current = await read_run_status(db, run_id)
-            if current == RunRow.STATUS_STOPPING:
+            if current == BenchmarkRun.STATUS_STOPPING:
                 stopped = True
-        final_status = RunRow.STATUS_STOPPED if stopped else RunRow.STATUS_COMPLETED
+        final_status = BenchmarkRun.STATUS_STOPPED if stopped else BenchmarkRun.STATUS_COMPLETED
         rows = await landing_rows(db, state.collector.succeeded_request_ids)
         landing = landing_summary(state.collector.succeeded_request_ids, rows)
         outcome = FinalOutcome(
@@ -487,11 +487,11 @@ async def execute_run(claimed: ClaimedRun, *, stop_event: asyncio.Event) -> str 
             await _mark_failed(
                 db, claimed.run_id, ERROR_EXECUTOR_ERROR, f"执行器内部错误：{type(e).__name__}: {e}"[:500]
             )
-        return RunRow.STATUS_FAILED
+        return BenchmarkRun.STATUS_FAILED
     if outcome.lost:
         log.warning("基准测试 run %s 已不归本执行器管，不写终态", claimed.run_id)
         return None
-    return RunRow.STATUS_STOPPED if await _finalize(state, claimed.run_id, stopped=outcome.stopped) else None
+    return BenchmarkRun.STATUS_STOPPED if await _finalize(state, claimed.run_id, stopped=outcome.stopped) else None
 
 
 # 领取失败后的重试间隔（秒）。领取失败时库里可能已经有排队的 run（比如控制平面刚

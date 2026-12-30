@@ -13,7 +13,7 @@ from llmpod.apps.manager.deployment.engine import get_adapter
 from llmpod.apps.manager.deployment.schemas import DeploymentConfig, InstanceSpec
 from llmpod.apps.webserver.routes.admin import deployment as api
 from llmpod.core.exceptions import Conflict, ErrorCode, LLMPodValidationError
-from llmpod.models.deployment_gpu_assignment import DeploymentGpuAssignment
+from llmpod.apps.manager.deployment.models import DeploymentGpuAssignment
 from llmpod.models.gpu import Gpu
 from llmpod.models.instance import Instance
 from llmpod.models.model import Model

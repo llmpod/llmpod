@@ -29,7 +29,7 @@ from llmpod.models.node import Node
 from llmpod.models.model_deployment import ModelDeployment
 from llmpod.models.model import Model
 from llmpod.models.node_model import NodeModel
-from llmpod.models.task import Task
+from llmpod.apps.manager.tasks.task import Task
 
 _admin = admin_session()
 
@@ -501,7 +501,7 @@ class TestForceRemove:
         from llmpod.apps.manager import dispatch
         from llmpod.apps.manager.deployment import deployment_service
         from llmpod.models.node_model import NodeModel
-        from llmpod.models.task import Task
+        from llmpod.apps.manager.tasks.task import Task
 
         monkeypatch.setattr(dispatch, "node_online", lambda nid: False)
         cancelled: list[str] = []

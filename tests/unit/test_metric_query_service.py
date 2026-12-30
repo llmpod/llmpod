@@ -261,7 +261,7 @@ class TestBucketFloorExpr:
     def test_day_bucket_starts_at_local_midnight(self):
         from sqlalchemy import select
 
-        from llmpod.models import MetricEngineRollup
+        from llmpod.apps.webserver.models.metric_engine_rollup import MetricEngineRollup
 
         expr = bucket_floor_expr(MetricEngineRollup.bucket_start, 86400, int(self.TZ.utcoffset(None).total_seconds()))
         sql = str(select(expr).compile(compile_kwargs={"literal_binds": True}))
@@ -272,7 +272,7 @@ class TestBucketFloorExpr:
         """桶宽必须原样进表达式——宽窄写错整张热力图的列就全错。"""
         from sqlalchemy import select
 
-        from llmpod.models import MetricEngineRollup
+        from llmpod.apps.webserver.models.metric_engine_rollup import MetricEngineRollup
 
         def compiled(width: int) -> str:
             return str(

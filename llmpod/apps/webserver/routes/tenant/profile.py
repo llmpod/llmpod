@@ -14,7 +14,7 @@ from llmpod.apps.webserver.auth.deps import current_tenant_id, require_permissio
 from llmpod.apps.webserver.schemas import Result, success
 from llmpod.db import get_db
 from llmpod.models.tenant import Tenant
-from llmpod.models.user import User
+from llmpod.apps.webserver.models.user import User
 from llmpod.apps.webserver.services.wallet_service import wallet_snapshot
 from llmpod.permission.permissions import TENANT_TENANT_READ
 

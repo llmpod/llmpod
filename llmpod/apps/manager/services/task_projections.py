@@ -43,7 +43,7 @@ from llmpod.config.constants import (
 from llmpod.models.instance import Instance
 from llmpod.models.model_deployment import ModelDeployment
 from llmpod.models.node_model import NodeModel
-from llmpod.models.task import Task
+from llmpod.apps.manager.tasks.task import Task
 from llmpod.apps.manager.deployment import deploy_log_service
 from llmpod.tunnel.schemas import TaskEventPayload
 

@@ -328,7 +328,7 @@ def stub_model_verify(monkeypatch, session, model_id, node_ids):
     上报的缓存），FakeSession 没有真实节点上报，故用桩任务模拟「复核通过」。
     """
     from llmpod.apps.manager.deployment.placement import PlacementService
-    from llmpod.models.task import Task
+    from llmpod.apps.manager.tasks.task import Task
 
     task_ids: dict[str, str] = {}
     for node_id in node_ids:

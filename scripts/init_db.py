@@ -22,13 +22,12 @@ from sqlalchemy import text, select
 from sqlalchemy.ext.asyncio import create_async_engine
 from llmpod.config.settings import settings
 from llmpod.core.security import hash_password
-from llmpod.db import init_all_dbs, close_all_dbs, get_db_context, Base
+from llmpod.db import init_all_dbs, close_all_dbs, get_db_context
 from llmpod.db.pg import get_engine
 from llmpod.models.cluster import Cluster
 from llmpod.models.tenant import Tenant
-from llmpod.models.role import Role
-from llmpod.models.user import User
-from llmpod.models.user_role import UserRole
+from llmpod.permission.models import Role, UserRole
+from llmpod.apps.webserver.models.user import User
 
 # 仓库根目录（含 alembic.ini）；定位与 CWD 无关，容器 /app 与开发仓库根都成立
 _REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -148,9 +147,9 @@ async def sync_schema():
     """
     print("\n正在同步表结构...")
 
-    # 导入所有模型以注册到 Base.metadata
-    from llmpod import models  # noqa: F401 - 导入以注册所有模型到 Base.metadata
     from sqlalchemy import inspect
+
+    from llmpod.db.model_registry import register_models
 
     engine = get_engine()
     cfg = _alembic_config()
@@ -161,8 +160,9 @@ async def sync_schema():
     business_tables = table_names - {"alembic_version"}
     if not business_tables:
         print("  空库：按当前模型 create_all 一次成型...")
+        metadata = register_models()
         async with engine.begin() as conn:
-            await conn.run_sync(Base.metadata.create_all)
+            await conn.run_sync(metadata.create_all)
         await asyncio.to_thread(command.stamp, cfg, "head")
         print("  已建表并 stamp 到迁移链头部")
     else:

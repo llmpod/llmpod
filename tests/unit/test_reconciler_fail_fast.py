@@ -14,10 +14,10 @@ from llmpod.apps.manager.deployment import reconciler
 from llmpod.apps.manager.deployment.constants import DeploymentStatus
 from llmpod.apps.manager.deployment.task_ops import pull_resource_key
 from llmpod.core.exceptions import LLMPodValidationError, NotFound
-from llmpod.models.deploy_log import DeployLog
+from llmpod.apps.manager.deployment.models import DeployLog
 from llmpod.models.instance import Instance
 from llmpod.models.model_deployment import ModelDeployment
-from llmpod.models.task import Task
+from llmpod.apps.manager.tasks.task import Task
 
 
 def _dep(phase: str) -> ModelDeployment:
