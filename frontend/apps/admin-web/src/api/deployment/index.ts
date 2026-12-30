@@ -2,6 +2,11 @@ import { request } from '../request'
 import type {
   CreateDeploymentPayload,
   DeploymentDetailOut,
+  DeploymentEditConfigOut,
+  DeploymentEditInspectOut,
+  DeploymentEditInspectPayload,
+  DeploymentEditSubmitOut,
+  DeploymentEditSubmitPayload,
   DeploymentPageData,
   DeploymentStatus,
   DeploymentTopology,
@@ -158,5 +163,58 @@ export function scaleDeployment(
     url: `/admin/model-deployments/${deploymentId}/scale`,
     method: 'POST',
     data: { copies },
+  })
+}
+
+/**
+ * 读取编辑部署配置(GET /api/v1/admin/model-deployments/{deployment_id}/edit):
+ * 返回当前可编辑参数、能力标记与乐观锁 version。
+ * silentError:加载失败由编辑抽屉内联展示原因并提供「重新加载」。
+ */
+export function getDeploymentEditConfig(
+  deploymentId: string,
+  signal?: AbortSignal,
+): Promise<DeploymentEditConfigOut> {
+  return request({
+    url: `/admin/model-deployments/${deploymentId}/edit`,
+    method: 'GET',
+    signal,
+    meta: { silentError: true },
+  })
+}
+
+/**
+ * 编辑部署增量预检(POST /api/v1/admin/model-deployments/{deployment_id}/edit/inspect):
+ * 只提交本次改动与原 version,不保存配置、不占用资源。
+ * silentError:预检失败与版本冲突由编辑抽屉内联展示并引导重试或重载。
+ */
+export function inspectDeploymentEdit(
+  deploymentId: string,
+  data: DeploymentEditInspectPayload,
+  signal?: AbortSignal,
+): Promise<DeploymentEditInspectOut> {
+  return request({
+    url: `/admin/model-deployments/${deploymentId}/edit/inspect`,
+    method: 'POST',
+    data,
+    signal,
+    meta: { silentError: true },
+  })
+}
+
+/**
+ * 提交编辑部署并立即尝试重新部署(POST /api/v1/admin/model-deployments/{deployment_id}/edit):
+ * 仅提交增量改动、原 version 与 force 标记;返回原 deployment_id 与 status=creating。
+ * silentError:提交失败与版本冲突由编辑抽屉内联展示并保留草稿。
+ */
+export function submitDeploymentEdit(
+  deploymentId: string,
+  data: DeploymentEditSubmitPayload,
+): Promise<DeploymentEditSubmitOut> {
+  return request({
+    url: `/admin/model-deployments/${deploymentId}/edit`,
+    method: 'POST',
+    data,
+    meta: { silentError: true },
   })
 }

@@ -267,6 +267,7 @@ export function useStore() {
     start,
     remove,
     removeMany,
+    notify,
     subscribe,
   }
 }

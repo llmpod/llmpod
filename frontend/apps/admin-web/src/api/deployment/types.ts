@@ -383,6 +383,8 @@ export interface ModelDeploymentOut {
   /** 编排子态(仅 creating 期推进,用于进度条) */
   phase: string
   version: number
+  /** 已请求停止，实例退出或显卡释放尚未确认 */
+  stop_pending?: boolean
   spec: DeploymentConfig
   created_at: string
   updated_at: string
@@ -623,4 +625,80 @@ export interface ScalePreviewOut {
   free_gpus: number
   /** 扩容到 max_feasible_copies 的建议落点;差卡为 null */
   suggested_placement: { gpu_uuids: string[]; node_ids: string[] } | null
+}
+
+/** 编辑部署配置回显(GET /api/v1/admin/model-deployments/{deployment_id}/edit) */
+export interface DeploymentEditConfigOut {
+  /** 乐观锁版本(非负整数,含 0;预检与提交原样回传,不得自行递增) */
+  version: number
+  /** 是否允许修改最大上下文长度 */
+  supports_context: boolean
+  /** 当前最大上下文长度(supports_context=true 时 null 表示沿用引擎默认值) */
+  max_model_len: number | null
+  /** 当前 KV 缓存精度值(旧部署可能出现不在 kv_options 中的历史值) */
+  kv_cache_dtype: string | null
+  /** KV 缓存精度可选项映射(选项键 → 名称;空对象表示不可改) */
+  kv_options: Record<string, string>
+  /** 当前显存占比(小数,有数值时可改,null 表示不可改) */
+  gpu_memory_utilization: number | null
+  /** 可编辑启动参数(已过滤平台托管项;值为 null 表示无值开关) */
+  args: Record<string, string | null>
+  /** 可编辑的用户环境变量 */
+  env: Record<string, string>
+  /** 可选部署元数据(后端若返回则优先采用,否则回退当前记录快照) */
+  deployment_id?: string
+  name?: string
+  engine?: string
+  copies?: number
+  replicas?: number
+  status?: DeploymentStatus
+  stop_pending?: boolean
+  last_error?: string | null
+}
+
+/** 编辑部署预检增量请求(POST /api/v1/admin/model-deployments/{deployment_id}/edit/inspect) */
+export interface DeploymentEditInspectPayload {
+  /** 本次读取的乐观锁版本(非负整数,含 0) */
+  version: number
+  /** 最大上下文长度(正整数 token;仅改动时传) */
+  max_model_len?: number
+  /** KV 缓存精度键(仅改动时传;仅当 kv_options 含空串键时可传 "") */
+  kv_cache_dtype?: string
+  /** 显存占比(大于 0 的小数;仅改动时传) */
+  gpu_memory_utilization?: number
+  /** 新增或修改的启动参数(值为字符串;null 表示启用无值开关) */
+  set_args?: Record<string, string | null>
+  /** 删除的原启动参数名列表 */
+  remove_args?: string[]
+  /** 环境变量增量(string 设值 / "" 设为空串 / null 删除) */
+  env?: Record<string, string | null>
+}
+
+/** 编辑部署预检响应(POST /api/v1/admin/model-deployments/{deployment_id}/edit/inspect) */
+export interface DeploymentEditInspectOut {
+  /** KV 缓存预计需求(GB) */
+  kv_cache_gb?: number | null
+  /** 预计显存需求(GB;兼容按 GPU UUID 映射或统一数值口径) */
+  required_vram_gb?: Record<string, number> | number | null
+  /** 已分配 GPU 的预留显存(GPU UUID → GB) */
+  reserved_vram_gb?: Record<string, number> | null
+  /** 已分配 CPU 的预留内存(节点 ID → GB) */
+  reserved_ram_gb?: Record<string, number> | null
+  /** 预检警告列表(非空时需由用户确认后带 force=true 强制提交) */
+  warnings?: string[]
+}
+
+/** 编辑部署提交请求(POST /api/v1/admin/model-deployments/{deployment_id}/edit) */
+export interface DeploymentEditSubmitPayload extends DeploymentEditInspectPayload {
+  /** 默认 false;预检返回警告且用户确认强制部署后才传 true */
+  force: boolean
+}
+
+/** 编辑部署提交响应(POST /api/v1/admin/model-deployments/{deployment_id}/edit) */
+export interface DeploymentEditSubmitOut {
+  deployment_id: string
+  status: DeploymentStatus
+  phase?: string
+  version?: number
+  last_error?: string | null
 }

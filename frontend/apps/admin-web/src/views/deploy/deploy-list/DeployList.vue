@@ -1,6 +1,7 @@
 <script setup lang="ts">
 const CreateWizard = defineAsyncComponent(() => import('./create-wizard/index.vue'))
 const DeployDetailView = defineAsyncComponent(() => import('./deploy-detail/index.vue'))
+import DeployEditDrawer from './edit-drawer/DeployEditDrawer.vue'
 import { useController } from './useController'
 
 const {
@@ -22,6 +23,9 @@ const {
   openCreate,
   onWizardExit,
   openWizard,
+  editDrawerShow,
+  editDrawerRecord,
+  onEditSubmitted,
   handleStatusChange,
   handleBatch,
 } = useController()
@@ -135,6 +139,13 @@ const {
         </LmCard>
       </div>
     </Transition>
+
+    <!-- 共享编辑部署抽屉(列表行入口) -->
+    <DeployEditDrawer
+      v-model:show="editDrawerShow"
+      :record="editDrawerRecord"
+      @submitted="onEditSubmitted"
+    />
   </div>
 </template>
 

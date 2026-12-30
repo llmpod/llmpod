@@ -3,6 +3,7 @@ import {
   ArrowBackOutline,
   CheckmarkOutline,
   CopyOutline,
+  CreateOutline,
   DocumentTextOutline,
   DuplicateOutline,
   HourglassOutline,
@@ -17,6 +18,7 @@ import { Controls } from '@vue-flow/controls'
 import { MiniMap } from '@vue-flow/minimap'
 import type { DeployRecord } from '../useStore'
 import DeployDetailDrawer from '../DeployDetailDrawer.vue'
+import DeployEditDrawer from '../edit-drawer/DeployEditDrawer.vue'
 import DeployPhaseSteps from '../DeployPhaseSteps.vue'
 import DeploymentNode from './components/DeploymentNode.vue'
 import DetailPanel from './components/DetailPanel.vue'
@@ -37,6 +39,8 @@ const {
   phaseCurrent,
   stoppable,
   startable,
+  editable,
+  editButtonLabel,
   deletable,
   endpoints,
   endpoint,
@@ -51,6 +55,9 @@ const {
   copyText,
   detailDrawerShow,
   openDetailDrawer,
+  editDrawerShow,
+  openEditDrawer,
+  onEditSubmitted,
   nodes,
   edges,
   initialLoading,
@@ -110,6 +117,12 @@ const endpointHealth = computed(() =>
             <n-icon :component="PlayCircleOutline" />
           </template>
           启动
+        </n-button>
+        <n-button v-if="editable" size="small" type="primary" ghost @click="openEditDrawer">
+          <template #icon>
+            <n-icon :component="CreateOutline" />
+          </template>
+          {{ editButtonLabel }}
         </n-button>
         <!-- 在线扩缩容:仅 running 可用;SCALING 子态禁用防重入(tooltip 需随按钮整体隐藏,
              空 trigger 槽会让浮层定位组件报错) -->
@@ -282,7 +295,19 @@ const endpointHealth = computed(() =>
     </div>
 
     <!-- 部署详情抽屉:头部「详情」按钮展开;抽屉内删除成功后 removed → 退出详情视图回列表 -->
-    <DeployDetailDrawer v-model:show="detailDrawerShow" :record="deployment" @removed="back" />
+    <DeployDetailDrawer
+      v-model:show="detailDrawerShow"
+      :record="deployment"
+      @removed="back"
+      @edit="openEditDrawer"
+    />
+
+    <!-- 共享编辑部署抽屉(详情入口) -->
+    <DeployEditDrawer
+      v-model:show="editDrawerShow"
+      :record="deployment"
+      @submitted="onEditSubmitted"
+    />
   </div>
 </template>
 

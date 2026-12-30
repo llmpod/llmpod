@@ -1,8 +1,16 @@
+import { getActivePinia } from 'pinia'
 import { useConfirm, useDialog, message, copyToClipboard } from '@repo/hooks'
 import type { Edge, Node } from '@vue-flow/core'
 import { useNodesInitialized, useVueFlow } from '@vue-flow/core'
-import { normalizedTopology, toReplicaSeq, type ModelEndpoint } from '@/api/deployment'
+import {
+  normalizedTopology,
+  toReplicaSeq,
+  type DeploymentEditSubmitOut,
+  type ModelEndpoint,
+} from '@/api/deployment'
 import type { ImageEntryOut } from '@/api/inference-image'
+import { useAuthStore } from '@/store/auth'
+import { editActionLabel, isDeploymentEditable } from '../edit-drawer/editDeployment'
 import {
   DEPLOY_CREATE_PHASES,
   DEPLOY_PHASE_LABEL,
@@ -29,13 +37,31 @@ import { pollIntervalMs, useStore } from './useStore'
  * 点击节点在画布右上角弹出详情面板(拓扑属性/GPU 节点属性等低频数据藏于面板)。
  */
 export function useController(record: DeployRecord, onExit: () => void) {
-  const { detail, nodeSummary, topology, loading, load, nodeAssets, assetsLoading, loadNodeAssets } =
-    useStore(record.deployment_id)
+  const activePinia = getActivePinia()
+  const authStore = activePinia ? useAuthStore(activePinia) : null
+  const {
+    detail,
+    nodeSummary,
+    topology,
+    loading,
+    load,
+    markOptimisticCreating,
+    nodeAssets,
+    assetsLoading,
+    loadNodeAssets,
+  } = useStore(record.deployment_id)
   const { modelName, stop, remove, subscribe, imageEntriesOf } = useListStore()
 
   // 订阅列表 store 写操作变更(详情抽屉等外部入口的停止/启动经 notify 联动):
-  // 立即手动刷一轮同步拓扑视图状态,不等下一轮轮询
-  const unsubscribe = subscribe(() => void load())
+  // 立即手动刷一轮同步拓扑视图状态,不等下一轮轮询;本视图自身编辑提交已做乐观 creating 更新并重排轮询,跳过当次重复拉取
+  let ignoreNextNotify = false
+  const unsubscribe = subscribe(() => {
+    if (ignoreNextNotify) {
+      ignoreNextNotify = false
+      return
+    }
+    void load()
+  })
   onBeforeUnmount(unsubscribe)
 
   /** 部署记录:详情返回后用最新数据(轮询/停止后状态会推进),否则用列表行快照 */
@@ -80,6 +106,12 @@ export function useController(record: DeployRecord, onExit: () => void) {
 
   /** 可启动状态(后端 start 仅允许 stopped/failed) */
   const startable = computed(() => ['failed', 'stopped'].includes(deployment.value.status))
+
+  /** 可编辑状态(stopped/failed 且 stop_pending!==true 且具编辑权限) */
+  const editable = computed(() => isDeploymentEditable(deployment.value, authStore?.userInfo))
+
+  /** 详情编辑入口文案:stopped 显示「编辑部署」,failed 显示「修改配置并重试」 */
+  const editButtonLabel = computed(() => editActionLabel(deployment.value.status, 'detail'))
 
   /** 可删除状态(删除中隐藏,与列表行内口径一致) */
   const deletable = computed(() => deployment.value.status !== 'deleting')
@@ -178,6 +210,19 @@ export function useController(record: DeployRecord, onExit: () => void) {
   const detailDrawerShow = ref(false)
   function openDetailDrawer() {
     detailDrawerShow.value = true
+  }
+
+  /** 共享编辑部署抽屉:头部「编辑部署」/「修改配置并重试」或详情抽屉触发 */
+  const editDrawerShow = ref(false)
+  function openEditDrawer() {
+    if (!editable.value) return
+    editDrawerShow.value = true
+  }
+  function onEditSubmitted(result: DeploymentEditSubmitOut) {
+    ignoreNextNotify = true
+    markOptimisticCreating(deployment.value, result)
+    // 状态立即置为 creating,切回 3s 详情轮询跟踪实际启动结果
+    scheduleNext()
   }
 
   /** 实例列表(日志区「容器 stdout」Tab 选项来源;轮询随详情刷新) */
@@ -442,6 +487,8 @@ export function useController(record: DeployRecord, onExit: () => void) {
     phaseCurrent,
     stoppable,
     startable,
+    editable,
+    editButtonLabel,
     deletable,
     endpoints,
     endpoint,
@@ -456,6 +503,9 @@ export function useController(record: DeployRecord, onExit: () => void) {
     copyText,
     detailDrawerShow,
     openDetailDrawer,
+    editDrawerShow,
+    openEditDrawer,
+    onEditSubmitted,
     instances,
     nodes,
     edges,

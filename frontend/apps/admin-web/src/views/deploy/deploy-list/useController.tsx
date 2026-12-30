@@ -1,4 +1,5 @@
 import { NTag, NTooltip } from 'naive-ui'
+import { getActivePinia } from 'pinia'
 import { useRoute, useRouter } from 'vue-router'
 import { LmTableGroup, renderEllipsisTag } from '@repo/naive-ui'
 import type { LmBatchAction, LmSelectAction, LmTableBatchSelectPayload } from '@repo/naive-ui'
@@ -12,7 +13,9 @@ import {
   message,
 } from '@repo/hooks'
 import { getClusterTopology } from '@/api/topology'
-import { normalizedTopology, toReplicaSeq } from '@/api/deployment'
+import { normalizedTopology, toReplicaSeq, type DeploymentEditSubmitOut } from '@/api/deployment'
+import { useAuthStore } from '@/store/auth'
+import { applyOptimisticCreating, isDeploymentEditable } from './edit-drawer/editDeployment'
 import { startDeploymentFlow } from './startFlow'
 import ScaleDialog from './deploy-detail/components/ScaleDialog.vue'
 import {
@@ -31,6 +34,8 @@ const STOPPABLE_STATUS = ['running', 'creating']
 const STARTABLE_STATUS = ['failed', 'stopped']
 
 export function useController() {
+  const activePinia = getActivePinia()
+  const authStore = activePinia ? useAuthStore(activePinia) : null
   const { request, modelName, loadModelNames, fetchDetail, stop, remove, removeMany, subscribe } =
     useStore()
 
@@ -204,13 +209,34 @@ export function useController() {
     }
   }
 
-  /** 行操作:部署详情(拓扑视图) / 启动(失败/已停止) / 停止(运行中/部署中) / 删除(删除中隐藏) */
+  /** 编辑部署抽屉:列表行「编辑部署」打开,提交成功后刷新列表并携带乐观 creating 状态进入详情 */
+  const editDrawerShow = ref(false)
+  const editDrawerRecord = shallowRef<DeployRecord | null>(null)
+  function openEditDrawer(row: DeployRecord) {
+    if (!isDeploymentEditable(row, authStore?.userInfo)) return
+    editDrawerRecord.value = row
+    editDrawerShow.value = true
+  }
+  function onEditSubmitted(result: DeploymentEditSubmitOut) {
+    const target = editDrawerRecord.value
+    if (!target) return
+    const nextRecord = applyOptimisticCreating(target, result)
+    editDrawerRecord.value = nextRecord
+    openDetailView(nextRecord)
+  }
+
+  /** 行操作:启动(失败/已停止) / 编辑部署(已停止/失败且非 stop_pending) / 停止(运行中/部署中) / 部署详情 / 删除(删除中隐藏) */
   // 启动/停止/删除的 onClick 返回 Promise:慢接口期间按钮由 LmTableSelect 自动转 loading 并防连点
   const selectActions: LmSelectAction<DeployRecord>[] = [
     {
       title: '启动',
       show: (row) => STARTABLE_STATUS.includes(row.status),
       onClick: (row) => startDeploymentFlow(row),
+    },
+    {
+      title: '编辑部署',
+      show: (row) => isDeploymentEditable(row, authStore?.userInfo),
+      onClick: openEditDrawer,
     },
     {
       title: '停止',
@@ -412,7 +438,7 @@ export function useController() {
           width: 130,
           render: (row) => formatDateTime(row.created_at),
         },
-        useOperate<DeployRecord>(selectActions, { width: 140 }),
+        useOperate<DeployRecord>(selectActions, { width: 200 }),
       ],
       rowKey: 'deployment_id',
       extension: [useBatch(batchActions)],
@@ -516,6 +542,9 @@ export function useController() {
     openCreate,
     onWizardExit,
     openWizard,
+    editDrawerShow,
+    editDrawerRecord,
+    onEditSubmitted,
     handleStatusChange,
     handleBatch,
   }

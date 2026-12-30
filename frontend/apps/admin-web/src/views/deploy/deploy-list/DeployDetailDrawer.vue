@@ -1,8 +1,11 @@
 <script setup lang="ts">
-import { PlayCircleOutline, StopCircleOutline, TrashOutline } from '@vicons/ionicons5'
+import { getActivePinia } from 'pinia'
+import { CreateOutline, PlayCircleOutline, StopCircleOutline, TrashOutline } from '@vicons/ionicons5'
 import { message, useConfirm } from '@repo/hooks'
 import { toReplicaSeq, type DeploymentDetailOut } from '@/api/deployment'
 import type { ImageEntryOut } from '@/api/inference-image'
+import { useAuthStore } from '@/store/auth'
+import { editActionLabel, isDeploymentEditable } from './edit-drawer/editDeployment'
 import {
   deployStatusMap,
   formatDateTime,
@@ -14,8 +17,10 @@ import {
 import { startDeploymentFlow } from './startFlow'
 
 const props = defineProps<{ show: boolean; record: DeployRecord | null }>()
-const emit = defineEmits<{ 'update:show': [value: boolean]; removed: [] }>()
+const emit = defineEmits<{ 'update:show': [value: boolean]; removed: []; edit: [] }>()
 
+const activePinia = getActivePinia()
+const authStore = activePinia ? useAuthStore(activePinia) : null
 const { fetchDetail, modelName, stop, remove, imageEntriesOf } = useStore()
 
 const innerShow = computed({
@@ -79,6 +84,12 @@ const stoppable = computed(
 const startable = computed(
   () => !!deployment.value && ['failed', 'stopped'].includes(deployment.value.status),
 )
+
+/** 可编辑状态(stopped/failed 且 stop_pending!==true 且具编辑权限) */
+const editable = computed(() => isDeploymentEditable(deployment.value, authStore?.userInfo))
+
+/** 编辑入口文案:stopped 显示「编辑部署」,failed 显示「修改配置并重试」 */
+const editButtonLabel = computed(() => editActionLabel(deployment.value?.status, 'detail'))
 
 /** 拓扑摘要 */
 const topologyLabel = computed(() => {
@@ -210,6 +221,13 @@ async function onStart() {
   if (await startDeploymentFlow(data)) void loadDetail(data.deployment_id)
 }
 
+/** 编辑部署:收起信息抽屉并由父级详情视图打开共享编辑抽屉 */
+function onEdit() {
+  if (!editable.value) return
+  innerShow.value = false
+  emit('edit')
+}
+
 /** 删除:确认后调接口,成功后关闭抽屉并 emit removed(父级部署详情视图据此退出回列表),列表经 notify 刷新 */
 async function onRemove() {
   const data = deployment.value
@@ -268,6 +286,18 @@ async function onRemove() {
               <n-icon :component="PlayCircleOutline" />
             </template>
             启动
+          </n-button>
+          <n-button
+            v-if="editable"
+            size="small"
+            type="primary"
+            ghost
+            @click="onEdit"
+          >
+            <template #icon>
+              <n-icon :component="CreateOutline" />
+            </template>
+            {{ editButtonLabel }}
           </n-button>
           <n-button
             v-if="stoppable"

@@ -3,10 +3,13 @@ import {
   getDeploymentNodeSummary,
   type DeployNodeSummaryItem,
   type DeploymentDetailOut,
+  type DeploymentEditSubmitOut,
   type DeploymentInstance,
   type InstanceStatus,
+  type ModelDeploymentOut,
 } from '@/api/deployment'
 import { getClusterTopology, type ClusterTopology, type TopologyGpu, type TopologyNode } from '@/api/topology'
+import { applyOptimisticCreating } from '../edit-drawer/editDeployment'
 import { formatDateTime } from '../useStore'
 
 /** n-tag 配色类型(与本视图用到的取值对齐) */
@@ -168,14 +171,17 @@ export function useStore(deploymentId: string) {
   const loading = ref(false)
   const nodeAssets = shallowRef<NodeAssetsView | null>(null)
   const assetsLoading = ref(false)
+  let loadSeq = 0
 
   async function load(): Promise<void> {
+    const seq = ++loadSeq
     loading.value = true
     try {
       const [detailResult, nodesResult] = await Promise.all([
         getDeployment(deploymentId),
         getDeploymentNodeSummary(deploymentId).catch(() => [] as DeployNodeSummaryItem[]),
       ])
+      if (seq !== loadSeq) return
       detail.value = detailResult
       nodeSummary.value = nodesResult
       // GPU 列数据源:集群拓扑(异步回填,不拖慢轮询;失败静默保留旧值)
@@ -183,15 +189,28 @@ export function useStore(deploymentId: string) {
       if (clusterId) {
         void getClusterTopology(clusterId)
           .then((topo) => {
-            topology.value = topo
+            if (seq === loadSeq) topology.value = topo
           })
           .catch(() => {})
       }
     } catch {
       // 详情接口异常已由 HTTP 层统一提示,保留空态/上一次数据
     } finally {
-      loading.value = false
+      if (seq === loadSeq) loading.value = false
     }
+  }
+
+  /** 编辑部署提交成功后乐观更新当前记录为 creating 并清空上轮 last_error,作废在途旧轮询响应 */
+  function markOptimisticCreating(
+    fallbackRecord: ModelDeploymentOut,
+    submitOut: DeploymentEditSubmitOut,
+  ): void {
+    loadSeq += 1
+    const current = detail.value
+    const nextDeployment = applyOptimisticCreating(current?.deployment ?? fallbackRecord, submitOut)
+    detail.value = current
+      ? { ...current, deployment: nextDeployment }
+      : { deployment: nextDeployment, instances: [], endpoints: [] }
   }
 
   /** 拉取集群拓扑资产;失败保留上一次数据(HTTP 层已提示) */
@@ -221,6 +240,7 @@ export function useStore(deploymentId: string) {
     topology,
     loading,
     load,
+    markOptimisticCreating,
     nodeAssets,
     assetsLoading,
     loadNodeAssets,
