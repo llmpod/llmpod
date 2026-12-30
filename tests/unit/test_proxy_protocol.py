@@ -1003,7 +1003,7 @@ class TestImagesAdapter:
 @pytest.mark.parametrize("buffer", [bytes, bytearray])
 def test_large_wire_json_preserves_extensions_and_encoding_errors(buffer):
     from llmpod.apps.proxyserver.protocol.base import json_payload
-    from llmpod.core.encoding import parse_wire_json
+    from llmpod.apps.proxyserver.encoding import parse_wire_json
 
     payload = {"image": "x" * (512 * 1024), "中文": "😀", "ids": [2**80, 1.25], "ext": None}
     assert parse_wire_json(buffer(json_payload(payload))) == payload

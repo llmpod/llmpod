@@ -40,7 +40,7 @@ from prometheus_client.parser import text_string_to_metric_families
 from llmpod.config.settings import Settings
 from llmpod.core.exceptions import LLMPodError
 from llmpod.core.proxy_stats import LATENCY_BUCKETS, STATS_ACK_HEADER, STATS_MEDIA_TYPE, StatsBatch, StatsRow as _Accum
-from llmpod.core.taskwatch import BackgroundTaskManager
+from llmpod.utils.taskwatch import BackgroundTaskManager
 from llmpod.models import MetricRollup
 from llmpod.utils.time import now_local
 

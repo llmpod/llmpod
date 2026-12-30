@@ -37,7 +37,7 @@ from llmpod.apps.proxyserver.protocol.base import (
     raise_for_payload_error,
 )
 from llmpod.apps.proxyserver.snapshot import RouteTarget
-from llmpod.core.encoding import lenient_utf8, parse_wire_json
+from llmpod.apps.proxyserver.encoding import lenient_utf8, parse_wire_json
 from llmpod.core.engine_http import post_engine, raise_for_engine_status
 
 # EOF 未见终态由 inference_handler 标记为中断。兼容 SGLang 的 response.done。

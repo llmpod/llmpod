@@ -35,7 +35,7 @@ from llmpod.apps.node.native.environment import download_env
 from llmpod.config.ascend import ASCEND_DRIVER, ASCEND_DRIVER_MOUNTS, ASCEND_TOOLS, ascend_devices
 from llmpod.config.constants import InstanceStage, PullImageStage
 from llmpod.config.settings import settings
-from llmpod.core.async_cleanup import finish_cleanup
+from llmpod.utils.async_cleanup import finish_cleanup
 from llmpod.core.exceptions import ConfigError
 from llmpod.tunnel.schemas import ContainerState, ContainerSummary, DeployResult, DeploySpec, RemoveResult, StopResult
 

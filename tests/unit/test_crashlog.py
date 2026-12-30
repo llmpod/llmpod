@@ -6,8 +6,8 @@
 
 from __future__ import annotations
 
-from llmpod.utils import crashlog
-from llmpod.utils.crashlog import clean_log_lines, extract_traceback, summarize_crash_log
+from llmpod.apps.manager.deployment import crashlog
+from llmpod.apps.manager.deployment.crashlog import clean_log_lines, extract_traceback, summarize_crash_log
 
 
 class TestCleanLogLines:

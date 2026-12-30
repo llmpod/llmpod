@@ -13,12 +13,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from llmpod.core.unified_memory import (
+from llmpod.apps.manager.deployment.resource import (
     UNIFIED_MEMORY_UTILIZATION,
     clamp_vram_utilization,
-    is_unified_memory_gpu,
     vram_utilization_for,
 )
+from llmpod.utils.hardware import is_unified_memory_gpu
 
 
 # ---- 判定函数 ----

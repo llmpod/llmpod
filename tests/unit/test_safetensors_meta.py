@@ -10,7 +10,7 @@ import json
 import struct
 from pathlib import Path
 
-from llmpod.utils.safetensors_meta import ngram_table_bytes, sum_ngram_table_bytes
+from llmpod.utils.model_files.safetensors_meta import ngram_table_bytes, sum_ngram_table_bytes
 
 
 def _write_safetensors(path: Path, tensors: dict, offsets_form: str = "list") -> None:

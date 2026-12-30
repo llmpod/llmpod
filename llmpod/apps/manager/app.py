@@ -23,7 +23,7 @@ from fastapi import APIRouter, WebSocket
 from llmpod.apps.manager.buffers import GpuStatusBuffer, SystemStatusBuffer
 from llmpod.config.settings import Settings
 from llmpod.apps.manager.nodehub import NodeHub
-from llmpod.core.taskwatch import BackgroundTaskManager
+from llmpod.utils.taskwatch import BackgroundTaskManager
 
 log = logging.getLogger("llmpod.apps.manager")
 

@@ -33,7 +33,7 @@ from llmpod.core.exceptions import (
     LLMPodValidationError,
     NotFound,
 )
-from llmpod.core.taskwatch import BackgroundTaskManager
+from llmpod.utils.taskwatch import BackgroundTaskManager
 from llmpod.db import get_redis
 
 log = logging.getLogger("llmpod.apps.webserver.services.upload")

@@ -24,7 +24,7 @@ import hashlib
 import re
 
 from llmpod.config.operations import ANTHROPIC_MESSAGES, NO_SESSION_OPERATIONS, OPENAI_CHAT, OPENAI_RESPONSES
-from llmpod.core.encoding import canonical_json, lenient_utf8
+from llmpod.apps.proxyserver.encoding import canonical_json, lenient_utf8
 
 # 开场垫场角色：跨会话几乎一字不差（同产品共用同一段系统提示词），单独成为边界
 # 会把无关会话吸到同一端点，故只允许它们参与链身份、不产出可命中边界

@@ -456,7 +456,7 @@ def test_ascend_label_legacy_and_invalid_identity():
     from llmpod.apps.node.deployers.ascend import assigned_uuids
     from llmpod.apps.node.exceptions import TaskExecutionError
     from llmpod.tunnel.schemas import DeploySpec
-    from llmpod.utils.docker_naming import LABEL_ASCEND_UUIDS
+    from llmpod.core.docker_naming import LABEL_ASCEND_UUIDS
 
     spec = DeploySpec(name="legacy", image="test", runtime="ascend")
     assert assigned_uuids(spec) is None

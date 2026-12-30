@@ -1,16 +1,10 @@
-"""source_auth 应用层加解密 + secrets 装配。
-
-``Model.source_auth_encrypted`` 存密文（应用层对称加密，密钥来自 ``settings.secret_key``）；
-API 永不回显。``PlacementService`` 下发 ENSURE_MODEL 时解密 → 装配成 ``secrets`` dict 随 RPC
-内存传递，**不入 task.payload / task_event / node 本地表 / 日志**。
+"""管理持久化密钥，提供 API Key 与模型来源凭据的应用层加解密。
 
 实现：stdlib only（无 cryptography 依赖）。HMAC-SHA256 keystream（CTR 风格）+ HMAC 认证 →
 认证加密语义。保护对象是 API Key 明文（``ApiKey.key_plaintext_encrypted``）与模型源站凭证
 （``Model.source_auth_encrypted``）——密钥文件（默认 ``data/secret_key``）随数据卷一起
 备份与限权，泄露即等于这些凭据泄露；同一 ``secret_key`` 还用于派生下载令牌与节点引导
-令牌的 HMAC 签名密钥（``download_token`` / ``bootstrap_token``），泄露后可伪造这两类
-令牌。如需更高强度可换 Fernet（加 ``cryptography`` 依赖），本模块对外接口
-（encrypt/decrypt/build_secrets）不变。
+令牌的 HMAC 签名密钥，泄露后可伪造这两类令牌。
 """
 
 from __future__ import annotations
@@ -23,7 +17,6 @@ import os
 import secrets as pysecrets
 from pathlib import Path
 
-from llmpod.config.enums import ModelSource
 from llmpod.config.settings import settings
 
 log = logging.getLogger("llmpod.core.secrets")
@@ -95,32 +88,6 @@ def decrypt(token: str) -> str:
     if not hmac.compare_digest(mac, expected):
         raise ValueError("source_auth HMAC 校验失败（密钥不符或密文损坏）")
     return _xor(cipher, _keystream(_key(), nonce, len(cipher))).decode()
-
-
-def build_secrets(model) -> dict[str, str] | None:
-    """按 ``model.source`` 把 ``source_auth_encrypted`` 解密装配成 secrets dict。
-
-    返回 ``None`` 表示无凭证（HF / ModelScope public / local）。huggingface → ``{hf_token}``，
-    modelscope → ``{modelscope_token}``。
-    解密失败记 warning 并返回 None（不下发坏凭证，由 node 按 public 处理或失败）。
-    """
-    enc = getattr(model, "source_auth_encrypted", None)
-    if not enc:
-        return None
-    try:
-        plain = decrypt(enc)
-    except ValueError as e:
-        log.warning("build_secrets: 解密失败（model_id=%s）：%s", getattr(model, "id", "?"), e)
-        return None
-    if not plain:
-        return None
-    source = (getattr(model, "source", None) or "").lower()
-    if ModelSource.is_hf_source(source):
-        return {"hf_token": plain}
-    if ModelSource.is_modelscope_source(source):
-        return {"modelscope_token": plain}
-    # 其他 source（oss）凭证形态尚未冻结，原样放 token（细分待定）。
-    return {"token": plain}
 
 
 def _keystream(key: bytes, nonce: bytes, n: int) -> bytes:

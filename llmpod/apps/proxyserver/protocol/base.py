@@ -22,7 +22,7 @@ from pydantic_core import PydanticSerializationError, to_json
 
 from llmpod.apps.proxyserver.snapshot import RouteTarget
 from llmpod.config.settings import settings
-from llmpod.core.encoding import lenient_utf8
+from llmpod.apps.proxyserver.encoding import lenient_utf8
 from llmpod.core.engine_http import EngineHTTPClient
 
 # 客户端入站头中需要原样转交给上游的 allowlist。anthropic-version / anthropic-beta

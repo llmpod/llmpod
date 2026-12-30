@@ -25,10 +25,11 @@ from llmpod.apps.node.executors.base import ByteProgressReporter, ReportFn
 from llmpod.apps.node.executors.ensure_model import DownloadCancelled, _MANIFEST_NAME
 from llmpod.config.constants import EnsureModelStage, TaskStatus
 from llmpod.config.settings import settings
-from llmpod.utils.modelscope_listing import ModelScopeListingError, list_repo_files
-from llmpod.utils.modelscope_ref import (
+from llmpod.utils.model_files.modelscope import (
     MODELSCOPE_DEFAULT_REVISION,
     ModelScopeFile,
+    ModelScopeListingError,
+    list_repo_files,
     modelscope_resolve_url,
     parse_modelscope_ref,
 )

@@ -51,7 +51,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 import llmpod
 from llmpod.config.settings import settings
-from llmpod.core.taskwatch import BackgroundTaskManager
+from llmpod.utils.taskwatch import BackgroundTaskManager
 from llmpod.models.api_key import ApiKey
 from llmpod.models.cluster import Cluster
 from llmpod.models.gpu import Gpu

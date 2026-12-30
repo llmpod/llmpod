@@ -21,7 +21,7 @@ from sqlalchemy.sql.dml import Update
 
 from llmpod.apps.manager.benchmark import executor as ex
 from llmpod.apps.manager.benchmark import watchdog as wd
-from llmpod.core.taskwatch import BackgroundTaskManager
+from llmpod.utils.taskwatch import BackgroundTaskManager
 
 NOW = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
 ACTIVE_IN = "benchmark_run.status IN ('running', 'stopping')"

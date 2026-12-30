@@ -33,7 +33,7 @@ from llmpod.tunnel.h2_session import (
 )
 from llmpod.tunnel.schemas.engine import EngineRequest
 from llmpod.tunnel.schemas.system import DATA_TUNNEL_VERSION
-from llmpod.utils.docker_naming import LABEL_ENGINE_PORT, LABEL_NODE_ID, LABEL_MANAGED, LABEL_INSTANCE_ID
+from llmpod.core.docker_naming import LABEL_ENGINE_PORT, LABEL_NODE_ID, LABEL_MANAGED, LABEL_INSTANCE_ID
 
 
 pytestmark = pytest.mark.loopback

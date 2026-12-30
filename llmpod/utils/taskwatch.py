@@ -15,7 +15,7 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 
-log = logging.getLogger("llmpod.core.taskwatch")
+log = logging.getLogger("llmpod.utils.taskwatch")
 
 
 async def supervise(

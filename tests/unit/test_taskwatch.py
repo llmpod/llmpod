@@ -7,7 +7,7 @@ import logging
 
 import pytest
 
-from llmpod.core.taskwatch import BackgroundTaskManager, supervise
+from llmpod.utils.taskwatch import BackgroundTaskManager, supervise
 
 
 async def test_crash_restarts_factory():
@@ -139,7 +139,7 @@ async def test_manager_critical_loop_restarts_and_cancellation_does_not_restart(
         restarted.set()
         await asyncio.Event().wait()
 
-    with caplog.at_level(logging.CRITICAL, logger="llmpod.core.taskwatch"):
+    with caplog.at_level(logging.CRITICAL, logger="llmpod.utils.taskwatch"):
         manager.start(loop, name="critical", restart_delay=0.01, failure_level=logging.CRITICAL)
         await asyncio.wait_for(restarted.wait(), timeout=1)
         await manager.stop()

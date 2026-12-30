@@ -25,7 +25,7 @@ from llmpod.apps.manager.app import create_manager_router, manager_lifespan
 from llmpod.apps.webserver.app import create_webserver_router, webserver_lifespan
 from llmpod.config.settings import settings
 from llmpod.core.logging import setup_logging
-from llmpod.core.taskwatch import BackgroundTaskManager
+from llmpod.utils.taskwatch import BackgroundTaskManager
 from llmpod.db.lifecycle import init_all_dbs, close_all_dbs
 
 logger = logging.getLogger("llmpod.control_plane")

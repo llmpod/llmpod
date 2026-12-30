@@ -25,8 +25,8 @@ from llmpod.models.instance import Instance
 from llmpod.models.model import Model
 from llmpod.models.model_deployment import ModelDeployment
 from llmpod.models.task import Task
-from llmpod.utils import crashlog
-from llmpod.utils.docker_naming import LABEL_ASCEND_UUIDS, deployment_container_name
+from llmpod.apps.manager.deployment import crashlog
+from llmpod.core.docker_naming import LABEL_ASCEND_UUIDS, deployment_container_name
 
 
 def _patch_db(monkeypatch, session):

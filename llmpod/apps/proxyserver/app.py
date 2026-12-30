@@ -27,7 +27,7 @@ from llmpod.apps.proxyserver.routing import EndpointAffinity, EndpointSelector
 from llmpod.apps.proxyserver.snapshot import ConfigSnapshot, RouteEntry, build_config_snapshot, load_route_entry
 from llmpod.config.enums import AffinityFailoverPolicy
 from llmpod.config.settings import Settings, settings
-from llmpod.core.taskwatch import BackgroundTaskManager
+from llmpod.utils.taskwatch import BackgroundTaskManager
 from llmpod.services.settings_service import clear_settings_cache
 
 # 转发客户端工厂在此 re-export：集成测试经 app 模块命名空间 monkeypatch，

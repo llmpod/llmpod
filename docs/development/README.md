@@ -131,10 +131,13 @@ ORM 列填写 `comment=`，供数据库和接口文档使用。新模型在 [mod
 ```text
 llmpod/
 ├── llmpod/                 # Python 后端
-│   ├── apps/               # 管理端、网关、节点代理
+│   ├── apps/               # WebServer、Manager、Node、ProxyServer 的业务实现
+│   ├── core/               # 项目基础设施及认证、容器标签等共享契约
 │   ├── models/             # 数据模型
-│   ├── services/           # 业务逻辑
-│   └── tunnel/             # 控制 RPC 契约与数据隧道协议
+│   ├── services/           # 跨组件共享的业务规则与服务
+│   ├── tunnel/             # 控制 RPC 契约与数据隧道协议
+│   └── utils/              # 独立于项目的通用工具
+│       └── model_files/    # 模型仓库文件清单与权重元数据读取
 ├── docs/                   # 部署、API 与后端开发文档
 ├── docker/                 # 镜像与 Compose 配置
 ├── alembic/                # 数据库迁移
@@ -142,3 +145,10 @@ llmpod/
 ├── tests/                  # 单元、集成与端到端测试
 └── Makefile                # 开发、构建与检查命令
 ```
+
+### 共享代码的归属
+
+按职责选择目录。组件可以直接使用公共模块。共享业务服务可以使用 `core/` 和 `utils/`，`core/` 可以使用 `utils/`，工具层保持独立。
+
+- 容器名称和标签由 Manager 写入、Node 识别，双方遵守 [Docker 命名契约](../../llmpod/core/docker_naming.py)。[崩溃日志摘要](../../llmpod/apps/manager/deployment/crashlog.py)服务于 Manager 的部署恢复流程，随该流程维护。
+- [Manager 的模型来源探测器](../../llmpod/apps/manager/model_source/)负责识别来源和推断模型信息，[Node 执行器](../../llmpod/apps/node/executors/)负责下载与落盘。双方共用 [ModelScope 仓库解析与清单查询](../../llmpod/utils/model_files/modelscope.py)和 [Safetensors 文件头读取](../../llmpod/utils/model_files/safetensors_meta.py)工具。

@@ -57,7 +57,6 @@ from llmpod.apps.manager.deployment.scheduler.gpu import (
     vram_utilization_for_card,
 )
 from llmpod.apps.manager.deployment.resource_ledger import ResourceLedger
-from llmpod.core.unified_memory import clamp_vram_utilization
 from llmpod.apps.manager.deployment.constants import (
     DEPLOYMENT_RESTARTABLE_STATUSES,
     DeployStep,
@@ -87,8 +86,8 @@ from llmpod.apps.manager.deployment import ascend_inventory
 from llmpod.apps.manager.deployment import deploy_log_service, deployment_projection, deployment_service
 from llmpod.services.publish_service import ensure_binding, ensure_route, republish_route
 from llmpod.tunnel.schemas import DeploySpec
-from llmpod.utils.crypto import generate_uuid
-from llmpod.utils.docker_naming import (
+from llmpod.utils.ids import generate_uuid
+from llmpod.core.docker_naming import (
     LABEL_ASCEND_UUIDS,
     LABEL_DEPLOYMENT_ID,
     LABEL_ENGINE_PORT,
@@ -243,7 +242,7 @@ async def _stamp_assigned_instances(
         # 生效显存占比按落到的首卡封顶（统一内存卡如 GB10 上限 0.8）：引擎 flag 注入
         # 读 spec 的这个值（--gpu-memory-utilization），账本与 assignment 已按同值预留。
         # assign 已在统一内存卡上盖过封顶值，这里兜底手选/旧路径没盖到的行。
-        inst.vram_percent = clamp_vram_utilization(util, tgt.name if tgt is not None else None)
+        inst.vram_percent = resource.clamp_vram_utilization(util, tgt.name if tgt is not None else None)
         inst.gpu_arch = inst.gpu_arch or arch
         if tgt is not None:
             inst.target_gpu_model = tgt.name
@@ -887,7 +886,7 @@ class DeploymentOrchestrator:
                 g = pool_by_uuid[uuid]
                 # 原卡再预留按卡封顶（统一内存卡 0.8）——与首建 assign 同口径；
                 # spec 同步盖封顶值，旧部署重启后引擎 flag 不再按未封顶的旧值注入
-                eff_util = clamp_vram_utilization(legacy_util.get(uuid, util), getattr(g, "name", None))
+                eff_util = resource.clamp_vram_utilization(legacy_util.get(uuid, util), getattr(g, "name", None))
                 inst.vram_percent = eff_util
                 reserve_gb = card_reserve(g, eff_util)
                 if not force:

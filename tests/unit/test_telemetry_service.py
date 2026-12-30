@@ -33,7 +33,7 @@ from llmpod.services.telemetry_service import (
     send_report,
     start_telemetry_task,
 )
-from llmpod.core.taskwatch import BackgroundTaskManager
+from llmpod.utils.taskwatch import BackgroundTaskManager
 
 
 @pytest.fixture

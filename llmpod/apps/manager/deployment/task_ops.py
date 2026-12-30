@@ -26,7 +26,7 @@ from llmpod.apps.manager.deployment.constants import MAX_AUTO_ATTEMPTS
 from llmpod.config.constants import TASK_INCOMPLETE_STATUSES, TaskStatus, TaskType
 from llmpod.models.task import Task
 from llmpod.tunnel.schemas import TaskPayload
-from llmpod.utils.crypto import generate_uuid
+from llmpod.utils.ids import generate_uuid
 
 log = logging.getLogger("llmpod.apps.manager.deployment.task_ops")
 

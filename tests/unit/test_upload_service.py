@@ -22,7 +22,7 @@ import pytest
 
 from llmpod.config.settings import settings
 from llmpod.core.exceptions import Conflict, LLMPodValidationError, NotFound
-from llmpod.core.taskwatch import BackgroundTaskManager
+from llmpod.utils.taskwatch import BackgroundTaskManager
 from llmpod.db import redis as db_redis
 from llmpod.apps.webserver.services import upload as upl
 

@@ -1,4 +1,4 @@
-"""/metrics 端点鉴权（proxyserver 与管理端两 app 共用）。
+"""推理网关 /metrics 端点鉴权。
 
 fail-closed：``LLMPOD_METRICS_TOKEN`` 未配置（空串）时一律 401——宁可忘了配
 拿不到指标，不可忘了配裸奔指标（标签含租户/部署维度信息）。比较用常数时间

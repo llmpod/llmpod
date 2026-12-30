@@ -8,7 +8,7 @@ import pytest
 
 from llmpod.apps.node.engine_proxy import DataLink, EngineProxyService
 from llmpod.tunnel.schemas.system import DATA_TUNNEL_VERSION
-from llmpod.utils.docker_naming import (
+from llmpod.core.docker_naming import (
     LABEL_INSTANCE_ID,
     LABEL_MANAGED,
     LABEL_NODE_ID,

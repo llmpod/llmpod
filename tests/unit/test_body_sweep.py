@@ -14,7 +14,7 @@ import time
 import llmpod.apps.proxyserver.background as background
 from llmpod.apps.proxyserver.bodystore import LocalFileBodyStore
 from llmpod.apps.proxyserver.retention import TimeRetentionPolicy
-from llmpod.core.taskwatch import BackgroundTaskManager
+from llmpod.utils.taskwatch import BackgroundTaskManager
 
 
 def _seed_old_block(store: LocalFileBodyStore, content: str, age_days: float) -> None:

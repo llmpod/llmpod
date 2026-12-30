@@ -652,7 +652,7 @@ class TestPeriodicRedriveLoop:
         import asyncio
 
         import llmpod.apps.manager.app as manager_app
-        from llmpod.core.taskwatch import BackgroundTaskManager
+        from llmpod.utils.taskwatch import BackgroundTaskManager
 
         rounds = {"n": 0}
 

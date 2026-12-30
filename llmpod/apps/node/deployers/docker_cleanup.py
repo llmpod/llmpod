@@ -17,7 +17,7 @@ from llmpod.apps.node.ops.model_cleanup import remove_downloaded_models
 from llmpod.apps.node.upgrader import self_container_id
 from llmpod.config.settings import settings
 from llmpod.tunnel.schemas.cleanup import NodeCleanup, NodeCleanupReport
-from llmpod.utils.docker_naming import LABEL_MANAGED, LABEL_NODE_ID
+from llmpod.core.docker_naming import LABEL_MANAGED, LABEL_NODE_ID
 
 log = logging.getLogger(__name__)
 _MOUNTINFO = Path("/proc/self/mountinfo")

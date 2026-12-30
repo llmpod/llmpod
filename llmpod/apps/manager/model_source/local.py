@@ -23,7 +23,7 @@ from pydantic import BaseModel, ConfigDict
 
 from llmpod.apps.manager.model_source import inference
 from llmpod.apps.manager.model_source.base import ModelFiles, ModelInspector
-from llmpod.utils.safetensors_meta import sum_ngram_table_bytes
+from llmpod.utils.model_files.safetensors_meta import sum_ngram_table_bytes
 
 log = logging.getLogger("llmpod.apps.manager.model_source.local")
 

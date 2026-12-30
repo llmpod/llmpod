@@ -51,7 +51,7 @@ from llmpod.apps.proxyserver.protocol.base import (
 from llmpod.apps.proxyserver.snapshot import RouteTarget
 from llmpod.apps.proxyserver.usage_cache import upstream_metrics
 from llmpod.config.settings import settings
-from llmpod.core.encoding import lenient_utf8, parse_wire_json
+from llmpod.apps.proxyserver.encoding import lenient_utf8, parse_wire_json
 from llmpod.core.engine_http import post_engine, raise_for_engine_status
 from llmpod.tunnel.schemas.engine import AUDIO_INPUT_TOKENS, AUDIO_OUTPUT_TOKENS, AUDIO_TOTAL_TOKENS, AUDIO_TRUNCATED
 

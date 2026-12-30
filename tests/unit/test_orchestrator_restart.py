@@ -777,7 +777,7 @@ class TestLegacyAscendRestart:
         from llmpod.apps.manager.deployment import orchestrator, reconciler
         from llmpod.apps.manager.deployment.schemas import DeploymentConfig
         from llmpod.apps.manager.deployment.stop import StopService
-        from llmpod.utils.docker_naming import LABEL_ASCEND_UUIDS
+        from llmpod.core.docker_naming import LABEL_ASCEND_UUIDS
 
         db = legacy_ascend
         dep = await db.get(ModelDeployment, "dep-1")

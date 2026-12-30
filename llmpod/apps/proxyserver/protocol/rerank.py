@@ -18,7 +18,7 @@ from llmpod.apps.proxyserver.protocol.base import (
     raise_for_payload_error,
 )
 from llmpod.apps.proxyserver.snapshot import RouteTarget
-from llmpod.core.encoding import parse_wire_json
+from llmpod.apps.proxyserver.encoding import parse_wire_json
 from llmpod.core.engine_http import post_engine
 
 

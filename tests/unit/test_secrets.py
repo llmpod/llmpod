@@ -1,4 +1,4 @@
-"""core.secrets 单测：加解密往返 + build_secrets 按 source 装配（HF-first V1）。"""
+"""凭据加解密往返与 Manager 模型来源凭据装配。"""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from llmpod.apps.manager.model_source.credentials import build_secrets
 from llmpod.core import secrets as secrets_mod
 
 
@@ -45,11 +46,11 @@ class TestEncryptDecrypt:
 class TestBuildSecrets:
     def test_none_when_no_auth(self):
         m = SimpleNamespace(id=1, source="huggingface", source_auth_encrypted=None)
-        assert secrets_mod.build_secrets(m) is None
+        assert build_secrets(m) is None
 
     def test_empty_auth_returns_none(self):
         m = SimpleNamespace(id=1, source="huggingface", source_auth_encrypted="")
-        assert secrets_mod.build_secrets(m) is None
+        assert build_secrets(m) is None
 
     def test_huggingface_maps_to_hf_token(self):
         token = "hf_abc123"
@@ -58,7 +59,7 @@ class TestBuildSecrets:
             source="huggingface",
             source_auth_encrypted=secrets_mod.encrypt(token),
         )
-        assert secrets_mod.build_secrets(m) == {"hf_token": token}
+        assert build_secrets(m) == {"hf_token": token}
 
     def test_modelscope_maps_to_modelscope_token(self):
         token = "ms_abc123"
@@ -67,7 +68,7 @@ class TestBuildSecrets:
             source="modelscope",
             source_auth_encrypted=secrets_mod.encrypt(token),
         )
-        assert secrets_mod.build_secrets(m) == {"modelscope_token": token}
+        assert build_secrets(m) == {"modelscope_token": token}
 
     def test_other_source_falls_back_to_token(self):
         token = "oss_key:secret"
@@ -76,8 +77,8 @@ class TestBuildSecrets:
             source="oss",
             source_auth_encrypted=secrets_mod.encrypt(token),
         )
-        assert secrets_mod.build_secrets(m) == {"token": token}
+        assert build_secrets(m) == {"token": token}
 
     def test_corrupt_auth_returns_none(self):
         m = SimpleNamespace(id=1, source="huggingface", source_auth_encrypted="!!!notb64!!!")
-        assert secrets_mod.build_secrets(m) is None
+        assert build_secrets(m) is None

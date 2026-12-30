@@ -47,7 +47,7 @@ from llmpod.config.enums import ModelType
 from llmpod.apps.manager.deployment import resource
 from llmpod.apps.manager.deployment.resource import MemoryEstimate
 from llmpod.apps.manager.deployment.resource_ledger import DEFAULT_GPU_MEMORY_UTILIZATION as VRAM_UTILIZATION
-from llmpod.core.unified_memory import is_unified_memory_gpu, vram_utilization_for
+from llmpod.utils.hardware import is_unified_memory_gpu
 from llmpod.models.cluster import Cluster
 from llmpod.models.gpu import Gpu
 from llmpod.models.node import Node
@@ -207,7 +207,7 @@ def _group_util_ceiling(gpu_names) -> float:
     """
     util = VRAM_UTILIZATION
     for name in gpu_names:
-        util = min(util, vram_utilization_for(name, VRAM_UTILIZATION))
+        util = min(util, resource.vram_utilization_for(name, VRAM_UTILIZATION))
     return util
 
 
@@ -641,7 +641,7 @@ async def collect_node_resources(
             avail_vram += card_avail
             max_card_vram = max(max_card_vram, card_avail)
             # 单卡占比上限按卡名取最严（统一内存卡 0.8，独显 0.9）
-            card_util = min(card_util, vram_utilization_for(g.name, VRAM_UTILIZATION))
+            card_util = min(card_util, resource.vram_utilization_for(g.name, VRAM_UTILIZATION))
             # 节点上有统一内存卡（显存池=主机内存）即置位：逐层表求解切单池口径
             if is_unified_memory_gpu(g.name):
                 unified = True

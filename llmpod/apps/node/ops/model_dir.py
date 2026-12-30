@@ -20,7 +20,7 @@ from pathlib import Path
 
 from llmpod.config.constants import MODEL_WEIGHT_EXTS
 from llmpod.tunnel.schemas import ModelDirEntry, ModelDirProbe, RemoveModelDirResult
-from llmpod.utils.safetensors_meta import sum_ngram_table_bytes
+from llmpod.utils.model_files.safetensors_meta import sum_ngram_table_bytes
 
 # 单个目录的普通文件数上限：异常目录（如误选 $HOME）不能把通信帧撑爆。
 _MAX_FILES = 10_000

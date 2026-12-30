@@ -30,7 +30,7 @@ from h2.events import (
 from h2.exceptions import H2Error
 from h2.settings import SettingCodes
 
-from llmpod.core.async_cleanup import finish_cleanup
+from llmpod.utils.async_cleanup import finish_cleanup
 
 log = logging.getLogger(__name__)
 DRAIN_TIMEOUT_SECONDS = 15

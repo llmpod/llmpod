@@ -71,7 +71,7 @@ from llmpod.models.route import Route
 from llmpod.models.route_binding import RouteBinding
 from llmpod.apps.manager.deployment import deploy_log_service, deployment_projection
 from llmpod.services.publish_service import delete_route
-from llmpod.utils.crypto import generate_uuid
+from llmpod.utils.ids import generate_uuid
 
 log = logging.getLogger("llmpod.services.deployment_service")
 

@@ -12,12 +12,12 @@ import os
 from pathlib import Path
 
 from llmpod.config.settings import settings
-from llmpod.core.async_cleanup import finish_cleanup
+from llmpod.utils.async_cleanup import finish_cleanup
 from llmpod.core.exceptions import ConfigError
 from llmpod.core.logging import setup_logging
 from llmpod.core.node_auth import read_node_token
 from llmpod.tunnel.schemas.cleanup import NodeCleanup, NodeCleanupReport, UninstallAck
-from llmpod.core.taskwatch import BackgroundTaskManager
+from llmpod.utils.taskwatch import BackgroundTaskManager
 from llmpod.tunnel import TunnelClient
 from llmpod.tunnel.core.registry import ServiceRegistry
 from llmpod.apps.node.services import ContainerServiceImpl, NodeServiceImpl
@@ -31,7 +31,7 @@ async def _finish_decommission(
     deployer: UDockerDeployer, store, id_path: Path, cleanup: NodeCleanup | None = None
 ) -> NodeCleanupReport | None:
     """A pending marker blocks reconnect and makes interrupted cleanup retryable."""
-    from llmpod.utils.docker_naming import LABEL_MANAGED, LABEL_NODE_ID
+    from llmpod.core.docker_naming import LABEL_MANAGED, LABEL_NODE_ID
 
     pending = id_path.with_name("decommission-pending")
     node_id = pending.read_text().strip()

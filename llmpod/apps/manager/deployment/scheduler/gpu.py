@@ -27,17 +27,14 @@ from llmpod.apps.manager.deployment.scheduler.pipeline import (
 )
 from llmpod.apps.manager.deployment.constants import MISSING_RENDER_NODE_DETAIL, is_missing_render_node
 from llmpod.config.constants import GpuStatus
+from llmpod.apps.manager.deployment.resource import clamp_vram_utilization, vram_utilization_for
 from llmpod.apps.manager.deployment.resource_ledger import (
     DEFAULT_GPU_MEMORY_UTILIZATION,
     DEFAULT_RAM_UTILIZATION,
     ResourceLedger,
 )
 from llmpod.core.exceptions import LLMPodValidationError
-from llmpod.core.unified_memory import (
-    clamp_vram_utilization,
-    is_unified_memory_gpu,
-    vram_utilization_for,
-)
+from llmpod.utils.hardware import is_unified_memory_gpu
 
 log = logging.getLogger("llmpod.apps.manager.deployment.scheduler.gpu")
 

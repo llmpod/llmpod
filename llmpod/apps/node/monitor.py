@@ -38,7 +38,7 @@ from llmpod.apps.node.deployers.base import Deployer
 from llmpod.apps.node.manager_link import ManagerLink
 from llmpod.config.constants import InstanceStatus
 from llmpod.tunnel.schemas import ContainerState, ContainerSummary, InstanceStatusPayload
-from llmpod.utils.docker_naming import LABEL_DEPLOYMENT_ID, LABEL_INSTANCE_ID, LABEL_MANAGED, LABEL_NODE_ID
+from llmpod.core.docker_naming import LABEL_DEPLOYMENT_ID, LABEL_INSTANCE_ID, LABEL_MANAGED, LABEL_NODE_ID
 
 log = logging.getLogger("llmpod.apps.node.monitor")
 

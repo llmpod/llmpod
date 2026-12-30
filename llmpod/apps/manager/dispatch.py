@@ -35,7 +35,7 @@ from llmpod.services.version_service import official_image_ref
 from llmpod.tunnel.contract import ContainerService, NodeService, TaskService, EngineService
 from llmpod.tunnel.schemas.engine import EngineRequest, EngineResponse
 from llmpod.tunnel.entity.errors import NodeOffline, RemoteError
-from llmpod.utils import crashlog
+from llmpod.apps.manager.deployment import crashlog
 from llmpod.tunnel.schemas import (
     Ack,
     ContainerSummary,
@@ -397,7 +397,7 @@ async def container_logs(
 
     from llmpod.models.instance import Instance
     from llmpod.models.model_deployment import ModelDeployment
-    from llmpod.utils import deployment_container_name
+    from llmpod.core.docker_naming import deployment_container_name
 
     dep = await db.get(ModelDeployment, deployment_id)
     if dep is None:

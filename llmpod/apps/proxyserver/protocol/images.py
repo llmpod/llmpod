@@ -18,7 +18,7 @@ import httpx
 
 from llmpod.apps.proxyserver.image_size import MAX_HEADER_BYTES, header_size, normalized_size
 from llmpod.apps.proxyserver.pricing import image_request_count
-from llmpod.core.encoding import parse_wire_json
+from llmpod.apps.proxyserver.encoding import parse_wire_json
 from llmpod.core.engine_http import raise_for_engine_status
 from llmpod.apps.proxyserver.protocol.base import (
     ForwardResult,

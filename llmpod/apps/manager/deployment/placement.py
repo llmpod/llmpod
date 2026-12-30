@@ -9,7 +9,7 @@
 去重兜底：DB 层 ``uq_task_active_resource`` partial unique index（同 resource_key 同时只
 一个 active task）——应用层 check + ``FOR UPDATE`` 之外再加一道 DB 级保险，捕并发竞态。
 
-secrets：仅内存随 RPC 下发，**不入 task.payload / 库 / 日志**（见 ``core.secrets``）。
+secrets：仅内存随 RPC 下发，**不入 task.payload / 库 / 日志**（见 ``model_source.credentials``）。
 """
 
 from __future__ import annotations
@@ -35,6 +35,7 @@ from llmpod.apps.manager.deployment.constants import (
     NodeModelDesiredState,
     NodeModelState,
 )
+from llmpod.apps.manager.model_source.credentials import build_secrets
 from llmpod.config.constants import (
     TASK_INCOMPLETE_STATUSES,
     TaskResourceType,
@@ -45,7 +46,6 @@ from llmpod.config.enums import ModelSource
 from llmpod.config.settings import settings
 from llmpod.core.advertise import manager_http_origin
 from llmpod.core.exceptions import LLMPodError, LLMPodValidationError, NotFound
-from llmpod.core.secrets import build_secrets
 from llmpod.db import get_db_context
 from llmpod.models.instance import Instance
 from llmpod.models.model import Model
@@ -53,7 +53,7 @@ from llmpod.models.model_deployment import ModelDeployment
 from llmpod.models.node_model import NodeModel
 from llmpod.models.task import Task
 from llmpod.tunnel.schemas import EnsureModelPayload, TaskPayload
-from llmpod.utils.crypto import generate_uuid
+from llmpod.utils.ids import generate_uuid
 
 log = logging.getLogger("llmpod.apps.manager.deployment.placement")
 

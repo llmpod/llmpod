@@ -94,8 +94,8 @@ from llmpod.models.model_deployment_replica import ModelDeploymentReplica
 from llmpod.models.model_endpoint import ModelEndpoint
 from llmpod.apps.manager.deployment import ascend_inventory
 from llmpod.apps.manager.deployment import deploy_log_service, deployment_projection, deployment_service
-from llmpod.utils.crypto import generate_uuid
-from llmpod.utils.docker_naming import deployment_container_name
+from llmpod.utils.ids import generate_uuid
+from llmpod.core.docker_naming import deployment_container_name
 
 log = logging.getLogger("llmpod.apps.manager.deployment.scale")
 

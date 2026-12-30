@@ -9,7 +9,7 @@ from llmpod.apps.node.deployers.udocker import UDockerDeployer, _locked, _Run, _
 from llmpod.apps.node.engine_proxy import EngineProxyService
 from llmpod.apps.node.exceptions import ContainerGone, TaskCancelled, TaskExecutionError
 from llmpod.tunnel.schemas import DeploySpec
-from llmpod.utils.docker_naming import LABEL_MANAGED, LABEL_NODE_ID, LABEL_ENGINE_PORT, LABEL_INSTANCE_ID
+from llmpod.core.docker_naming import LABEL_MANAGED, LABEL_NODE_ID, LABEL_ENGINE_PORT, LABEL_INSTANCE_ID
 from _udocker_image import create_test_image
 
 

@@ -12,7 +12,7 @@ from dataclasses import dataclass
 import httpx
 import websockets
 
-from llmpod.core.async_cleanup import finish_cleanup
+from llmpod.utils.async_cleanup import finish_cleanup
 from llmpod.core.engine_http import EngineBody, EngineHTTPClient
 from llmpod.core.node_auth import node_headers
 from llmpod.tunnel.contract import EngineService
@@ -33,7 +33,7 @@ from llmpod.tunnel.schemas.engine import (
     engine_health_path,
 )
 from llmpod.tunnel.schemas.system import DATA_TUNNEL_VERSION
-from llmpod.utils.docker_naming import (
+from llmpod.core.docker_naming import (
     LABEL_ENGINE_PORT,
     LABEL_ENGINE_TYPE,
     LABEL_INSTANCE_ID,

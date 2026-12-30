@@ -399,8 +399,8 @@ async def metrics(request: Request):
     from prometheus_client import generate_latest
 
     from llmpod.apps.proxyserver import metrics as proxy_metrics
+    from llmpod.apps.proxyserver.metrics_auth import verify_metrics_token
     from llmpod.config.settings import settings
-    from llmpod.core.metrics_auth import verify_metrics_token
     from llmpod.core.proxy_stats import STATS_ACK_HEADER, STATS_MEDIA_TYPE
 
     denied = verify_metrics_token(request, settings.metrics_token)

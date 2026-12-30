@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from pydantic import BaseModel, Field
 
 from llmpod.apps.manager.deployment.parallel import positive_int
-from llmpod.core.unified_memory import is_unified_memory_gpu, vram_utilization_for
+from llmpod.utils.hardware import is_unified_memory_gpu
 
 # —— 启发式兜底（架构元数据缺失时用；数值与历史口径一致，勿随意改）——
 KV_BASE_RATIO = 0.1
@@ -37,6 +37,8 @@ DEFAULT_KV_DTYPE_BYTES = 2.0
 DEFAULT_N_PARALLEL = 1
 # 单池可用上限（与账本 DEFAULT_GPU_MEMORY_UTILIZATION 同源，留 10% 给框架/激活/页缓存）
 DEFAULT_HEADROOM = 0.9
+# 统一内存设备的 GPU 与主机共享容量，至少留 20% 给操作系统和 CPU 进程。
+UNIFIED_MEMORY_UTILIZATION = 0.8
 
 # 场景名（也是偏好取值）：显存满上 / 显存主力 / 内存主力 / 纯 CPU
 SCENARIO_GPU_ONLY = "gpu_only"
@@ -49,6 +51,26 @@ SCENARIOS: tuple[str, ...] = (SCENARIO_GPU_ONLY, SCENARIO_GPU_MAIN, SCENARIO_CPU
 CPU_PREFERENCES: tuple[str, ...] = (SCENARIO_CPU_MAIN, SCENARIO_CPU_ONLY)
 PREF_AUTO = "auto"
 PREFERENCES: tuple[str, ...] = (PREF_AUTO, *SCENARIOS)
+
+
+def vram_utilization_for(name: str | None, default_util: float) -> float:
+    """这张卡的显存占比上限：统一内存卡 0.8，其余用调用方的默认值（独显 0.9）。"""
+    if is_unified_memory_gpu(name):
+        return UNIFIED_MEMORY_UTILIZATION
+    return default_util
+
+
+def clamp_vram_utilization(util: float | None, name: str | None) -> float | None:
+    """把生效显存占比按卡封顶（统一内存卡压到 ≤0.8；独显原样返回）。
+
+    统一内存卡且未设占比时返回 0.8（而不是 None）——None 落到引擎侧会让
+    vLLM 按它自己的默认 0.9 从统一内存池拿走九成，主机 OS 被挤掉。
+    """
+    if not is_unified_memory_gpu(name):
+        return util
+    if util is None:
+        return UNIFIED_MEMORY_UTILIZATION
+    return min(util, UNIFIED_MEMORY_UTILIZATION)
 
 
 @dataclass(frozen=True)
@@ -81,7 +103,7 @@ def gpu_weight_gb(size_gb: float | None, ngram_table_gb: float | None) -> float 
     """显存侧的权重字节数：总权重 − n-gram 嵌入表（可空/未知按不扣减处理）。
 
     Qwen4Exp 一族把约一半权重体积放在 PLE n-gram 嵌入表里，推理引擎默认让它驻留
-    CPU 内存或磁盘（见 utils/safetensors_meta 的扫描说明），显存预算不该整份
+    CPU 内存或磁盘（见 ``utils.model_files.safetensors_meta`` 的扫描说明），显存预算不该整份
     ``size_gb`` 均摊。``ngram_table_gb`` 未知（None）或非正数 → 原样返回 ``size_gb``
     （修复前口径）；已知且为正 → 扣减，下限 0（表比总权重还大属探测异常，按 0 权重
     也比负数进算术安全）。

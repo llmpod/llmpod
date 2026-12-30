@@ -81,7 +81,7 @@ from llmpod.config.operations import (
     TRANSCRIPTION_OPERATIONS,
 )
 from llmpod.config.settings import settings
-from llmpod.core.async_cleanup import finish_cleanup
+from llmpod.utils.async_cleanup import finish_cleanup
 from llmpod.tunnel.h2_session import TunnelBusy, Unavailable
 
 log = logging.getLogger("llmpod.proxyserver")

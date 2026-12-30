@@ -1,4 +1,4 @@
-"""``modelscope_listing`` 单测：清单获取与「命中单次上限后按目录补枚举」。
+"""``model_files.modelscope`` 单测：清单获取与「命中单次上限后按目录补枚举」。
 
 真实服务端在小仓库上看不出差别（一次就回全），所以这里用 MockTransport 造出
 「恰好等于上限」「子目录也超限」「没有可拆的子目录」三种形态——它们决定的是
@@ -10,12 +10,12 @@ from __future__ import annotations
 import httpx
 import pytest
 
-from llmpod.utils.modelscope_listing import (
+from llmpod.utils.model_files.modelscope import (
+    MODELSCOPE_LISTING_LIMIT,
     ModelScopeListingError,
     fetch_repo_files,
     list_repo_files,
 )
-from llmpod.utils.modelscope_ref import MODELSCOPE_LISTING_LIMIT
 
 ENDPOINT = "https://ms.test"
 

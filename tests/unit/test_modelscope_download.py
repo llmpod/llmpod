@@ -265,7 +265,7 @@ async def test_junk_and_internal_files_skipped(tmp_path):
 
 async def test_listing_at_server_limit_refuses_to_download(tmp_path):
     """清单正好等于服务端单次上限：可能被截断，宁可失败也不下个半套。"""
-    from llmpod.utils.modelscope_ref import MODELSCOPE_LISTING_LIMIT
+    from llmpod.utils.model_files.modelscope import MODELSCOPE_LISTING_LIMIT
 
     dest = tmp_path / "dest"
 

@@ -14,7 +14,7 @@ from pathlib import Path
 
 from llmpod.apps.node.collectors.gpu.base import GpuCollectorBase
 from llmpod.apps.node.collectors.gpu.probe import pci_vendor_present
-from llmpod.core.unified_memory import is_unified_memory_gpu
+from llmpod.utils.hardware import is_unified_memory_gpu
 from llmpod.tunnel.schemas.system import GpuInfo
 
 log = logging.getLogger("llmpod.apps.node.collectors.gpu.nvidia")

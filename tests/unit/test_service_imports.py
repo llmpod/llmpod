@@ -4,7 +4,7 @@ import subprocess
 import sys
 
 
-def test_shared_services_do_not_load_apps():
+def test_shared_modules_do_not_load_apps():
     subprocess.run(
         [
             sys.executable,
@@ -30,3 +30,69 @@ def test_service_package_exports():
 
     for name in services.__all__:
         assert callable(getattr(services, name))
+
+
+def test_core_submodule_does_not_load_unrelated_exports():
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+from llmpod.core.quota_keys import quota_key
+
+loaded = {"llmpod.core.security", "llmpod.core.exceptions", "llmpod.core.logging"} & sys.modules.keys()
+assert not loaded, loaded
+""",
+        ],
+        check=True,
+        timeout=30,
+    )
+
+
+def test_core_package_exports():
+    from llmpod import core
+    from llmpod.core import exceptions, logging, security
+
+    for module, names in (
+        (security, ("hash_password", "verify_password", "create_token", "hash_token")),
+        (
+            exceptions,
+            (
+                "LLMPodError",
+                "ConfigError",
+                "AuthError",
+                "PermissionDenied",
+                "NotFound",
+                "Conflict",
+                "LLMPodValidationError",
+            ),
+        ),
+        (logging, ("setup_logging",)),
+    ):
+        for name in names:
+            assert name in core.__all__
+            assert getattr(core, name) is getattr(module, name)
+
+
+def test_utils_do_not_load_project_layers():
+    """工具模块可以独立导入，避免经包级导出引入项目依赖。"""
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import importlib
+import pkgutil
+import sys
+import llmpod.utils
+
+for module in pkgutil.walk_packages(llmpod.utils.__path__, "llmpod.utils."):
+    importlib.import_module(module.name)
+loaded = [name for name in sys.modules if name.startswith("llmpod.") and name.split(".")[1] != "utils"]
+assert not loaded, loaded
+""",
+        ],
+        check=True,
+        timeout=30,
+    )

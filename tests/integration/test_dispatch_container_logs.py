@@ -155,7 +155,7 @@ class TestContainerLogTail:
 
     async def test_default_tail_comes_from_crashlog(self, patch_hub):
         """默认读取行数取自 crashlog 单一定义处，不在此重复字面量。"""
-        from llmpod.utils import crashlog
+        from llmpod.apps.manager.deployment import crashlog
 
         proxy = _TailProxy("x")
         mod = patch_hub(_StubHub({"node-a": proxy}))

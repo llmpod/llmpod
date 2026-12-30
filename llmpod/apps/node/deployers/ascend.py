@@ -6,7 +6,7 @@ from llmpod.apps.node.collectors.gpu.ascend import AscendCollector
 from llmpod.apps.node.exceptions import TaskExecutionError
 from llmpod.config.ascend import ascend_devices
 from llmpod.tunnel.schemas import DeploySpec
-from llmpod.utils.docker_naming import LABEL_ASCEND_UUIDS
+from llmpod.core.docker_naming import LABEL_ASCEND_UUIDS
 
 
 def assigned_uuids(spec: DeploySpec) -> list[str] | None:

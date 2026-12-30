@@ -2,19 +2,19 @@
 
 from __future__ import annotations
 
-from llmpod.utils.crypto import generate_token, generate_uuid
-from llmpod.utils.time import now_utc, format_datetime
-from llmpod.utils.docker_naming import container_name, deployment_container_name
+from llmpod.core.docker_naming import container_name, deployment_container_name
+from llmpod.utils.ids import generate_uuid
+from llmpod.utils.time import format_datetime, now_utc
 
 
-class TestCrypto:
-    def test_generate_token_length(self):
-        token = generate_token()
-        assert len(token) > 30  # URL 安全的 base64 编码
+class TestIds:
+    def test_package_export(self):
+        from llmpod import utils
 
-    def test_generate_token_unique(self):
-        tokens = {generate_token() for _ in range(100)}
-        assert len(tokens) == 100
+        assert utils.generate_uuid is generate_uuid
+
+    def test_generate_uuid_unique(self):
+        assert len({generate_uuid() for _ in range(100)}) == 100
 
     def test_generate_uuid_format(self):
         uid = generate_uuid()

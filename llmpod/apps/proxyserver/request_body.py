@@ -7,7 +7,7 @@ from collections.abc import AsyncIterator
 from starlette.formparsers import MultiPartException
 from starlette.requests import Request
 
-from llmpod.core.encoding import parse_wire_json
+from llmpod.apps.proxyserver.encoding import parse_wire_json
 
 
 class BodyTooLargeError(MultiPartException):

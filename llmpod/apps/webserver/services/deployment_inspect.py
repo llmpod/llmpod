@@ -68,7 +68,7 @@ from llmpod.apps.manager.deployment.scheduler.gpu import (
     vram_utilization_for_card,
 )
 from llmpod.apps.manager.deployment.scheduler.rank import subnet_warning
-from llmpod.core.unified_memory import clamp_vram_utilization, is_unified_memory_gpu
+from llmpod.utils.hardware import is_unified_memory_gpu
 from llmpod.apps.manager.deployment.scheduler.topology import (
     cpu_lane_pins,
     selection_node_ids,
@@ -1179,7 +1179,7 @@ def _resolve_one_preview(c: InspectState) -> None:
         node_rank=0,
         master_addr="<master-addr>" if multi_node else None,
         master_port=adapter.default_master_port if multi_node else None,
-        vram_percent=clamp_vram_utilization(c.util, preview_target),
+        vram_percent=resource.clamp_vram_utilization(c.util, preview_target),
         target_gpu_model=c.target_gpu_model,
         target_driver_version=c.target_driver,
         **lane_fields,
@@ -1264,7 +1264,7 @@ def _resolve_one_preview(c: InspectState) -> None:
         command=command_template,
         env=user_env,
         protected_overlap=overlap,
-        gpu_memory_utilization=clamp_vram_utilization(c.util, preview_target),
+        gpu_memory_utilization=resource.clamp_vram_utilization(c.util, preview_target),
     )
     if multi_node:
         c.warn("多机 rendezvous 参数（--master-addr/--node-rank/--master-port）为占位值，部署期按实际调度节点定稿")

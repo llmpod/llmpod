@@ -1365,7 +1365,7 @@ class TestScraperSingletonLifecycle:
         import asyncio
 
         from llmpod.apps.webserver import metrics_scraper as ms
-        from llmpod.core.taskwatch import BackgroundTaskManager
+        from llmpod.utils.taskwatch import BackgroundTaskManager
 
         entered = asyncio.Event()
 
@@ -1389,7 +1389,7 @@ class TestScraperSingletonLifecycle:
         import logging
 
         from llmpod.apps.webserver import metrics_scraper as ms
-        from llmpod.core.taskwatch import BackgroundTaskManager
+        from llmpod.utils.taskwatch import BackgroundTaskManager
 
         def boom(cfg):
             raise RuntimeError("pg not initialized")

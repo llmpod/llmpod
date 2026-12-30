@@ -13,7 +13,7 @@ import anyio
 import httpx
 from yarl import URL
 
-from llmpod.core.async_cleanup import finish_cleanup
+from llmpod.utils.async_cleanup import finish_cleanup
 
 _ERROR_BODY_LIMIT = 16 * 1024
 

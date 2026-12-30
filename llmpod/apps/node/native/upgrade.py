@@ -23,7 +23,7 @@ from llmpod.apps.node.native.launcher import Installation, VERSION
 from llmpod.apps.node.native.state import required_runtime, runtime_arch
 from llmpod.apps.node.native.environment import download_env
 from llmpod.apps.node.upgrader import UpgradeOutcome
-from llmpod.core.async_cleanup import finish_cleanup
+from llmpod.utils.async_cleanup import finish_cleanup
 from llmpod.services.version_service import parse_version
 
 log = logging.getLogger(__name__)

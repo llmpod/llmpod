@@ -17,7 +17,7 @@ from llmpod.apps.proxyserver.bodystore import BodyStore
 from llmpod.apps.proxyserver.hold_reaper import reap_expired_holds
 from llmpod.apps.proxyserver.retention import RetentionPolicy, build_retention_policy
 from llmpod.config.settings import Settings
-from llmpod.core.taskwatch import BackgroundTaskManager
+from llmpod.utils.taskwatch import BackgroundTaskManager
 
 log = logging.getLogger("llmpod.proxyserver.background")
 

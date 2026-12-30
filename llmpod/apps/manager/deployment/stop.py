@@ -45,7 +45,7 @@ from llmpod.models.instance import Instance
 from llmpod.models.task import Task
 from llmpod.apps.manager.deployment.task_ops import instance_node_rank as _node_rank
 from llmpod.apps.manager.deployment import deployment_projection, deployment_service
-from llmpod.utils.docker_naming import deployment_container_name
+from llmpod.core.docker_naming import deployment_container_name
 
 log = logging.getLogger("llmpod.apps.manager.deployment.stop")
 

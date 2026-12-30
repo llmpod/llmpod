@@ -32,7 +32,7 @@ from llmpod.apps.proxyserver.protocol.base import (
 )
 from llmpod.apps.proxyserver.snapshot import RouteTarget
 from llmpod.core.engine_http import EngineBody, aiter_utf8, open_json, post_engine
-from llmpod.core.encoding import lenient_utf8, parse_wire_json
+from llmpod.apps.proxyserver.encoding import lenient_utf8, parse_wire_json
 
 
 class OpenAIAdapterBase(ProtocolAdapter):

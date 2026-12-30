@@ -81,9 +81,9 @@ from llmpod.models.model_deployment import ModelDeployment
 from llmpod.models.task import Task
 from llmpod.apps.manager.deployment import deploy_log_service, deployment_projection, deployment_service
 from llmpod.tunnel.schemas import PullImagePayload, ReadinessConfig, StartInstancePayload
-from llmpod.utils import crashlog
-from llmpod.utils.crypto import generate_uuid
-from llmpod.utils.docker_naming import LABEL_ASCEND_UUIDS, deployment_container_name
+from llmpod.apps.manager.deployment import crashlog
+from llmpod.utils.ids import generate_uuid
+from llmpod.core.docker_naming import LABEL_ASCEND_UUIDS, deployment_container_name
 
 log = logging.getLogger("llmpod.apps.manager.deployment.reconciler")
 

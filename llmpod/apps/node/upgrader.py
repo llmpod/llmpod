@@ -64,10 +64,10 @@ import llmpod
 from llmpod.apps.node.deployers.docker_client import get_docker_client
 from llmpod.apps.node.native.state import RollbackRecord, load_rollbacks, save_rollbacks
 from llmpod.config.settings import Settings
-from llmpod.core.async_cleanup import finish_cleanup
+from llmpod.utils.async_cleanup import finish_cleanup
 from llmpod.services.version_service import parse_version
 from llmpod.utils import now_utc
-from llmpod.utils.docker_naming import LABEL_MANAGED, LABEL_NODE_ID
+from llmpod.core.docker_naming import LABEL_MANAGED, LABEL_NODE_ID
 from docker.errors import NotFound
 
 log = logging.getLogger("llmpod.apps.node.upgrader")

@@ -34,7 +34,7 @@ from llmpod.config.operations import (
     OPENAI_AUDIO_SPEECH,
     TRANSCRIPTION_OPERATIONS,
 )
-from llmpod.core.encoding import canonical_json, lenient_utf8
+from llmpod.apps.proxyserver.encoding import canonical_json, lenient_utf8
 from llmpod.models import RequestLog
 from llmpod.models.request_log import PROVIDER_NAME_MAX_CHARS
 
@@ -154,7 +154,7 @@ def _truncate_strings(obj: Any, max_bytes: int) -> tuple[Any, bool]:
     def walk(node):
         nonlocal truncated
         if isinstance(node, str):
-            raw = lenient_utf8(node)  # 坏字符（孤立代理项）在此不炸，见 core.encoding
+            raw = lenient_utf8(node)  # 坏字符（孤立代理项）在此不炸，见 proxyserver.encoding
             if len(raw) <= max_bytes:
                 return node
             truncated = True

@@ -49,7 +49,6 @@ from llmpod.apps.manager.deployment.constants import (
     LogStatus,
 )
 from llmpod.core.exceptions import Conflict, LLMPodValidationError, NotFound
-from llmpod.core.unified_memory import clamp_vram_utilization, vram_utilization_for
 from llmpod.utils import format_datetime
 from llmpod.db import get_db
 from llmpod.models.instance import Instance
@@ -334,9 +333,9 @@ async def _validate_deployment(
                 if not e or not e.occupied_by:
                     continue
                 total = totals.get(uuid, 0.0)
-                need = clamp_vram_utilization((pinned_util or {}).get(uuid, util), names.get(uuid)) * total
+                need = resource.clamp_vram_utilization((pinned_util or {}).get(uuid, util), names.get(uuid)) * total
                 remaining = e.remaining_gb(
-                    total, vram_utilization_for(names.get(uuid), adapter.default_gpu_memory_utilization)
+                    total, resource.vram_utilization_for(names.get(uuid), adapter.default_gpu_memory_utilization)
                 )
                 if remaining + 1e-6 < need:
                     conflicts.append(
@@ -694,7 +693,7 @@ async def _prepare_edit(db, deployment_id, edit: DeploymentEdit, *, preview: boo
             card = pool.get(uuid)
             if not card or card.node_id != inst.assigned_node or card.arch != (inst.gpu_arch or adapter.default_arch):
                 raise Conflict(f"原卡 {uuid} 已不可用，无法原地编辑")
-            if raw and raw > vram_utilization_for(card.name, adapter.default_gpu_memory_utilization):
+            if raw and raw > resource.vram_utilization_for(card.name, adapter.default_gpu_memory_utilization):
                 raise LLMPodValidationError(f"显存占比超过原卡 {uuid} 的平台上限")
             required = (by_copy or {}).get(str(inst.replica_idx or 0), need)
             result.required_vram_gb[uuid] = required

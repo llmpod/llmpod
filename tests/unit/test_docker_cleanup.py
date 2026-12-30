@@ -13,7 +13,7 @@ from llmpod.apps.node.models import LocalTask
 from llmpod.config.settings import settings
 from llmpod.tunnel.schemas.cleanup import NodeCleanup
 from llmpod.tunnel.schemas import MANIFEST_FILE_NAME
-from llmpod.utils.docker_naming import LABEL_MANAGED, LABEL_NODE_ID
+from llmpod.core.docker_naming import LABEL_MANAGED, LABEL_NODE_ID
 
 TAG = "example/engine:v1"
 IMAGE_ID = "sha256:" + "a" * 64

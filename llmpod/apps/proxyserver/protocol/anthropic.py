@@ -30,7 +30,7 @@ from llmpod.apps.proxyserver.protocol.base import (
 )
 from llmpod.apps.proxyserver.usage_cache import normalize_anthropic_usage
 from llmpod.apps.proxyserver.snapshot import RouteTarget
-from llmpod.core.encoding import lenient_utf8, parse_wire_json
+from llmpod.apps.proxyserver.encoding import lenient_utf8, parse_wire_json
 from llmpod.core.engine_http import post_engine, raise_for_engine_status
 
 _ANTHROPIC_VERSION = "2023-06-01"

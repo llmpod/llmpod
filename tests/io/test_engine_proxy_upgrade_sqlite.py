@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock
 from llmpod.apps.node.agent import NodeAgent
 from llmpod.apps.node.agent_store import TaskStore
 from llmpod.apps.node.engine_proxy import EngineProxyService
-from llmpod.utils.docker_naming import (
+from llmpod.core.docker_naming import (
     LABEL_ENGINE_PORT,
     LABEL_ENGINE_TYPE,
     LABEL_INSTANCE_ID,

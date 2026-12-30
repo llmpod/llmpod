@@ -21,10 +21,10 @@ from llmpod.apps.manager.model_source import inference, remote_gguf
 from llmpod.apps.manager.model_source.base import ModelFiles, ModelInspector
 from llmpod.apps.manager.model_source.huggingface import build_model_files
 from llmpod.config.settings import settings
-from llmpod.utils.modelscope_listing import list_repo_files
-from llmpod.utils.modelscope_ref import (
+from llmpod.utils.model_files.modelscope import (
     MODELSCOPE_DEFAULT_REVISION,
     ModelScopeFile,
+    list_repo_files,
     modelscope_repo_api_url,
     modelscope_resolve_url,
     parse_modelscope_ref,

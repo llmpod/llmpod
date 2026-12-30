@@ -214,7 +214,7 @@ class ResourceLedger:
         from sqlalchemy import select as _select
 
         from llmpod.config.constants import GpuStatus
-        from llmpod.core.unified_memory import is_unified_memory_gpu
+        from llmpod.utils.hardware import is_unified_memory_gpu
         from llmpod.models.gpu import Gpu as GpuModel
 
         async def _load(session):
