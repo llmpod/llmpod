@@ -14,13 +14,19 @@ import logging
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Path
-from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from llmpod.apps.webserver.auth.deps import get_current_user, require_permission
 from llmpod.apps.webserver.auth.session import SessionData
 from llmpod.apps.webserver.schemas import Result, success
-from llmpod.apps.webserver.schemas.out_models import EndpointProbeOut, ModelEndpointOut
+from llmpod.apps.webserver.schemas.endpoints import (
+    CreateEndpointRequest,
+    EndpointProbeOut,
+    FetchModelsRequest,
+    ModelEndpointOut,
+    TestEndpointRequest,
+    UpdateEndpointRequest,
+)
 from llmpod.apps.webserver.services.endpoint_probe import (
     ProbeTarget,
     ensure_models_present,
@@ -62,74 +68,6 @@ def _validate_operations(operations: list[str] | None, protocol: str) -> list[st
     if wrong_family:
         raise LLMPodValidationError(f"操作面与协议族不符：{'、'.join(wrong_family)} 不属于 {protocol} 族")
     return operations
-
-
-class CreateEndpointItem(BaseModel):
-    """登记的单个模型项（共享请求顶层的连接配置）。"""
-
-    served_model: str = Field(..., min_length=1, max_length=255, description="上游模型名（如 gpt-4o）")
-    name: str | None = Field(None, min_length=1, max_length=255, description="端点展示名；缺省=served_model")
-    operations: list[str] | None = Field(
-        None, description="可选探测操作，省略或空数组时只查模型清单；不参与网关运行时候选过滤"
-    )
-
-
-class CreateEndpointRequest(BaseModel):
-    """登记入参：共享一份连接配置，收模型数组（1..100；单条录入即长度 1 的数组）。"""
-
-    protocol: str = Field(
-        ..., pattern="^(openai|anthropic)$", description="协议族：openai | anthropic（网关按协议族匹配端点）"
-    )
-    api_base: str = Field(..., min_length=1, max_length=512, description="转发基址（如 https://api.openai.com/v1）")
-    api_key: str | None = Field(None, max_length=255, description="外部 API Key")
-    provider_name: str | None = Field(None, max_length=100, description="供应商名（前端分组）")
-    path: str | None = Field(
-        None,
-        max_length=255,
-        description="协议端点子路径（不含版本根 /v1；可空，缺省按协议约定；api_base 需携带版本根）",
-    )
-    models: list[CreateEndpointItem] = Field(..., min_length=1, max_length=100, description="要登记的模型（1..100）")
-    skip_probe: bool = Field(False, description="跳过连通性探测与成员资格校验，直接登记")
-
-
-class UpdateEndpointRequest(BaseModel):
-    api_base: str | None = Field(None, min_length=1, max_length=512, description="不传则不改")
-    served_model: str | None = Field(None, min_length=1, max_length=255, description="不传则不改")
-    name: str | None = Field(None, min_length=1, max_length=255, description="不传则不改")
-    api_key: str | None = Field(None, max_length=255, description="不传则不改")
-    provider_name: str | None = Field(None, max_length=100, description="不传则不改")
-    path: str | None = Field(
-        None,
-        max_length=255,
-        description="主面端点子路径（不含版本根 /v1）；不传则不改",
-    )
-    operations: list[str] | None = Field(None, description="可选探测操作，不传则不改，空数组改用模型清单")
-    enabled: bool | None = Field(None, description="启用开关，不传则不改")
-    health_status: str | None = Field(None, pattern="^(healthy|degraded|down)$", description="健康状态")
-    skip_probe: bool = Field(False, description="连接配置变更时跳过连通性探测")
-
-
-class TestEndpointRequest(BaseModel):
-    """探测入参：任一项不传就回落 ``endpoint_id`` 那行的存储值（编辑弹窗不回传已存 Key）。"""
-
-    operations: list[str] | None = Field(None, description="探测首个操作，不传沿用已存配置，无操作则查模型清单")
-    endpoint_id: int | None = Field(None, description="已登记端点 ID；不传则全部字段由本次入参给出")
-    protocol: str | None = Field(None, pattern="^(openai|anthropic)$", description="协议族；不传则用已存行的")
-    api_base: str | None = Field(None, min_length=1, max_length=512, description="转发基址；不传则用已存行的")
-    served_model: str | None = Field(None, min_length=1, max_length=255, description="上游模型名；不传则用已存行的")
-    api_key: str | None = Field(None, max_length=255, description="外部 API Key；不传则用已存行的")
-    path: str | None = Field(None, max_length=255, description="协议端点子路径；不传则用已存行的")
-
-
-class FetchModelsRequest(BaseModel):
-    """拉取上游模型清单入参：登记前的发现动作，全部字段由本次入参给出。
-
-    不收 ``path``：它是主面路径，与清单地址（固定 ``{api_base}/models``）无关。
-    """
-
-    protocol: str = Field(..., pattern="^(openai|anthropic)$", description="协议族：openai | anthropic")
-    api_base: str = Field(..., min_length=1, max_length=512, description="转发基址（如 https://api.openai.com/v1）")
-    api_key: str | None = Field(None, max_length=255, description="外部 API Key")
 
 
 def _created_ids_snapshot(ids: list[int]) -> str:

@@ -143,7 +143,8 @@ class TestModelColumns:
         errors.py 映射成「数据校验失败」+ PG 明细，而接口承诺的是「跳过、保持原值」。
         集合对比而非逐个断言——新增 NOT NULL 列时自动被覆盖。
         """
-        from llmpod.apps.webserver.routes.admin.model import _NOT_NULL_COLUMNS, UpdateModelRequest
+        from llmpod.apps.webserver.routes.admin.model import _NOT_NULL_COLUMNS
+        from llmpod.apps.webserver.schemas.model import UpdateModelRequest
 
         settable = set(UpdateModelRequest.model_fields)
         not_null = {c.name for c in Model.__table__.columns if not c.nullable}

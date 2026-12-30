@@ -6,11 +6,10 @@ import asyncio
 import logging
 import re
 from datetime import datetime, timezone
-from typing import Annotated, Literal
+from typing import Annotated
 from urllib.parse import urlencode
 
 from fastapi import APIRouter, Depends, Path, Query
-from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -26,12 +25,21 @@ from llmpod.core.exceptions import ConfigError, LLMPodValidationError, NotFound
 from llmpod.db import get_db
 from llmpod.models.node import Node
 from llmpod.apps.webserver.schemas.response import PaginatedResponse
-from llmpod.apps.webserver.schemas.out_models import NodeDetailOut
+from llmpod.apps.webserver.schemas.node import (
+    BootstrapTokenData,
+    BootstrapTokenRequest,
+    NodeDeleteData,
+    NodeDetailOut,
+    NodeUpgradeBatchData,
+    NodeUpgradeBatchRequest,
+    NodeUpgradeItem,
+    UpdateNodeRequest,
+)
 from llmpod.config.constants import NodeStatus
 from llmpod.permission.permissions import MODEL_DELETE, NODE_BOOTSTRAP, NODE_DELETE, NODE_READ, NODE_UPDATE
 from llmpod.apps.webserver.services.audit import audit_action
 from llmpod.services.cluster_access import validate_cluster
-from llmpod.apps.manager.nodes.decommission import NodeCleanupReport, decommission_node, udocker_deployments
+from llmpod.apps.manager.nodes.decommission import decommission_node, udocker_deployments
 from llmpod.apps.webserver.services.node_service import (
     enrich_nodes,
     enrich_nodes_runtime,
@@ -110,48 +118,6 @@ async def get_node(
     enrich_nodes_version_status([node])
     await enrich_tunnel_status([node])
     return success(node)
-
-
-class UpdateNodeRequest(BaseModel):
-    remark: str | None = Field(None, description="节点备注；不传则不修改")
-    status: str | None = Field(
-        None, description="节点状态：online | offline | maintenance | busy | drained；不传则不修改"
-    )
-    allowed_capabilities: list[str] | None = Field(
-        None, description="允许该节点使用的能力标签全集（全量替换）；不传则不修改"
-    )
-
-
-class NodeDeleteData(BaseModel):
-    """注销节点回执（级联删该节点 GPU 记录；在线时已通知自清理）。"""
-
-    id: str = Field(..., description="被注销节点ID（Manager 分配的 UUID）")
-    deleted: bool = Field(True, description="删除是否生效")
-    notified: bool = Field(False, description="是否向在线节点下发过自清理通知（$node_decommission）")
-    cleaned: bool = Field(False, description="udocker 已回执卸载成功或 Docker 节点已断开控制连接")
-    cleanup: NodeCleanupReport | None = Field(None, description="勾选数据清理时节点返回的实际结果")
-    deleted_deployments: list[str] = Field(
-        default_factory=list, description="强制移除时连带删除的部署ID（正常注销恒为空列表）"
-    )
-
-
-class NodeUpgradeItem(BaseModel):
-    """升级提议回执（单节点 / 批量逐节点共用形态）。"""
-
-    id: str = Field(..., description="节点ID")
-    dispatched: bool = Field(..., description="升级提议是否已下发（$node_upgrade）")
-    reason: str | None = Field(None, description="未下发原因（如节点不在线、版本不落后、下发失败）")
-
-
-class NodeUpgradeBatchRequest(BaseModel):
-    node_ids: list[str] | None = Field(None, description="目标节点ID列表；缺省=全部在线落后节点（显式空列表会被拒绝）")
-
-
-class NodeUpgradeBatchData(BaseModel):
-    """批量升级回执（admin 收敛视图：列表实时看 outdated → ok 追平）。"""
-
-    dispatched_count: int = Field(..., description="成功下发提议的节点数")
-    items: list[NodeUpgradeItem] = Field(default_factory=list, description="逐节点下发结果")
 
 
 @router.post(
@@ -338,28 +304,6 @@ async def delete_node(
 
 
 # ===== 节点引导令牌（短期 HMAC）=====
-class BootstrapTokenRequest(BaseModel):
-    allow_mode_switch: bool = Field(False, description="允许在交互安装时选择直连或隧道")
-    network_mode: Literal["direct", "tunnel"] = "direct"
-    deployer: Literal["docker", "udocker", "auto"] = "docker"
-    cluster_id: int = Field(..., description="集群ID")
-    ttl: int | None = Field(None, description="令牌有效期（秒）")
-    node_ip: str | None = Field(None, description="节点互联 IP；无终端安装时必填，交互安装时可在脚本中选择")
-    container_name: str | None = Field(None, description="节点容器名，默认 llmpod-node")
-    data_volume: str | None = Field(None, description="节点数据卷，可填卷名或宿主机绝对路径；默认 llmpod-node-data")
-    model_host_dir: str | None = Field(
-        None,
-        description="宿主机模型目录；留空使用管理端配置的路径，自定义目录需已存在",
-    )
-    extra_mounts: list[str] | None = Field(None, description="额外挂载列表，每项格式为 宿主路径或卷名:容器路径[:mode]")
-    image: str | None = Field(None, description="节点镜像，默认使用管理端当前版本")
-
-
-class BootstrapTokenData(BaseModel):
-    cluster_id: int | None = Field(None, description="集群ID")
-    token: str | None = Field(None, description="节点引导令牌（短期 HMAC，粘贴进 curl 用）")
-    expires_at: str | None = Field(None, description="Token过期时间")
-    command: str | None = Field(None, description="执行命令")
 
 
 @router.post(

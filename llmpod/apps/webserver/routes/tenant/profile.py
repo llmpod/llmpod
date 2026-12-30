@@ -3,15 +3,14 @@
 from __future__ import annotations
 
 import logging
-from decimal import Decimal
 
 from fastapi import APIRouter, Depends
-from pydantic import BaseModel, Field
 from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from llmpod.apps.webserver.auth.deps import current_tenant_id, require_permission
 from llmpod.apps.webserver.schemas import Result, success
+from llmpod.apps.webserver.schemas.tenant import TenantInfo, TenantProfileData
 from llmpod.db import get_db
 from llmpod.models.tenant import Tenant
 from llmpod.apps.webserver.models.user import User
@@ -21,20 +20,6 @@ from llmpod.permission.permissions import TENANT_TENANT_READ
 log = logging.getLogger("llmpod.apps.webserver.tenant.profile")
 
 router = APIRouter()
-
-
-class TenantInfo(BaseModel):
-    id: int | None = Field(None, description="租户ID")
-    name: str = Field("Unknown", description="租户名称")
-    status: str = Field("unknown", description="租户状态")
-
-
-class TenantProfileData(BaseModel):
-    tenant: TenantInfo = Field(..., description="租户基本信息")
-    user_count: int = Field(..., description="该租户下的用户数量")
-    balance: Decimal = Field(Decimal("0"), description="总余额（元）")
-    frozen_balance: Decimal = Field(Decimal("0"), description="在途冻结（元）")
-    available: Decimal = Field(Decimal("0"), description="可用余额（元，= balance - frozen_balance）")
 
 
 @router.get(

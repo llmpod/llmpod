@@ -332,7 +332,8 @@ class TestSnapshotSwitch:
 
 
 def test_http_audio_prices_and_usage_in_public_schemas():
-    from llmpod.apps.webserver.schemas.out_models import RequestLogAdminOut, RequestLogOut, RouteOut
+    from llmpod.apps.webserver.schemas.publishes import RouteOut
+    from llmpod.apps.webserver.schemas.request_logs import RequestLogAdminOut, RequestLogOut
 
     assert "stt_price_per_second" in RouteOut.model_fields
     assert {"audio_input_price_per_second", "audio_output_price_per_second"}.isdisjoint(RouteOut.model_fields)
@@ -342,7 +343,7 @@ def test_http_audio_prices_and_usage_in_public_schemas():
 
 
 async def test_upstream_usage_is_bounded_and_private_without_body_snapshots(tmp_path):
-    from llmpod.apps.webserver.schemas.out_models import RequestLogAdminOut, RequestLogOut
+    from llmpod.apps.webserver.schemas.request_logs import RequestLogAdminOut, RequestLogOut
 
     db = FakeSession()
     logger = RequestLogger(db_factory=None, store=LocalFileBodyStore(root=tmp_path))

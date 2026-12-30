@@ -9,7 +9,7 @@ from llmpod.apps.manager.deployment import orchestrator
 from llmpod.apps.manager.deployment.recovery import recover_on_startup
 from llmpod.apps.manager.deployment.resource_ledger import ReservationMove, ResourceLedger
 from llmpod.apps.manager.deployment.schemas import InstanceSpec
-from llmpod.apps.webserver.schemas.out_models import InstanceOut, ModelDeploymentOut
+from llmpod.apps.webserver.schemas.deployment import InstanceOut, ModelDeploymentOut
 from llmpod.db import pg
 from llmpod.apps.manager.deployment.models import (
     DeployLog,

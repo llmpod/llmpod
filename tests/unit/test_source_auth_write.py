@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from llmpod.apps.webserver.schemas.out_models import ModelOut
+from llmpod.apps.webserver.schemas.model import ModelOut
 from llmpod.core.secrets import decrypt, encrypt
 from llmpod.models.model import Model
 

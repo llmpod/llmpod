@@ -23,11 +23,7 @@ from llmpod.apps.manager.benchmark.executor import get_executor
 from llmpod.apps.webserver.auth.deps import get_current_user, require_permission
 from llmpod.apps.webserver.auth.session import SessionData
 from llmpod.apps.webserver.schemas import PaginatedResponse, Result, success
-from llmpod.apps.webserver.schemas.out_models import (
-    BenchmarkReportOut,
-    BenchmarkRunDetailOut,
-    BenchmarkRunOut,
-)
+from llmpod.apps.webserver.schemas.benchmark import BenchmarkReportOut, BenchmarkRunDetailOut, BenchmarkRunOut
 from llmpod.core.exceptions import LLMPodValidationError
 from llmpod.db import get_db
 from llmpod.permission.permissions import BENCHMARK_DELETE, BENCHMARK_READ, BENCHMARK_RUN, BENCHMARK_STOP

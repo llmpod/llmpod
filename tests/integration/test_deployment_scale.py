@@ -1131,6 +1131,7 @@ class TestScaleRoute:
         from llmpod.apps.manager.deployment import controller as ctrl_mod
         from llmpod.apps.webserver.auth.session import SessionData
         from llmpod.apps.webserver.routes.admin import deployment as route_mod
+        from llmpod.apps.webserver.schemas.deployment import ScaleRequest
 
         async def _no_audit(*_a, **_k):
             return None
@@ -1154,7 +1155,7 @@ class TestScaleRoute:
         )
 
         payload = await route_mod.scale_deployment_route(
-            dep.deployment_id, route_mod.ScaleRequest(copies=3), user=user, db=session
+            dep.deployment_id, ScaleRequest(copies=3), user=user, db=session
         )
 
         assert payload["data"]["copies"] == 3

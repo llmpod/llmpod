@@ -9,7 +9,7 @@ from __future__ import annotations
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from llmpod.apps.webserver.schemas.out_models import BlockedModelOut
+from llmpod.apps.webserver.schemas.tenant import BlockedModelOut
 from llmpod.core.exceptions import NotFound
 from llmpod.models import Route, Tenant, TenantModelBlock
 

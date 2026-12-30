@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from llmpod.apps.webserver.auth.deps import current_tenant_id, require_permission
 from llmpod.apps.webserver.schemas import PaginatedResponse, Result, success
-from llmpod.apps.webserver.schemas.out_models import RequestLogDetailOut, RequestLogOut
+from llmpod.apps.webserver.schemas.request_logs import RequestLogDetailOut, RequestLogOut
 from llmpod.db import get_db
 from llmpod.models import ApiKey
 from llmpod.permission.permissions import TENANT_REQUEST_LOG_READ

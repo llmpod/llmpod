@@ -6,7 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from llmpod.apps.manager.node_upgrade_service import version_status_of
 from llmpod.apps.manager.nodes.runtime import gpu_readings, node_gpu_summaries, node_runtime
-from llmpod.apps.webserver.schemas.out_models import GpuRuntimeOut
+from llmpod.apps.webserver.schemas.node import GpuRuntimeOut
 from llmpod.apps.webserver.services.cluster_service import get_cluster_name_map
 from llmpod.core.tunnel_status import parse_status, status_key
 from llmpod.db import get_redis

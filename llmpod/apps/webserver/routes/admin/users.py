@@ -6,7 +6,6 @@ import logging
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Path, Query
-from pydantic import BaseModel, Field
 from sqlalchemy import delete, select, func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -22,7 +21,7 @@ from llmpod.db import get_db
 from llmpod.permission.models import Role, UserRole
 from llmpod.apps.webserver.models.user import User
 from llmpod.apps.webserver.schemas.response import PaginatedResponse
-from llmpod.apps.webserver.schemas.out_models import UserDetailOut
+from llmpod.apps.webserver.schemas.access import CreateUserRequest, UpdateUserRequest, UserDeleteData, UserDetailOut
 from llmpod.permission.permissions import (
     ADMIN_USER_CREATE,
     ADMIN_USER_DELETE,
@@ -43,28 +42,6 @@ router = APIRouter()
 
 # 用户状态合法值（与 User ORM 注释一致：active | disabled）
 _USER_STATUSES = set(AccountStatus)
-
-
-class CreateUserRequest(BaseModel):
-    username: str = Field(..., max_length=64, description="用户名（全局唯一，登录用）")
-    password: str = Field(..., description="登录密码（明文传入，服务端哈希存储）")
-    email: str | None = Field(None, max_length=128, description="邮箱（租户内唯一，可空）")
-    phone: str | None = Field(None, max_length=32, description="手机号，可空")
-    role_ids: list[int] = Field(..., description="初始角色ID列表（去重写入，需为已存在的角色）")
-
-
-class UpdateUserRequest(BaseModel):
-    password: str | None = Field(None, description="新密码（明文传入，服务端哈希后覆盖）；不传则不改密")
-    email: str | None = Field(None, max_length=128, description="邮箱（租户内唯一，可空）；不传或传空串则清空")
-    phone: str | None = Field(None, max_length=32, description="手机号，可空；不传或传空串则清空")
-    status: str | None = Field(None, description="用户状态：active | disabled；不传则不修改")
-
-
-class UserDeleteData(BaseModel):
-    """删除用户回执。"""
-
-    id: int = Field(..., description="被删用户ID")
-    deleted: bool = Field(True, description="删除是否生效")
 
 
 @router.get(

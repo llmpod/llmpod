@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 import logging
-from decimal import Decimal
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Path, Query
-from pydantic import BaseModel, Field
 from sqlalchemy import delete, select, func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -25,7 +23,13 @@ from llmpod.models.tenant import Tenant
 from llmpod.models.tenant_model_block import TenantModelBlock
 from llmpod.apps.webserver.models.user import User
 from llmpod.apps.webserver.schemas.response import PaginatedResponse
-from llmpod.apps.webserver.schemas.out_models import TenantDetailOut
+from llmpod.apps.webserver.schemas.tenant import (
+    CreateTenantRequest,
+    TenantDeleteData,
+    TenantDetailOut,
+    TenantOverviewOut,
+    UpdateTenantRequest,
+)
 from llmpod.permission.permissions import (
     PLATFORM_TENANT_CREATE,
     PLATFORM_TENANT_DELETE,
@@ -42,61 +46,6 @@ router = APIRouter()
 
 # 租户状态合法值（与 Tenant ORM 注释一致：active | disabled）
 _TENANT_STATUSES = set(AccountStatus)
-
-
-class CreateTenantRequest(BaseModel):
-    name: str = Field(..., min_length=1, max_length=128, description="租户名称（唯一）")
-    admin_username: str = Field(..., max_length=64, description="租户超级管理员用户名（全局唯一，登录用）")
-    admin_password: str = Field(..., description="租户超级管理员登录密码（明文传入，服务端哈希存储）")
-    admin_email: str | None = Field(None, max_length=128, description="租户超级管理员邮箱（租户内唯一，可空）")
-    admin_phone: str | None = Field(None, max_length=32, description="租户超级管理员手机号，可空")
-    blocked_route_ids: list[int] | None = Field(
-        None, description="封禁的路由ID列表（可选；默认放行全部已发布路由，此列表为封禁例外）"
-    )
-
-
-class UpdateTenantRequest(BaseModel):
-    name: str | None = Field(None, description="租户名称（唯一）；不传则不修改")
-    status: str | None = Field(None, description="租户状态：active | disabled；不传则不修改")
-    blocked_route_ids: list[int] | None = Field(
-        None, description="封禁的路由ID列表（全量替换语义；不传则不修改，传空列表=清空封禁）"
-    )
-
-
-class TenantDeleteData(BaseModel):
-    """删除租户回执（级联清该租户用户/角色及授权关联）。"""
-
-    id: int = Field(..., description="被删租户ID")
-    deleted: bool = Field(True, description="删除是否生效")
-
-
-class TenantOverviewTrendOut(BaseModel):
-    """租户概览·消费趋势系列（单租户）。"""
-
-    tenant_id: int = Field(..., description="租户ID")
-    tenant_name: str = Field(..., description="租户名称")
-    data: list[float] = Field(..., description="逐日消费额（元，与共享 X 轴 dates 对位；空日为 0）")
-
-
-class TenantOverviewBalanceOut(BaseModel):
-    """租户概览·余额 Top 行。"""
-
-    tenant_id: int = Field(..., description="租户ID")
-    tenant_name: str = Field(..., description="租户名称")
-    balance: Decimal = Field(..., description="总余额（元）")
-    available: Decimal = Field(..., description="可用余额（元，= balance - frozen_balance）")
-
-
-class TenantOverviewOut(BaseModel):
-    """租户概览页整屏聚合（单请求）。"""
-
-    total_tenants: int = Field(..., description="租户总数（不含平台租户）")
-    active_tenants: int = Field(..., description="正常租户数（status=active）")
-    disabled_tenants: int = Field(..., description="禁用租户数（status=disabled）")
-    total_users: int = Field(..., description="租户用户总数（平台用户不计）")
-    dates: list[str] = Field(..., description="消费趋势共享 X 轴（近 days 天 ISO 日期）")
-    consume_trend: list[TenantOverviewTrendOut] = Field(..., description="消费趋势 top_n（按窗口消费总额降序）")
-    balance_top: list[TenantOverviewBalanceOut] = Field(..., description="余额 top_n（按可用余额降序）")
 
 
 @router.get(

@@ -9,29 +9,18 @@ from __future__ import annotations
 import logging
 from typing import Annotated
 
-from decimal import Decimal
 
 from fastapi import APIRouter, Depends, Query
-from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from llmpod.apps.webserver.auth.deps import current_tenant_id, require_permission
 from llmpod.apps.webserver.schemas import PaginatedResponse, Result, success
-from llmpod.apps.webserver.schemas.out_models import BalanceTransactionOut
+from llmpod.apps.webserver.schemas.billing import BalanceTransactionOut, WalletBalanceData
 from llmpod.db import get_db
 from llmpod.permission.permissions import TENANT_WALLET_READ
 from llmpod.apps.webserver.services.wallet_service import list_transactions, wallet_snapshot
 
 log = logging.getLogger("llmpod.apps.webserver.tenant.wallet")
-
-
-class WalletBalanceData(BaseModel):
-    """余额三段快照（无钱包行按 0 计）。金额为 Decimal，JSON 序列化为字符串。"""
-
-    tenant_id: int
-    balance: Decimal
-    frozen_balance: Decimal
-    available: Decimal
 
 
 router = APIRouter()

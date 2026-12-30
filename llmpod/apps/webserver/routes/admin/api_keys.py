@@ -6,19 +6,15 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime
-from decimal import Decimal
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Path, Query
-from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from llmpod.apps.webserver.auth.deps import get_current_user, require_permission
 from llmpod.apps.webserver.auth.session import SessionData
 from llmpod.apps.webserver.schemas import Result, success
-from llmpod.apps.webserver.schemas.request import INT32_MAX, INT64_MAX, NUMERIC_20_6_MAX
-from llmpod.apps.webserver.schemas.out_models import ApiKeyCreatedOut, ApiKeyOut
+from llmpod.apps.webserver.schemas.api_keys import ApiKeyCreatedOut, ApiKeyOut, CreateApiKeyRequest, UpdateApiKeyRequest
 from llmpod.db import get_db, get_redis
 from llmpod.services.tenant_scope import platform_scope_requested
 from llmpod.permission.permissions import API_KEY_CREATE, API_KEY_READ, API_KEY_UPDATE
@@ -37,37 +33,6 @@ from llmpod.services.api_key_service import (
 log = logging.getLogger("llmpod.apps.webserver.admin.api_keys")
 
 router = APIRouter()
-
-
-class CreateApiKeyRequest(BaseModel):
-    tenant_id: int | None = Field(
-        None, ge=1, description="所属租户ID（空=平台直发 Key，跳过租户授权校验；0 不是合法值）"
-    )
-    name: str = Field(..., min_length=1, max_length=128, description="Key 显示名")
-    allowed_models: list[str] = Field(
-        default_factory=list, description="允许调用的模型别名列表（缺省/空=全部模型可用）"
-    )
-    rpm_limit: int | None = Field(None, gt=0, le=INT32_MAX, description="每分钟请求数上限（空=不限）")
-    tpm_limit: int | None = Field(None, gt=0, le=INT32_MAX, description="每分钟 token 上限（空=不限）")
-    total_token_quota: int | None = Field(None, gt=0, le=INT64_MAX, description="Key 总 token 配额（空=不限）")
-    model_token_quotas: dict[str, int] | None = Field(None, description="按模型的 token 配额映射")
-    budget_limit: Decimal | None = Field(None, ge=0, le=NUMERIC_20_6_MAX, description="Key 预算上限（元，空=不限）")
-    expires_at: datetime | None = Field(None, description="过期时间（空=永不过期）")
-
-
-class UpdateApiKeyRequest(BaseModel):
-    name: str | None = Field(None, min_length=1, max_length=128, description="不传则不修改")
-    allowed_models: list[str] | None = Field(
-        None, description="不传则不修改（重新走可用模型校验；传空列表=清空为全部模型可用）"
-    )
-    rpm_limit: int | None = Field(None, gt=0, le=INT32_MAX, description="不传则不修改；传 null=清空（不限）")
-    tpm_limit: int | None = Field(None, gt=0, le=INT32_MAX, description="不传则不修改；传 null=清空（不限）")
-    total_token_quota: int | None = Field(None, gt=0, le=INT64_MAX, description="不传则不修改；传 null=清空（不限）")
-    model_token_quotas: dict[str, int] | None = Field(None, description="不传则不修改")
-    budget_limit: Decimal | None = Field(
-        None, ge=0, le=NUMERIC_20_6_MAX, description="不传则不修改；传 null=清空（不限）"
-    )
-    expires_at: datetime | None = Field(None, description="不传则不修改；传 null=清空（永不过期）")
 
 
 @router.post("", response_model=Result[ApiKeyCreatedOut], summary="签发 API Key")

@@ -512,7 +512,8 @@ def test_manual_gpu_plus_allow_cpu_rejected(patched):
     import asyncio
 
     from llmpod.apps.webserver.auth.session import SessionData
-    from llmpod.apps.webserver.routes.admin.deployment import CreateDeploymentRequest, create_deployment
+    from llmpod.apps.webserver.routes.admin.deployment import create_deployment
+    from llmpod.apps.webserver.schemas.deployment import CreateDeploymentRequest
     from llmpod.apps.manager.deployment.schemas import DeploymentConfig, GpuSelector
     from llmpod.core.exceptions import LLMPodValidationError
 
@@ -547,7 +548,8 @@ def test_manual_gpu_plus_explicit_cpu_only_rejected(patched):
     import asyncio
 
     from llmpod.apps.webserver.auth.session import SessionData
-    from llmpod.apps.webserver.routes.admin.deployment import CreateDeploymentRequest, create_deployment
+    from llmpod.apps.webserver.routes.admin.deployment import create_deployment
+    from llmpod.apps.webserver.schemas.deployment import CreateDeploymentRequest
     from llmpod.apps.manager.deployment.schemas import DeploymentConfig, GpuSelector
     from llmpod.core.exceptions import LLMPodValidationError
 
@@ -736,7 +738,8 @@ def test_allow_cpu_rejected_for_non_cpu_lane_engine(patched):
     import asyncio
 
     from llmpod.apps.webserver.auth.session import SessionData
-    from llmpod.apps.webserver.routes.admin.deployment import CreateDeploymentRequest, create_deployment
+    from llmpod.apps.webserver.routes.admin.deployment import create_deployment
+    from llmpod.apps.webserver.schemas.deployment import CreateDeploymentRequest
     from llmpod.apps.manager.deployment.schemas import DeploymentConfig
     from llmpod.core.exceptions import LLMPodValidationError
 

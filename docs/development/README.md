@@ -89,12 +89,12 @@ make dev-proxy
 
 ### 管理端接口开发
 
-新增或修改 WebServer 的 `/api/v1` 接口时，先确认[路由所属的访问域](../../llmpod/apps/webserver/app.py)。为 ORM 模型新增字段时，即使路由没有改动，也要检查响应字段。
+新增或修改 WebServer 的 `/api/v1` 接口时，先确认[路由所属的访问域](../../llmpod/apps/webserver/app.py)。请求体和响应结构按业务放在 WebServer 的 [schemas/](../../llmpod/apps/webserver/schemas/) 下，持久化模型归各业务的 `models/`。平台和租户接口只共享字段、校验和可见范围都一致的结构。
 
 1. [平台路由](../../llmpod/apps/webserver/routes/admin/__init__.py)和[租户路由](../../llmpod/apps/webserver/routes/tenant/__init__.py)分别继承 `require_platform_role` 和 `require_tenant_access`。公共和共享路由需单独核对鉴权依赖。涉及租户数据时，核对[会话租户与查询范围](behavior-contracts.md#平台账号与租户隔离)。
 2. 校验**操作权限**时，从 [`llmpod.permission.permissions`](../../llmpod/permission/permissions.py) 导入权限常量，使用 `Depends(require_permission(CONST))`。新增权限时同步核对内置角色和菜单。隐藏菜单后仍可直接请求接口，后端必须独立鉴权。
 3. **响应与错误**。常规 JSON 响应使用 [`Result[T]` 或 `PaginatedResponse[T]`](../../llmpod/apps/webserver/schemas/response.py)。业务错误抛出领域异常，由 WebServer 统一映射。调用方按稳定的 `error_code` 判断，避免依赖错误文案。
-4. **字段暴露**。[`orm_schema`](../../llmpod/apps/webserver/schemas/out_models.py) 默认遍历 ORM 列。新增凭据或内部字段时，逐一检查该模型派生的响应及其 `exclude`，并检查日志脱敏。例如 `UserOut` 排除了 `password_hash` 和 `auth_version`。
+4. **字段暴露**。[`orm_schema`](../../llmpod/apps/webserver/schemas/orm.py) 默认遍历 ORM 列。新增凭据或内部字段时，逐一检查该模型派生的响应及其 `exclude`，并检查日志脱敏。例如 `UserOut` 排除了 `password_hash` 和 `auth_version`。
 5. **接口测试**。复用 [`client`](../../tests/conftest.py) 提供的数据库桩，在路由模块中替换它直接导入的服务函数。用缺少相应权限的普通账号验证拒绝访问，`admin_client` 的超管身份会跳过操作权限检查。验证成功响应时也要断言敏感字段未返回。
 
 ### 数据库迁移

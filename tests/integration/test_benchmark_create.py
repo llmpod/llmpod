@@ -6,14 +6,13 @@ from datetime import datetime, timezone
 
 import pytest
 
-import llmpod.app  # noqa: F401  从应用入口导入，避开直接导入 out_models 时的既有循环依赖
 from llmpod.apps.manager.benchmark.contract import (
     AgentConfig,
     BenchmarkConfig,
     BenchmarkModelSnapshot,
     CreateBenchmarkRunRequest,
 )
-from llmpod.apps.webserver.schemas.out_models import BenchmarkRunDetailOut, BenchmarkRunOut
+from llmpod.apps.webserver.schemas.benchmark import BenchmarkRunDetailOut, BenchmarkRunOut
 from llmpod.core.exceptions import Conflict, LLMPodValidationError
 from llmpod.apps.manager.benchmark.models import BenchmarkRun
 from llmpod.models import ModelEndpoint, Route, RouteBinding

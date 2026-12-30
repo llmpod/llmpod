@@ -7,20 +7,21 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime
-from decimal import Decimal
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Path, Query
-from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from llmpod.apps.webserver.auth.deps import current_tenant_id, get_current_user, require_permission
 from llmpod.apps.webserver.auth.session import SessionData
 from llmpod.apps.webserver.schemas import Result, success
-from llmpod.apps.webserver.schemas.request import INT32_MAX, INT64_MAX, NUMERIC_20_6_MAX
-from llmpod.apps.webserver.schemas.out_models import ApiKeyCreatedOut, ApiKeyOut
+from llmpod.apps.webserver.schemas.api_keys import (
+    ApiKeyCreatedOut,
+    ApiKeyOut,
+    CreateTenantKeyRequest,
+    UpdateTenantKeyRequest,
+)
 from llmpod.core.exceptions import NotFound
 from llmpod.db import get_db, get_redis
 from llmpod.models import ApiKey
@@ -44,35 +45,6 @@ from llmpod.services.api_key_service import (
 log = logging.getLogger("llmpod.apps.webserver.tenant.api_keys")
 
 router = APIRouter()
-
-
-class CreateTenantKeyRequest(BaseModel):
-    name: str = Field(..., min_length=1, max_length=128, description="Key 显示名")
-    allowed_models: list[str] = Field(
-        default_factory=list,
-        description="允许调用的模型别名（缺省/空=本租户全部可用模型；填了则需 ⊆ 本租户可用模型，平台封禁的模型不可填）",
-    )
-    rpm_limit: int | None = Field(None, gt=0, le=INT32_MAX, description="每分钟请求数上限（空=不限）")
-    tpm_limit: int | None = Field(None, gt=0, le=INT32_MAX, description="每分钟 token 上限（空=不限）")
-    total_token_quota: int | None = Field(None, gt=0, le=INT64_MAX, description="Key 总 token 配额（空=不限）")
-    model_token_quotas: dict[str, int] | None = Field(None, description="按模型的 token 配额映射")
-    budget_limit: Decimal | None = Field(None, ge=0, le=NUMERIC_20_6_MAX, description="Key 预算上限（元，空=不限）")
-    expires_at: datetime | None = Field(None, description="过期时间（空=永不过期）")
-
-
-class UpdateTenantKeyRequest(BaseModel):
-    name: str | None = Field(None, min_length=1, max_length=128, description="不传则不修改")
-    allowed_models: list[str] | None = Field(
-        None, description="不传则不修改（重新走可用模型校验；传空列表=清空为本租户全部可用模型）"
-    )
-    rpm_limit: int | None = Field(None, gt=0, le=INT32_MAX, description="不传则不修改；传 null=清空（不限）")
-    tpm_limit: int | None = Field(None, gt=0, le=INT32_MAX, description="不传则不修改；传 null=清空（不限）")
-    total_token_quota: int | None = Field(None, gt=0, le=INT64_MAX, description="不传则不修改；传 null=清空（不限）")
-    model_token_quotas: dict[str, int] | None = Field(None, description="不传则不修改")
-    budget_limit: Decimal | None = Field(
-        None, ge=0, le=NUMERIC_20_6_MAX, description="不传则不修改；传 null=清空（不限）"
-    )
-    expires_at: datetime | None = Field(None, description="不传则不修改；传 null=清空（永不过期）")
 
 
 async def _load_tenant_key(db: AsyncSession, key_id: int, tenant_id: int) -> ApiKey:

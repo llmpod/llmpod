@@ -6,7 +6,6 @@ import logging
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Path, Query
-from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from llmpod.apps.webserver.auth.deps import get_current_user, require_permission
@@ -15,7 +14,13 @@ from llmpod.apps.webserver.schemas import Result, success
 from llmpod.core.exceptions import LLMPodValidationError, NotFound
 from llmpod.db import get_db
 from llmpod.apps.webserver.schemas.response import PaginatedResponse
-from llmpod.apps.webserver.schemas.out_models import ClusterDetailOut
+from llmpod.apps.webserver.schemas.cluster import (
+    CREATABLE_CLUSTER_TYPES,
+    ClusterDeleteData,
+    ClusterDetailOut,
+    CreateClusterRequest,
+    UpdateClusterRequest,
+)
 from llmpod.apps.manager.deployment.schemas.topology import ClusterTopology
 from llmpod.permission.permissions import (
     CLUSTER_CREATE,
@@ -36,31 +41,6 @@ from llmpod.apps.webserver.services.cluster_service import (
 log = logging.getLogger("llmpod.apps.webserver.routes.admin.cluster")
 
 router = APIRouter()
-
-# 可创建的集群类型：K8s 编排未实现，暂注释掉不开放（DB CHECK 仍保留 'k8s' 枚举占位）；接入后取消注释即恢复
-CREATABLE_CLUSTER_TYPES = (
-    "docker",
-    # "k8s",
-)
-
-
-class CreateClusterRequest(BaseModel):
-    name: str = Field(..., description="集群名称")
-    type: str = Field(..., description=f"集群类型：{' | '.join(CREATABLE_CLUSTER_TYPES)}")
-    description: str = Field("", description="集群描述，可空")
-
-
-class UpdateClusterRequest(BaseModel):
-    name: str | None = Field(None, description="集群名称；不传则不修改")
-    description: str | None = Field(None, description="集群描述；不传则不修改")
-    status: str | None = Field(None, description="集群状态：active | inactive；不传则不修改")
-
-
-class ClusterDeleteData(BaseModel):
-    """删除集群回执（集群下仍有节点时拒绝）。"""
-
-    id: int = Field(..., description="被删集群ID")
-    deleted: bool = Field(True, description="删除是否生效")
 
 
 @router.get(

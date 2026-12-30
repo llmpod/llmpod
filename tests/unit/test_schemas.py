@@ -9,15 +9,12 @@ from llmpod.apps.webserver.schemas.response import (
     PaginatedResponse,
 )
 from llmpod.apps.webserver.schemas.request import PaginationParams
-from llmpod.apps.webserver.schemas.out_models import (
-    UserDetailOut,
-    RoleDetailOut,
-    NodeDetailOut,
-    GpuDetailOut,
-    ClusterDetailOut,
-    TenantDetailOut,
-    ModelEndpointOut,
-)
+from llmpod.apps.webserver.schemas.access import UserDetailOut, RoleDetailOut
+from llmpod.apps.webserver.schemas.cluster import ClusterDetailOut
+from llmpod.apps.webserver.schemas.endpoints import ModelEndpointOut
+from llmpod.apps.webserver.schemas.node import NodeDetailOut, GpuDetailOut
+from llmpod.apps.webserver.schemas.request_logs import RequestLogAdminOut, RequestLogOut
+from llmpod.apps.webserver.schemas.tenant import TenantDetailOut
 from llmpod.models import ModelEndpoint
 
 
@@ -173,3 +170,23 @@ class TestModelEndpointOutUpstreamType:
     def test_serialized_payload_carries_upstream_type(self):
         out = ModelEndpointOut.model_validate(self._row(deployment_id="dep-1"))
         assert out.model_dump()["upstream_type"] == "local"
+
+
+def test_request_log_pagination_schema_names():
+    assert "RequestLogOut" in PaginatedResponse[RequestLogOut].model_json_schema()["$defs"]
+    assert "RequestLogAdminOut" in PaginatedResponse[RequestLogAdminOut].model_json_schema()["$defs"]
+
+
+def test_request_log_field_visibility():
+    internal = {
+        "provider_name",
+        "endpoint_id",
+        "served_model",
+        "engine",
+        "upstream_type",
+        "upstream_usage",
+        "route_reason",
+        "error_detail",
+    }
+    assert internal <= RequestLogAdminOut.model_fields.keys()
+    assert internal.isdisjoint(RequestLogOut.model_fields)

@@ -696,7 +696,7 @@ class TestReasonVocabulary:
 class TestReasonVisibility:
     def test_reason_is_admin_only(self):
         """选路策略属运营侧口径，与 upstream_type/provider_name 同档：租户视图剥离。"""
-        from llmpod.apps.webserver.schemas.out_models import RequestLogAdminOut, RequestLogOut
+        from llmpod.apps.webserver.schemas.request_logs import RequestLogAdminOut, RequestLogOut
 
         assert "route_reason" in RequestLogAdminOut.model_fields
         assert "route_reason" not in RequestLogOut.model_fields

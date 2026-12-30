@@ -14,10 +14,10 @@ import logging
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, File, Form, Path as PathParam
-from pydantic import BaseModel, Field
 
 from llmpod.apps.webserver.auth.deps import require_permission
 from llmpod.apps.webserver.schemas.response import Result, success
+from llmpod.apps.webserver.schemas.uploads import DeclareRequest
 from llmpod.apps.webserver.services import upload as upload_service
 from llmpod.apps.webserver.services.upload import (
     AbortResponse,
@@ -29,36 +29,6 @@ from llmpod.apps.webserver.services.upload import (
 from llmpod.permission.permissions import UPLOAD_WRITE
 
 log = logging.getLogger("llmpod.apps.webserver.routes.admin.uploads")
-
-
-# ============================================================
-# router 专用请求模型（仅 router 消费请求体，不进 schemas）
-# ============================================================
-
-
-class DeclareFileSpec(BaseModel):
-    """单个文件在会话中的声明：目标名 + 总大小 + 分片数 + 单分片大小。
-
-    分片 sha **不在 declare 声明**——上传时每个分片自带 sha（``/part`` 的
-    ``sha256`` 表单字段），服务端重算比对。故大文件无需先全量算 hash 即可开传。
-    """
-
-    name: str = Field(..., description="目标文件名（合并后的最终名，含扩展名）")
-    size: int = Field(..., ge=0, description="文件总大小（字节）")
-    total_parts: int = Field(..., ge=1, description="分片总数")
-    part_size: int = Field(..., ge=1, description="单分片大小（字节，末片可小于）")
-
-
-class DeclareRequest(BaseModel):
-    """建会话请求：name + 多文件声明（分片数/大小，不含 sha——sha 上传时随分片带）。"""
-
-    name: str = Field(..., description="staged 目录名（清洗后用作磁盘子目录，防穿越）")
-    files: list[DeclareFileSpec] = Field(..., min_length=1, description="本会话要上传的文件清单")
-
-
-# ============================================================
-# router
-# ============================================================
 
 # 本 router 顶层挂 UPLOAD_WRITE 内层权限校验。GET /{sid} 亦经此门，但 ``require_permission``
 # 对平台登录用户（含 superuser 短路）放行，断点续传查询不受限——sid 不可猜，

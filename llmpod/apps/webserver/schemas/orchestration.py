@@ -19,7 +19,7 @@ from __future__ import annotations
 from pydantic import BaseModel, Field
 
 from llmpod.apps.manager.dispatch import NodeSummary
-from llmpod.apps.webserver.schemas.out_models import GpuRuntimeOut
+from llmpod.apps.webserver.schemas.node import GpuRuntimeOut
 
 
 # ============================================================
@@ -43,9 +43,8 @@ class OnlineNodeOut(NodeSummary):
 class GpuMetricOut(GpuRuntimeOut):
     """GPU 实时指标（镜像 wire GpuInfo 全字段，监控保真）。
 
-    摘要字段（显存 / 利用率 / 温度 / 功耗 / 时钟 / 进程数）继承自 ``GpuRuntimeOut``
-    （out_models，字段唯一定义处），本类只补 uuid / index / 型号 / 编解码器 / PCIe 等
-    全量监控字段。
+    显存、利用率、温度、功耗、时钟和进程数等摘要字段继承自 ``GpuRuntimeOut``。
+    本类补充 UUID、索引、型号、编解码器和 PCIe 等全量监控字段。
     """
 
     uuid: str = Field(..., description="GPU 唯一标识（厂商驱动分配）")

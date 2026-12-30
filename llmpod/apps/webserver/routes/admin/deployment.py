@@ -17,7 +17,6 @@ from datetime import datetime, timezone
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Path as PathParam, Query
-from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from llmpod.apps.manager.deployment import resource
@@ -25,16 +24,27 @@ from llmpod.apps.manager.deployment.ascend_compat import resolve_legacy_devices
 from llmpod.apps.manager.deployment.command import resource_params, validate_command_for_topology
 from llmpod.apps.manager.deployment.edit import DeploymentEdit, EditForm, edit_form, edited_config, sync_command_context
 from llmpod.apps.manager.deployment.feasibility import assess_feasibility
-from llmpod.apps.manager.deployment.schemas import DeploymentConfig, GpuCandidate, GpuSelector, InstanceSpec
+from llmpod.apps.manager.deployment.schemas import GpuCandidate, GpuSelector, InstanceSpec
 from llmpod.apps.webserver.auth.deps import get_current_user, require_permission
 from llmpod.apps.webserver.auth.session import SessionData
 from llmpod.apps.webserver.schemas import Result, success
 from llmpod.apps.webserver.schemas.deployment_inspect import InspectDeploymentRequest, InspectDeploymentResponse
-from llmpod.apps.webserver.schemas.out_models import (
+from llmpod.apps.webserver.schemas.deployment import (
+    ContainerLogsItem,
+    CreateDeploymentRequest,
     DeployLogOut,
     DeployNodeSummaryItem,
+    DeploymentActionData,
+    DeploymentDeleteData,
     DeploymentDetailOut,
+    DeploymentReplicaOut,
+    EditPreview,
+    EngineInstanceOut,
+    InstanceCommandOut,
     ModelDeploymentOut,
+    ScaleActionData,
+    ScalePreviewData,
+    ScaleRequest,
 )
 from llmpod.apps.webserver.schemas.response import PaginatedResponse
 from llmpod.apps.manager.deployment.constants import (
@@ -59,85 +69,6 @@ from llmpod.apps.webserver.services.audit import audit_action
 log = logging.getLogger("llmpod.apps.webserver.routes.admin.deployment")
 
 deployment_router = APIRouter()
-
-
-class CreateDeploymentRequest(BaseModel):
-    cluster_id: int = Field(..., description="集群ID")
-    # 1~247：多副本端点名 = 部署名 +「·副本N」后缀（上限 8 字符），列宽 255 收得下
-    name: str = Field(..., min_length=1, max_length=247, description="部署名称")
-    model_id: int = Field(..., description="模型ID")
-    engine: str = Field("vllm", description="引擎：vllm（v1 唯一）")
-    spec: DeploymentConfig = Field(
-        default_factory=DeploymentConfig, description="部署配置（topology/engine_params/health_check/...）"
-    )
-    force: bool = Field(
-        False, description="强制部署：忽略预检/同子网等启发式约束（显存不足/跨子网仍尝试，由调度器/NCCL 最终裁决）"
-    )
-
-
-class DeploymentActionData(BaseModel):
-    """部署 stop/start 后的目标态回执。"""
-
-    stop_pending: bool = False
-
-    deployment_id: str = Field(..., description="部署ID")
-    status: str = Field(..., description="操作后的部署状态（stopped / creating）")
-
-
-class DeploymentDeleteData(BaseModel):
-    """部署删除回执（级联清实例/assignment/endpoint/日志）。"""
-
-    deployment_id: str = Field(..., description="部署ID")
-    deleted: bool = Field(True, description="删除是否生效")
-
-
-class ScalePreviewData(BaseModel):
-    """副本调整预览（只读；打开对话框即调）。"""
-
-    current_copies: int = Field(..., description="当前份数")
-    per_copy_gpus: int = Field(..., description="每份卡数（tp×pp×ep÷nnodes×nnodes）")
-    max_feasible_copies: int = Field(..., description="可扩上限（按调度规则试算；等于当前份数表示不可扩）")
-    free_gpus: int = Field(..., description="空闲卡数（当前 arch、未被本部署占用）")
-    suggested_placement: dict | None = Field(
-        None, description="再扩一份的调度预览（gpu_uuids/node_ids；不可扩为 None）"
-    )
-
-
-class ScaleRequest(BaseModel):
-    """副本调整请求。"""
-
-    copies: int = Field(..., ge=1, description="目标份数（缩容下限 1；缩到 0 = 停止部署，是另一操作）")
-
-
-class ScaleActionData(BaseModel):
-    """副本调整回执。"""
-
-    deployment_id: str = Field(..., description="部署ID")
-    copies: int = Field(..., description="目标份数")
-    status: str = Field(..., description="部署状态（running；SCALING 为内部子态）")
-
-
-class ContainerLogsItem(BaseModel):
-    """单实例容器日志尾部（引擎崩溃诊断）。"""
-
-    instance_id: str = Field(..., description="实例ID")
-    node_id: str | None = Field(None, description="节点ID（未分配为 None）")
-    container_name: str = Field(..., description="容器名（llmpod-{deployment短}-{instance}）")
-    status: str = Field(..., description="实例状态（READY/CRASHED/...）")
-    logs: str | None = Field(None, description="日志尾部（取不到为 None）")
-    error: str | None = Field(None, description="拉取失败原因（成功为 None）")
-
-
-class InstanceCommandOut(BaseModel):
-    """实例实际下发的完整 docker run 命令（容器诊断）。"""
-
-    found: bool = Field(..., description="是否取到启动命令（无 task 行/ payload 不可解析为 False）")
-    command: str | None = Field(None, description="完整 docker run 命令（含续行符，可直接复制执行）")
-    image: str | None = Field(None, description="容器镜像")
-    container_name: str | None = Field(None, description="容器名")
-    task_status: str | None = Field(None, description="下发任务状态（SUCCESS/FAILED/...）")
-    attempt: int | None = Field(None, description="尝试序号")
-    dispatched_at: str | None = Field(None, description="下发时间（ISO8601）")
 
 
 # ===================== 部署生命周期 =====================
@@ -430,7 +361,6 @@ async def get_deployment(
     dep, insts, endpoints, replica_rows, engine_rows = await deployment_service.get_deployment_detail(db, deployment_id)
     # 副本层 DTO 组装：容器分片按引擎归组、端点按副本反查（服务层出原始行，投影链语义
     # 不进 service）。shards_by_engine 对无挂载列的旧容器行返回空——旧数据副本层自然为空
-    from llmpod.apps.webserver.schemas.out_models import DeploymentReplicaOut, EngineInstanceOut
     from llmpod.apps.manager.deployment.deployment_projection import engines_by_replica, shards_by_engine
 
     grouped = shards_by_engine(insts)
@@ -544,16 +474,6 @@ async def _load_editable(db: AsyncSession, deployment_id: str):
 async def get_edit_form(deployment_id: str, db: AsyncSession = Depends(get_db)):
     dep, model, rows = await _load_editable(db, deployment_id)
     return success(edit_form(dep, model, stamped_values=[(row.spec or {}).get("vram_percent") for row in rows]))
-
-
-class EditPreview(BaseModel):
-    version: int
-    max_model_len: int | None
-    kv_cache_gb: float
-    required_vram_gb: dict[str, float]
-    reserved_vram_gb: dict[str, float]
-    reserved_ram_gb: dict[str, float]
-    warnings: list[str]
 
 
 async def _prepare_edit(db, deployment_id, edit: DeploymentEdit, *, preview: bool):

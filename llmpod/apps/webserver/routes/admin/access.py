@@ -20,14 +20,26 @@ import logging
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Path, Query
-from pydantic import BaseModel, Field
 from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from llmpod.apps.webserver.auth.deps import get_current_user, require_permission
 from llmpod.apps.webserver.auth.session import SessionData
-from llmpod.apps.webserver.schemas import Result, success, PermissionOut, RoleDetailOut
+from llmpod.apps.webserver.schemas import Result, success
+from llmpod.apps.webserver.schemas.access import (
+    AssignUserRolesRequest,
+    CreateRoleRequest,
+    PermissionOut,
+    PermissionRevokeData,
+    ReplaceRolePermissionsRequest,
+    RoleDeleteData,
+    RoleDetailOut,
+    RolePermissionsData,
+    RolesAssignData,
+    UpdateRoleRequest,
+    UserRoleRevokeData,
+)
 from llmpod.apps.webserver.constants import ADMIN_ROLE_CODES
 from llmpod.config.constants import PLATFORM_TENANT_ID
 from llmpod.core.exceptions import Conflict, LLMPodError, LLMPodValidationError, NotFound
@@ -74,21 +86,6 @@ async def list_permissions(
 
 
 # ---- 角色 ----
-
-
-class CreateRoleRequest(BaseModel):
-    name: str = Field(..., description="角色名称（展示用）")
-
-
-class UpdateRoleRequest(BaseModel):
-    name: str | None = Field(None, description="角色名称（展示用）；不传则不修改")
-
-
-class RoleDeleteData(BaseModel):
-    """删除角色回执。"""
-
-    id: int = Field(..., description="被删角色ID")
-    deleted: bool = Field(True, description="删除是否生效")
 
 
 async def _get_role_by_name(db: AsyncSession, tenant_id: int, name: str) -> Role | None:
@@ -236,25 +233,6 @@ async def delete_role(
 # ---- 角色-权限 ----
 
 
-class ReplaceRolePermissionsRequest(BaseModel):
-    permission_ids: list[int] = Field(..., description="目标权限ID全集（全量替换，去重写入）")
-
-
-class RolePermissionsData(BaseModel):
-    """角色权限全量替换回执。"""
-
-    role_id: int = Field(..., description="角色ID")
-    permission_ids: list[int] = Field(default_factory=list, description="替换后的权限ID列表")
-
-
-class PermissionRevokeData(BaseModel):
-    """回收角色单个权限回执。"""
-
-    role_id: int = Field(..., description="角色ID")
-    permission_id: int = Field(..., description="权限ID")
-    revoked: bool = Field(True, description="撤销是否生效")
-
-
 @router.get("/roles/{role_id}/permissions", response_model=Result[list[str]], summary="列出角色已授权权限")
 async def list_role_permissions(
     role_id: Annotated[int, Path(description="角色ID")],
@@ -362,25 +340,6 @@ async def revoke_role_permission(
 
 
 # ---- 用户-角色 / 用户权限 ----
-
-
-class AssignUserRolesRequest(BaseModel):
-    role_ids: list[int] = Field(..., description="待追加的角色ID列表（幂等，已持有则不重复插入）")
-
-
-class RolesAssignData(BaseModel):
-    """给用户授予角色回执。"""
-
-    user_id: int = Field(..., description="用户ID")
-    added: list[int] = Field(default_factory=list, description="新授予的角色ID列表（已持有的跳过）")
-
-
-class UserRoleRevokeData(BaseModel):
-    """回收用户单个角色回执。"""
-
-    user_id: int = Field(..., description="用户ID")
-    role_id: int = Field(..., description="角色ID")
-    revoked: bool = Field(True, description="撤销是否生效")
 
 
 @router.get("/users/{user_id}/permissions", response_model=Result[list[str]], summary="用户有效权限集")

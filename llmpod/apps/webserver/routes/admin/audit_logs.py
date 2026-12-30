@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from llmpod.apps.webserver.auth.deps import require_permission
 from llmpod.apps.webserver.schemas import PaginatedResponse
-from llmpod.apps.webserver.schemas.out_models import AuditLogOut
+from llmpod.apps.webserver.schemas.audit import AuditLogOut
 from llmpod.db import get_db
 from llmpod.permission.permissions import AUDIT_LOG_READ
 from llmpod.services.tenant_scope import platform_scope_requested

@@ -18,7 +18,7 @@ from llmpod.apps.webserver.schemas import Result, success
 from llmpod.db import get_db
 from llmpod.apps.manager.nodes import gpu_inventory
 from llmpod.apps.webserver.schemas.response import PaginatedResponse
-from llmpod.apps.webserver.schemas.out_models import GpuDetailOut
+from llmpod.apps.webserver.schemas.node import GpuDetailOut
 from llmpod.permission.permissions import GPU_READ
 from llmpod.apps.webserver.services.node_service import enrich_gpus, enrich_gpus_runtime
 

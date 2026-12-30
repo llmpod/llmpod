@@ -14,7 +14,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Request
 
 from llmpod.apps.webserver.schemas import Result, success
-from llmpod.apps.webserver.schemas.out_models import ProxyEndpointOut
+from llmpod.apps.webserver.schemas.endpoints import ProxyEndpointOut
 from llmpod.config.settings import settings
 
 router = APIRouter()

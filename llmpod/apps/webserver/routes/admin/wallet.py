@@ -3,18 +3,15 @@
 from __future__ import annotations
 
 import logging
-from decimal import Decimal
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Path, Query
-from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from llmpod.apps.webserver.auth.deps import get_current_user, require_permission
 from llmpod.apps.webserver.auth.session import SessionData
 from llmpod.apps.webserver.schemas import PaginatedResponse, Result, success
-from llmpod.apps.webserver.schemas.request import NUMERIC_20_6_MAX
-from llmpod.apps.webserver.schemas.out_models import BalanceTransactionOut, WalletOut
+from llmpod.apps.webserver.schemas.billing import AdjustRequest, BalanceTransactionOut, WalletBalanceData, WalletOut
 from llmpod.db import get_db
 from llmpod.permission.permissions import WALLET_READ, WALLET_UPDATE
 from llmpod.apps.webserver.services.audit import audit_action
@@ -24,28 +21,8 @@ from llmpod.apps.webserver.services.wallet_service import adjust_wallet, list_tr
 log = logging.getLogger("llmpod.apps.webserver.admin.wallet")
 
 
-class WalletBalanceData(BaseModel):
-    """余额三段快照（无钱包行按 0 计）。金额为 Decimal，JSON 序列化为字符串。"""
-
-    tenant_id: int
-    balance: Decimal
-    frozen_balance: Decimal
-    available: Decimal
-
-
 router = APIRouter()
 wallets_router = APIRouter()  # 全局钱包列表（跨租户，供负余额排查）
-
-
-class AdjustRequest(BaseModel):
-    amount: Decimal = Field(
-        ...,
-        le=NUMERIC_20_6_MAX,
-        description="金额（add/subtract 为正数；override 为目标值）；上界 = wallet.balance / "
-        "balance_transaction.amount 两列 Numeric(20,6) 的可容纳范围",
-    )
-    mode: str = Field(..., pattern="^(add|subtract|override)$", description="add | subtract | override")
-    reason: str | None = Field(None, description="调额原因（写入流水 meta）")
 
 
 @router.get("", response_model=Result[WalletBalanceData], summary="查询租户余额")

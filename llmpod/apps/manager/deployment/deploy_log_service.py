@@ -10,7 +10,7 @@
 敏感边界：``extra.engine_log`` 存的是引擎**原文、未脱敏**（对齐 ``request_log.error_detail``
 的先例：原文入库、按角色裁剪出口）。当前成立的前提是 deploy_log 只有管理员侧读出口——
 ``routes/tenant/`` 与 ``proxyserver/`` 全仓零引用；若将来对租户开放部署日志，必须在租户视图里
-排除该键，同 ``out_models.RequestLogOut`` 排除 ``error_detail`` 的写法。
+排除该键，参照 ``schemas.request_logs.RequestLogOut`` 排除 ``error_detail`` 的做法。
 
 两类入口：
 - ``append_log(...)``：在调用方既有 session 内追加（flush 由调用方控制），与调用方事务原子。

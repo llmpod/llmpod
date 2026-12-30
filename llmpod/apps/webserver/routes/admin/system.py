@@ -6,7 +6,6 @@ import logging
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Path
-from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -16,25 +15,13 @@ from llmpod.apps.webserver.schemas import Result, success
 from llmpod.core.exceptions import NotFound
 from llmpod.db import get_db
 from llmpod.models.system_config import SystemConfig
-from llmpod.apps.webserver.schemas.out_models import SystemConfigOut
+from llmpod.apps.webserver.schemas.system import ConfigUpdateData, SystemConfigOut, UpdateSystemConfigRequest
 from llmpod.permission.permissions import SYSTEM_READ, SYSTEM_UPDATE
 from llmpod.apps.webserver.services.audit import audit_action
 
 log = logging.getLogger("llmpod.apps.webserver.routes.admin.system")
 
 router = APIRouter()
-
-
-class UpdateSystemConfigRequest(BaseModel):
-    value: dict = Field(..., description="配置值（JSON 对象）")
-    description: str | None = Field(None, description="配置说明，可空")
-
-
-class ConfigUpdateData(BaseModel):
-    """系统配置更新回执（更新或创建）。"""
-
-    key: str = Field(..., description="配置键名")
-    updated: bool = Field(True, description="更新是否生效")
 
 
 @router.get(
