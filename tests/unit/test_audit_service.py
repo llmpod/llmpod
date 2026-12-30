@@ -9,11 +9,12 @@ from llmpod.apps.webserver.auth.session import SessionData
 from llmpod.config.constants import PLATFORM_TENANT_ID
 from llmpod.models.audit_log import AuditLog
 from llmpod.services import audit_service
-from llmpod.services.audit_service import (
+from llmpod.services.audit_service import sanitize_params
+from llmpod.apps.webserver.services import audit
+from llmpod.apps.webserver.services.audit import (
     _resolve_resource_id,
     _resolve_tenant_id,
     audit_action,
-    sanitize_params,
 )
 
 
@@ -186,18 +187,18 @@ class TestAuditLabels:
     """资源/操作 → 中文标签：命中 / 回退 / None 透传 / 词表漂移守卫。"""
 
     def test_known_resource_and_action(self):
-        assert audit_service.resource_type_label("model_deployment") == "部署"
-        assert audit_service.resource_type_label("node") == "节点"
-        assert audit_service.action_label("upgrade_batch") == "批量升级"
-        assert audit_service.action_label("bootstrap") == "节点引导"
+        assert audit.resource_type_label("model_deployment") == "部署"
+        assert audit.resource_type_label("node") == "节点"
+        assert audit.action_label("upgrade_batch") == "批量升级"
+        assert audit.action_label("bootstrap") == "节点引导"
 
     def test_unknown_falls_back_to_raw(self):
         """词表开放（权限拒绝可写入任意 RBAC 串）：未命中必须回退原串，不抛异常。"""
-        assert audit_service.resource_type_label("mystery_widget") == "mystery_widget"
-        assert audit_service.action_label("wat") == "wat"
+        assert audit.resource_type_label("mystery_widget") == "mystery_widget"
+        assert audit.action_label("wat") == "wat"
 
     def test_none_resource_passes_through(self):
-        assert audit_service.resource_type_label(None) is None
+        assert audit.resource_type_label(None) is None
 
     def test_rbac_registry_covered(self):
         """漂移守卫：RBAC 注册表的全部 resource/action 串都在标签表内——
@@ -208,20 +209,20 @@ class TestAuditLabels:
 
         resources = {p.resource for p in registered_permissions()}
         actions = {p.action for p in registered_permissions()}
-        assert resources <= set(audit_service._RESOURCE_TYPE_LABELS), resources - set(
-            audit_service._RESOURCE_TYPE_LABELS
+        assert resources <= set(audit._RESOURCE_TYPE_LABELS), resources - set(
+            audit._RESOURCE_TYPE_LABELS
         )
-        assert actions <= set(audit_service._ACTION_LABELS), actions - set(audit_service._ACTION_LABELS)
+        assert actions <= set(audit._ACTION_LABELS), actions - set(audit._ACTION_LABELS)
 
     def test_write_path_vocabulary_covered(self):
         """漂移守卫（写路径）：全部 @audit_action 装饰点登记的 (action, resource) 都在
         标签表内——新增审计端点忘补词表时这里直接红（运行时未命中回退英文，不炸）。"""
         import llmpod.app  # noqa: F401  # 组装全部路由，触发装饰器登记
 
-        assert audit_service._AUDIT_WRITE_VOCAB, "路由组装后登记表不应为空"
-        for action, resource in audit_service._AUDIT_WRITE_VOCAB:
-            assert action in audit_service._ACTION_LABELS, action
-            assert resource in audit_service._RESOURCE_TYPE_LABELS, resource
+        assert audit._AUDIT_WRITE_VOCAB, "路由组装后登记表不应为空"
+        for action, resource in audit._AUDIT_WRITE_VOCAB:
+            assert action in audit._ACTION_LABELS, action
+            assert resource in audit._RESOURCE_TYPE_LABELS, resource
 
 
 class TestListAuditLogsScope:
@@ -235,7 +236,7 @@ class TestListAuditLogsScope:
     @pytest.mark.asyncio
     async def test_platform_scope_when_no_tenant_filter(self):
         session = _FakeSession()
-        await audit_service.list_audit_logs(session, page=1, page_size=20, exclude_tenant_scope=True)
+        await audit.list_audit_logs(session, page=1, page_size=20, exclude_tenant_scope=True)
         assert any("IS NULL" in c for c in session.captured_conds)
         assert any("tenant_id = " in c and "IS NULL" not in c for c in session.captured_conds)
 
@@ -243,7 +244,7 @@ class TestListAuditLogsScope:
     async def test_tenant_zero_means_platform_scope(self):
         """平台视角下传 tenant_id=0 = 平台域（与不传同解），不是「只看平台租户那些行」。"""
         session = _FakeSession()
-        await audit_service.list_audit_logs(session, page=1, page_size=20, tenant_id=0, exclude_tenant_scope=True)
+        await audit.list_audit_logs(session, page=1, page_size=20, tenant_id=0, exclude_tenant_scope=True)
         assert any("IS NULL" in c for c in session.captured_conds)
         assert any("tenant_id = " in c and "IS NULL" not in c for c in session.captured_conds)
 
@@ -255,21 +256,21 @@ class TestListAuditLogsScope:
         调用方理论上可能带着 tenant_id=0 进来，此处固定不得放宽。
         """
         session = _FakeSession()
-        await audit_service.list_audit_logs(session, page=1, page_size=20, tenant_id=0)
+        await audit.list_audit_logs(session, page=1, page_size=20, tenant_id=0)
         assert not any("IS NULL" in c for c in session.captured_conds)
         assert any("tenant_id = " in c for c in session.captured_conds)
 
     @pytest.mark.asyncio
     async def test_tenant_filter_wins_over_scope_switch(self):
         session = _FakeSession()
-        await audit_service.list_audit_logs(session, page=1, page_size=20, tenant_id=7, exclude_tenant_scope=True)
+        await audit.list_audit_logs(session, page=1, page_size=20, tenant_id=7, exclude_tenant_scope=True)
         assert any("tenant_id" in c and "IS NULL" not in c for c in session.captured_conds)
         assert not any("IS NULL" in c for c in session.captured_conds)
 
     @pytest.mark.asyncio
     async def test_no_scope_switch_no_null_cond(self):
         session = _FakeSession()
-        await audit_service.list_audit_logs(session, page=1, page_size=20)
+        await audit.list_audit_logs(session, page=1, page_size=20)
         assert not any("IS NULL" in c for c in session.captured_conds)
 
 
@@ -433,16 +434,16 @@ class TestCollectParamsDump:
     def test_default_drops_explicit_none(self):
         """默认口径：update 类请求显式传的 null（清空/关闭）被剔除，无法留痕。"""
         body = self._UpdateBody(maintenanceMode=None)
-        out = audit_service._collect_params({"request": body})
+        out = audit._collect_params({"request": body})
         assert out == {"request": {}}
 
     def test_exclude_unset_keeps_explicit_none(self):
         """三态端点口径：显式 null 保留、未提供的键剔除（fix #3——关维护可留痕）。"""
         body = self._UpdateBody(maintenanceMode=None)
-        out = audit_service._collect_params({"request": body}, exclude_unset=True)
+        out = audit._collect_params({"request": body}, exclude_unset=True)
         assert out == {"request": {"maintenanceMode": None}}
 
     def test_exclude_unset_still_drops_unprovided(self):
         body = self._UpdateBody(siteName="站名")
-        out = audit_service._collect_params({"request": body}, exclude_unset=True)
+        out = audit._collect_params({"request": body}, exclude_unset=True)
         assert out == {"request": {"siteName": "站名"}}  # maintenanceMode 未提供 → 不出现

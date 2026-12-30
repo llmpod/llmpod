@@ -32,8 +32,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from llmpod.core.exceptions import LLMPodValidationError
 from llmpod.models.system_config import SystemConfig
-from llmpod.permission.menu import MenuSpec, declared_menu_paths, menus_by_scope
-from llmpod.services.permission_service import get_user_permissions
+from llmpod.apps.webserver.services.access.menus import MenuSpec, declared_menu_paths, menus_by_scope
+from llmpod.permission.service import get_user_permissions
 
 log = logging.getLogger("llmpod.services.menus")
 

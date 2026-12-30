@@ -13,7 +13,8 @@ import pytest
 from llmpod.core.exceptions import LLMPodValidationError
 from llmpod.models.system_config import SystemConfig
 from llmpod.permission import SCOPE_PLATFORM, SCOPE_TENANT
-from llmpod.permission.menu import MenuSpec, declared_menu_paths, menus_by_scope
+from llmpod.apps.webserver.services.access.menus import MenuSpec, check_menu_consistency, declared_menu_paths, menus_by_scope
+from llmpod.permission.registry import PermSpec
 from llmpod.permission.platform import CLUSTER_READ, NODE_READ
 from llmpod.apps.webserver.services.access.menu_service import (
     filter_visible_menus,
@@ -246,3 +247,19 @@ class TestVisibleMenusFor:
         out = await visible_menus_for(db, scope=SCOPE_PLATFORM, user_id=1, is_superuser=True)
         assert out[API_KEY] is False
         assert out[DASHBOARD] is True
+
+
+class TestMenuConsistency:
+    def test_registered_permissions(self):
+        assert check_menu_consistency() == []
+
+    def test_menu_referencing_unregistered_perm_warned(self, monkeypatch):
+        bogus = PermSpec("tenant", "ghost", "res", "")
+        spec = MenuSpec(path="/tenant/ghost", title="幻影", scope="tenant", required=(bogus,))
+        monkeypatch.setattr(
+            "llmpod.apps.webserver.services.access.menus.menus_by_scope",
+            lambda scope: [spec] if scope == "tenant" else [],
+        )
+        warnings = check_menu_consistency()
+        assert len(warnings) == 1
+        assert "/tenant/ghost" in warnings[0] and "tenant:ghost:res" in warnings[0]

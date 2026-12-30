@@ -21,9 +21,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from llmpod.models.permission import Permission
 from llmpod.models.role import Role
 from llmpod.models.role_permission import RolePermission
-from llmpod.permission._common import SCOPE_PLATFORM, SCOPE_TENANT
 from llmpod.permission.registry import registered_permissions
-from llmpod.services.permission_service import get_role_permission_ids_map
+from llmpod.permission.service import get_role_permission_ids_map
 
 log = logging.getLogger("llmpod.permission.seed")
 
@@ -208,13 +207,7 @@ async def seed_tenant_builtin_roles(db: AsyncSession, tenant_id: int) -> None:
 
 
 def check_consistency() -> list[str]:
-    """校验声明处引用的权限码是否全部已登记。
-
-    覆盖两类引用面：内置角色映射与菜单声明的 ``required``。返回告警文案列表
-    （空表示一致）。权限常量在模块导入时即登记，故本函数可在 webserver 路由
-    导入后任意时刻调用。
-    """
-    from llmpod.permission.menu import menus_by_scope
+    """检查内置角色引用的权限码是否已登记。"""
     from llmpod.permission.permissions import BUILTIN_ROLE_PERMISSIONS
 
     registered_codes = {p.code for p in registered_permissions()}
@@ -223,8 +216,4 @@ def check_consistency() -> list[str]:
         for perm in perms:
             if perm.code not in registered_codes:
                 warnings.append(f"角色 {role_code} 引用了未注册的权限 {perm.code}")
-    for spec in menus_by_scope(SCOPE_PLATFORM) + menus_by_scope(SCOPE_TENANT):
-        for perm in spec.required:
-            if perm.code not in registered_codes:
-                warnings.append(f"菜单 {spec.path} 引用了未注册的权限 {perm.code}")
     return warnings

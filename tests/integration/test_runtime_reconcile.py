@@ -19,7 +19,7 @@ from _fakes import FakeSession
 
 from llmpod.apps.manager.deployment import reconciler, task_ops
 from llmpod.apps.manager.deployment.schemas import GpuCandidate
-from llmpod.config.ascend import ascend_devices
+from llmpod.core.ascend import ascend_devices
 from llmpod.config.constants import TaskStatus, TaskType
 from llmpod.models.instance import Instance
 from llmpod.models.model import Model

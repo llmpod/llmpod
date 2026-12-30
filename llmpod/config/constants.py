@@ -7,7 +7,7 @@
   ``AccountStatus``。
 - **本文件只放真正被多个 app 共享的**：跨进程 wire 契约（``InstanceStatus`` /
   ``TaskStatus``，Node 侧 agent/executor 也用）、资源域（node/gpu/cluster，manager
-  app 与 webserver app 共用）、基础设施、RBAC/令牌/分页。
+  app 与 webserver app 共用）、基础设施、平台租户保留值。
 
 状态一律用 ``StrEnum``：同时是 ``str`` 子类，与裸字符串、DB 列值、JSON 序列化等价
 （``TaskStatus.RUNNING == "RUNNING"`` 为 True），渐进替换零迁移。
@@ -16,7 +16,7 @@ DB CHECK 约束字面量以 models 层为存储层权威出处，与枚举值保
 
 from enum import StrEnum
 
-# ==================== 基础设施：端口 / 心跳 / 重连 ====================
+# ==================== 基础设施：端口 / 心跳 ====================
 
 # 默认端口
 DEFAULT_WEBSERVER_PORT = 8080  # 管理端 HTTP
@@ -24,12 +24,6 @@ DEFAULT_PROXY_PORT = 8090  # API 网关
 
 # 心跳
 DEFAULT_HEARTBEAT_INTERVAL = 10  # 秒
-HEARTBEAT_JITTER = 1.0  # +/- 秒
-
-# 重连
-DEFAULT_RECONNECT_FAST = 5  # 秒
-DEFAULT_RECONNECT_SLOW = 30  # 秒
-DEFAULT_RECONNECT_FAST_WINDOW = 60  # 秒
 
 # ==================== 模型文件 ====================
 
@@ -173,7 +167,7 @@ class ClusterStatus(StrEnum):
     INACTIVE = "inactive"
 
 
-# ==================== RBAC：租户保留值 / 角色代码 ====================
+# ==================== RBAC：租户保留值 ====================
 # （访问域 AccessDomain 与菜单映射 ACCESS_DOMAIN_MENU_SCOPE 属 web 领域，
 # 定义在 apps/webserver/constants.py）
 
@@ -185,27 +179,6 @@ class ClusterStatus(StrEnum):
 # （access_domain=tenant）一律精确等值，不得放宽——access_domain 由角色归属判定，
 # 与 user.tenant_id 不保证一致，放大会越出本租户作用域。
 PLATFORM_TENANT_ID = 0
-
-# 绕过细粒度 RBAC 检查的超管角色代码（平台根，无需逐条授权）
-SUPER_ADMIN_ROLE_CODES = ("super_admin",)
-
-# 各域的管理员角色代码：回收用户此类角色时须确保至少保留一个用户，防止域"无管理员"。
-# 平台域 super_admin + 租户域 tenant_admin。
-ADMIN_ROLE_CODES = ("super_admin", "tenant_admin")
-
-# 租户超级管理员角色代码：创建租户时引导的租户超管写死绑此角色（= tenant_admin，租户域管理员，已由 seed 授权 tenant:user:* 全套，开通即可登录管理本租户用户）。
-# 与 SUPER_ADMIN_ROLE_CODES 区别：后者是平台根超管（is_superuser 短路），不可用于租户。
-TENANT_SUPER_ADMIN_ROLE_CODE = "tenant_admin"
-
-# ==================== 令牌 / 分页 ====================
-
-# 令牌
-TOKEN_HEADER = "Authorization"
-TOKEN_PREFIX = "Bearer"
-
-# 分页
-DEFAULT_PAGE_SIZE = 20
-MAX_PAGE_SIZE = 100
 
 # ==================== API 网关（ProxyServer）平台契约 ====================
 

@@ -16,8 +16,9 @@ from llmpod.core.exceptions import AuthError, ErrorCode, PermissionDenied
 from llmpod.core.security import hash_token
 from llmpod.db import get_db, get_redis
 from llmpod.permission.registry import PermSpec
-from llmpod.services.audit_service import get_audit_ip, set_audit_ip, tenant_id_for_user, write_audit
-from llmpod.services.permission_service import user_has_permission
+from llmpod.apps.webserver.services.audit import get_audit_ip, set_audit_ip, tenant_id_for_user
+from llmpod.services.audit_service import write_audit
+from llmpod.permission.service import user_has_permission
 from llmpod.models.user import User
 
 log = logging.getLogger("llmpod.apps.webserver.auth.deps")

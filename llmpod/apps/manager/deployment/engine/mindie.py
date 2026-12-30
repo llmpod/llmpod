@@ -38,7 +38,8 @@ from typing import Any, Callable
 from llmpod.tunnel.schemas.engine import MINDIE_METRICS_OFFSET, engine_health_path
 from llmpod.apps.manager.deployment.engine.base import EngineAdapter
 from llmpod.apps.manager.deployment.schemas import DeviceConfig, EngineConfig, InstanceSpec, Topology
-from llmpod.config.ascend import ASCEND_A3_PATTERN, ASCEND_DRIVER_MOUNTS, ascend_devices
+from llmpod.core.ascend import ASCEND_DRIVER_MOUNTS, ascend_devices
+from llmpod.utils.hardware import ASCEND_A3_PATTERN
 from llmpod.config.enums import ModelType
 from llmpod.config.operations import OPENAI_CHAT
 from llmpod.core.exceptions import LLMPodValidationError

@@ -11,13 +11,30 @@ def test_shared_modules_do_not_load_apps():
             "-c",
             """
 import sys
-from llmpod.services.version_service import parse_version
+from llmpod.services.version_service import official_image_ref
 from llmpod.services.model_block_service import active_blocked_route_ids
 from llmpod.services.cluster_access import validate_cluster
 from llmpod.services.api_key_service import reset_budget
 
 loaded = [name for name in sys.modules if name.startswith("llmpod.apps.")]
 assert not loaded, loaded
+""",
+        ],
+        check=True,
+        timeout=30,
+    )
+
+
+def test_permission_constants_do_not_load_database():
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+from llmpod.permission.permissions import CLUSTER_READ
+assert "sqlalchemy" not in sys.modules
+assert "llmpod.models" not in sys.modules
 """,
         ],
         check=True,

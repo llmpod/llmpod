@@ -16,7 +16,7 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from llmpod.config.constants import ADMIN_ROLE_CODES
+from llmpod.apps.webserver.constants import ADMIN_ROLE_CODES
 from llmpod.core.exceptions import LLMPodError
 from llmpod.models.role import Role
 from llmpod.models.user import User

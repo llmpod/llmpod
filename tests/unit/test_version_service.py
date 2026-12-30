@@ -8,8 +8,8 @@ import httpx
 import pytest
 
 import llmpod
+from llmpod.utils.version import parse_version
 from llmpod.services.version_service import (
-    parse_version,
     check_update,
     clear_update_cache,
 )

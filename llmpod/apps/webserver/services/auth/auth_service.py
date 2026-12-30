@@ -83,7 +83,8 @@ async def authenticate(
     # 根据角色集合确定访问域（platform / tenant）
     access_domain = _determine_access_domain(roles)
     # 超管判定：角色须同时满足 tenant_id==PLATFORM_TENANT_ID（平台域）且 code 命中
-    from llmpod.config.constants import PLATFORM_TENANT_ID, SUPER_ADMIN_ROLE_CODES
+    from llmpod.apps.webserver.constants import SUPER_ADMIN_ROLE_CODES
+    from llmpod.config.constants import PLATFORM_TENANT_ID
 
     is_superuser = any(r.tenant_id == PLATFORM_TENANT_ID and r.code in SUPER_ADMIN_ROLE_CODES for r in roles)
 

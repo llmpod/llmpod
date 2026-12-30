@@ -28,7 +28,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from llmpod.apps.webserver.auth.deps import current_tenant_id, get_current_user, require_permission
 from llmpod.apps.webserver.auth.session import SessionData
 from llmpod.apps.webserver.schemas import Result, success, PermissionOut, RoleDetailOut
-from llmpod.config.constants import ADMIN_ROLE_CODES
+from llmpod.apps.webserver.constants import ADMIN_ROLE_CODES
 from llmpod.core.exceptions import Conflict, LLMPodError, LLMPodValidationError, NotFound
 from llmpod.db import get_db
 from llmpod.models.permission import Permission
@@ -38,9 +38,9 @@ from llmpod.models.user import User
 from llmpod.models.user_role import UserRole
 from llmpod.permission import SCOPE_TENANT
 from llmpod.permission.permissions import TENANT_ACCESS_READ, TENANT_ACCESS_UPDATE
-from llmpod.services.audit_service import audit_action
+from llmpod.apps.webserver.services.audit import audit_action
 from llmpod.apps.webserver.services.auth import session_version_service
-from llmpod.services.permission_service import (
+from llmpod.permission.service import (
     enrich_roles_permission_ids,
     get_role_permissions,
     get_user_permissions,

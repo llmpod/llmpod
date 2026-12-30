@@ -20,7 +20,7 @@ from llmpod.apps.webserver.auth.session import SessionData
 from llmpod.apps.webserver.schemas import Result, success
 from llmpod.db import get_db
 from llmpod.permission.permissions import SETTINGS_READ, SETTINGS_UPDATE
-from llmpod.services.audit_service import audit_action
+from llmpod.apps.webserver.services.audit import audit_action
 from llmpod.services.settings_service import (
     SETTINGS_KEY,
     SettingsPayload,

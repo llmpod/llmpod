@@ -17,7 +17,7 @@ from llmpod.apps.webserver.schemas.request import NUMERIC_20_6_MAX
 from llmpod.apps.webserver.schemas.out_models import BalanceTransactionOut, WalletOut
 from llmpod.db import get_db
 from llmpod.permission.permissions import WALLET_READ, WALLET_UPDATE
-from llmpod.services.audit_service import audit_action
+from llmpod.apps.webserver.services.audit import audit_action
 from llmpod.apps.webserver.services.access.tenant_service import get_tenant
 from llmpod.apps.webserver.services.wallet_service import adjust_wallet, list_transactions, list_wallets, wallet_snapshot
 

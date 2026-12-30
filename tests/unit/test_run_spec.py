@@ -392,7 +392,7 @@ async def test_ascend_docker_maps_chips_and_rechecks_before_create(engine, monke
     from llmpod.apps.node.deployers import ascend, docker
     from llmpod.apps.node.exceptions import TaskExecutionError
     from llmpod.apps.manager.deployment.schemas import DeploymentConfig, GpuCandidate
-    from llmpod.config.ascend import ascend_devices
+    from llmpod.core.ascend import ascend_devices
 
     cards = [
         GpuCandidate(

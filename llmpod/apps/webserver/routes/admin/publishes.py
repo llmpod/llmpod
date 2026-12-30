@@ -22,7 +22,7 @@ from llmpod.apps.webserver.schemas.out_models import PublishOut, RouteBindingOut
 from llmpod.config.enums import ModelType
 from llmpod.db import get_db
 from llmpod.permission.permissions import PUBLISH_READ, PUBLISH_UPDATE
-from llmpod.services.audit_service import audit_action
+from llmpod.apps.webserver.services.audit import audit_action
 from llmpod.services.publish_service import (
     create_route,
     delete_binding,

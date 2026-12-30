@@ -60,7 +60,7 @@ from llmpod.permission.permissions import (
     MODEL_DEPLOYMENT_UPDATE,
 )
 from llmpod.apps.manager.deployment import deploy_log_service, deployment_service
-from llmpod.services.audit_service import audit_action
+from llmpod.apps.webserver.services.audit import audit_action
 
 log = logging.getLogger("llmpod.apps.webserver.routes.admin.deployment")
 

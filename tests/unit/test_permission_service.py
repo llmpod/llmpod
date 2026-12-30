@@ -1,4 +1,4 @@
-"""permission_service.py 单测：权限查询/判定/角色-权限批量装配（MiniDB 真 join 语义）。"""
+"""permission.service 单测：权限查询/判定/角色-权限批量装配（MiniDB 真 join 语义）。"""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from llmpod.models.permission import Permission
 from llmpod.models.role import Role
 from llmpod.models.role_permission import RolePermission
 from llmpod.models.user_role import UserRole
-from llmpod.services import permission_service as svc
+from llmpod.permission import service as svc
 from tests.unit._minidb import MiniDB
 
 

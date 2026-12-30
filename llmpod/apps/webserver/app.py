@@ -29,12 +29,13 @@ class WebServerLifespan:
         from llmpod.core.secrets import ensure_secret_key
 
         ensure_secret_key(settings)
-        # 权限一致性检查：内置角色映射引用的权限码若未注册则告警，
+        # 权限一致性检查：内置角色映射或菜单引用的权限码若未注册则告警，
         # 把"权限漂移"从运行时 403 提前到启动期。权限常量在 permissions 模块导入时
         # 自登记，webserver 路由已随 app 构建导入，登记已完成。
+        from llmpod.apps.webserver.services.access.menus import check_menu_consistency
         from llmpod.permission.seed import check_consistency
 
-        for warning in check_consistency():
+        for warning in check_consistency() + check_menu_consistency():
             log.warning("权限一致性: %s", warning)
 
     async def shutdown(self):

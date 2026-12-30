@@ -18,7 +18,7 @@ from llmpod.db import get_db
 from llmpod.models.system_config import SystemConfig
 from llmpod.apps.webserver.schemas.out_models import SystemConfigOut
 from llmpod.permission.permissions import SYSTEM_READ, SYSTEM_UPDATE
-from llmpod.services.audit_service import audit_action
+from llmpod.apps.webserver.services.audit import audit_action
 
 log = logging.getLogger("llmpod.apps.webserver.routes.admin.system")
 

@@ -258,7 +258,7 @@ async def test_rebuild_reclaims_lost_alias_instance(tmp_path, udocker_cli):
 
 async def test_ascend_proot_uses_platform_driver_and_runtime_mapping(tmp_path, udocker_cli, monkeypatch):
     from llmpod.apps.node.deployers import udocker
-    from llmpod.config.ascend import ASCEND_DRIVER_MOUNTS, ascend_devices
+    from llmpod.core.ascend import ASCEND_DRIVER_MOUNTS, ascend_devices
 
     d = UDockerDeployer(repo_dir=tmp_path / "repo", executable=udocker_cli, exec_mode="P1")
     create_test_image(d.repo, "v1", b"first")

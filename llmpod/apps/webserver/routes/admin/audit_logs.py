@@ -17,7 +17,7 @@ from llmpod.apps.webserver.schemas.out_models import AuditLogOut
 from llmpod.db import get_db
 from llmpod.permission.permissions import AUDIT_LOG_READ
 from llmpod.services.tenant_scope import platform_scope_requested
-from llmpod.services.audit_service import list_audit_logs
+from llmpod.apps.webserver.services.audit import list_audit_logs
 from llmpod.utils.time import ms_to_datetime
 
 router = APIRouter()

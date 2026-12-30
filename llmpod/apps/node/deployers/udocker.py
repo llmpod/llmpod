@@ -32,7 +32,7 @@ from llmpod.apps.node.deployers.base import Deployer
 from llmpod.apps.node.exceptions import ContainerGone, TaskCancelled, TaskExecutionError
 from llmpod.apps.node.ops.model_dir import model_host_path
 from llmpod.apps.node.native.environment import download_env
-from llmpod.config.ascend import ASCEND_DRIVER, ASCEND_DRIVER_MOUNTS, ASCEND_TOOLS, ascend_devices
+from llmpod.core.ascend import ASCEND_DRIVER, ASCEND_DRIVER_MOUNTS, ASCEND_TOOLS, ascend_devices
 from llmpod.config.constants import InstanceStage, PullImageStage
 from llmpod.config.settings import settings
 from llmpod.utils.async_cleanup import finish_cleanup

@@ -29,7 +29,7 @@ from llmpod.permission.permissions import (
     TENANT_API_KEY_READ,
     TENANT_API_KEY_UPDATE,
 )
-from llmpod.services.audit_service import audit_action
+from llmpod.apps.webserver.services.audit import audit_action
 from llmpod.services.api_key_service import (
     create_api_key,
     delete_api_key,

@@ -22,7 +22,7 @@ from llmpod.apps.webserver.schemas.out_models import ApiKeyCreatedOut, ApiKeyOut
 from llmpod.db import get_db, get_redis
 from llmpod.services.tenant_scope import platform_scope_requested
 from llmpod.permission.permissions import API_KEY_CREATE, API_KEY_READ, API_KEY_UPDATE
-from llmpod.services.audit_service import audit_action
+from llmpod.apps.webserver.services.audit import audit_action
 from llmpod.services.api_key_service import (
     create_api_key,
     delete_api_key,

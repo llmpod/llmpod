@@ -64,7 +64,7 @@ from llmpod.apps.manager.deployment.constants import (
     STAGING_PHASES,
     runtime_restart_backoff_sec,
 )
-from llmpod.config.ascend import ascend_devices
+from llmpod.core.ascend import ascend_devices
 from llmpod.config.constants import (
     TASK_INCOMPLETE_STATUSES,
     InstanceStatus,

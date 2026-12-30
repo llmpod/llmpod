@@ -15,8 +15,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from llmpod.apps.webserver.auth.deps import get_current_user, require_permission
 from llmpod.apps.webserver.auth.session import SessionData
 from llmpod.apps.webserver.schemas import Result, success
-from llmpod.apps.webserver.constants import AccountStatus
-from llmpod.config.constants import PLATFORM_TENANT_ID, TENANT_SUPER_ADMIN_ROLE_CODE
+from llmpod.apps.webserver.constants import AccountStatus, TENANT_SUPER_ADMIN_ROLE_CODE
+from llmpod.config.constants import PLATFORM_TENANT_ID
 from llmpod.core.exceptions import Conflict, LLMPodError, LLMPodValidationError, NotFound
 from llmpod.core.security import hash_password
 from llmpod.db import get_db
@@ -34,7 +34,7 @@ from llmpod.permission.permissions import (
     PLATFORM_TENANT_READ,
     PLATFORM_TENANT_UPDATE,
 )
-from llmpod.services.audit_service import audit_action
+from llmpod.apps.webserver.services.audit import audit_action
 from llmpod.apps.webserver.services.access.tenant_service import enrich_tenants, tenant_overview
 from llmpod.apps.webserver.services.access.model_blocks import set_tenant_model_blocks
 

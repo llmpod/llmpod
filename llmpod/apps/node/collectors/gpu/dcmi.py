@@ -23,7 +23,7 @@ import logging
 import threading
 from ctypes import c_char, c_int, c_uint, c_ulong, c_ulonglong
 
-from llmpod.config.ascend import ascend_chip_name
+from llmpod.utils.hardware import ascend_chip_name
 
 log = logging.getLogger("llmpod.apps.node.collectors.gpu.dcmi")
 

@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 from llmpod.permission._common import SCOPE_PLATFORM, _r
-from llmpod.permission.menu import _menu
 from llmpod.permission.registry import PermSpec
 
 # ===== 平台独占操作权限（管理端 /admin/*）=====
@@ -86,29 +85,6 @@ PLATFORM_TENANT_READ = _r(SCOPE_PLATFORM, "tenant", "read", "查看租户列表"
 PLATFORM_TENANT_CREATE = _r(SCOPE_PLATFORM, "tenant", "create", "创建租户")
 PLATFORM_TENANT_UPDATE = _r(SCOPE_PLATFORM, "tenant", "update", "更新租户")
 PLATFORM_TENANT_DELETE = _r(SCOPE_PLATFORM, "tenant", "delete", "删除租户")
-
-# ===== 管理端菜单（scope=platform）=====
-# 声明只进菜单注册表（非权限）；required = 可见性判定（OR：持任一即可见；
-# 空 = 平台域全员可见）。登录页 /admin/login 无需登录、非菜单，不声明。
-_menu(SCOPE_PLATFORM, "/admin/dashboard", "总览大屏", (DASHBOARD_READ,))
-_menu(SCOPE_PLATFORM, "/admin/statistics", "调用统计", (REQUEST_LOG_READ,))
-_menu(SCOPE_PLATFORM, "/admin/engine-dashboard", "推理引擎", (DASHBOARD_READ,))
-_menu(SCOPE_PLATFORM, "/admin/node-list", "节点列表", (NODE_READ,))
-_menu(SCOPE_PLATFORM, "/admin/node-pool", "节点池", (CLUSTER_READ,))
-_menu(SCOPE_PLATFORM, "/admin/deploy", "部署管理", (MODEL_DEPLOYMENT_READ,))
-_menu(SCOPE_PLATFORM, "/admin/model-management", "模型管理", (MODEL_READ,))
-_menu(SCOPE_PLATFORM, "/admin/model-release", "模型发布", (PUBLISH_READ,))
-_menu(SCOPE_PLATFORM, "/admin/tenant-management", "租户管理", (PLATFORM_TENANT_READ,))
-_menu(SCOPE_PLATFORM, "/admin/user", "用户管理", (ADMIN_USER_READ,))
-_menu(SCOPE_PLATFORM, "/admin/role", "角色管理", (ACCESS_READ,))
-_menu(SCOPE_PLATFORM, "/admin/playground", "在线调试", (INFERENCE_DEBUG,))
-_menu(SCOPE_PLATFORM, "/admin/benchmark", "基准测试", (BENCHMARK_READ,))
-_menu(SCOPE_PLATFORM, "/admin/model-mark", "模型市场", (PUBLISH_READ,))
-_menu(SCOPE_PLATFORM, "/admin/api-key", "API 密钥", (API_KEY_READ,))
-_menu(SCOPE_PLATFORM, "/admin/logs", "审计日志", (AUDIT_LOG_READ,))
-_menu(SCOPE_PLATFORM, "/admin/bills", "计量计费", (REQUEST_LOG_READ,))
-_menu(SCOPE_PLATFORM, "/admin/config", "通用设置", (SETTINGS_READ,))
-_menu(SCOPE_PLATFORM, "/admin/about", "关于")
 
 # 平台只读权限集：operator/运维 等只读平台资源
 PLATFORM_READONLY_OPS: list[PermSpec] = [

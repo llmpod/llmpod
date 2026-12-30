@@ -35,7 +35,7 @@ from llmpod.config.operations import ALL_OPERATIONS
 from llmpod.db import get_db
 from llmpod.models import AuditLog, ModelEndpoint
 from llmpod.permission.permissions import ENDPOINT_READ, ENDPOINT_UPDATE
-from llmpod.services.audit_service import audit_action
+from llmpod.apps.webserver.services.audit import audit_action
 from llmpod.apps.webserver.services.endpoint_service import (
     check_voice_bindings,
     create_endpoint,

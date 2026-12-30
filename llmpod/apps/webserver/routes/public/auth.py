@@ -18,7 +18,8 @@ from llmpod.db import get_db
 from llmpod.permission import SCOPE_PLATFORM
 from llmpod.services.settings_service import get_maintenance
 from llmpod.apps.webserver.services.system.first_guide_service import open_first_guide
-from llmpod.services.audit_service import audit_action, get_audit_ip, write_audit
+from llmpod.apps.webserver.services.audit import audit_action, get_audit_ip
+from llmpod.services.audit_service import write_audit
 from llmpod.apps.webserver.services.auth import auth_service
 from llmpod.apps.webserver.services.auth.auth_service import authenticate, logout
 from llmpod.apps.webserver.services.access.menu_service import set_user_disabled_menus, user_menus_key, visible_menus_for

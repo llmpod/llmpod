@@ -19,7 +19,7 @@ from llmpod.apps.manager.deployment.command import command_needs_shell
 from llmpod.apps.manager.deployment.engine.vllm_base import VLLMBaseAdapter
 from llmpod.apps.manager.deployment.image_catalog import engine_vocab, version_key
 from llmpod.apps.manager.deployment.schemas import DeviceConfig, EngineConfig, InstanceSpec, Topology
-from llmpod.config.ascend import ASCEND_DRIVER_MOUNTS, ascend_devices
+from llmpod.core.ascend import ASCEND_DRIVER_MOUNTS, ascend_devices
 from llmpod.config.enums import ModelType
 from llmpod.config.operations import (
     OPENAI_CHAT,

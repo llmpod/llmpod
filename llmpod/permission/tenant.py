@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from llmpod.permission._common import SCOPE_TENANT, _r
-from llmpod.permission.menu import _menu
 from llmpod.permission.registry import PermSpec
 
 # ===== 跨域拆分：user / tenant 资源的租户侧语义（平台侧见 platform 模块）=====
@@ -29,21 +28,6 @@ TENANT_AUDIT_LOG_READ = _r(SCOPE_TENANT, "audit_log", "read", "查看本租户�
 TENANT_WALLET_READ = _r(SCOPE_TENANT, "wallet", "read", "查看本租户余额与流水")
 TENANT_MODEL_READ = _r(SCOPE_TENANT, "model", "read", "查看本租户可用模型（已发布且未被平台封禁）")
 TENANT_DASHBOARD_READ = _r(SCOPE_TENANT, "dashboard", "read", "查看本租户数据看板（调用统计/趋势/消费汇总）")
-
-# ===== 租户端菜单（scope=tenant）=====
-# 声明只进菜单注册表（非权限）；required = 可见性判定（OR：持任一即可见；
-# 空 = 租户域全员可见）。登录页 /tenant/login 无需登录、非菜单，不声明。
-_menu(SCOPE_TENANT, "/tenant/console", "控制台", (TENANT_TENANT_READ,))
-_menu(SCOPE_TENANT, "/tenant/model-mark", "模型市场", (TENANT_MODEL_READ,))
-_menu(SCOPE_TENANT, "/tenant/playground", "在线调试")
-_menu(SCOPE_TENANT, "/tenant/api-key", "API 密钥", (TENANT_API_KEY_READ,))
-_menu(SCOPE_TENANT, "/tenant/statistics", "调用统计", (TENANT_DASHBOARD_READ,))
-_menu(SCOPE_TENANT, "/tenant/cost", "费用中心", (TENANT_WALLET_READ,))
-_menu(SCOPE_TENANT, "/tenant/team", "团队管理", (TENANT_USER_READ,))
-_menu(SCOPE_TENANT, "/tenant/logs", "审计日志", (TENANT_AUDIT_LOG_READ,))
-_menu(SCOPE_TENANT, "/tenant/auth", "角色权限", (TENANT_ACCESS_READ,))
-_menu(SCOPE_TENANT, "/tenant/config", "个人设置")
-_menu(SCOPE_TENANT, "/tenant/about", "关于")
 
 # ===== 租户域内置角色 → 权限映射 =====
 # tenant_admin（租户管理员）：本租户全量操作权限，可经 access 接口管理本租户角色。

@@ -14,9 +14,9 @@ _EXPORTS = {
     "list_clusters": "llmpod.apps.webserver.services.cluster_service",
     "get_cluster": "llmpod.apps.webserver.services.cluster_service",
     "update_cluster": "llmpod.apps.webserver.services.cluster_service",
-    "get_role_permissions": "llmpod.services.permission_service",
-    "get_user_permissions": "llmpod.services.permission_service",
-    "user_has_permission": "llmpod.services.permission_service",
+    "get_role_permissions": "llmpod.permission.service",
+    "get_user_permissions": "llmpod.permission.service",
+    "user_has_permission": "llmpod.permission.service",
     "assert_not_last_admin": "llmpod.apps.webserver.services.access.user_service",
 }
 

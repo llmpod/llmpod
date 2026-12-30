@@ -225,14 +225,14 @@ class _AuditLogLabelMixin(BaseModel):
     @field_validator("action", mode="before", check_fields=False)
     @classmethod
     def _translate_action(cls, v):
-        from llmpod.services import audit_service
+        from llmpod.apps.webserver.services import audit as audit_service
 
         return audit_service.action_label(v)
 
     @field_validator("resource_type", mode="before", check_fields=False)
     @classmethod
     def _translate_resource_type(cls, v):
-        from llmpod.services import audit_service
+        from llmpod.apps.webserver.services import audit as audit_service
 
         return audit_service.resource_type_label(v)
 
@@ -341,7 +341,7 @@ class UserDetailOut(UserOut):
 class RoleDetailOut(RoleOut):
     """角色 + 已授权的权限ID列表（来自 role_permission 关联）。
 
-    ``permission_ids`` 由 ``enrich_roles_permission_ids``（permission_service）装配。
+    ``permission_ids`` 由 ``enrich_roles_permission_ids``（permission.service）装配。
     """
 
     permission_ids: list[int] = Field(

@@ -20,7 +20,8 @@ from fastapi.responses import StreamingResponse
 from llmpod.apps.manager import dispatch
 from llmpod.apps.webserver.auth.deps import require_permission, get_current_user
 from llmpod.apps.webserver.auth.session import SessionData
-from llmpod.services.audit_service import get_audit_ip, write_audit
+from llmpod.apps.webserver.services.audit import get_audit_ip
+from llmpod.services.audit_service import write_audit
 from llmpod.apps.webserver.schemas import Result, success
 from llmpod.apps.webserver.schemas.orchestration import (
     ContainerRunRequest,

@@ -19,7 +19,6 @@ from llmpod.models.permission import Permission
 from llmpod.models.role import Role
 from llmpod.models.role_permission import RolePermission
 from llmpod.permission import seed as seed_mod
-from llmpod.permission.menu import MenuSpec
 from llmpod.permission.permissions import BUILTIN_ROLE_PERMISSIONS
 from llmpod.permission.registry import PermSpec, _reset_for_test, registered_permissions
 from tests.unit._minidb import MiniDB
@@ -246,14 +245,3 @@ class TestCheckConsistency:
         warnings = seed_mod.check_consistency()
         assert len(warnings) == 1
         assert "角色 operator" in warnings[0] and "platform:ghost:res" in warnings[0]
-
-    def test_menu_referencing_unregistered_perm_warned(self, monkeypatch):
-        bogus = PermSpec("tenant", "ghost", "res", "")
-        spec = MenuSpec(path="/tenant/ghost", title="幻影", scope="tenant", required=(bogus,))
-        monkeypatch.setattr(
-            "llmpod.permission.menu.menus_by_scope",
-            lambda scope: [spec] if scope == "tenant" else [],
-        )
-        warnings = seed_mod.check_consistency()
-        assert len(warnings) == 1
-        assert "/tenant/ghost" in warnings[0] and "tenant:ghost:res" in warnings[0]

@@ -1,4 +1,4 @@
-"""节点采集与部署测算共用的统一内存 GPU 型号判定。
+"""节点采集与部署测算共用的硬件型号识别。
 
 GB10 等设备的显存与主机内存共用物理容量。NVML 无法报告显存总量时，
 节点据此判断是否使用主机内存容量。部署侧也按同一型号规则识别共享内存池。
@@ -29,3 +29,13 @@ def is_unified_memory_gpu(name: str | None) -> bool:
         return False
     tokens = {t.upper() for t in _TOKEN_SPLIT.split(name) if t}
     return any(model in tokens for model in UNIFIED_MEMORY_GPU_MODELS)
+
+
+ASCEND_A3_PATTERN = re.compile(r"(?:910C\d*|A3|9362|9391)\b", re.IGNORECASE)
+
+
+def ascend_chip_name(name: str, variant: str) -> str:
+    """部分 910 驱动只在 NPU Name 给出具体型号。"""
+    if name != "Ascend910" or not variant or variant in ("-", "N/A", "Unknown"):
+        return name
+    return f"Ascend910_{variant}" if variant.isdecimal() else variant

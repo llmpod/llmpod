@@ -543,7 +543,7 @@ async def test_global_buffer_budget_covers_upload_and_releases_after_cancel():
 
 
 async def test_status_timestamp_and_legacy_gateways(monkeypatch):
-    from llmpod.services import node_tunnel_service as node_tunnel
+    from llmpod.apps.webserver.services import node_service as node_tunnel
 
     nodes = [SimpleNamespace(id=str(i), network_mode="tunnel") for i in range(3)]
     states = ["online|1234", "offline", None]

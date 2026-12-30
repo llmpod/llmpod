@@ -32,7 +32,7 @@ from llmpod.core.exceptions import LLMPodValidationError
 from llmpod.db import get_db
 from llmpod.permission.permissions import BENCHMARK_DELETE, BENCHMARK_READ, BENCHMARK_RUN, BENCHMARK_STOP
 from llmpod.apps.manager.benchmark import benchmark_service as svc
-from llmpod.services.audit_service import audit_action
+from llmpod.apps.webserver.services.audit import audit_action
 
 router = APIRouter()
 

@@ -18,7 +18,7 @@ from llmpod.apps.webserver.schemas import PaginatedResponse
 from llmpod.apps.webserver.schemas.out_models import AuditLogTenantOut
 from llmpod.db import get_db
 from llmpod.permission.permissions import TENANT_AUDIT_LOG_READ
-from llmpod.services.audit_service import list_audit_logs
+from llmpod.apps.webserver.services.audit import list_audit_logs
 from llmpod.utils.time import ms_to_datetime
 
 router = APIRouter()

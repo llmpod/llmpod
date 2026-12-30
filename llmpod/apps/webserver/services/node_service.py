@@ -1,5 +1,7 @@
 """节点和 GPU 列表、详情的关联字段与实时指标装配。"""
 
+import asyncio
+
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -7,6 +9,8 @@ from llmpod.apps.manager.node_upgrade_service import version_status_of
 from llmpod.apps.manager.nodes.runtime import gpu_readings, node_gpu_summaries, node_runtime
 from llmpod.apps.webserver.schemas.out_models import GpuRuntimeOut
 from llmpod.apps.webserver.services.cluster_service import get_cluster_name_map
+from llmpod.core.tunnel_status import parse_status, status_key
+from llmpod.db import get_redis
 from llmpod.models.cluster import Cluster
 from llmpod.models.gpu import Gpu
 from llmpod.models.node import Node
@@ -141,3 +145,16 @@ def enrich_gpus_runtime(gpus: list[Gpu]) -> list[Gpu]:
             else None
         )
     return gpus
+
+
+async def enrich_tunnel_status(nodes: list[Node]) -> None:
+    tunnels = [n for n in nodes if getattr(n, "network_mode", None) == "tunnel"]
+    if not tunnels:
+        return
+    try:
+        async with asyncio.timeout(1):
+            states = await get_redis().mget([status_key(n.id) for n in tunnels])
+    except Exception:
+        states = [None] * len(tunnels)
+    for node, state in zip(tunnels, states):
+        node.tunnel_status, node.tunnel_observed_at = parse_status(state)

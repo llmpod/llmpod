@@ -14,7 +14,7 @@
   resource（``user``、``tenant``）拆成平台/租户两条常量；平台独占 resource
   （cluster/node/gpu/system/access）只声明 ``scope=platform``，不造租户变体。
 - ``resource`` 为资源名，``action`` 为操作名。菜单不是权限（见
-  :mod:`llmpod.permission.menu`）：入口可见性由菜单声明的 ``required`` 功能权限
+  :mod:`llmpod.apps.webserver.services.access.menus`）：入口可见性由菜单声明的 ``required`` 功能权限
   判定，``/auth/menus`` 据此把可见菜单的路径字典（path → 开关标注）下发给前端。
 - ``super_admin`` 靠 ``is_superuser`` 会话短路，无需逐条授权，故不在
   ``BUILTIN_ROLE_PERMISSIONS`` 中列出。

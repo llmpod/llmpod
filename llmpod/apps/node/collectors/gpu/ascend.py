@@ -28,7 +28,7 @@ import subprocess
 from llmpod.apps.node.collectors.gpu import dcmi
 from llmpod.apps.node.collectors.gpu.base import GpuCollectorBase
 from llmpod.apps.node.collectors.gpu.probe import device_nodes
-from llmpod.config.ascend import ASCEND_A3_PATTERN, ascend_chip_name
+from llmpod.utils.hardware import ASCEND_A3_PATTERN, ascend_chip_name
 from llmpod.config.settings import settings
 from llmpod.tunnel.schemas.system import GpuInfo
 

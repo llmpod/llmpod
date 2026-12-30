@@ -30,7 +30,7 @@ from llmpod.permission.permissions import (
     ADMIN_USER_READ,
     ADMIN_USER_UPDATE,
 )
-from llmpod.services.audit_service import audit_action
+from llmpod.apps.webserver.services.audit import audit_action
 from llmpod.apps.webserver.services.access.user_service import (
     assert_not_last_admin,
     email_unique_violation,

@@ -24,7 +24,7 @@ from llmpod.apps.node.native.state import required_runtime, runtime_arch
 from llmpod.apps.node.native.environment import download_env
 from llmpod.apps.node.upgrader import UpgradeOutcome
 from llmpod.utils.async_cleanup import finish_cleanup
-from llmpod.services.version_service import parse_version
+from llmpod.utils.version import parse_version
 
 log = logging.getLogger(__name__)
 OFFICIAL_RELEASE_URL = "https://llmpod.ai/src/download/node"

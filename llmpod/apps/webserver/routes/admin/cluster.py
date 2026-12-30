@@ -23,7 +23,7 @@ from llmpod.permission.permissions import (
     CLUSTER_READ,
     CLUSTER_UPDATE,
 )
-from llmpod.services.audit_service import audit_action
+from llmpod.apps.webserver.services.audit import audit_action
 from llmpod.apps.webserver.services.cluster_service import (
     create_cluster,
     delete_cluster,

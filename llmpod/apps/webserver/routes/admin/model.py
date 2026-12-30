@@ -50,7 +50,7 @@ from llmpod.permission.permissions import (
     MODEL_UPDATE,
     MODEL_DELETE,
 )
-from llmpod.services.audit_service import audit_action
+from llmpod.apps.webserver.services.audit import audit_action
 
 log = logging.getLogger("llmpod.apps.webserver.routes.admin.model")
 
