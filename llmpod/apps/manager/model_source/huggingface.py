@@ -19,6 +19,7 @@ import httpx
 from llmpod.apps.manager.model_source import inference
 from llmpod.apps.manager.model_source import remote_gguf
 from llmpod.apps.manager.model_source.base import ModelFiles, ModelInspector
+from llmpod.config.constants import MODEL_WEIGHT_EXTS
 from llmpod.config.settings import settings
 
 log = logging.getLogger("llmpod.apps.manager.model_source.huggingface")
@@ -134,7 +135,7 @@ def build_model_files(
     files = [
         n
         for n in names
-        if n.lower().endswith(inference.WEIGHT_EXTS) or n.lower() in ("config.json", "model_index.json")
+        if n.lower().endswith(MODEL_WEIGHT_EXTS) or n.lower() in ("config.json", "model_index.json")
     ]
 
     architecture = inference.infer_architecture(config, model_index)
@@ -156,7 +157,7 @@ def build_model_files(
     download_size_gb = None
     if model_index and not source_subpath:
         sizes = {inference._sibling_name(item): item.get("size") for item in siblings}
-        weights = {k: v for k, v in sizes.items() if k.lower().endswith(inference.WEIGHT_EXTS)}
+        weights = {k: v for k, v in sizes.items() if k.lower().endswith(MODEL_WEIGHT_EXTS)}
         if all(isinstance(v, int) for v in weights.values()):
             component_bytes = inference.diffusers_component_bytes(model_index, weights)
             if component_bytes:

@@ -57,7 +57,6 @@ from llmpod.apps.manager.deployment.schemas import (
     Topology,
     set_topology_copies,
 )
-from llmpod.apps.manager.deployment.scheduler import validate_same_cpu_arch, validate_same_subnet
 from llmpod.apps.manager.deployment.scheduler.gpu import (
     GpuScheduler,
     group_engines,
@@ -65,7 +64,7 @@ from llmpod.apps.manager.deployment.scheduler.gpu import (
     plan_placement,
 )
 from llmpod.apps.manager.deployment.scheduler.pipeline import default_filters, run_filters
-from llmpod.apps.manager.deployment.scheduler.rank import RankResolver
+from llmpod.apps.manager.deployment.scheduler.rank import RankResolver, validate_same_cpu_arch, validate_same_subnet
 from llmpod.apps.manager.deployment.scheduler.topology import expand_standard
 from llmpod.apps.manager.deployment.placement import ENSURE_MODEL_WATCHDOG_S, ModelStagingGate, mmproj_path_for
 from llmpod.apps.manager.deployment.reconciler import (

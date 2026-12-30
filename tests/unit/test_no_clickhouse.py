@@ -37,8 +37,9 @@ class TestClickHouseRemoved:
 
         assert not hasattr(lifecycle, "init_optional_dbs")
 
-    async def test_init_all_dbs_touches_only_pg_and_redis(self):
+    async def test_init_all_dbs_touches_only_pg_and_redis(self, monkeypatch):
         """init_all_dbs 只初始化 PG 和 Redis，不触碰任何 CH 初始化。"""
+        from llmpod.db import init_all_dbs, lifecycle
 
         called: list[str] = []
 
@@ -48,16 +49,8 @@ class TestClickHouseRemoved:
         async def _fake_redis(settings):
             called.append("redis")
 
-        monkeypatch_targets = (
-            ("init_pg", _fake_pg),
-            ("init_redis", _fake_redis),
-        )
-        import llmpod.db.lifecycle as lc
-
-        for name, fake in monkeypatch_targets:
-            assert hasattr(lc, name), f"lifecycle 应保留 {name}"
-            setattr(lc, name, fake)
-
-        await lc.init_all_dbs(None)
+        monkeypatch.setattr(lifecycle, "init_pg", _fake_pg)
+        monkeypatch.setattr(lifecycle, "init_redis", _fake_redis)
+        await init_all_dbs(None)
 
         assert called == ["pg", "redis"]

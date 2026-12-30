@@ -23,9 +23,11 @@ from sqlalchemy import select
 from llmpod.apps.manager.deployment import reconciler
 from llmpod.apps.manager.deployment.orchestrator import get_orchestrator
 from llmpod.apps.manager.deployment.constants import (
+    CONTAINER_PHASES,
     DEPLOYMENT_RECONCILE_STATUSES,
     DEPLOYMENT_TERMINAL_STATUSES,
     RUNTIME_ABNORMAL_INSTANCE_STATUSES,
+    STAGING_PHASES,
     DeploymentPhase,
     DeploymentStatus,
 )
@@ -133,7 +135,7 @@ class DeploymentController:
             if did in self._active:
                 continue  # 防重入
             if dep.status == DeploymentStatus.CREATING:
-                if dep.phase in reconciler.STAGING_PHASES:
+                if dep.phase in STAGING_PHASES:
                     # 规划+调度协程（返回 Task 而非协程，形状与 _launch 不同；先拿 task
                     # 成功才登记，同步抛错则下次重试）
                     try:
@@ -144,7 +146,7 @@ class DeploymentController:
                     self._active[did] = task
                     log.info("controller: driving deploy %s (phase=%s)", did[:8], dep.phase)
                     task.add_done_callback(self._track(did))
-                elif dep.phase in reconciler.CONTAINER_PHASES:
+                elif dep.phase in CONTAINER_PHASES:
                     # 容器阶段：reconciler 每轮推进一步（幂等）
                     self._launch(did, "advance", reconciler.advance_deployment(did))
             elif dep.status in DEPLOYMENT_TERMINAL_STATUSES:

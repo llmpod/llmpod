@@ -38,16 +38,8 @@ from llmpod.apps.manager.deployment.schemas import (
     OccupiedBy,
     PlacementPrefs,
 )
-from llmpod.apps.manager.deployment.scheduler import (
-    GpuScheduler,
-    RankResolver,
-    validate_cpu_lane,
-    validate_same_cpu_arch,
-    validate_same_subnet,
-)
-from llmpod.apps.manager.model_source.inference import WEIGHT_EXTS
-from llmpod.apps.manager.deployment.scheduler.topology import cpu_lane_pins, selection_node_ids, unit_parallel
 from llmpod.apps.manager.deployment.scheduler.gpu import (
+    GpuScheduler,
     card_reserve,
     group_engines,
     infer_selection_arch,
@@ -55,6 +47,13 @@ from llmpod.apps.manager.deployment.scheduler.gpu import (
     physical_fits,
     plan_cpu_placement,
     vram_utilization_for_card,
+)
+from llmpod.apps.manager.deployment.scheduler.rank import RankResolver, validate_same_cpu_arch, validate_same_subnet
+from llmpod.apps.manager.deployment.scheduler.topology import (
+    cpu_lane_pins,
+    selection_node_ids,
+    unit_parallel,
+    validate_cpu_lane,
 )
 from llmpod.apps.manager.deployment.resource_ledger import ResourceLedger
 from llmpod.apps.manager.deployment.constants import (
@@ -68,7 +67,7 @@ from llmpod.apps.manager.deployment.constants import (
     ReplicaStatus,
     is_missing_render_node,
 )
-from llmpod.config.constants import GpuStatus, InstanceStatus, TaskType
+from llmpod.config.constants import MODEL_WEIGHT_EXTS, GpuStatus, InstanceStatus, TaskType
 from llmpod.apps.manager.deployment import parallel
 from llmpod.apps.manager.deployment import resource
 from llmpod.apps.manager import dispatch
@@ -1567,8 +1566,7 @@ class DeploymentOrchestrator:
 
 
 # 模型卷的挂载点判定见 model_volumes：单文件权重挂所在目录，目录权重整目录挂。
-# 「单文件」用 model_source.inference.WEIGHT_EXTS 判——那份清单是权重扩展名的权威词表
-# （下载 / 内容哈希 / 布局判定共用），本地再抄一份会在新增格式时漂移。
+# 单文件判定与下载、内容哈希及布局检查共用 MODEL_WEIGHT_EXTS。
 
 
 def model_volumes(model_path: str | None, mmproj_path: str | None = None) -> dict[str, str] | None:
@@ -1586,7 +1584,7 @@ def model_volumes(model_path: str | None, mmproj_path: str | None = None) -> dic
             continue
         path = PurePosixPath(p)
         # 单文件判定用 model_source 的权重扩展名清单（同一进程内直接复用，不再本地抄一份）
-        base = str(path.parent) if path.suffix.lower() in WEIGHT_EXTS else str(path)
+        base = str(path.parent) if path.suffix.lower() in MODEL_WEIGHT_EXTS else str(path)
         if base not in bases:
             bases.append(base)
     if not bases:

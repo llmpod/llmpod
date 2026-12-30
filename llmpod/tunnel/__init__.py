@@ -7,14 +7,15 @@
 RpcChannel / contract IDL / schemas）。Manager 端的业务语义封装
 ``NodeHub`` 位于 ``llmpod.apps.manager.nodehub``——tunnel 包刻意不含业务层。
 
-快速开始:
-  # Node 端（无 FastAPI 依赖）
-  from llmpod.tunnel import TunnelClient
-  from llmpod.tunnel.core.registry import ServiceRegistry
-  registry = ServiceRegistry()
-  registry.register(NodeServiceImpl(), "NodeService")
-  client = TunnelClient("ws://manager:8080/ws/node", registry=registry)
-  await client.run()
+Node 端注册 RPC 服务的示例（服务实例和连接参数由调用方提供）::
+
+    from llmpod.tunnel.client import TunnelClient
+    from llmpod.tunnel.core.registry import ServiceRegistry
+
+    registry = ServiceRegistry()
+    registry.register(node_service, "NodeService")
+    client = TunnelClient(master_url, token=token, cluster_id=cluster_id, registry=registry)
+    await client.run()
 
 结构:
   client.py     - TunnelClient (Node 端入口, 无 FastAPI 依赖)
@@ -23,30 +24,3 @@ RpcChannel / contract IDL / schemas）。Manager 端的业务语义封装
   util/         - 辅助 (transport/reflect)
   contract.py   - RPC 服务契约 (抽象 IDL) — 无业务实现
 """
-
-from .client import TunnelClient
-from .core.rpc_channel import RpcChannel
-from .core.hub import Hub, ServiceProxy, MethodProxy
-from .core.registry import ServiceRegistry
-from .core.server import TunnelServer
-from .util.transport import Transport, WebsocketsTransport
-from .contract import ContainerService, NodeService
-from .entity.errors import RemoteError, NodeOffline
-from .entity.node_info import NodeInfo
-
-__all__ = [
-    "TunnelClient",
-    "TunnelServer",
-    "RpcChannel",
-    "Hub",
-    "ServiceProxy",
-    "MethodProxy",
-    "ServiceRegistry",
-    "Transport",
-    "WebsocketsTransport",
-    "ContainerService",
-    "NodeService",
-    "RemoteError",
-    "NodeOffline",
-    "NodeInfo",
-]

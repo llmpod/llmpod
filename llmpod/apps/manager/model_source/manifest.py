@@ -1,8 +1,7 @@
 """模型清单预校验纯函数（上传前提示，无 IO）。
 
 输入一份「声明清单」（文件名 + 大小，文件还不在盘上），按 8 条规则产出
-warnings（``fatal`` / ``warn`` / ``info``）。复用 :mod:`inference` 的
-``WEIGHT_EXTS`` 与 layout 判定。
+warnings（``fatal`` / ``warn`` / ``info``）。权重文件识别与模型探测共用 MODEL_WEIGHT_EXTS。
 
 被 ``POST /api/v1/admin/models/validate-manifest`` 消费，与上传层解耦：上传层
 零模型知识（``/admin/uploads/*`` 只分片+合并，不 inspect），模型语义预检是前端
@@ -15,7 +14,7 @@ import re
 
 from pydantic import BaseModel, Field
 
-from llmpod.apps.manager.model_source import inference
+from llmpod.config.constants import MODEL_WEIGHT_EXTS
 
 # 权重分片命名：model-00001-of-00003.safetensors / model-00001-of-00002.gguf
 # 捕获 prefix / part_no / total / ext；不匹配（单文件 model.safetensors）→ None
@@ -29,7 +28,6 @@ _SHARD_RE = re.compile(
 _LARGE_FILE_BYTES = 1 << 20  # 1 MiB
 
 # 已知非权重辅助扩展名（config / tokenizer / 文档 / 元数据），不触发 unsupported_ext。
-# 权重扩展名见 ``inference.WEIGHT_EXTS``（.safetensors/.gguf/.bin/.pt/.pth/.ckpt/.onnx）。
 _KNOWN_AUX_EXTS: frozenset[str] = frozenset(
     {
         ".json",  # config.json / tokenizer_config.json / *.index.json ...
@@ -104,7 +102,7 @@ def validate_manifest(
     has_config = "config.json" in basenames
     has_model_index = "model_index.json" in basenames
 
-    weight_files = [n for n in names if n.lower().endswith(inference.WEIGHT_EXTS)]
+    weight_files = [n for n in names if n.lower().endswith(MODEL_WEIGHT_EXTS)]
 
     # 1. oversize（fatal）—— 先判，超上限其余规则意义不大
     if total_size > max_bytes:
@@ -227,7 +225,7 @@ def _check_unsupported_ext(files: list[ManifestFile]) -> list[ManifestWarning]:
         ext = _ext(f.name)
         if not ext:
             continue
-        if ext in inference.WEIGHT_EXTS or ext in _KNOWN_AUX_EXTS:
+        if ext in MODEL_WEIGHT_EXTS or ext in _KNOWN_AUX_EXTS:
             continue
         seen.setdefault(ext, f.name)
 

@@ -13,10 +13,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-# 视为权重文件的扩展名（统计大小 / 判定格式用）；与 node 侧共用同一份清单
 from llmpod.config.constants import MODEL_WEIGHT_EXTS
-
-WEIGHT_EXTS: tuple[str, ...] = MODEL_WEIGHT_EXTS
 
 
 # ============ type 建议（HF pipeline_tag → model_type） ============
@@ -93,7 +90,7 @@ def infer_quant(config: dict, filenames: list[str], gguf_meta=None) -> str | Non
     # 权重名；mmproj 是视觉投影器（另一份权重，精度常写作 F16/F32），同样不是主模型的量化。
     weight_names: list[str] = []
     for name in filenames:
-        if not name.lower().endswith(WEIGHT_EXTS):
+        if not name.lower().endswith(MODEL_WEIGHT_EXTS):
             continue
         if is_mmproj(name):
             continue
@@ -430,7 +427,7 @@ def sum_weight_gb(siblings: list[dict]) -> float | None:
     found = False
     for s in siblings:
         name = (s.get("rfilename") or s.get("filename") or "").lower()
-        if not name.endswith(WEIGHT_EXTS):
+        if not name.endswith(MODEL_WEIGHT_EXTS):
             continue
         size = s.get("size")
         if size is None:

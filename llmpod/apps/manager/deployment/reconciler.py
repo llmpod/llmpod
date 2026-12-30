@@ -61,7 +61,6 @@ from llmpod.apps.manager.deployment.constants import (
     LogLevel,
     LogStatus,
     ReplicaStatus,
-    STAGING_PHASES,
     runtime_restart_backoff_sec,
 )
 from llmpod.core.ascend import ascend_devices
@@ -87,16 +86,11 @@ log = logging.getLogger("llmpod.apps.manager.deployment.reconciler")
 
 __all__ = [
     "resolve_image",
-    "CONTAINER_PHASES",
-    "STAGING_PHASES",
     "advance_deployment",
     "converge_stop_deployment",
     "fail_deployment",
     "reconcile_runtime_instances",
 ]
-
-# 容器阶段分组（CONTAINER_PHASES/STAGING_PHASES）定义在本包 constants.py，
-# 此处再导出供 controller/recovery 按历史路径引用
 
 READINESS_INITIAL_DELAY_S = 5  # 容器启动后起探活前的宽限（引擎进程初始化）
 READINESS_STABLE_INTERVAL_S = 4  # workers 稳定存活判定的轮询间隔（复刻历史 gate 节奏）

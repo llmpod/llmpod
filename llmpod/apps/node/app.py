@@ -16,11 +16,12 @@ from llmpod.utils.async_cleanup import finish_cleanup
 from llmpod.core.exceptions import ConfigError
 from llmpod.core.logging import setup_logging
 from llmpod.core.node_auth import read_node_token
+from llmpod.tunnel.client import TunnelClient
+from llmpod.tunnel.core.registry import ServiceRegistry
 from llmpod.tunnel.schemas.cleanup import NodeCleanup, NodeCleanupReport, UninstallAck
 from llmpod.utils.taskwatch import BackgroundTaskManager
-from llmpod.tunnel import TunnelClient
-from llmpod.tunnel.core.registry import ServiceRegistry
-from llmpod.apps.node.services import ContainerServiceImpl, NodeServiceImpl
+from llmpod.apps.node.services.container import ContainerServiceImpl
+from llmpod.apps.node.services.node import NodeServiceImpl
 from llmpod.apps.node.deployers import make_deployer
 from llmpod.apps.node.deployers.udocker import UDockerDeployer
 

@@ -112,7 +112,7 @@ async def test_proxy_stops_polling_before_db_close(monkeypatch, tmp_path):
         async def get(self, key):
             return "1"  # quota marker 存在，跳过重建
 
-    monkeypatch.setattr(db_module, "init_required_dbs", initialize)
+    monkeypatch.setattr(db_module, "init_all_dbs", initialize)
     monkeypatch.setattr(db_module, "close_all_dbs", close)
     monkeypatch.setattr(db_module, "get_db_context", session)
     monkeypatch.setattr(db_module, "get_redis", lambda: Redis())

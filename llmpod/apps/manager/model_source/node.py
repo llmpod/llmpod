@@ -9,7 +9,7 @@
 from __future__ import annotations
 
 from llmpod.apps.manager.model_source.base import ModelFiles, ModelInspector
-from llmpod.apps.manager.model_source.inference import WEIGHT_EXTS
+from llmpod.config.constants import MODEL_WEIGHT_EXTS
 from llmpod.core.exceptions import LLMPodError
 
 
@@ -36,7 +36,7 @@ class NodeInspector(ModelInspector):
         if not probe.exists or not probe.is_dir:
             return ModelFiles(success=False, message=probe.message or "节点目录不可用")
 
-        weights = [entry for entry in probe.files if entry.path.lower().endswith(WEIGHT_EXTS)]
+        weights = [entry for entry in probe.files if entry.path.lower().endswith(MODEL_WEIGHT_EXTS)]
         if not weights:
             return ModelFiles(success=False, message=probe.message or "目录内没有权重文件")
 

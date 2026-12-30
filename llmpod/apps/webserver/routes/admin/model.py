@@ -45,6 +45,7 @@ from llmpod.apps.webserver.schemas.model import (
     ValidateManifestResponse,
     ValidateManifestWarning,
 )
+from llmpod.config.constants import MODEL_WEIGHT_EXTS
 from llmpod.config.enums import ModelSource, ModelType
 from llmpod.config.settings import settings
 from llmpod.core.exceptions import Conflict, LLMPodValidationError, NotFound
@@ -335,10 +336,10 @@ async def create_model(
         if node is None:
             raise NotFound("Node", request.node_id)
         from llmpod.apps.manager import dispatch
-        from llmpod.apps.manager.model_source.inference import WEIGHT_EXTS, detect_source_kind
+        from llmpod.apps.manager.model_source.inference import detect_source_kind
 
         probe = await dispatch.probe_model_dir(request.node_id, request.source_url)
-        weights = [entry for entry in probe.files if entry.path.lower().endswith(WEIGHT_EXTS)]
+        weights = [entry for entry in probe.files if entry.path.lower().endswith(MODEL_WEIGHT_EXTS)]
         node_weight_files = [entry.path for entry in weights]
         if not probe.exists or not probe.is_dir or not weights:
             raise LLMPodValidationError(probe.message or "节点目录无效：未找到完整模型文件")

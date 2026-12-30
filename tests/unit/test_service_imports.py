@@ -3,6 +3,39 @@
 import subprocess
 import sys
 
+import pytest
+
+
+@pytest.mark.parametrize(
+    ("module", "unexpected"),
+    [
+        ("llmpod.config.constants", "llmpod.config.settings"),
+        ("llmpod.apps.webserver.auth.session", "llmpod.apps.webserver.auth.deps"),
+        ("llmpod.apps.manager.services.task_projections", "llmpod.apps.manager.services.task_ingest"),
+        ("llmpod.apps.manager.deployment.scheduler.topology", "llmpod.apps.manager.deployment.scheduler.gpu"),
+        ("llmpod.apps.webserver.schemas.response", "sqlalchemy"),
+        ("llmpod.apps.node.services.node", "llmpod.apps.node.services.task"),
+        ("llmpod.tunnel.schemas", "llmpod.tunnel.client"),
+        ("llmpod.tunnel.core.registry", "llmpod.tunnel.core.server"),
+        ("llmpod.tunnel.entity.errors", "llmpod.tunnel.entity.node_info"),
+        ("llmpod.tunnel.util.transport", "llmpod.tunnel.util.reflect"),
+    ],
+)
+def test_submodule_import_is_independent(module, unexpected):
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import importlib, sys\n"
+            "importlib.import_module(sys.argv[1])\n"
+            "assert sys.argv[2] not in sys.modules, sys.argv[2]",
+            module,
+            unexpected,
+        ],
+        check=True,
+        timeout=30,
+    )
+
 
 def test_shared_modules_do_not_load_apps():
     subprocess.run(
@@ -63,13 +96,6 @@ assert "llmpod.permission.models" not in sys.modules
     )
 
 
-def test_service_package_exports():
-    import llmpod.services as services
-
-    for name in services.__all__:
-        assert callable(getattr(services, name))
-
-
 def test_core_submodule_does_not_load_unrelated_exports():
     subprocess.run(
         [
@@ -86,31 +112,6 @@ assert not loaded, loaded
         check=True,
         timeout=30,
     )
-
-
-def test_core_package_exports():
-    from llmpod import core
-    from llmpod.core import exceptions, logging, security
-
-    for module, names in (
-        (security, ("hash_password", "verify_password", "create_token", "hash_token")),
-        (
-            exceptions,
-            (
-                "LLMPodError",
-                "ConfigError",
-                "AuthError",
-                "PermissionDenied",
-                "NotFound",
-                "Conflict",
-                "LLMPodValidationError",
-            ),
-        ),
-        (logging, ("setup_logging",)),
-    ):
-        for name in names:
-            assert name in core.__all__
-            assert getattr(core, name) is getattr(module, name)
 
 
 def test_utils_do_not_load_project_layers():

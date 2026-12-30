@@ -29,16 +29,13 @@ from tests.unit._minidb import MiniDB
 _PW_HASH = hash_password("pw")
 
 
-def test_auth_service_import_before_package_exports():
+def test_auth_service_import_in_fresh_process():
     """测试收集会预加载服务包，需在新进程验证先导入登录服务的路径。"""
     subprocess.run(
         [
             sys.executable,
             "-c",
-            "from llmpod.apps.webserver.services.auth import auth_service\n"
-            "from llmpod.services import authenticate, logout\n"
-            "assert authenticate is auth_service.authenticate\n"
-            "assert logout is auth_service.logout",
+            "from llmpod.apps.webserver.services.auth.auth_service import authenticate, logout",
         ],
         check=True,
         timeout=30,

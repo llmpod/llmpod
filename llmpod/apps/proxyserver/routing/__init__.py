@@ -11,15 +11,7 @@
 
 from __future__ import annotations
 
-from llmpod.apps.proxyserver.routing.selector import (
-    ROUTE_REASON_AFFINITY,
-    ROUTE_REASON_FAILOVER_AFFINITY,
-    ROUTE_REASON_FAILOVER_WEIGHTED,
-    ROUTE_REASON_WEIGHTED,
-    EndpointSelector,
-    Selection,
-    route_reason,
-)
+from llmpod.apps.proxyserver.routing.selector import EndpointSelector, route_reason
 from llmpod.apps.proxyserver.routing.session_affinity import EndpointAffinity
 from llmpod.apps.proxyserver.routing.session_hash import (
     compute_boundary_hashes,
@@ -30,11 +22,6 @@ from llmpod.apps.proxyserver.routing.session_hash import (
 __all__ = [
     "EndpointAffinity",
     "EndpointSelector",
-    "ROUTE_REASON_AFFINITY",
-    "ROUTE_REASON_FAILOVER_AFFINITY",
-    "ROUTE_REASON_FAILOVER_WEIGHTED",
-    "ROUTE_REASON_WEIGHTED",
-    "Selection",
     "compute_boundary_hashes",
     "compute_conv_prefix_hash",
     "prefix_hash_needs_worker",

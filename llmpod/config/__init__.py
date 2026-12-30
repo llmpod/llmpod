@@ -1,5 +1,1 @@
-"""配置层导出。"""
-
-from .settings import Settings
-
-__all__ = ["Settings"]
+"""应用配置、枚举与常量。"""

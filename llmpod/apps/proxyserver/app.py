@@ -19,6 +19,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from llmpod.apps.proxyserver.background import register_background_tasks
 from llmpod.apps.proxyserver.data_tunnel import DataTunnels
 from llmpod.apps.proxyserver.billing import BillingService, reset_frozen_state
 from llmpod.apps.proxyserver.routes import router as inference_router
@@ -29,15 +30,6 @@ from llmpod.config.enums import AffinityFailoverPolicy
 from llmpod.config.settings import Settings, settings
 from llmpod.utils.taskwatch import BackgroundTaskManager
 from llmpod.services.settings_service import clear_settings_cache
-
-# 转发客户端工厂在此 re-export：集成测试经 app 模块命名空间 monkeypatch，
-# 且路由模块从 protocol 包直接 import（绑定各自引用，互不影响）。
-from llmpod.apps.proxyserver.protocol import (  # noqa: F401  re-export 供测试 patch
-    get_anthropic_client,
-    get_openai_client,
-    get_rerank_http_client,
-)
-from llmpod.apps.proxyserver.background import register_background_tasks
 
 log = logging.getLogger("llmpod.proxyserver")
 
@@ -230,9 +222,9 @@ def create_proxy_app(cfg: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        from llmpod.db import init_required_dbs, close_all_dbs
+        from llmpod.db import close_all_dbs, init_all_dbs
 
-        await init_required_dbs(cfg)
+        await init_all_dbs(cfg)
         background_tasks = BackgroundTaskManager()
         try:
             from pathlib import Path

@@ -12,7 +12,7 @@ import os
 from pathlib import Path
 
 from llmpod.apps.manager.model_source.download_manifest import _keep
-from llmpod.apps.manager.model_source.inference import WEIGHT_EXTS
+from llmpod.config.constants import MODEL_WEIGHT_EXTS
 
 _CHUNK = 1 << 20  # 1MB 流式读
 
@@ -50,7 +50,7 @@ def compute_content_hash(root: Path) -> str | None:
             except OSError:
                 continue
             entries.append((fp.relative_to(root).as_posix(), size))
-            if fname.lower().endswith(WEIGHT_EXTS):
+            if fname.lower().endswith(MODEL_WEIGHT_EXTS):
                 weight_sizes.append((size, fp))
 
     if not entries:

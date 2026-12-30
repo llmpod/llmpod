@@ -1,7 +1,7 @@
-"""部署域 typed model 统一出口（按内聚分文件，re-export 便于单点 import）。
+"""部署编排、调度与资源分配共用的数据结构。
 
 分组：
-- ``config``：DeploymentConfig + Topology/HealthCheck/GpuSelector/EngineConfig（spec CRD，组合内聚）
+- ``config``：部署配置、拓扑、设备选择与引擎参数
 - ``instance``：InstanceSpec（编排器内部 instance 规格）
 - ``scheduler``：GpuCandidate / PlacementPrefs / GpuAssignment（调度器 I/O）
 - ``occupancy``：GpuOccupancy / OccupiedBy（声明占用）+ CardSummary / CardOccupant（卡的现状）
@@ -15,9 +15,6 @@ from llmpod.apps.manager.deployment.schemas.config import (
     DeploymentConfig,
     EngineConfig,
     GpuSelector,
-    HealthCheck,
-    KVCacheConfig,
-    PublishConfig,
     Topology,
     set_topology_copies,
 )
@@ -35,11 +32,8 @@ __all__ = [
     "DeploymentConfig",
     "CpuLaneConfig",
     "Topology",
-    "HealthCheck",
     "EngineConfig",
     "GpuSelector",
-    "PublishConfig",
-    "KVCacheConfig",
     "InstanceSpec",
     "GpuCandidate",
     "PlacementPrefs",

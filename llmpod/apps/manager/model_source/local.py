@@ -23,6 +23,7 @@ from pydantic import BaseModel, ConfigDict
 
 from llmpod.apps.manager.model_source import inference
 from llmpod.apps.manager.model_source.base import ModelFiles, ModelInspector
+from llmpod.config.constants import MODEL_WEIGHT_EXTS
 from llmpod.utils.model_files.safetensors_meta import sum_ngram_table_bytes
 
 log = logging.getLogger("llmpod.apps.manager.model_source.local")
@@ -212,7 +213,7 @@ def _read_local_probe_sync(path: Path) -> ModelProbe:
             low = fname.lower()
             # 权重扩展名之外，投影器候选也要收集（识别口径归 inference：
             # 名字含 mmproj 即投影器，*.mmproj 等非权重扩展名命名同样算）
-            if not low.endswith(inference.WEIGHT_EXTS) and not inference.is_mmproj(low):
+            if not low.endswith(MODEL_WEIGHT_EXTS) and not inference.is_mmproj(low):
                 continue
             fp = Path(root) / fname
             if fp.is_symlink():
