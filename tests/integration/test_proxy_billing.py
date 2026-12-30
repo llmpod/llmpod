@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import json
 from datetime import datetime, timezone
 from decimal import Decimal
 from types import SimpleNamespace
@@ -15,8 +17,10 @@ from _fakes import FakeRedis, ProxySession
 import llmpod.apps.proxyserver.routes.inference as app_mod
 from llmpod.apps.proxyserver.app import create_proxy_app
 from llmpod.apps.proxyserver.billing import BillingService, InsufficientBalance, KeyBudgetExceeded
+from llmpod.apps.proxyserver.bodystore import LocalFileBodyStore
+from llmpod.apps.proxyserver.request_logger import RequestLogger
 from llmpod.config.operations import OPENAI_CHAT
-from llmpod.models import ApiKey, ModelEndpoint, Route, RouteBinding, Tenant
+from llmpod.models import ApiKey, ModelEndpoint, RequestLog, Route, RouteBinding, Tenant
 
 
 def _hash(token: str) -> str:
@@ -448,43 +452,89 @@ class TestBillingWiring:
         assert resp.status_code == 400
         assert resp.json()["error"]["code"] == "invalid_json"
 
-    async def test_missing_usage_settles_zero_and_refunds_hold(self, client, monkeypatch):
-        """引擎不返回 usage → actual=None 按 0 元结算（全额退预扣），不静默吞钱。"""
-        c, db, redis, app = client
-        billing = _WiredBilling()
-        app.state.proxy.billing = billing
-
-        def handler(request: httpx.Request) -> httpx.Response:
-            return httpx.Response(
-                200,
-                json={
-                    "id": "c",
-                    "object": "chat.completion",
-                    "created": 1,
-                    "model": "internal-m1",
-                    "choices": [
-                        {"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}
-                    ],
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize(
+        "message, usage, prompt, completion, reasoning, estimated",
+        [
+            ({"content": "ok"}, None, 1, 1, None, True),
+            ({"content": "ok"}, {"prompt_tokens": 5, "completion_tokens": 0, "total_tokens": 5}, 5, 1, None, True),
+            ({"content": ""}, {"prompt_tokens": 5, "completion_tokens": 0, "total_tokens": 5}, 5, 0, None, False),
+            ({"content": "答"}, {"prompt_tokens": "5", "completion_tokens": -1}, 5, 1, None, True),
+            ({"content": "答"}, {"total_tokens": 6}, 5, 1, None, True),
+            ({"content": "答"}, {"total_tokens": 3, "completion_tokens": 7}, 1, 7, None, True),
+            ({"content": "长回答"}, {"total_tokens": 6, "cached_tokens": 5}, 5, 1, None, True),
+            ({"reasoning": "想"}, {"input_tokens": 3, "output_tokens": 9}, 3, 9, None, False),
+            (
+                {"reasoning": "想"},
+                {"prompt_tokens": 5, "completion_tokens_details": {"reasoning_tokens": 4}},
+                5,
+                4,
+                4,
+                True,
+            ),
+            ({"reasoning": "仅思考"}, None, 1, 3, None, True),
+            ({"think": "仅思考"}, {"prompt_tokens": 5, "completion_tokens": 0}, 5, 3, None, True),
+            ({"reasoning_content": "仅思考"}, {"prompt_tokens": 5, "total_tokens": 13}, 5, 8, None, False),
+            ({"reasoning": "仅思考"}, {"completion_tokens": 8, "total_tokens": 13}, 5, 8, None, False),
+            (
+                {"reasoning": "仅思考"},
+                {"prompt_tokens": 5, "completion_tokens": 8, "completion_tokens_details": {"reasoning_tokens": 8}},
+                5,
+                8,
+                8,
+                False,
+            ),
+            (
+                {
+                    "reasoning": "想",
+                    "reasoning_content": "想",
+                    "content": "答",
+                    "tool_calls": [{"function": {"arguments": "{}"}}],
                 },
-            )  # 无 usage 字段
+                None,
+                1,
+                3,
+                None,
+                True,
+            ),
+        ],
+    )
+    async def test_chat_usage_matches_wallet_quota_and_log(
+        self, client, monkeypatch, tmp_path, stream, message, usage, prompt, completion, reasoning, estimated
+    ):
+        c, db, redis, app = client
+        runtime = app.state.proxy
+        billing = runtime.billing = _WiredBilling()
+        runtime.logger = RequestLogger(db_factory=None, store=LocalFileBodyStore(tmp_path))
+        runtime.log_db = db
+        payload = {"choices": [{"index": 0, "delta" if stream else "message": message}]}
+        if usage is not None:
+            payload["usage"] = usage
 
-        fake_client = httpx.AsyncClient(transport=httpx.MockTransport(handler), timeout=10)
-        monkeypatch.setattr(app_mod, "get_openai_client", lambda *a, **k: fake_client)
+        def handler(request):
+            if stream:
+                wire = f"data: {json.dumps(payload)}\n\ndata: [DONE]\n\n"
+                return httpx.Response(200, text=wire, headers={"content-type": "text/event-stream"})
+            return httpx.Response(200, json=payload)
 
-        resp = await c.post(
-            "/v1/chat/completions",
-            json={
-                "model": "m1",
-                "messages": [{"role": "user", "content": "hi"}],
-            },
-            headers=AUTH,
-        )
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as upstream:
+            monkeypatch.setattr(app_mod, "get_openai_client", lambda *a, **k: upstream)
+            resp = await c.post(
+                "/v1/chat/completions",
+                json={"model": "m1", "stream": stream, "messages": [{"role": "user", "content": "hi"}]},
+                headers=AUTH,
+            )
         assert resp.status_code == 200
-        assert len(billing.holds) == 1
-        assert len(billing.settles) == 1
-        _, actual_cost, _ = billing.settles[0]
-        # 生产 settle 把 None 归一成 0：balance 不动、frozen 全释放（不静默吞预扣）
-        assert actual_cost == Decimal("0")
+        wire_body = json.loads(resp.text.splitlines()[0][6:]) if stream else resp.json()
+        assert wire_body == {**payload, "model": "m1"}
+        await asyncio.gather(*runtime.log_tasks)
+        (row,) = db.all(RequestLog)
+        assert (row.prompt_tokens, row.completion_tokens, row.total_tokens) == (prompt, completion, prompt + completion)
+        assert row.reasoning_tokens == reasoning
+        assert row.usage_estimated is estimated
+        assert int(redis.store["llmpod:quota:key:1"]) == row.total_tokens
+        ((_, actual_cost, _),) = billing.settles
+        assert row.cost == actual_cost == Decimal(2 * prompt + 4 * completion) / 1_000_000
 
     async def test_streaming_settles_once_no_refund(self, client, monkeypatch):
         """流式：hold 一次、settle 一次、零 refund（回归：曾外层 release + 生成器 settle 双重调账）。"""

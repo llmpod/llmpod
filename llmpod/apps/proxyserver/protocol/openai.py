@@ -11,7 +11,7 @@ chat 额外处理流式 SSE；embeddings 非流式。
 from __future__ import annotations
 
 import json
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Iterator
 
 import httpx
 from pydantic_core import from_json
@@ -48,6 +48,48 @@ class OpenAIAdapterBase(ProtocolAdapter):
         if not isinstance(dumped, dict):
             return dumped
         return {**dumped, "model": alias_name}
+
+
+def _reasoning_text(message: dict) -> str | None:
+    for key in ("reasoning_content", "reasoning", "think"):
+        value = message.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
+def _tool_arguments(message: dict) -> Iterator[str]:
+    call = message.get("function_call")
+    if isinstance(call, dict) and isinstance(call.get("arguments"), str):
+        yield call["arguments"]
+    tools = message.get("tool_calls")
+    if isinstance(tools, list):
+        for tool in tools:
+            function = tool.get("function") if isinstance(tool, dict) else None
+            if isinstance(function, dict) and isinstance(function.get("arguments"), str):
+                yield function["arguments"]
+
+
+def chat_output_parts(response: Any) -> Iterator[str]:
+    """仅在非流式上游缺报用量时遍历所有候选，和流式一样计入思考与工具参数。"""
+    choices = response.get("choices") if isinstance(response, dict) else None
+    if not isinstance(choices, list):
+        return
+    for choice in choices:
+        message = choice.get("message") if isinstance(choice, dict) else None
+        if not isinstance(message, dict):
+            continue
+        content = message.get("content")
+        if isinstance(content, str):
+            yield content
+        elif isinstance(content, list):
+            for part in content:
+                text = part.get("text") if isinstance(part, dict) else part
+                if isinstance(text, str):
+                    yield text
+        if reasoning := _reasoning_text(message):
+            yield reasoning
+        yield from _tool_arguments(message)
 
 
 def _chat_finish_reason(shaped: Any) -> str | None:
@@ -189,6 +231,7 @@ class OpenAIChatAdapter(OpenAIAdapterBase):
                     return
                 parsed["model"] = alias_name
                 parts = []
+                reasoning_parts = []
                 extra_parts = []
                 finish_reason = None
                 for choice in parsed.get("choices") or ():
@@ -204,21 +247,19 @@ class OpenAIChatAdapter(OpenAIAdapterBase):
                         parts.append(content)
                         if len(delta) == 1:
                             continue
-                    reasoning = delta.get("reasoning_content") or delta.get("reasoning")
+                    reasoning = _reasoning_text(delta)
                     if reasoning:
+                        reasoning_parts.append(reasoning)
                         extra_parts.append(reasoning)
-                    if (delta.get("function_call") or {}).get("arguments"):
-                        extra_parts.append(delta["function_call"]["arguments"])
-                    for tool in delta.get("tool_calls") or ():
-                        arguments = (tool.get("function") or {}).get("arguments")
-                        if arguments:
-                            extra_parts.append(arguments)
+                    if delta.get("function_call") or delta.get("tool_calls"):
+                        extra_parts.extend(_tool_arguments(delta))
                 if finish_reason:
                     finished = True
                 yield StreamEvent(
                     wire=b"data: " + json_payload(parsed) + b"\n\n",
-                    usage=parsed.get("usage"),
+                    usage=parsed.get("usage") if isinstance(parsed.get("usage"), dict) else None,
                     text="".join(parts) if parts else None,
+                    reasoning="".join(reasoning_parts) if reasoning_parts else None,
                     billable_text="".join(extra_parts) if extra_parts else None,
                     finish_reason=finish_reason,
                     more_buffered=more_buffered,

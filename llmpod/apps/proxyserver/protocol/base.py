@@ -112,6 +112,7 @@ class StreamEvent:
     # 下一条完整 data 帧已在同一上游块内。下游可合并写入，不用等待网络。
     more_buffered: bool = False
     upstream_status: int | None = None  # 流内错误携带的状态码，与 SSE 的 HTTP 200 分开
+    reasoning: str | None = None  # 快照用的思考文本，已包含在 billable_text 中，不重复计量
 
     @classmethod
     def from_error(

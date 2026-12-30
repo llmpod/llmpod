@@ -18,11 +18,18 @@ from __future__ import annotations
 
 import math
 import re
+from collections.abc import Iterable
 from decimal import Decimal
 
 from llmpod.apps.proxyserver.image_size import normalized_size
 from llmpod.apps.proxyserver.snapshot import RouteEntry
-from llmpod.apps.proxyserver.usage_cache import extract_cached_tokens, normalize_anthropic_usage, usage_totals
+from llmpod.apps.proxyserver.usage_cache import (
+    extract_cached_tokens,
+    extract_reasoning_tokens,
+    normalize_anthropic_usage,
+    token_count,
+    usage_totals,
+)
 from llmpod.config.enums import UsageSource
 from llmpod.models.request_log import IMAGE_SIZE_MAX_CHARS
 from llmpod.config.operations import (
@@ -31,6 +38,7 @@ from llmpod.config.operations import (
     IMAGE_OPERATIONS,
     INPUT_ONLY_OPERATIONS,
     OPENAI_AUDIO_SPEECH,
+    OPENAI_CHAT,
     OPENAI_EMBEDDINGS,
     OPENAI_RESPONSES,
     OPENAI_RERANK,
@@ -305,8 +313,54 @@ def estimate_prompt_tokens(payload: dict, operation: str) -> int:
     return _text_token_estimate(_extract_input_text(payload, operation))
 
 
+def complete_chat_usage(
+    usage: dict | None, body: dict, output_parts: Iterable[str], *, interrupted: bool = False
+) -> tuple[dict, bool]:
+    """Chat 两种响应共用结算口径。只改内部副本，保留上游响应和明细。"""
+    result = dict(usage) if isinstance(usage, dict) else {}
+    input_tokens = result.pop("input_tokens", None)
+    output_tokens = result.pop("output_tokens", None)
+    prompt = token_count(result.get("prompt_tokens"))
+    if prompt is None:
+        prompt = token_count(input_tokens)
+    completion = token_count(result.get("completion_tokens")) or token_count(output_tokens) or 0
+    total = token_count(result.get("total_tokens"))
+    estimated = False
+
+    # 先用上游总数补缺失的一段，避免以文本估算覆盖可精确还原的计量。
+    if total and prompt is not None and not completion and total > prompt:
+        completion = total - prompt
+    if total and prompt is None and completion:
+        if total >= completion:
+            prompt = total - completion
+        else:
+            total = None  # 矛盾的总数不能截掉已上报的输出。
+
+    if not completion or interrupted:
+        # 上游推理明细属于输出子集，只能作下界，不能再加一次。
+        output = max(estimate_text_tokens("".join(output_parts)), extract_reasoning_tokens(result) or 0)
+        if output > completion:
+            completion = output
+            estimated = True
+    if prompt is None:
+        if total and not interrupted:
+            # 仅有总量时按输出文本估算拆分，保证配额仍按原总量结算。
+            cached = extract_cached_tokens(result) or 0
+            completion = min(completion, max(0, total - cached))
+            prompt = total - completion
+            estimated = True
+        elif completion:
+            prompt = max(estimate_prompt_tokens(body, OPENAI_CHAT), extract_cached_tokens(result) or 0)
+            estimated = True
+        else:
+            prompt = 0
+
+    result.update(prompt_tokens=prompt, completion_tokens=completion, total_tokens=prompt + completion)
+    return result, estimated
+
+
 def estimate_text_tokens(text: str) -> int:
-    """按裸文本粗估 token（流式断连时按已交付内容估算 completion 计费用）。"""
+    """按已交付文本估算输出 Token，用于缺报或断流结算。"""
     return _text_token_estimate(text)
 
 

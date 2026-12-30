@@ -67,21 +67,20 @@ def extract_cached_tokens(usage: dict | None) -> int | None:
     return None
 
 
-def extract_reasoning_tokens(usage: dict | None) -> int | None:
-    """从 usage dict 提取推理 token 数（Responses 的 output_tokens_details.reasoning_tokens）。
+def token_count(value: object) -> int | None:
+    """计量明细写入非负的数据库整数，非法值按缺报处理。"""
+    count = _as_int(value)
+    return count if count is not None and 0 <= count <= 2_147_483_647 else None
 
-    Responses 的 output_tokens 已含推理 token（计费整量按输出价），此值仅是
-    request_log.reasoning_tokens 落账明细；该列只在 responses 面回填——只认
-    output_tokens_details 键，chat 面的 completion_tokens_details 同名字段不读
-    （返回 None）。未上报 → None。
-    """
+
+def extract_reasoning_tokens(usage: dict | None) -> int | None:
+    """Chat 和 Responses 的推理明细已含在输出总数中，未上报时保持未知。"""
     if not isinstance(usage, dict):
         return None
-    details = usage.get("output_tokens_details")
-    if isinstance(details, dict) and "reasoning_tokens" in details:
-        v = _as_int(details["reasoning_tokens"])
-        if v is not None and v >= 0:
-            return v
+    for key in ("completion_tokens_details", "output_tokens_details"):
+        details = usage.get(key)
+        if isinstance(details, dict) and (count := token_count(details.get("reasoning_tokens"))) is not None:
+            return count
     return None
 
 

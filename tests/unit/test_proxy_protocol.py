@@ -249,6 +249,7 @@ class TestChatWrites:
                 assert json.loads(chunk[6:])["choices"][0]["delta"]["content"] == text
             assert [chunk async for chunk in writes] == [b"data: [DONE]\n\n"]
         assert records[0]["response_payload"]["content"] == "abcd"
+        assert "reasoning" not in records[0]["response_payload"]
 
     async def test_first_token_immediate_and_only_complete_buffered_frames_combined(self, monkeypatch):
         usage = {"prompt_tokens": 2, "completion_tokens": 4, "total_tokens": 6}
@@ -284,6 +285,21 @@ class TestChatWrites:
         assert [json.loads(c[6:])["choices"][0]["delta"]["content"] for c in chunks[:-1]] == texts
         assert records[0]["response_payload"]["content"] == "".join(texts)
 
+    @pytest.mark.parametrize("field", ["reasoning", "reasoning_content"])
+    async def test_reasoning_snapshot_excludes_tool_arguments(self, monkeypatch, field):
+        first = {"choices": [{"delta": {field: "先"}}]}
+        delta = {field: "想", "content": "答", "tool_calls": [{"function": {"arguments": "{}"}}]}
+        data = _sse_lines(first, {"choices": [{"delta": delta}]}, _delta("案"))
+        async with _chat_writes(monkeypatch, data) as (writes, _, records):
+            wire = b"".join([chunk async for chunk in writes])
+        assert json.loads(wire.splitlines()[2][6:])["choices"][0]["delta"] == delta
+        assert records[0]["response_payload"] == {
+            "model": "public",
+            "role": "assistant",
+            "content": "答案",
+            "reasoning": "先想",
+        }
+
     async def test_disconnect_after_reasoning_skips_unconsumed_content(self, monkeypatch):
         reasoning = {"choices": [{"delta": {"reasoning_content": "thinking"}}]}
         data = _sse_lines(reasoning, _delta("unread"), _delta("tail"))
@@ -292,6 +308,7 @@ class TestChatWrites:
             assert b"thinking" in first and b"unread" not in first
         assert records[0]["status"] == "interrupted"
         assert records[0]["response_payload"]["content"] == ""
+        assert records[0]["response_payload"]["reasoning"] == "thinking"
         assert records[0]["usage"]["completion_tokens"] > 0
 
 

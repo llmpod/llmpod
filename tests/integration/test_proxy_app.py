@@ -1437,6 +1437,9 @@ class TestCachedTokenPricing:
         route.input_price_per_mtok, route.output_price_per_mtok, route.cached_input_price_per_mtok = prices
         await app.state.proxy.rebuild(db)
 
+        # 纯输入价格用例无输出，避免触发“有正文但上游报零”的用量估算。
+        content = "ok" if usage["completion_tokens"] else ""
+
         def handler(request: httpx.Request) -> httpx.Response:
             return httpx.Response(
                 200,
@@ -1446,7 +1449,7 @@ class TestCachedTokenPricing:
                     "created": 1,
                     "model": "internal-m1",
                     "choices": [
-                        {"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}
+                        {"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}
                     ],
                     "usage": usage,
                 },

@@ -21,16 +21,20 @@ from llmpod.apps.proxyserver.usage_cache import (
 
 
 class TestReasoningTokens:
-    """responses 的 output_tokens_details.reasoning_tokens 提取（落账明细列口径）。"""
+    """推理 Token 是输出明细，未上报和明确为零需要区分。"""
 
     def test_responses_output_tokens_details(self):
         usage = {"output_tokens": 5, "output_tokens_details": {"reasoning_tokens": 3}}
         assert extract_reasoning_tokens(usage) == 3
 
-    def test_chat_completion_tokens_details_not_read(self):
-        # 该列只在 responses 面回填：chat 面 completion_tokens_details 的同名字段不读
-        usage = {"completion_tokens": 5, "completion_tokens_details": {"reasoning_tokens": 2}}
-        assert extract_reasoning_tokens(usage) is None
+    def test_chat_completion_tokens_details(self):
+        for count in (0, 2):
+            usage = {"completion_tokens": 5, "completion_tokens_details": {"reasoning_tokens": count}}
+            assert extract_reasoning_tokens(usage) == count
+
+    def test_invalid_reasoning_counts_are_unknown(self):
+        for count in (True, -1, 1.5, "bad", 2**31):
+            assert extract_reasoning_tokens({"completion_tokens_details": {"reasoning_tokens": count}}) is None
 
     def test_missing_details_returns_none(self):
         assert extract_reasoning_tokens({"output_tokens": 5}) is None

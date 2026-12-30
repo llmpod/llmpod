@@ -40,6 +40,7 @@ from llmpod.apps.proxyserver.usage_cache import normalize_anthropic_usage
 from llmpod.apps.proxyserver.voice import VoiceError, resolve_voice, speech_voice_argument
 from llmpod.apps.proxyserver.pricing import (
     _extract_max_tokens,
+    complete_chat_usage,
     compute_cost,
     estimate_cost,
     estimate_prompt_tokens,
@@ -56,6 +57,7 @@ from llmpod.apps.proxyserver.protocol import (
     collect_passthrough_headers,
 )
 from llmpod.apps.proxyserver.protocol.audio import has_local_audio_reference
+from llmpod.apps.proxyserver.protocol.openai import chat_output_parts
 from llmpod.apps.proxyserver import metrics as proxy_metrics
 from llmpod.apps.proxyserver.request_body import BodyTooLargeError, read_json_bounded
 from llmpod.apps.proxyserver.request_logger import RequestLogRecord
@@ -1729,6 +1731,8 @@ async def respond(
         return response
     usage = result.usage
     usage_estimated = False
+    if operation == OPENAI_CHAT:
+        usage, usage_estimated = complete_chat_usage(usage, body, chat_output_parts(result.body))
     if operation == OPENAI_AUDIO_SPEECH and not usage:
         # 二进制 speech 响应缺 omni 计量头（SGLang-Omni 等不发 vLLM 私有头）：
         # 按请求侧输入文本估 token 兜底（输出段无信号记 0）——透传原则里
@@ -1824,6 +1828,8 @@ def _complete_stream_usage(
     if operation in IMAGE_OPERATIONS:
         # 只有适配器确认交付的终图可以结算。预览后断流不得用预扣张数补齐。
         return dict(usage or {}), False
+    if operation == OPENAI_CHAT:
+        return complete_chat_usage(usage, body, billable_parts, interrupted=status != "success")
     reported = (usage or {}).get("completion_tokens")
     if reported is None:
         reported = (usage or {}).get("output_tokens")
@@ -1887,6 +1893,7 @@ async def _stream_body(
         log_body = body
     usage: dict | None = None
     parts: list[str] = []
+    reasoning_parts: list[str] = []
     billable_parts: list[str] = []
     status = "success"
     error_message: str | None = None
@@ -1913,6 +1920,8 @@ async def _stream_body(
             if ev.text:
                 parts.append(ev.text)
                 billable_parts.append(ev.text)
+            if ev.reasoning:
+                reasoning_parts.append(ev.reasoning)
             if ev.billable_text:
                 billable_parts.append(ev.billable_text)
             # 先记错误，避免客户端读到错误帧立即断连时被当作普通中断结算。
@@ -1999,6 +2008,9 @@ async def _stream_body(
             )
             labels = proxy_metrics.outcome_labels(ctx, entry, target, operation)
             if adapter.records_logs:
+                response_payload = {"model": entry.name, "role": "assistant", "content": "".join(parts)}
+                if reasoning_parts:
+                    response_payload["reasoning"] = "".join(reasoning_parts)
                 spawn_log(
                     runtime,
                     build_record(
@@ -2012,7 +2024,7 @@ async def _stream_body(
                         usage=usage,
                         usage_estimated=usage_estimated,
                         request_payload=log_body,
-                        response_payload={"model": entry.name, "role": "assistant", "content": "".join(parts)},
+                        response_payload=response_payload,
                         error_message=error_message,
                         latency_ms=_elapsed_ms(start),
                         ttft_ms=ttft,
