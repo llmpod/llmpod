@@ -842,6 +842,10 @@ class EngineAdapter(ABC):
     def kv_cache_options_for(self, model_type: str | None) -> list[KVCacheDtypeOption]:
         return self.kv_cache_dtype_options if ModelType.has_kv_cache(model_type) else []
 
+    def initial_engine_params(self, model_type: str, engine_params: dict) -> dict:
+        """仅在新建预检和首次创建时补默认值。编辑、重启和重建实例沿用已保存的参数。"""
+        return engine_params
+
     def assemble_args(
         self,
         instance: InstanceSpec,

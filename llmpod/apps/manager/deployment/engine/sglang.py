@@ -16,12 +16,14 @@ from llmpod.apps.manager.deployment.engine.base import (
     EngineAdapter,
     KVCacheDtypeOption,
     ParamSuggestion,
+    StartArgs,
     fill_absent_args,
+    has_flag,
     hf_nccl_env,
     nvidia_device_config,
     rocm_device_config,
 )
-from llmpod.apps.manager.deployment.image_catalog import engine_vocab, version_key
+from llmpod.apps.manager.deployment.image_catalog import ImageEntry, engine_vocab, version_key
 from llmpod.apps.manager.deployment.schemas import DeviceConfig, EngineConfig, InstanceSpec, Topology
 from llmpod.config.enums import ModelType
 from llmpod.config.operations import (
@@ -80,6 +82,19 @@ _IMAGE_MODEL_ID_BY_ARCHITECTURE = {
 def _is_ti2i_architecture(architecture: str) -> bool:
     """模型架构是否支持图生图（TI2I）。大小写不敏感，兼容不同来源的写法。"""
     return architecture.casefold() in _TI2I_ARCHITECTURES
+
+
+def _has_watchdog_timeout(image_entry: ImageEntry, engine_params: dict) -> bool:
+    """默认有硬超时。自定义超时无法确认有效时，保留生成探测。"""
+    image_args = image_entry.params.get("args") or []
+    user_args = engine_params.get("extra_args") or []
+    flags = StartArgs.parse([*image_args, *user_args]).flags
+    if "--watchdog-timeout" not in flags:
+        return "--config" not in flags
+    try:
+        return float(flags["--watchdog-timeout"] or "0") > 0
+    except ValueError:
+        return False
 
 
 class SGLangAdapter(EngineAdapter):
@@ -368,6 +383,50 @@ class SGLangAdapter(EngineAdapter):
         env = hf_nccl_env(engine_config, instance, cls.default_nccl_ifname)
         # rocm 不注入任何可见性变量（同 vLLM.build_env 的理由：vLLM/引擎侧对
         # HIP_VISIBLE_DEVICES 做 int()，收窄交给 rocm_device_config 的设备直通）
+        return env
+
+    def initial_engine_params(self, model_type: str, engine_params: dict) -> dict:
+        if not ModelType.is_generative(model_type):
+            return engine_params
+        return {"sglang_cache_report": True, "sglang_lightweight_health": True, **engine_params}
+
+    def _serving_version(self, instance: InstanceSpec, image_entry: ImageEntry | None) -> tuple[int, ...]:
+        # 自动选镜像取决于调度后的显卡和驱动。未知版本不推测可用参数。
+        version = image_entry.engine_version if image_entry else None
+        if instance.task != "generate" or not version or engine_vocab(self.engine_name, version) is None:
+            return ()
+        return version_key(version)
+
+    def assemble_args(
+        self, instance: InstanceSpec, topology: Topology, image_entry: ImageEntry | None, engine_params: dict
+    ) -> list[str]:
+        args = super().assemble_args(instance, topology, image_entry, engine_params)
+        if (
+            engine_params.get("sglang_cache_report") is True
+            and self._serving_version(instance, image_entry) >= (0, 4, 2)
+            and not has_flag(args, "--enable-cache-report")
+        ):
+            args.append("--enable-cache-report")
+        return args
+
+    def assemble_env(
+        self,
+        instance: InstanceSpec,
+        topology: Topology,
+        engine_config: EngineConfig,
+        image_entry: ImageEntry | None,
+        engine_params: dict,
+        health_timeout_s: int = 600,
+    ) -> dict:
+        env = super().assemble_env(instance, topology, engine_config, image_entry, engine_params, health_timeout_s)
+        if (
+            engine_params.get("sglang_lightweight_health") is True
+            and image_entry is not None
+            and self._serving_version(instance, image_entry) >= (0, 5, 6)
+            and _has_watchdog_timeout(image_entry, engine_params)
+        ):
+            # /health 仍报告启动和退出状态，运行中批次卡死由 SGLang 自带的调度器 watchdog 处理。
+            env.setdefault("SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION", "0")
         return env
 
     def generate_start_args(

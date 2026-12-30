@@ -404,8 +404,12 @@ async def create_deployment(
     spec 为 DeploymentConfig，model_dump() 进 JSONB。``trigger`` 记录提交来源（路由传
     ``user:<uid>``），写入 deploy_log submit 事件。
     """
-    if await db.get(Model, model_id) is None:
+    model = await db.get(Model, model_id)
+    if model is None:
         raise NotFound("Model", model_id)
+    stored = spec.model_dump()
+    if not spec.command:
+        stored["engine_params"] = get_adapter(engine).initial_engine_params(model.model_type, stored["engine_params"])
     dep = ModelDeployment(
         deployment_id=generate_uuid(),
         cluster_id=cluster_id,
@@ -413,7 +417,7 @@ async def create_deployment(
         model_id=model_id,
         engine=engine,
         status=DeploymentStatus.CREATING,
-        spec=spec.model_dump(),
+        spec=stored,
     )
     db.add(dep)
     await db.flush()

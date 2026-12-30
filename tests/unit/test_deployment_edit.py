@@ -10,7 +10,7 @@ from llmpod.apps.manager.deployment import feasibility, orchestrator
 from llmpod.apps.manager.deployment.command import command_argv, resource_params
 from llmpod.apps.manager.deployment.edit import DeploymentEdit, edit_form, edited_config
 from llmpod.apps.manager.deployment.engine import get_adapter
-from llmpod.apps.manager.deployment.schemas import DeploymentConfig
+from llmpod.apps.manager.deployment.schemas import DeploymentConfig, InstanceSpec
 from llmpod.apps.webserver.routes.admin import deployment as api
 from llmpod.core.exceptions import Conflict, ErrorCode, LLMPodValidationError
 from llmpod.models.deployment_gpu_assignment import DeploymentGpuAssignment
@@ -70,6 +70,29 @@ def data(patched_db, orch, monkeypatch):
     inst.spec = {**inst.spec, "vram_percent": 0.8}
     monkeypatch.setattr(orchestrator, "get_orchestrator", lambda: orch)
     return db, dep, model, inst, orch
+
+
+@pytest.mark.parametrize("edit", [False, True])
+async def test_existing_sglang_keeps_launch_options_on_restart_and_edit(data, edit):
+    db, dep, model, inst, manager = data
+    dep.engine = "sglang"
+    dep.spec["image"] = "lmsysorg/sglang:v1.0.0"
+    dep.spec["engine_params"] = {"env": {"MY_ENV": "1"}}
+    original = deepcopy(dep.spec)
+    if edit:
+        change = DeploymentEdit(version=dep.version, max_model_len=8192)
+        await api.inspect_edit(dep.deployment_id, change, db)
+        assert dep.spec == original
+        await _submit(db, dep, change)
+        assert dep.spec["topology"]["max_model_len"] == 8192
+    else:
+        await manager.restart(dep.deployment_id)
+        assert dep.spec == original
+
+    run = orchestrator.build_run_spec(dep, model, InstanceSpec.model_validate(inst.spec))
+    assert "--enable-cache-report" not in run.args
+    assert "SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION" not in run.env
+    assert run.env["MY_ENV"] == "1"
 
 
 @pytest.mark.parametrize("command", [True, False])

@@ -93,7 +93,9 @@ class TestEngineDryRunShapes:
             "--mem-fraction-static",
             "0.9",
             "--enable-metrics",
+            "--enable-cache-report",
         ]
+        assert resolved["command"].split().count("--enable-cache-report") == 1
         assert resolved["env"] == {}  # 系统注入（HF_*）不回显，只透传用户自定义 env
         assert resolved["gpu_memory_utilization"] == 0.9  # sglang 的显存 flag 同口径回显
 

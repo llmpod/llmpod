@@ -1216,7 +1216,10 @@ def _resolve_one_preview(c: InspectState) -> None:
     final_args: list = []
     assembly_failed = False
     try:
-        final_args = adapter.assemble_args(inst, topo, entry, request.engine_params)
+        params = request.engine_params
+        if not request.command:
+            params = adapter.initial_engine_params(c.model.model_type, params)
+        final_args = adapter.assemble_args(inst, topo, entry, params)
     except LLMPodValidationError as e:
         c.fail(str(e))
         assembly_failed = True
