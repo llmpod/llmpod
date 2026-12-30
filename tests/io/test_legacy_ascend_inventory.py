@@ -11,13 +11,16 @@ from llmpod.apps.manager.deployment.resource_ledger import ReservationMove, Reso
 from llmpod.apps.manager.deployment.schemas import InstanceSpec
 from llmpod.apps.webserver.schemas.out_models import InstanceOut, ModelDeploymentOut
 from llmpod.db import pg
-from llmpod.apps.manager.deployment.models import DeployLog, DeploymentGpuAssignment
-from llmpod.models import (
-    Base,
-    Gpu,
+from llmpod.apps.manager.deployment.models import (
+    DeployLog,
+    DeploymentGpuAssignment,
     Instance,
     ModelDeployment,
     ModelDeploymentReplica,
+)
+from llmpod.apps.manager.nodes.models import Gpu
+from llmpod.models import (
+    Base,
     ModelEndpoint,
     Node,
 )

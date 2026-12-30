@@ -15,10 +15,8 @@ from llmpod.apps.manager.deployment.scheduler.gpu import card_reserve
 from llmpod.apps.manager.deployment.schemas import GpuCandidate, InstanceSpec
 from llmpod.config.constants import GpuStatus
 from llmpod.core.exceptions import Conflict
-from llmpod.apps.manager.deployment.models import DeploymentGpuAssignment
-from llmpod.models.gpu import Gpu
-from llmpod.models.instance import Instance
-from llmpod.models.model_deployment import ModelDeployment
+from llmpod.apps.manager.deployment.models import DeploymentGpuAssignment, Instance, ModelDeployment
+from llmpod.apps.manager.nodes.models import Gpu
 from llmpod.models.node import Node
 from llmpod.tunnel.schemas.system import GpuInfo
 

@@ -21,10 +21,8 @@ from llmpod.apps.manager.deployment.placement import (
     model_resource_key,
 )
 from llmpod.core.exceptions import LLMPodError
-from llmpod.models.instance import Instance
+from llmpod.apps.manager.deployment.models import Instance, ModelDeployment, NodeModel
 from llmpod.models.model import Model
-from llmpod.models.model_deployment import ModelDeployment
-from llmpod.models.node_model import NodeModel
 from llmpod.apps.manager.tasks.task import Task
 
 

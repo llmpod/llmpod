@@ -26,9 +26,9 @@ from llmpod.apps.webserver.auth.deps import get_current_user
 from llmpod.apps.webserver.auth.session import SessionData
 from llmpod.core.exceptions import ErrorCode
 from llmpod.db import get_db
-from llmpod.models.gpu import Gpu
+from llmpod.apps.manager.nodes.models import Gpu
 from llmpod.models.model import Model
-from llmpod.models.model_deployment import ModelDeployment
+from llmpod.apps.manager.deployment.models import ModelDeployment
 from llmpod.apps.webserver.models.user import User
 
 

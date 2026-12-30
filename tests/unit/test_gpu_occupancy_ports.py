@@ -10,10 +10,8 @@ from __future__ import annotations
 import pytest
 
 from llmpod.core.exceptions import Conflict
-from llmpod.apps.manager.deployment.models import DeploymentGpuAssignment
-from llmpod.models.gpu import Gpu
-from llmpod.models.instance import Instance
-from llmpod.models.model_deployment import ModelDeployment
+from llmpod.apps.manager.deployment.models import DeploymentGpuAssignment, Instance, ModelDeployment
+from llmpod.apps.manager.nodes.models import Gpu
 from llmpod.apps.manager.deployment import deployment_service
 
 

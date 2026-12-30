@@ -21,9 +21,8 @@ from llmpod.apps.manager.deployment import reconciler, task_ops
 from llmpod.apps.manager.deployment.schemas import GpuCandidate
 from llmpod.core.ascend import ascend_devices
 from llmpod.config.constants import TaskStatus, TaskType
-from llmpod.models.instance import Instance
+from llmpod.apps.manager.deployment.models import Instance, ModelDeployment
 from llmpod.models.model import Model
-from llmpod.models.model_deployment import ModelDeployment
 from llmpod.apps.manager.tasks.task import Task
 from llmpod.apps.manager.deployment import crashlog
 from llmpod.core.docker_naming import LABEL_ASCEND_UUIDS, deployment_container_name

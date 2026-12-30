@@ -26,10 +26,9 @@ from llmpod.apps.webserver.services import deployment_inspect as inspect_svc
 from llmpod.apps.webserver.services.deployment_inspect import run_inspect
 from llmpod.apps.webserver.schemas.deployment_inspect import InspectDeploymentRequest
 from llmpod.core.exceptions import LLMPodValidationError
-from llmpod.apps.manager.deployment.models import DeploymentGpuAssignment
-from llmpod.models.gpu import Gpu
+from llmpod.apps.manager.deployment.models import DeploymentGpuAssignment, ModelDeployment
+from llmpod.apps.manager.nodes.models import Gpu
 from llmpod.models.model import Model
-from llmpod.models.model_deployment import ModelDeployment
 from llmpod.models.node import Node
 from tests.unit._fakes import FakeSession
 

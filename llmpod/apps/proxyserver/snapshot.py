@@ -43,54 +43,12 @@ class EngineTarget:
 
 async def engine_targets(db, endpoints) -> dict[int, EngineTarget]:
     """Batch-resolve the head shard of each serving replica, for both snapshot paths."""
-    from llmpod.models.instance import Instance
-    from llmpod.models.model_deployment_instance import ModelDeploymentInstance as Engine
-    from llmpod.models.node import Node
+    from llmpod.apps.manager.deployment.serving import resolve_serving_heads
 
-    local = [e for e in endpoints if e.deployment_id is not None]
-    replicas = {e.model_deployment_replica_id for e in local if e.model_deployment_replica_id}
-    heads = {}
-    if replicas:
-        rows = await db.execute(
-            select(Engine.replica_id, Instance.deployment_id, Instance.instance_id, Node.id, Node.network_mode)
-            .join_from(Engine, Instance, Instance.model_deployment_instance_id == Engine.instance_id)
-            .join(Node, Node.id == Instance.assigned_node)
-            .where(
-                Engine.replica_id.in_(replicas),
-                Engine.role.in_(("full", "decode")),
-                Instance.spec["node_rank"].as_integer() == 0,
-            )
-        )
-        for replica, deployment, instance, node, mode in rows:
-            key = (replica, deployment)
-            heads[key] = None if key in heads else (node, instance, mode)
-
-    # 四层拓扑引入前，端点直接记录 rank-0 实例。仅保留可确认归属的旧直连地址。
-    legacy = {}
-    legacy_ids = {e.instance_id for e in local if not e.model_deployment_replica_id and e.instance_id}
-    if legacy_ids:
-        rows = await db.execute(
-            select(Instance.instance_id, Instance.deployment_id, Instance.assigned_node)
-            .join(Node, Node.id == Instance.assigned_node)
-            .where(
-                Instance.instance_id.in_(legacy_ids),
-                Instance.model_deployment_instance_id.is_(None),
-                Instance.rank == 0,
-                Node.network_mode == "direct",
-            )
-        )
-        for instance, deployment, node in rows:
-            legacy[instance, deployment] = (node, instance, "direct")
-
-    result = {}
-    for e in local:
-        if e.model_deployment_replica_id:
-            head = heads.get((e.model_deployment_replica_id, e.deployment_id))
-        else:
-            head = legacy.get((e.instance_id, e.deployment_id))
-        if head:
-            result[e.id] = EngineTarget(*head, e.api_base, engine_health_path(e.engine_type))
-    return result
+    return {
+        endpoint.id: EngineTarget(*head, endpoint.api_base, engine_health_path(endpoint.engine_type))
+        for endpoint, head in await resolve_serving_heads(db, endpoints)
+    }
 
 
 @dataclass(frozen=True)

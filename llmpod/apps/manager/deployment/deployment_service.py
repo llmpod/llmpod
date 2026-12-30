@@ -57,16 +57,18 @@ from llmpod.config.enums import ModelSource
 from llmpod.core.exceptions import Conflict, ErrorCode, LLMPodError, LLMPodValidationError, NotFound
 from llmpod.apps.manager.deployment.engine import get_adapter
 from llmpod.apps.manager.deployment.resource_ledger import DEFAULT_GPU_MEMORY_UTILIZATION
-from llmpod.apps.manager.deployment.models import DeploymentGpuAssignment
-from llmpod.models.gpu import Gpu
-from llmpod.models.instance import Instance
+from llmpod.apps.manager.deployment.models import (
+    DeploymentGpuAssignment,
+    Instance,
+    ModelDeployment,
+    ModelDeploymentInstance,
+    ModelDeploymentReplica,
+    NodeModel,
+)
+from llmpod.apps.manager.nodes.models import Gpu
 from llmpod.models.model import Model
-from llmpod.models.model_deployment import ModelDeployment
-from llmpod.models.model_deployment_instance import ModelDeploymentInstance
-from llmpod.models.model_deployment_replica import ModelDeploymentReplica
 from llmpod.models.model_endpoint import ModelEndpoint
 from llmpod.models.node import Node
-from llmpod.models.node_model import NodeModel
 from llmpod.models.route import Route
 from llmpod.models.route_binding import RouteBinding
 from llmpod.apps.manager.deployment import deploy_log_service, deployment_projection

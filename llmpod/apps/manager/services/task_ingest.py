@@ -31,9 +31,8 @@ from llmpod.config.constants import (
     TaskStatus,
 )
 from llmpod.db import get_db_context
-from llmpod.models.instance import Instance
+from llmpod.apps.manager.deployment.models import Instance, ModelDeployment
 from llmpod.apps.manager.deployment import deploy_log_service, deployment_projection, deployment_service
-from llmpod.models.model_deployment import ModelDeployment
 from llmpod.apps.manager.tasks.task import Task
 from llmpod.apps.manager.tasks.task_event import TaskEvent
 from llmpod.tunnel.contract import ManagerTaskService

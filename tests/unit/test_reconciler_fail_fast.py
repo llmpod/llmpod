@@ -14,9 +14,7 @@ from llmpod.apps.manager.deployment import reconciler
 from llmpod.apps.manager.deployment.constants import DeploymentStatus
 from llmpod.apps.manager.deployment.task_ops import pull_resource_key
 from llmpod.core.exceptions import LLMPodValidationError, NotFound
-from llmpod.apps.manager.deployment.models import DeployLog
-from llmpod.models.instance import Instance
-from llmpod.models.model_deployment import ModelDeployment
+from llmpod.apps.manager.deployment.models import DeployLog, Instance, ModelDeployment
 from llmpod.apps.manager.tasks.task import Task
 
 

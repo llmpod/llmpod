@@ -24,12 +24,9 @@ from llmpod.apps.manager.deployment.reconciler import advance_deployment
 from llmpod.config.constants import TaskType
 from llmpod.apps.manager.deployment.resource_ledger import ResourceLedger
 from llmpod.models.model import Model
-from llmpod.models.model_deployment import ModelDeployment
-from llmpod.models.node_model import NodeModel
+from llmpod.apps.manager.deployment.models import DeploymentGpuAssignment, Instance, ModelDeployment, NodeModel
 from llmpod.models.node import Node
-from llmpod.models.gpu import Gpu
-from llmpod.models.instance import Instance
-from llmpod.apps.manager.deployment.models import DeploymentGpuAssignment
+from llmpod.apps.manager.nodes.models import Gpu
 from llmpod.models.model_endpoint import ModelEndpoint
 from llmpod.models.route import Route
 from llmpod.models.route_binding import RouteBinding
@@ -1116,8 +1113,7 @@ class TestDeployHandoff:
         """旧结构数据（四层化前的部署：有容器行、无副本/引擎行）重驱动 _plan 时补建
         两层行并回填容器挂载列——否则投影链查不到份、finalize 端点计划为空，部署
         重启后永远停在 creating。"""
-        from llmpod.models.model_deployment_instance import ModelDeploymentInstance
-        from llmpod.models.model_deployment_replica import ModelDeploymentReplica
+        from llmpod.apps.manager.deployment.models import ModelDeploymentInstance, ModelDeploymentReplica
 
         session, dep, hub = deployed_stack
         orch = get_orchestrator()
@@ -1156,8 +1152,7 @@ class TestDeployHandoff:
     async def test_restart_backfills_topology_rows_for_legacy_deployment(self, deployed_stack):
         """旧结构部署走 restart（不经过 _plan，phase 直落 PULL_IMAGE）也要补建两层行——
         否则 finalize 查不到份、端点计划为空，部署停在 finalizing 且零端点。"""
-        from llmpod.models.model_deployment_instance import ModelDeploymentInstance
-        from llmpod.models.model_deployment_replica import ModelDeploymentReplica
+        from llmpod.apps.manager.deployment.models import ModelDeploymentInstance, ModelDeploymentReplica
 
         session, dep, hub = deployed_stack
         orch = get_orchestrator()
@@ -1436,8 +1431,7 @@ class TestReconcilerAdvance:
     def _instance(self, session, dep, status="PENDING", spec_extra=None):
         """单副本单引擎四层预置：replica + engine(full) 行 + 容器行挂引擎。"""
         from llmpod.apps.manager.deployment.schemas import InstanceSpec
-        from llmpod.models.model_deployment_instance import ModelDeploymentInstance
-        from llmpod.models.model_deployment_replica import ModelDeploymentReplica
+        from llmpod.apps.manager.deployment.models import ModelDeploymentInstance, ModelDeploymentReplica
 
         engine_id = "eng-0001"
         session.preload(
@@ -2399,8 +2393,7 @@ class TestRecoveryStartup:
 
     async def test_recover_clears_staging_keeps_running(self, monkeypatch):
         from llmpod.apps.manager.deployment.recovery import recover_on_startup
-        from llmpod.models.model_deployment_instance import ModelDeploymentInstance
-        from llmpod.models.model_deployment_replica import ModelDeploymentReplica
+        from llmpod.apps.manager.deployment.models import ModelDeploymentInstance, ModelDeploymentReplica
 
         session = FakeSession()
         session.preload(Node(id="n1", cluster_id=1, hostname="h", ip="1.1.1.1", status="online"))

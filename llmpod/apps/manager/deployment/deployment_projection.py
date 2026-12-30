@@ -52,10 +52,12 @@ from llmpod.apps.manager.deployment.constants import (
     SERVING_ENGINE_ROLES,
 )
 from llmpod.config.constants import InstanceStatus, NodeStatus
-from llmpod.models.instance import Instance
-from llmpod.models.model_deployment import ModelDeployment
-from llmpod.models.model_deployment_instance import ModelDeploymentInstance
-from llmpod.models.model_deployment_replica import ModelDeploymentReplica
+from llmpod.apps.manager.deployment.models import (
+    Instance,
+    ModelDeployment,
+    ModelDeploymentInstance,
+    ModelDeploymentReplica,
+)
 from llmpod.models.model_endpoint import ModelEndpoint
 from llmpod.models.node import Node
 

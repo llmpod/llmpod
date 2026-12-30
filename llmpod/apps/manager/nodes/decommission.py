@@ -13,13 +13,10 @@ from llmpod.apps.manager.deployment.constants import DeploymentStatus, NodeModel
 from llmpod.config.constants import InstanceStatus
 from llmpod.config.enums import ModelSource
 from llmpod.core.exceptions import Conflict, NotFound
-from llmpod.models.gpu import Gpu
-from llmpod.models.instance import Instance
+from llmpod.apps.manager.nodes.models import Gpu, NodeUpgrade
+from llmpod.apps.manager.deployment.models import Instance, ModelDeployment, NodeModel
 from llmpod.models.model import Model
-from llmpod.models.model_deployment import ModelDeployment
 from llmpod.models.node import Node
-from llmpod.models.node_model import NodeModel
-from llmpod.apps.manager.nodes.models import NodeUpgrade
 from llmpod.apps.manager.tasks.task import Task
 from llmpod.tunnel.schemas.cleanup import NodeCleanup, NodeCleanupReport
 

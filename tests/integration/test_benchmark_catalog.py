@@ -4,14 +4,16 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from llmpod.apps.manager.deployment.models import DeploymentGpuAssignment
-from llmpod.models import (
-    Cluster,
-    Gpu,
-    Model,
+from llmpod.apps.manager.deployment.models import (
+    DeploymentGpuAssignment,
     ModelDeployment,
     ModelDeploymentInstance,
     ModelDeploymentReplica,
+)
+from llmpod.apps.manager.nodes.models import Gpu
+from llmpod.models import (
+    Cluster,
+    Model,
     ModelEndpoint,
     Node,
     Route,

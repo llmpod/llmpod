@@ -16,12 +16,9 @@ from llmpod.apps.manager.deployment.engine import get_adapter
 from llmpod.apps.manager.deployment.orchestrator import DeploymentOrchestrator
 from llmpod.apps.manager.deployment.schemas import InstanceSpec
 from llmpod.core.exceptions import Conflict, LLMPodValidationError
-from llmpod.apps.manager.deployment.models import DeploymentGpuAssignment
-from llmpod.models.gpu import Gpu
-from llmpod.models.instance import Instance
+from llmpod.apps.manager.deployment.models import DeploymentGpuAssignment, Instance, ModelDeployment, NodeModel
+from llmpod.apps.manager.nodes.models import Gpu
 from llmpod.models.model import Model
-from llmpod.models.model_deployment import ModelDeployment
-from llmpod.models.node_model import NodeModel
 from llmpod.models.node import Node
 from tests.unit._fakes import _where_conditions
 
@@ -587,7 +584,7 @@ class TestRestart:
         按新 cycle 重建并真实拉起容器。
         """
         from llmpod.apps.manager.tasks.task import Task
-        from llmpod.models.model_deployment_replica import ModelDeploymentReplica
+        from llmpod.apps.manager.deployment.models import ModelDeploymentReplica
 
         session = patched_db
         _seed(session)
@@ -618,7 +615,7 @@ class TestRestart:
         也不计失败链），前者让 STOP task 的 attempt 每轮 restart 归零、语义清晰。
         """
         from llmpod.apps.manager.tasks.task import Task
-        from llmpod.models.model_deployment_replica import ModelDeploymentReplica
+        from llmpod.apps.manager.deployment.models import ModelDeploymentReplica
 
         session = patched_db
         _seed(session)

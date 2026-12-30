@@ -772,18 +772,9 @@ async def _token_dim_names(db: AsyncSession, dim: str, dim_keys: list) -> dict:
             keys = list((await db.execute(select(ApiKey).where(ApiKey.id.in_(list(raw_keys))))).scalars())
             return {k.id: k.name for k in keys}
         if dim == "deployment":
-            from llmpod.models import ModelDeployment
+            from llmpod.apps.manager.deployment.queries import deployment_names
 
-            deps = list(
-                (
-                    await db.execute(
-                        select(ModelDeployment.deployment_id, ModelDeployment.name).where(
-                            ModelDeployment.deployment_id.in_(list(raw_keys))
-                        )
-                    )
-                ).all()
-            )
-            return {d.deployment_id: d.name for d in deps}
+            return await deployment_names(db, raw_keys)
     except Exception:
         return {}  # 名称解析失败退回原始 key，不影响数值
     return {}

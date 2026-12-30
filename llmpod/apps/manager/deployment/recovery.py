@@ -27,8 +27,8 @@ from llmpod.config.constants import GpuStatus, NodeStatus
 
 from llmpod.db import get_db_context
 from llmpod.models.node import Node
-from llmpod.models.gpu import Gpu
-from llmpod.models.model_deployment import ModelDeployment
+from llmpod.apps.manager.nodes.models import Gpu
+from llmpod.apps.manager.deployment.models import ModelDeployment
 from llmpod.apps.manager.deployment import deployment_service
 
 log = logging.getLogger("llmpod.apps.manager.deployment.recovery")

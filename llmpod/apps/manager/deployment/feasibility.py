@@ -49,7 +49,7 @@ from llmpod.apps.manager.deployment.resource import MemoryEstimate
 from llmpod.apps.manager.deployment.resource_ledger import DEFAULT_GPU_MEMORY_UTILIZATION as VRAM_UTILIZATION
 from llmpod.utils.hardware import is_unified_memory_gpu
 from llmpod.models.cluster import Cluster
-from llmpod.models.gpu import Gpu
+from llmpod.apps.manager.nodes.models import Gpu
 from llmpod.models.node import Node
 
 log = logging.getLogger("llmpod.apps.manager.deployment.feasibility")

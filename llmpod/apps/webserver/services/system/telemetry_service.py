@@ -50,15 +50,13 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 import llmpod
+from llmpod.apps.manager.deployment import queries as deployment_queries
+from llmpod.apps.manager.nodes.gpu_inventory import gpu_capacity
 from llmpod.config.settings import settings
 from llmpod.utils.taskwatch import BackgroundTaskManager
 from llmpod.models.api_key import ApiKey
 from llmpod.models.cluster import Cluster
-from llmpod.models.gpu import Gpu
-from llmpod.models.instance import Instance
 from llmpod.models.model import Model
-from llmpod.models.model_deployment import ModelDeployment
-from llmpod.models.model_deployment_replica import ModelDeploymentReplica
 from llmpod.models.model_endpoint import ModelEndpoint
 from llmpod.models.node import Node
 from llmpod.models.route import Route
@@ -228,13 +226,7 @@ async def collect_scale(db: AsyncSession) -> TelemetryScale:
     """规模：集群/节点计数 + 显卡按型号分组与显存合计。"""
     cluster_count = (await db.execute(select(func.count(Cluster.id)))).scalar()
     node_count = (await db.execute(select(func.count(Node.id)))).scalar()
-    # GPU 行数是单机规模（几十~几百），平铺拉回 Python 侧分组 + 累加
-    gpu_rows = (await db.execute(select(Gpu.name, Gpu.total_vram_gb))).all()
-    gpu_by_model: dict[str, int] = {}
-    vram_total_gb = 0.0
-    for name, vram in gpu_rows:
-        gpu_by_model[name] = gpu_by_model.get(name, 0) + 1
-        vram_total_gb += float(vram or 0)
+    gpu_by_model, vram_total_gb = await gpu_capacity(db)
     return TelemetryScale(
         cluster_count=int(cluster_count or 0),
         node_count=int(node_count or 0),
@@ -243,15 +235,9 @@ async def collect_scale(db: AsyncSession) -> TelemetryScale:
     )
 
 
-async def _deployed_model_ids(db: AsyncSession) -> set[int]:
-    """有部署的 model_id 集合。"""
-    rows = (await db.execute(select(ModelDeployment.model_id))).scalars()
-    return {int(model_id) for model_id in rows}
-
-
 async def collect_models(db: AsyncSession) -> list[TelemetryModelEntry]:
     """模型结构标识清单（逐行显式构造；Model.name 永不进 payload）。"""
-    deployed_ids = await _deployed_model_ids(db)
+    deployed_ids = await deployment_queries.deployed_model_ids(db)
     models = (await db.execute(select(Model))).scalars()
     entries: list[TelemetryModelEntry] = []
     for m in models:
@@ -268,34 +254,9 @@ async def collect_models(db: AsyncSession) -> list[TelemetryModelEntry]:
     return entries
 
 
-async def collect_engines(db: AsyncSession) -> dict[str, int]:
-    """引擎 → 部署行数（平铺拉回 Python 侧分组）。"""
-    rows = (await db.execute(select(ModelDeployment.engine))).scalars()
-    engines: dict[str, int] = {}
-    for engine in rows:
-        engines[engine] = engines.get(engine, 0) + 1
-    return engines
-
-
 async def collect_features(db: AsyncSession, deployment_count: int) -> TelemetryFeatures:
     """特性计数。deployment_count 由 engines 合计传入（一次扫描两用）。"""
-    replica_rows = (await db.execute(select(ModelDeploymentReplica.deployment_id))).scalars()
-    replicas_per_deployment: dict[str, int] = {}
-    for deployment_id in replica_rows:
-        replicas_per_deployment[deployment_id] = replicas_per_deployment.get(deployment_id, 0) + 1
-    multi_replica_count = 0
-    for n in replicas_per_deployment.values():
-        if n >= 2:
-            multi_replica_count += 1
-
-    # CPU 形态部署数：纯 CPU 部署不落 GPU 分配行（DeploymentGpuAssignment 只写
-    # nvidia/cann），形态标记在 Instance.spec 的 gpu_arch=="cpu"（同一部署多实例只计一次）
-    instance_rows = (await db.execute(select(Instance.deployment_id, Instance.spec))).all()
-    cpu_deployments = set()
-    for deployment_id, spec in instance_rows:
-        if deployment_id is not None and isinstance(spec, dict) and spec.get("gpu_arch") == "cpu":
-            cpu_deployments.add(deployment_id)
-    cpu_offload_count = len(cpu_deployments)
+    multi_replica_count, cpu_offload_count = await deployment_queries.count_deployment_features(db)
 
     route_count = (await db.execute(select(func.count(Route.id)))).scalar()
     api_key_count = (await db.execute(select(func.count(ApiKey.id)))).scalar()
@@ -312,7 +273,7 @@ async def collect_features(db: AsyncSession, deployment_count: int) -> Telemetry
 
 async def build_payload(db: AsyncSession, state: TelemetryInstanceState, reported_at: datetime) -> TelemetryPayload:
     """编排全部采集段为一份遥测数据。reported_at 由调用方传实例本地时间。"""
-    engines = await collect_engines(db)
+    engines = await deployment_queries.count_by_engine(db)
     return TelemetryPayload(
         instance_id=state.instance_id,
         version=llmpod.__version__,

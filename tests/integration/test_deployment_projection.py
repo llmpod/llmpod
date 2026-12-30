@@ -12,11 +12,13 @@ from __future__ import annotations
 from llmpod.apps.manager.deployment.engine import get_adapter
 from llmpod.apps.manager.deployment.orchestrator import get_orchestrator
 from llmpod.apps.manager.deployment.schemas import InstanceSpec
-from llmpod.models.instance import Instance
+from llmpod.apps.manager.deployment.models import (
+    Instance,
+    ModelDeployment,
+    ModelDeploymentInstance,
+    ModelDeploymentReplica,
+)
 from llmpod.models.model import Model
-from llmpod.models.model_deployment import ModelDeployment
-from llmpod.models.model_deployment_instance import ModelDeploymentInstance
-from llmpod.models.model_deployment_replica import ModelDeploymentReplica
 from llmpod.models.model_endpoint import ModelEndpoint
 from llmpod.models.node import Node
 from llmpod.models.route_binding import RouteBinding

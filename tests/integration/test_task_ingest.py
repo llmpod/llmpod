@@ -13,10 +13,7 @@ from _fakes import FakeSession
 import llmpod.apps.manager.dispatch as dispatch_mod
 from llmpod.apps.manager.services import task_ingest as ti_mod
 from llmpod.apps.manager.services.task_ingest import ManagerTaskServiceImpl
-from llmpod.models.instance import Instance
-from llmpod.models.model_deployment import ModelDeployment
-from llmpod.apps.manager.deployment.models import DeployLog
-from llmpod.models.node_model import NodeModel
+from llmpod.apps.manager.deployment.models import DeployLog, Instance, ModelDeployment, NodeModel
 from llmpod.apps.manager.tasks.task import Task
 from llmpod.apps.manager.tasks.task_event import TaskEvent
 from llmpod.tunnel.schemas import InstanceStatusPayload, TaskEventPayload, TaskState

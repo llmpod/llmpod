@@ -47,10 +47,8 @@ from llmpod.config.settings import settings
 from llmpod.core.advertise import manager_http_origin
 from llmpod.core.exceptions import LLMPodError, LLMPodValidationError, NotFound
 from llmpod.db import get_db_context
-from llmpod.models.instance import Instance
+from llmpod.apps.manager.deployment.models import Instance, ModelDeployment, NodeModel
 from llmpod.models.model import Model
-from llmpod.models.model_deployment import ModelDeployment
-from llmpod.models.node_model import NodeModel
 from llmpod.apps.manager.tasks.task import Task
 from llmpod.tunnel.schemas import EnsureModelPayload, TaskPayload
 from llmpod.utils.ids import generate_uuid

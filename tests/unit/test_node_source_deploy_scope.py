@@ -20,10 +20,10 @@ from llmpod.apps.webserver.auth.deps import get_current_user
 from llmpod.apps.webserver.auth.session import SessionData
 from llmpod.core.exceptions import Conflict, LLMPodValidationError
 from llmpod.db import get_db
-from llmpod.models.gpu import Gpu
+from llmpod.apps.manager.nodes.models import Gpu
 from llmpod.models.model import Model
 from llmpod.models.node import Node
-from llmpod.models.node_model import NodeModel
+from llmpod.apps.manager.deployment.models import NodeModel
 from llmpod.apps.manager.deployment import deployment_service
 
 

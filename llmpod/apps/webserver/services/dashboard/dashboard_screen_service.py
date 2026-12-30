@@ -19,10 +19,11 @@ from llmpod.apps.manager.deployment.constants import (
     DeploymentStatus,
     LogLevel,
 )
-from llmpod.config.constants import GpuStatus, NodeStatus
+from llmpod.config.constants import NodeStatus
 from llmpod.apps.manager.deployment.models import DeployLog
-from llmpod.models import AuditLog, Cluster, ModelDeployment
-from llmpod.models.gpu import Gpu
+from llmpod.apps.manager.deployment import queries as deployment_queries
+from llmpod.models import AuditLog, Cluster
+from llmpod.apps.manager.nodes.gpu_inventory import count_gpus_by_node
 from llmpod.models.node import Node
 from llmpod.apps.webserver.services.dashboard import metric_query_service
 from llmpod.apps.manager.nodes.runtime import node_gpu_summaries
@@ -94,15 +95,7 @@ async def service_panel(db: AsyncSession) -> dict:
             ).group_by(Node.cluster_id)
         )
     ).all()
-    gpu_rows = (
-        await db.execute(
-            select(
-                Gpu.node_id,
-                func.count(Gpu.id),
-                func.count(Gpu.id).filter(Gpu.status == GpuStatus.ONLINE),
-            ).group_by(Gpu.node_id)
-        )
-    ).all()
+    gpu_rows = await count_gpus_by_node(db)
 
     return {
         "online_nodes": sum(online for _, _, online in node_rows),
@@ -174,28 +167,15 @@ async def _cluster_pools(db: AsyncSession, node_rows, gpu_rows) -> list[dict]:
 
 async def _deploy_counts(db: AsyncSession) -> dict:
     """部署状态计数（deleting 为瞬态、launching 为历史遗留，均不展示）。"""
-    counts = {s: 0 for s in _DEPLOY_COUNT_STATUSES}
-    for status, n in (
-        await db.execute(
-            select(ModelDeployment.status, func.count(ModelDeployment.deployment_id)).group_by(ModelDeployment.status)
-        )
-    ).all():
-        if status in counts:
-            counts[status] = n
-    return counts
+    counts = await deployment_queries.count_by_status(db)
+    return {s: counts.get(s, 0) for s in _DEPLOY_COUNT_STATUSES}
 
 
 async def _recent_deployments(db: AsyncSession) -> list[dict]:
     """最近部署（按更新时间倒序 top N）。"""
     return [
         {"id": deployment_id, "name": name, "status": status}
-        for deployment_id, name, status in (
-            await db.execute(
-                select(ModelDeployment.deployment_id, ModelDeployment.name, ModelDeployment.status)
-                .order_by(ModelDeployment.updated_at.desc())
-                .limit(_RECENT_DEPLOYMENTS)
-            )
-        ).all()
+        for deployment_id, name, status in await deployment_queries.recent_deployments(db, _RECENT_DEPLOYMENTS)
     ]
 
 
@@ -266,19 +246,7 @@ async def _deploy_events(db: AsyncSession) -> list[tuple[datetime, dict]]:
     ).all()
 
     # 部署名上下文（一次性回查，缺名回退短 ID）
-    names: dict[str, str] = {}
-    dep_ids = {r.deployment_id for r in rows}
-    if dep_ids:
-        names = {
-            deployment_id: name
-            for deployment_id, name in (
-                await db.execute(
-                    select(ModelDeployment.deployment_id, ModelDeployment.name).where(
-                        ModelDeployment.deployment_id.in_(dep_ids)
-                    )
-                )
-            ).all()
-        }
+    names = await deployment_queries.deployment_names(db, {r.deployment_id for r in rows})
 
     items: list[tuple[datetime, dict]] = []
     for r in rows:

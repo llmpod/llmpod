@@ -23,12 +23,10 @@ from llmpod.config.constants import InstanceStatus, NodeStatus
 from llmpod.core.exceptions import ErrorCode
 from llmpod.tunnel.schemas.cleanup import NodeCleanupReport, UninstallAck
 from llmpod.db import get_db
-from llmpod.models.gpu import Gpu
-from llmpod.models.instance import Instance
+from llmpod.apps.manager.nodes.models import Gpu
+from llmpod.apps.manager.deployment.models import Instance, ModelDeployment, NodeModel
 from llmpod.models.node import Node
-from llmpod.models.model_deployment import ModelDeployment
 from llmpod.models.model import Model
-from llmpod.models.node_model import NodeModel
 from llmpod.apps.manager.tasks.task import Task
 
 _admin = admin_session()
@@ -500,7 +498,7 @@ class TestForceRemove:
         """离线节点 + 运行中实例：不看实例状态直接删，连带级联删部署（正常注销此时 409）。"""
         from llmpod.apps.manager import dispatch
         from llmpod.apps.manager.deployment import deployment_service
-        from llmpod.models.node_model import NodeModel
+        from llmpod.apps.manager.deployment.models import NodeModel
         from llmpod.apps.manager.tasks.task import Task
 
         monkeypatch.setattr(dispatch, "node_online", lambda nid: False)

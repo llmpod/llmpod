@@ -15,7 +15,7 @@ from httpx import AsyncClient
 from llmpod.app import app
 from llmpod.db import get_db
 from llmpod.models.model import Model
-from llmpod.models.model_deployment import ModelDeployment
+from llmpod.apps.manager.deployment.models import ModelDeployment
 
 TS = datetime(2026, 1, 1, tzinfo=timezone.utc)
 

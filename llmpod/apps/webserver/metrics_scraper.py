@@ -612,25 +612,14 @@ class MetricsScraper:
         查询失败返回 None（调用方据此保留旧 target 集），成功返回 dict（可为
         空 = 部署全停，此时一并清快照——面板应显示缺失而非旧值）。
         """
-        from sqlalchemy import select
-
-        from llmpod.models import Instance, ModelDeployment, Node
+        from llmpod.apps.manager.deployment.queries import load_metric_instances
 
         out: dict[str, _EngineTarget] = {}
         try:
             from llmpod.db import get_db_context
 
             async with get_db_context() as db:
-                rows = list(
-                    (
-                        await db.execute(
-                            select(Instance, Node.ip, ModelDeployment.engine, Node.network_mode)
-                            .join(Node, Node.id == Instance.assigned_node)
-                            .join(ModelDeployment, ModelDeployment.deployment_id == Instance.deployment_id)
-                            .where(Instance.status.in_(("RUNNING", "READY")))
-                        )
-                    ).all()
-                )
+                rows = await load_metric_instances(db)
         except Exception:
             log.exception("engine targets discovery failed")
             # 异常路径返回 None：调用方保留旧 target 集，快照不动——一次 DB

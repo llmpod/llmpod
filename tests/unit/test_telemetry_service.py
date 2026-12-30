@@ -16,12 +16,12 @@ import httpx
 import pytest
 
 import llmpod
-from llmpod.services import telemetry_service as svc
-from llmpod.services.telemetry_service import (
+from llmpod.apps.manager.deployment.queries import count_by_engine
+from llmpod.apps.webserver.services.system import telemetry_service as svc
+from llmpod.apps.webserver.services.system.telemetry_service import (
     TELEMETRY_CONFIG_KEY,
     TelemetryModelEntry,
     TelemetryPayload,
-    collect_engines,
     collect_features,
     collect_models,
     collect_scale,
@@ -92,7 +92,7 @@ def _stub_model(model_id, **overrides):
 
 
 def _stub_deployment(deployment_id, model_id, engine="vllm", status="running"):
-    from llmpod.models.model_deployment import ModelDeployment
+    from llmpod.apps.manager.deployment.models import ModelDeployment
 
     return ModelDeployment(
         deployment_id=deployment_id,
@@ -166,7 +166,7 @@ class TestCollectModels:
 
 class TestCollectScale:
     async def test_grouping_and_vram_sum(self, fake_db):
-        from llmpod.models.gpu import Gpu
+        from llmpod.apps.manager.nodes.models import Gpu
 
         for i, (name, vram) in enumerate(
             [("NVIDIA A100-SXM4-80GB", 80.0), ("NVIDIA A100-SXM4-80GB", 80.0), ("310P3", 24.0)]
@@ -201,7 +201,7 @@ class TestCollectScale:
 class TestCollectEnginesFeatures:
     async def test_grouping_and_counts(self, fake_db):
         from llmpod.models.api_key import ApiKey
-        from llmpod.models.model_deployment_replica import ModelDeploymentReplica
+        from llmpod.apps.manager.deployment.models import ModelDeploymentReplica
         from llmpod.models.model_endpoint import ModelEndpoint
         from llmpod.models.route import Route
 
@@ -213,7 +213,7 @@ class TestCollectEnginesFeatures:
         fake_db.preload(ModelDeploymentReplica(replica_id="r-2", deployment_id="dep-1", seq=2, status="serving"))
         fake_db.preload(ModelDeploymentReplica(replica_id="r-3", deployment_id="dep-3", seq=1, status="serving"))
 
-        engines = await collect_engines(fake_db)
+        engines = await count_by_engine(fake_db)
         assert engines == {"vllm": 2, "llamacpp": 1}
 
         fake_db.preload(Route(id=1, name="route-1", model_type="llm"))
@@ -231,7 +231,7 @@ class TestCollectEnginesFeatures:
 
     async def test_cpu_offload_distinct_deployments(self, fake_db):
         """纯 CPU 部署不落 GPU 分配行，形态标记在 Instance.spec 的 gpu_arch=="cpu"。"""
-        from llmpod.models.instance import Instance
+        from llmpod.apps.manager.deployment.models import Instance
 
         # dep-1 纯 CPU（两实例只计一次）；dep-2 GPU 部署；dep-3 CPU 但无部署实例列
         for i, deployment_id in enumerate(("dep-1", "dep-1", "dep-2")):

@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from llmpod.apps.manager.deployment.deployment_projection import reproject_after_node_transition
 from llmpod.config.constants import GpuStatus, NodeStatus
-from llmpod.models.gpu import Gpu
+from llmpod.apps.manager.nodes.models import Gpu
 from llmpod.models.node import Node
 from llmpod.tunnel.schemas.system import GpuInfo, NodeReport
 from llmpod.utils import now_utc

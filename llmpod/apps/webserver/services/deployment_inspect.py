@@ -93,7 +93,7 @@ from llmpod.config.enums import ModelSource
 from llmpod.config.settings import settings
 from llmpod.core.exceptions import LLMPodValidationError, NotFound
 from llmpod.models.cluster import Cluster
-from llmpod.models.gpu import Gpu
+from llmpod.apps.manager.nodes.gpu_inventory import gpus_for_nodes
 from llmpod.models.model import Model
 from llmpod.models.node import Node
 
@@ -364,9 +364,7 @@ async def _pick_cluster(db: AsyncSession, c: InspectState) -> None:
             continue
         node_cpu_archs = {n.id: (n.cpu_arch or "") for n in node_rows}
         nids = [n.id for n in node_rows]
-        gpu_rows = list(
-            (await db.execute(select(Gpu).where(Gpu.node_id.in_(nids), Gpu.status == GpuStatus.ONLINE))).scalars()
-        )
+        gpu_rows = await gpus_for_nodes(db, nids, online_only=True)
         if not gpu_rows:
             continue
         blocked = await ascend_deployment_service.unverified_devices(db, gpu_rows)
@@ -525,7 +523,7 @@ async def _load_gpu_pool(db: AsyncSession, c: InspectState) -> None:
     # 不按 Gpu.status 过滤：离线/stale 卡也要返回（前端灰化展示）；节点仍限在线
     node_cpu_archs = {n.id: (n.cpu_arch or "") for n in c.node_rows}
     raw: list[ClusterGpuInfo] = []
-    gpu_rows = list((await db.execute(select(Gpu).where(Gpu.node_id.in_(nids)))).scalars())
+    gpu_rows = await gpus_for_nodes(db, nids, online_only=False)
     blocked = await ascend_deployment_service.unverified_devices(db, gpu_rows)
     for g in gpu_rows:
         used = c.realtime.get(g.uuid, 0.0)

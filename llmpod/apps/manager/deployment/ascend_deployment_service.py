@@ -7,9 +7,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import load_only
 
 from llmpod.config.constants import GpuStatus
-from llmpod.apps.manager.deployment.models import DeploymentGpuAssignment
-from llmpod.models.gpu import Gpu
-from llmpod.models.instance import Instance
+from llmpod.apps.manager.deployment.models import DeploymentGpuAssignment, Instance
+from llmpod.apps.manager.nodes.models import Gpu
 
 
 async def unverified_devices(db: AsyncSession, gpus: list[Gpu]) -> set[str]:

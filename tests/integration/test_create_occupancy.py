@@ -17,10 +17,9 @@ from _fakes import admin_session
 
 from llmpod.apps.webserver.auth.deps import get_current_user, get_db
 from llmpod.apps.webserver.auth.session import SessionData
-from llmpod.apps.manager.deployment.models import DeploymentGpuAssignment
-from llmpod.models.gpu import Gpu
+from llmpod.apps.manager.deployment.models import DeploymentGpuAssignment, ModelDeployment
+from llmpod.apps.manager.nodes.models import Gpu
 from llmpod.models.model import Model
-from llmpod.models.model_deployment import ModelDeployment
 
 
 def _admin_user() -> SessionData:

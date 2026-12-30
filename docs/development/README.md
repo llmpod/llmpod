@@ -155,3 +155,4 @@ llmpod/
 
 - 容器名称和标签由 Manager 写入、Node 识别，双方遵守 [Docker 命名契约](../../llmpod/core/docker_naming.py)。[崩溃日志摘要](../../llmpod/apps/manager/deployment/crashlog.py)服务于 Manager 的部署恢复流程，随该流程维护。
 - [Manager 的模型来源探测器](../../llmpod/apps/manager/model_source/)负责识别来源和推断模型信息，[Node 执行器](../../llmpod/apps/node/executors/)负责下载与落盘。双方共用 [ModelScope 仓库解析与清单查询](../../llmpod/utils/model_files/modelscope.py)和 [Safetensors 文件头读取](../../llmpod/utils/model_files/safetensors_meta.py)工具。
+- [部署模型](../../llmpod/apps/manager/deployment/models/)与 [GPU 资产模型](../../llmpod/apps/manager/nodes/models/)由 Manager 维护。管理端通过 [部署查询](../../llmpod/apps/manager/deployment/queries.py)和 [GPU 查询](../../llmpod/apps/manager/nodes/gpu_inventory.py)获取统计，推理网关通过[主分片查询](../../llmpod/apps/manager/deployment/serving.py)定位本地端点。

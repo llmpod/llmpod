@@ -18,7 +18,7 @@ from llmpod.apps.webserver.auth.deps import get_current_user
 from llmpod.db import get_db
 from llmpod.models.model import Model
 from llmpod.models.node import Node
-from llmpod.models.node_model import NodeModel
+from llmpod.apps.manager.deployment.models import NodeModel
 from llmpod.tunnel.schemas import ModelDirEntry, ModelDirProbe
 
 

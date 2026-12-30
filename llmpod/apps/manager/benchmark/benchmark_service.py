@@ -38,14 +38,16 @@ from llmpod.apps.manager.benchmark.session import MESSAGE_OVERHEAD_TOKENS
 from llmpod.config.enums import ModelType
 from llmpod.config.settings import settings
 from llmpod.core.exceptions import Conflict, LLMPodValidationError, NotFound
-from llmpod.apps.manager.deployment.models import DeploymentGpuAssignment
-from llmpod.models import (
-    Cluster,
-    Gpu,
-    Model,
+from llmpod.apps.manager.deployment.models import (
+    DeploymentGpuAssignment,
     ModelDeployment,
     ModelDeploymentInstance,
     ModelDeploymentReplica,
+)
+from llmpod.apps.manager.nodes.models import Gpu
+from llmpod.models import (
+    Cluster,
+    Model,
     ModelEndpoint,
     Node,
     Route,

@@ -25,12 +25,15 @@ from llmpod.apps.manager.deployment.constants import (
 )
 from llmpod.apps.manager.deployment.resource_ledger import ReservationMove
 from llmpod.apps.manager.deployment.schemas import GpuCandidate
-from llmpod.apps.manager.deployment.models import DeployLog, DeploymentGpuAssignment
-from llmpod.models.instance import Instance
+from llmpod.apps.manager.deployment.models import (
+    DeployLog,
+    DeploymentGpuAssignment,
+    Instance,
+    ModelDeployment,
+    ModelDeploymentInstance,
+    ModelDeploymentReplica,
+)
 from llmpod.models.model import Model
-from llmpod.models.model_deployment import ModelDeployment
-from llmpod.models.model_deployment_instance import ModelDeploymentInstance
-from llmpod.models.model_deployment_replica import ModelDeploymentReplica
 from llmpod.models.model_endpoint import ModelEndpoint
 from llmpod.models.node import Node
 from llmpod.models.route_binding import RouteBinding
@@ -159,7 +162,7 @@ def scale_stack(monkeypatch):
     session = FakeSession()
     dep, model = _mk_stack(session, copies=2)
     # staging 秒过：模型已 present（不打真实 placement ensure_present）
-    from llmpod.models.node_model import NodeModel
+    from llmpod.apps.manager.deployment.models import NodeModel
 
     session.preload(
         NodeModel(
@@ -443,7 +446,7 @@ class TestNodeSourceScale:
 
     async def test_preview_rejects_when_copy_not_present(self, scale_stack, monkeypatch):
         """副本行被删除（没有任何节点持有副本）→ 预览当场拒绝，不给会失败的扩容建议。"""
-        from llmpod.models.node_model import NodeModel
+        from llmpod.apps.manager.deployment.models import NodeModel
 
         session, dep, model = self._make_node_source(scale_stack, monkeypatch)
         session._store[NodeModel].pop((1, "n1"))
@@ -452,7 +455,7 @@ class TestNodeSourceScale:
 
     async def test_request_scale_up_rejects_when_copy_not_present(self, scale_stack, monkeypatch):
         """扩容受理期副本校验：拒绝且不落意图（缩容不受此限，见下一例）。"""
-        from llmpod.models.node_model import NodeModel
+        from llmpod.apps.manager.deployment.models import NodeModel
 
         session, dep, model = self._make_node_source(scale_stack, monkeypatch)
         session._store[NodeModel].pop((1, "n1"))
@@ -463,7 +466,7 @@ class TestNodeSourceScale:
 
     async def test_request_scale_down_allowed_without_present_copy(self, scale_stack, monkeypatch):
         """缩容只是摘份、不新落位：副本缺失不影响受理（不受扩容的副本校验限制）。"""
-        from llmpod.models.node_model import NodeModel
+        from llmpod.apps.manager.deployment.models import NodeModel
 
         session, dep, model = self._make_node_source(scale_stack, monkeypatch)
         session._store[NodeModel].pop((1, "n1"))
@@ -771,7 +774,7 @@ class TestScaleUpStagingWriteback:
         回报里——不回写 mmproj 会让新份的 ``--mmproj`` 指向容器里打不开的路径。
         """
         session, dep, model = scale_stack
-        from llmpod.models.node_model import NodeModel
+        from llmpod.apps.manager.deployment.models import NodeModel
 
         model.mmproj_file = "mmproj-F16.gguf"
         nm = session._store[NodeModel][(1, "n1")]
@@ -790,7 +793,7 @@ class TestScaleUpStagingWriteback:
     async def test_none_model_path_does_not_clobber(self, scale_stack, monkeypatch):
         """节点回报 model_path 为空 → 保留预估路径（不动 spec），不写出 ``--model None``。"""
         session, dep, model = scale_stack
-        from llmpod.models.node_model import NodeModel
+        from llmpod.apps.manager.deployment.models import NodeModel
 
         model.mmproj_file = "mmproj-F16.gguf"
         nm = session._store[NodeModel][(1, "n1")]

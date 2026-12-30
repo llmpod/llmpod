@@ -15,7 +15,7 @@ from llmpod.apps.webserver.routes.admin import deployment as route_mod
 from llmpod.apps.webserver.services import deployment_inspect as inspect_svc
 from llmpod.apps.webserver.schemas.deployment_inspect import InspectDeploymentRequest
 from llmpod.config.constants import GpuStatus
-from llmpod.models.gpu import Gpu
+from llmpod.apps.manager.nodes.models import Gpu
 from llmpod.models.model import Model
 from llmpod.models.node import Node
 from tests.unit._fakes import FakeSession

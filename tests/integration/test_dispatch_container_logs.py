@@ -10,8 +10,7 @@ from __future__ import annotations
 
 import pytest
 
-from llmpod.models.instance import Instance
-from llmpod.models.model_deployment import ModelDeployment
+from llmpod.apps.manager.deployment.models import Instance, ModelDeployment
 from _fakes import FakeSession
 
 

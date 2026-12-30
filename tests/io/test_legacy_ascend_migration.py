@@ -7,9 +7,9 @@ from alembic.script import ScriptDirectory
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from llmpod.apps.manager.deployment.models import DeploymentGpuAssignment
+from llmpod.apps.manager.deployment.models import DeploymentGpuAssignment, Instance, ModelDeployment
 from llmpod.apps.manager.tasks.task import Task
-from llmpod.models import Base, Instance, ModelDeployment, Node
+from llmpod.models import Base, Node
 from scripts.init_db import _alembic_config
 
 pytestmark = pytest.mark.postgres

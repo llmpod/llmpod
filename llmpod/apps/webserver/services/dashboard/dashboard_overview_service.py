@@ -18,10 +18,10 @@ from datetime import datetime, timedelta
 from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from llmpod.apps.manager.deployment.constants import DeploymentStatus
+from llmpod.apps.manager.deployment.queries import online_model_counts
 from llmpod.config.constants import PLATFORM_TENANT_ID
 from llmpod.apps.webserver.models.metric_rollup import MetricRollup
-from llmpod.models import Instance, ModelDeployment, Tenant
+from llmpod.models import Tenant
 from llmpod.apps.webserver.services.dashboard import dashboard_screen_service as screen_svc
 from llmpod.apps.webserver.services.dashboard import metric_query_service as mq
 from llmpod.apps.webserver.services.dashboard.dashboard_realtime_service import _delta_pct
@@ -237,24 +237,7 @@ async def _new_tenants(db: AsyncSession, today_from: datetime) -> dict:
 
 async def _online_model_replicas(db: AsyncSession) -> dict:
     """RUNNING 部署覆盖的模型数 + 活跃实例数与引擎分布（部署表 join 实例表）。"""
-    online_models = (
-        await db.execute(
-            select(func.count(func.distinct(ModelDeployment.model_id))).where(
-                ModelDeployment.status == DeploymentStatus.RUNNING
-            )
-        )
-    ).scalar()
-    engine_instance_count = {
-        engine: int(n or 0)
-        for engine, n in (
-            await db.execute(
-                select(ModelDeployment.engine, func.count(Instance.instance_id))
-                .join(Instance, Instance.deployment_id == ModelDeployment.deployment_id)
-                .where(Instance.status.in_(("RUNNING", "READY", "STARTING")))
-                .group_by(ModelDeployment.engine)
-            )
-        ).all()
-    }
+    online_models, engine_instance_count = await online_model_counts(db)
     return {
         "online_models": int(online_models or 0),
         "replicas": sum(engine_instance_count.values()),

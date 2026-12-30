@@ -10,7 +10,7 @@ from llmpod.apps.manager import dispatch
 from llmpod.apps.manager.deployment import reconciler
 from llmpod.apps.manager.deployment.task_ops import instance_start_key
 from llmpod.config.constants import InstanceStatus, TaskStatus
-from llmpod.models.instance import Instance
+from llmpod.apps.manager.deployment.models import Instance
 from llmpod.apps.manager.tasks.task import Task
 
 

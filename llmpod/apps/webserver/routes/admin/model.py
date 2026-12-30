@@ -11,17 +11,16 @@ import os
 import re
 import shutil
 import uuid
-from collections import Counter
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, File, Path as PathParam, Query, UploadFile
 from pydantic import BaseModel, Field
-from sqlalchemy import delete, select, func
+from sqlalchemy import select, func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from llmpod.apps.manager.deployment import model_copies
 from llmpod.apps.manager.deployment.feasibility import FeasibilityReport, assess_feasibility
 from llmpod.apps.manager.deployment.placement import manager_source_dir, validate_manager_source
 from llmpod.apps.manager.model_source import ModelFiles, get_inspector
@@ -34,14 +33,10 @@ from llmpod.apps.webserver.schemas.response import PaginatedResponse
 from llmpod.apps.webserver.schemas.out_models import ModelListItemOut, ModelNodeCopyOut, ModelOut
 from llmpod.config.enums import ModelSource, ModelType
 from llmpod.config.settings import settings
-from llmpod.core.exceptions import Conflict, LLMPodError, LLMPodValidationError, NotFound
+from llmpod.core.exceptions import Conflict, LLMPodValidationError, NotFound
 from llmpod.db import get_db
-from llmpod.models.instance import Instance
 from llmpod.models.model import Model
-from llmpod.models.model_deployment import ModelDeployment
 from llmpod.models.node import Node
-from llmpod.models.node_model import NodeModel
-from llmpod.apps.manager.deployment.constants import NodeModelDesiredState, NodeModelState
 from llmpod.core.secrets import encrypt as _encrypt_source_auth
 from llmpod.utils.safe_path import safe_resolve
 from llmpod.permission.permissions import (
@@ -427,8 +422,6 @@ async def _try_merge_node_import(
     ``ngram_table_gb`` 非空时顺带刷新到既有模型行——节点升级后重新导入即可补上
     显存预算扣减值，不必手改模型字段。
     """
-    from llmpod.apps.manager.model_source.inference import first_gguf_shard
-
     rows = list(
         (await db.execute(select(Model).where(Model.name == request.name))).scalars()
     )
@@ -461,38 +454,9 @@ async def _try_merge_node_import(
             "若不是同一个模型请改名后导入"
         )
 
-    existing_copies = list(
-        (await db.execute(select(NodeModel).where(NodeModel.model_id == m.id))).scalars()
+    await model_copies.record_import(
+        db, m.id, request.node_id, node_dir, total_bytes=total_bytes, source_kind=source_kind, weight_files=weight_files
     )
-    copy = next((r for r in existing_copies if r.node_id == request.node_id), None)
-    # 单 GGUF / 分片：引擎 --model 指向首个分片文件；文件夹布局指向目录本身
-    rel = first_gguf_shard(weight_files) if source_kind in ("single_gguf", "gguf_shards") else None
-    model_path = f"{node_dir.rstrip('/')}/{rel}" if rel else node_dir
-    now = datetime.now(timezone.utc)
-    if copy is None:
-        db.add(
-            NodeModel(
-                model_id=m.id,
-                node_id=request.node_id,
-                desired_state=NodeModelDesiredState.PRESENT,
-                status=NodeModelState.PRESENT,
-                local_dir=node_dir,
-                model_path=model_path,
-                bytes_total=total_bytes,
-                bytes_done=total_bytes or 0,
-                last_checked_at=now,
-            )
-        )
-    else:
-        # 同节点重复导入：目录路径变了就跟随新探测值（旧路径已失效），观测状态重置
-        copy.desired_state = NodeModelDesiredState.PRESENT
-        copy.status = NodeModelState.PRESENT
-        copy.local_dir = node_dir
-        copy.model_path = model_path
-        copy.bytes_total = total_bytes
-        copy.bytes_done = total_bytes or 0
-        copy.last_error = None
-        copy.last_checked_at = now
     # n-gram 表大小：重新导入时跟随最新探测（None 不覆盖——旧节点扫不出来时别把
     # 已有值抹掉；显式想清除可走 PATCH 模型字段）
     if ngram_table_gb is not None:
@@ -631,27 +595,9 @@ async def create_model(
     else:
         await db.flush()
     if node_dir is not None:
-        from llmpod.apps.manager.model_source.inference import first_gguf_shard
-
-        # 单 GGUF / 分片：引擎 --model 指向首个分片文件；文件夹布局指向目录本身
-        rel = (
-            first_gguf_shard(node_weight_files)
-            if node_source_kind in ("single_gguf", "gguf_shards")
-            else None
-        )
-        model_path = f"{node_dir.rstrip('/')}/{rel}" if rel else node_dir
-        db.add(
-            NodeModel(
-                model_id=m.id,
-                node_id=request.node_id,
-                desired_state=NodeModelDesiredState.PRESENT,
-                status=NodeModelState.PRESENT,
-                local_dir=node_dir,
-                model_path=model_path,
-                bytes_total=node_total_bytes,
-                bytes_done=node_total_bytes or 0,
-                last_checked_at=datetime.now(timezone.utc),
-            )
+        await model_copies.record_import(
+            db, m.id, request.node_id, node_dir, total_bytes=node_total_bytes,
+            source_kind=node_source_kind, weight_files=node_weight_files, new_model=True,
         )
         await db.flush()
     await db.refresh(m)
@@ -686,17 +632,7 @@ async def list_models(
     stmt = stmt.order_by(Model.created_at.desc()).offset((page - 1) * page_size).limit(page_size)
     models = list((await db.execute(stmt)).scalars())
 
-    # 已下载节点数：只认 present（节点上报的缓存态）；一次查当前页的模型，Python 聚合
-    counts: Counter[int] = Counter()
-    if models:
-        rows = list(
-            (
-                await db.execute(
-                    select(NodeModel).where(NodeModel.model_id.in_([m.id for m in models]))
-                )
-            ).scalars()
-        )
-        counts = Counter(r.model_id for r in rows if r.status == NodeModelState.PRESENT)
+    counts = await model_copies.count_present(db, [m.id for m in models])
 
     items = []
     for model in models:
@@ -740,7 +676,7 @@ async def list_model_nodes(
     if m is None:
         raise NotFound("Model", model_id)
 
-    rows = list((await db.execute(select(NodeModel).where(NodeModel.model_id == model_id))).scalars())
+    rows = await model_copies.list_copies(db, model_id)
     node_ids = {r.node_id for r in rows}
     nodes: dict[str, Node] = {}
     if node_ids:
@@ -793,61 +729,7 @@ async def delete_model_node(
     if m is None:
         raise NotFound("Model", model_id)
 
-    rows = list((await db.execute(select(NodeModel).where(NodeModel.model_id == model_id))).scalars())
-    nm = next((r for r in rows if r.node_id == node_id), None)
-    if nm is None:
-        raise NotFound("NodeModel", f"{model_id}/{node_id}")
-
-    deployments = list(
-        (await db.execute(select(ModelDeployment).where(ModelDeployment.model_id == model_id))).scalars()
-    )
-    if deployments:
-        from llmpod.apps.manager.deployment.constants import DEPLOYMENT_TERMINAL_STATUSES
-
-        deployment_ids = {d.deployment_id for d in deployments}
-        instances = list(
-            (
-                await db.execute(
-                    select(Instance).where(Instance.deployment_id.in_(deployment_ids))
-                )
-            ).scalars()
-        )
-        on_node = any(inst.assigned_node == node_id for inst in instances)
-        # 节点目录模型不会自动下载：只要还有活跃部署，任何副本都可能是它的唯一供给，
-        # 一律不删。其它来源规划期尚无 instance，删掉副本最多触发一次重下，不拦。
-        active_node_model = ModelSource.is_node_source(m.source) and any(
-            dep.status not in DEPLOYMENT_TERMINAL_STATUSES for dep in deployments
-        )
-        if on_node or active_node_model:
-            raise Conflict("该模型在此节点上仍有部署（含规划中），请先删除相关部署")
-
-    files_removed = False
-    if request.delete_files:
-        if not nm.local_dir:
-            raise LLMPodValidationError("记录中没有模型目录，无法删除文件")
-        if not ModelSource.is_node_source(m.source):
-            # 非节点目录来源的副本目录可能被其它模型行共享（canonical 目录），直接删会把
-            # 别的记录正在使用的权重端掉——与删模型的 sibling 检查同口径
-            from llmpod.apps.manager.deployment.placement import canonical_local_dir
-
-            canonical = canonical_local_dir(m)
-            # 单 where 查询 + Python 过滤（FakeSession 只支持单条件 where）
-            siblings = (
-                list((await db.execute(select(Model).where(Model.source == m.source))).scalars())
-                if m.source is not None
-                else []
-            )
-            siblings = [sib for sib in siblings if sib.id != m.id]
-            if any(canonical_local_dir(sib) == canonical for sib in siblings):
-                raise Conflict("该模型目录与其他记录共享，不能直接删除文件；请选择仅移除记录")
-        from llmpod.apps.manager import dispatch
-
-        result = await dispatch.remove_model_dir(node_id, nm.local_dir)
-        if not result.removed:
-            raise LLMPodError(result.message or "节点删除模型目录失败")
-        files_removed = True
-
-    await db.delete(nm)
+    files_removed = await model_copies.remove_copy(db, m, node_id, delete_files=request.delete_files)
     await db.commit()
     return success(
         ModelNodeDeleteData(
@@ -1004,19 +886,13 @@ async def delete_model(
     if m is None:
         raise NotFound("Model", model_id)
 
-    # 有部署引用时拒绝删除——否则删掉配方后部署的 load_deployment 会 NotFound，无法再启动。
-    # 用 select 行（非 func.count）：FakeSession 仅支持 select.where 等值过滤，count 会恒 0。
-    deps = list((await db.execute(select(ModelDeployment).where(ModelDeployment.model_id == model_id))).scalars())
-    if deps:
-        raise Conflict(f"模型被 {len(deps)} 个部署引用，请先删除相关部署再删模型")
+    await model_copies.remove_for_model_deletion(db, model_id)
 
     source = (m.source or "").strip().lower()
     src_url = m.source_url
     purged_dirs: list[str] = []
 
     # 先落库删除（commit 落定）；盘删除放后面且 best-effort，避免库未删成却已毁盘的不可逆错配。
-    # node_model 副本行一并清（否则模型删了副本行成孤儿，nodes_with_model 还会数到它）
-    await db.execute(delete(NodeModel).where(NodeModel.model_id == model_id))
     await db.delete(m)
     await db.commit()
 

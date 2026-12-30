@@ -484,6 +484,9 @@ async def test_snapshot_and_recovery_resolve_by_replica():
             return_value=[
                 ("replica-a", "dep", "instance-a", "node-a", "direct"),
                 ("replica-b", "dep", "instance-b", "node-b", "tunnel"),
+                ("replica-c", "other", "instance-c", "node-c", "direct"),
+                ("replica-d", "dep", "instance-d1", "node-d", "direct"),
+                ("replica-d", "dep", "instance-d2", "node-d", "direct"),
             ]
         )
     )
@@ -495,7 +498,7 @@ async def test_snapshot_and_recovery_resolve_by_replica():
             api_base="http://192.0.2.1/v1",
             engine_type="vllm",
         )
-        for i, letter in enumerate("abc")
+        for i, letter in enumerate("abcde")
     ]
     result = await engine_targets(db, endpoints)
     assert set(result) == {0, 1}

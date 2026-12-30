@@ -17,9 +17,7 @@ from llmpod.apps.manager.deployment.task_ops import (
     stop_resource_key,
 )
 from llmpod.config.constants import TaskType
-from llmpod.apps.manager.deployment.models import DeploymentGpuAssignment
-from llmpod.models.instance import Instance
-from llmpod.models.model_deployment import ModelDeployment
+from llmpod.apps.manager.deployment.models import DeploymentGpuAssignment, Instance, ModelDeployment
 from llmpod.apps.manager.tasks.task import Task
 from llmpod.apps.manager.deployment import deployment_projection
 

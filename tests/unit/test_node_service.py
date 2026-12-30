@@ -279,7 +279,7 @@ def test_enrich_nodes_runtime_buffers_none(monkeypatch):
 def test_enrich_gpus_runtime_merges_buffer(monkeypatch):
     """缓冲有该卡 → 回填实时指标摘要（含 round 精度）；无该卡数据 → runtime=None。"""
     from llmpod.apps.manager.buffers import GpuStatusBuffer
-    from llmpod.models.gpu import Gpu
+    from llmpod.apps.manager.nodes.models import Gpu
     from llmpod.apps.webserver.services.node_service import enrich_gpus_runtime
 
     gpu_buf = GpuStatusBuffer()
@@ -338,7 +338,7 @@ def test_enrich_gpus_runtime_merges_buffer(monkeypatch):
 
 def test_enrich_gpus_runtime_buffers_none(monkeypatch):
     """Manager 缓冲未初始化（None）→ 不抛异常，runtime 全为 None。"""
-    from llmpod.models.gpu import Gpu
+    from llmpod.apps.manager.nodes.models import Gpu
     from llmpod.apps.webserver.services.node_service import enrich_gpus_runtime
 
     monkeypatch.setattr("llmpod.apps.manager.app.gpu_buffer", None)

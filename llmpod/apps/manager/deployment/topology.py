@@ -30,13 +30,15 @@ from llmpod.apps.manager.deployment.schemas.topology import (
     NodeSummary,
     ReplicaSummary,
 )
-from llmpod.models.model_deployment_replica import ModelDeploymentReplica
+from llmpod.apps.manager.deployment.models import (
+    DeploymentGpuAssignment,
+    Instance,
+    ModelDeployment,
+    ModelDeploymentReplica,
+)
 from llmpod.models.cluster import Cluster
-from llmpod.apps.manager.deployment.models import DeploymentGpuAssignment
-from llmpod.models.gpu import Gpu
-from llmpod.models.instance import Instance
+from llmpod.apps.manager.nodes.models import Gpu
 from llmpod.models.model import Model
-from llmpod.models.model_deployment import ModelDeployment
 from llmpod.models.node import Node
 from llmpod.apps.manager.deployment import deployment_projection
 

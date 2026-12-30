@@ -7,18 +7,16 @@ import subprocess
 import sys
 
 from llmpod.db.base import Base
-from llmpod.apps.manager.deployment.models import DeploymentGpuAssignment
+from llmpod.apps.manager.deployment.models import DeploymentGpuAssignment, Instance, ModelDeployment
 from llmpod.apps.webserver.models.user import User
 from llmpod.permission.models import Permission, Role, UserRole
+from llmpod.apps.manager.nodes.models import Gpu
 from llmpod.models import (
     Cluster,
     Node,
-    Gpu,
     SystemConfig,
     AuditLog,
     Model,
-    ModelDeployment,
-    Instance,
     ModelEndpoint,
     ApiKey,
     Route,

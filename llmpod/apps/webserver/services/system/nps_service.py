@@ -13,7 +13,7 @@
 
 serverid 与遥测 instance_id 的一致性：优先取宿主机器标识的全量
 ``sha256("llmpod:" + 机器标识)``——前 32 位即遥测 instance_id（同源同盐，
-见 :func:`llmpod.services.telemetry_service.derive_machine_hash`），两套
+见 :func:`llmpod.apps.webserver.services.system.telemetry_service.derive_machine_hash`），两套
 统计按前缀即可对上同一台机器。宿主来源不可读（遥测走了随机兜底）或机器
 标识已变（与遥测行所存身份对不上）时，改对遥测行已存的 instance_id 做同
 盐 sha256——身份跟随遥测行走，遥测行在即稳定。
@@ -31,7 +31,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 import llmpod
 from llmpod.core.exceptions import LLMPodError
-from llmpod.services.telemetry_service import derive_machine_hash, ensure_instance_state
+from llmpod.apps.webserver.services.system.telemetry_service import derive_machine_hash, ensure_instance_state
 
 log = logging.getLogger("llmpod.services.nps")
 

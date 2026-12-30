@@ -281,7 +281,8 @@ class ProxySession(FakeSession):
     """网关路由契约桩。为本地测试副本提供单个直连 head 的 JOIN 查询结果。"""
 
     async def execute(self, stmt):
-        from llmpod.models import ModelDeploymentInstance, ModelEndpoint
+        from llmpod.apps.manager.deployment.models import ModelDeploymentInstance
+        from llmpod.models import ModelEndpoint
 
         columns = getattr(stmt, "column_descriptions", ())
         if columns and columns[0]["entity"] is ModelDeploymentInstance and columns[0]["name"] == "replica_id":

@@ -13,10 +13,8 @@ from _fakes import FakeSession, admin_session
 
 from llmpod.apps.webserver.auth.deps import get_current_user
 from llmpod.db import get_db
-from llmpod.models.instance import Instance
+from llmpod.apps.manager.deployment.models import Instance, ModelDeployment, NodeModel
 from llmpod.models.model import Model
-from llmpod.models.model_deployment import ModelDeployment
-from llmpod.models.node_model import NodeModel
 from llmpod.tunnel.schemas import RemoveModelDirResult
 
 

@@ -3,19 +3,13 @@
 from llmpod.db.base import Base
 from llmpod.models.cluster import Cluster
 from llmpod.models.node import Node
-from llmpod.models.gpu import Gpu
 from llmpod.models.tenant import Tenant
 from llmpod.models.system_config import SystemConfig
 from llmpod.models.audit_log import AuditLog
 
-# 推理部署资源模型
+# 模型资产和服务端点
 from llmpod.models.model import Model
-from llmpod.models.model_deployment import ModelDeployment
-from llmpod.models.model_deployment_replica import ModelDeploymentReplica
-from llmpod.models.model_deployment_instance import ModelDeploymentInstance
-from llmpod.models.instance import Instance
 from llmpod.models.model_endpoint import ModelEndpoint
-from llmpod.models.node_model import NodeModel
 
 # API 网关配置态（ProxyServer）
 from llmpod.models.api_key import ApiKey
@@ -34,18 +28,12 @@ __all__ = [
     "Base",
     "Cluster",
     "Node",
-    "Gpu",
     "Tenant",
     "SystemConfig",
     "AuditLog",
-    # 推理部署资源模型
+    # 模型资产和服务端点
     "Model",
-    "ModelDeployment",
-    "ModelDeploymentReplica",
-    "ModelDeploymentInstance",
-    "Instance",
     "ModelEndpoint",
-    "NodeModel",
     # API 网关配置态
     "ApiKey",
     "Route",

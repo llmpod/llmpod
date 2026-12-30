@@ -16,12 +16,10 @@ from llmpod.apps.webserver.schemas.deployment_inspect import (
     GpuSelector,
     InspectDeploymentRequest,
 )
-from llmpod.apps.manager.deployment.models import DeploymentGpuAssignment
-from llmpod.models.gpu import Gpu
+from llmpod.apps.manager.deployment.models import DeploymentGpuAssignment, ModelDeployment, NodeModel
+from llmpod.apps.manager.nodes.models import Gpu
 from llmpod.models.model import Model
-from llmpod.models.model_deployment import ModelDeployment
 from llmpod.models.node import Node
-from llmpod.models.node_model import NodeModel
 
 
 class FakeSession:

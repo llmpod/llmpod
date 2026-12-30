@@ -11,7 +11,7 @@ from llmpod.core.exceptions import Conflict
 from llmpod.config.constants import NodeStatus
 
 from llmpod.models.cluster import Cluster
-from llmpod.models.gpu import Gpu
+from llmpod.apps.manager.nodes.gpu_inventory import count_gpus_by_cluster
 from llmpod.models.node import Node
 
 log = logging.getLogger("llmpod.services.cluster")
@@ -148,13 +148,7 @@ async def get_cluster_stats_map(db: AsyncSession, cluster_ids: list[int]) -> dic
         cid: {"node_count": total, "online_node_count": online}
         for cid, total, online in (await db.execute(node_stmt)).all()
     }
-    gpu_stmt = (
-        select(Node.cluster_id, func.count(Gpu.id))
-        .join(Gpu, Gpu.node_id == Node.id)
-        .where(Node.cluster_id.in_(cluster_ids))
-        .group_by(Node.cluster_id)
-    )
-    gpu_map = {cid: cnt for cid, cnt in (await db.execute(gpu_stmt)).all()}
+    gpu_map = await count_gpus_by_cluster(db, cluster_ids)
     # 仅返回有节点或 GPU 的集群（稀疏映射，与同模块 get_cluster_name_map 形态一致）；
     # 无节点 / GPU 的集群不在结果中，由 enrich_clusters 的默认值兜底为 0。
     return {

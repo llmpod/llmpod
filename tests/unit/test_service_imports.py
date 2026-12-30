@@ -25,6 +25,26 @@ assert not loaded, loaded
     )
 
 
+def test_serving_lookup_does_not_load_manager_runtime():
+    """网关可独立查部署主分片，无需启动 Manager 的编排和调度。"""
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+from llmpod.apps.manager.deployment.serving import resolve_serving_heads
+
+loaded = {"llmpod.apps.manager.app", "llmpod.apps.manager.deployment.orchestrator",
+          "llmpod.apps.webserver.app"} & sys.modules.keys()
+assert not loaded, loaded
+""",
+        ],
+        check=True,
+        timeout=30,
+    )
+
+
 def test_permission_constants_do_not_load_database():
     subprocess.run(
         [

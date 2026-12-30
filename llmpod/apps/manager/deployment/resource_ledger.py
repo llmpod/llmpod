@@ -215,7 +215,7 @@ class ResourceLedger:
 
         from llmpod.config.constants import GpuStatus
         from llmpod.utils.hardware import is_unified_memory_gpu
-        from llmpod.models.gpu import Gpu as GpuModel
+        from llmpod.apps.manager.nodes.models import Gpu as GpuModel
 
         async def _load(session):
             rows = (await session.execute(_select(GpuModel))).scalars()
@@ -366,8 +366,7 @@ class ResourceLedger:
 
         from llmpod.apps.manager.deployment.constants import DEPLOYMENT_ACTIVE_STATUSES
         from llmpod.db import get_db_context
-        from llmpod.models.instance import Instance
-        from llmpod.models.model_deployment import ModelDeployment
+        from llmpod.apps.manager.deployment.models import Instance, ModelDeployment
 
         async with self._guard:
             self._ram_reserved.clear()

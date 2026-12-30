@@ -30,8 +30,7 @@ from llmpod.apps.manager.deployment.constants import (
     DeploymentStatus,
 )
 from llmpod.db import get_db_context
-from llmpod.models.instance import Instance
-from llmpod.models.model_deployment import ModelDeployment
+from llmpod.apps.manager.deployment.models import Instance, ModelDeployment
 
 log = logging.getLogger("llmpod.apps.manager.deployment.controller")
 

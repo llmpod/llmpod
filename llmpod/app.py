@@ -43,7 +43,7 @@ async def control_plane_lifespan(app: FastAPI):
     from llmpod.apps.webserver.metrics_scraper import start_metrics_scraper_task
     from llmpod.apps.webserver.services.upload import start_sweep_task
     from llmpod.apps.manager.benchmark.watchdog import start_benchmark_task
-    from llmpod.services.telemetry_service import start_telemetry_task
+    from llmpod.apps.webserver.services.system.telemetry_service import start_telemetry_task
 
     try:
         # Manager 恢复与 WebServer 初始化均先于后台任务登记。

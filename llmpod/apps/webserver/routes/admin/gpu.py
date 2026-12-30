@@ -11,14 +11,12 @@ import logging
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Path, Query
-from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from llmpod.apps.webserver.auth.deps import require_permission
 from llmpod.apps.webserver.schemas import Result, success
-from llmpod.core.exceptions import NotFound
 from llmpod.db import get_db
-from llmpod.models.gpu import Gpu
+from llmpod.apps.manager.nodes import gpu_inventory
 from llmpod.apps.webserver.schemas.response import PaginatedResponse
 from llmpod.apps.webserver.schemas.out_models import GpuDetailOut
 from llmpod.permission.permissions import GPU_READ
@@ -43,22 +41,7 @@ async def list_gpus(
     db: AsyncSession = Depends(get_db),
 ):
     """列出所有 GPU，支持按条件过滤。"""
-    stmt = select(Gpu)
-    count_stmt = select(func.count(Gpu.id))
-
-    if node_id:
-        stmt = stmt.where(Gpu.node_id == node_id)
-        count_stmt = count_stmt.where(Gpu.node_id == node_id)
-    if status:
-        stmt = stmt.where(Gpu.status == status)
-        count_stmt = count_stmt.where(Gpu.status == status)
-
-    total_result = await db.execute(count_stmt)
-    total = total_result.scalar() or 0
-
-    stmt = stmt.order_by(Gpu.id.desc()).offset((page - 1) * page_size).limit(page_size)
-    result = await db.execute(stmt)
-    gpus = list(result.scalars())
+    gpus, total = await gpu_inventory.list_gpus(db, node_id=node_id, status=status, page=page, page_size=page_size)
     # 批量装配 node_hostname / cluster 信息（一条 join，零 N+1），供前端表直接显示归属
     gpus = await enrich_gpus(db, gpus)
     # 装配实时指标摘要（读 Manager 内存缓冲，无数据 runtime=None）
@@ -78,10 +61,7 @@ async def get_gpu(
     db: AsyncSession = Depends(get_db),
 ):
     """根据 ID 获取 GPU。"""
-    stmt = select(Gpu).where(Gpu.id == gpu_id)
-    gpu = (await db.execute(stmt)).scalar_one_or_none()
-    if not gpu:
-        raise NotFound("Gpu", gpu_id)
+    gpu = await gpu_inventory.get_gpu(db, gpu_id)
     await enrich_gpus(db, [gpu])
     enrich_gpus_runtime([gpu])
     return success(gpu)

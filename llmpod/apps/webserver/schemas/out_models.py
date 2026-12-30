@@ -32,9 +32,9 @@ from llmpod.models.audit_log import AuditLog
 from llmpod.models.balance_transaction import BalanceTransaction
 from llmpod.apps.manager.benchmark.models import BenchmarkRun
 from llmpod.models.cluster import Cluster
-from llmpod.models.gpu import Gpu
+from llmpod.apps.manager.nodes.models import Gpu
 from llmpod.models.node import Node
-from llmpod.models.node_model import NodeModel
+from llmpod.apps.manager.deployment.models import DeployLog, Instance, ModelDeployment, NodeModel
 from llmpod.permission.models import Permission, Role
 from llmpod.models.request_log import RequestLog
 from llmpod.models.route import Route
@@ -46,10 +46,7 @@ from llmpod.models.wallet import Wallet
 
 # 推理部署资源模型
 from llmpod.models.model import Model
-from llmpod.models.model_deployment import ModelDeployment
-from llmpod.models.instance import Instance
 from llmpod.models.model_endpoint import ModelEndpoint
-from llmpod.apps.manager.deployment.models import DeployLog
 
 
 def orm_schema(

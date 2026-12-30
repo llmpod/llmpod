@@ -734,7 +734,7 @@ class TestEngineStatusRoute:
         from llmpod.app import app
         from llmpod.apps.webserver import metrics_scraper as ms_mod
         from llmpod.db import get_db
-        from llmpod.models import Instance
+        from llmpod.apps.manager.deployment.models import Instance
         from tests.integration._fakes import FakeSession
 
         from tests.unit.test_metrics_scraper import _cfg

@@ -85,12 +85,14 @@ from llmpod.config.enums import ModelSource
 from llmpod.config.settings import settings
 from llmpod.core.exceptions import Conflict, LLMPodError, LLMPodValidationError
 from llmpod.db import get_db_context
-from llmpod.apps.manager.deployment.models import DeploymentGpuAssignment
-from llmpod.models.instance import Instance
+from llmpod.apps.manager.deployment.models import (
+    DeploymentGpuAssignment,
+    Instance,
+    ModelDeployment,
+    ModelDeploymentInstance,
+    ModelDeploymentReplica,
+)
 from llmpod.models.model import Model
-from llmpod.models.model_deployment import ModelDeployment
-from llmpod.models.model_deployment_instance import ModelDeploymentInstance
-from llmpod.models.model_deployment_replica import ModelDeploymentReplica
 from llmpod.models.model_endpoint import ModelEndpoint
 from llmpod.apps.manager.deployment import ascend_inventory
 from llmpod.apps.manager.deployment import deploy_log_service, deployment_projection, deployment_service

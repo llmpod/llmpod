@@ -36,7 +36,7 @@ from llmpod.apps.webserver.metrics_scraper import (
 from llmpod.core.exceptions import LLMPodValidationError
 from llmpod.apps.webserver.models.metric_engine_rollup import MetricEngineRollup
 from llmpod.apps.webserver.models.metric_rollup import MetricRollup
-from llmpod.models import Instance, ModelDeployment
+from llmpod.apps.manager.deployment.queries import load_live_instances
 from llmpod.apps.webserver.services.dashboard.metric_query_service import (
     DASHBOARD_DIMS,
     LATENCY_BUCKET_BOUNDS,
@@ -904,39 +904,6 @@ def _tokens_per_second(gen_tokens, decode_ms) -> float | None:
 
 
 # ---- 引擎网格 ----
-
-_LIVE_INSTANCE_STATUSES = ("RUNNING", "READY", "STARTING", "CRASHED", "FAILED")
-
-
-async def load_live_instances(db: AsyncSession, *, deployment_id: str | None = None) -> list[tuple]:
-    """活跃实例清单（Instance 表 = 权威来源）：(instance_id, deployment_id, rank, status, endpoint, 部署名, engine)。
-
-    engine_grid 与 engine_history 共用同一口径——两处各写一份 join 时，改状态
-    词表只会改到一边，网格与热力图的实例名单就分叉了。endpoint 为 NULL 即
-    headless worker（无 API 端点，也就没有 /metrics），网格据此标注「不暴露
-    指标属预期」。
-    """
-    conds = [Instance.status.in_(_LIVE_INSTANCE_STATUSES)]
-    if deployment_id is not None:
-        conds.append(Instance.deployment_id == deployment_id)
-    return list(
-        (
-            await db.execute(
-                select(
-                    Instance.instance_id,
-                    Instance.deployment_id,
-                    Instance.rank,
-                    Instance.status,
-                    Instance.endpoint,
-                    ModelDeployment.name,
-                    ModelDeployment.engine,
-                )
-                .join(ModelDeployment, ModelDeployment.deployment_id == Instance.deployment_id)
-                .where(*conds)
-            )
-        ).all()
-    )
-
 
 async def engine_history(db: AsyncSession, *, from_: datetime | None = None, to: datetime | None = None) -> dict:
     """KV 热力图数据：活跃实例 × 等宽桶的 kv_avg/kv_max/抢占/抓到次数序列。

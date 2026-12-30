@@ -34,11 +34,8 @@ import re
 
 from sqlalchemy import CheckConstraint
 
-from llmpod.models import (
-    Instance as InstanceTable,
-    ModelDeployment,
-    ModelEndpoint,
-)
+from llmpod.apps.manager.deployment.models import Instance as InstanceTable, ModelDeployment
+from llmpod.models import ModelEndpoint
 
 
 def check_values(table, name: str) -> set[str]:

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
 from httpx import AsyncClient
 
 from _fakes import admin_session
@@ -38,7 +39,8 @@ class _FakeStopService:
 
 
 class TestStopRoute:
-    async def test_stop_unpublishes_deployment_routes(self, client: AsyncClient, monkeypatch):
+    @pytest.mark.parametrize("confirmed", [True, False])
+    async def test_stop_unpublishes_deployment_routes(self, client: AsyncClient, monkeypatch, confirmed):
         from llmpod.apps.manager.deployment import deploy_log_service, deployment_service
 
         app.dependency_overrides[get_current_user] = _admin_user
@@ -57,8 +59,15 @@ class TestStopRoute:
         async def _set_phase(db, deployment_id, phase, **kwargs):
             pass
 
+        released = []
+
         async def _delete_assignments(db, deployment_id):
-            pass
+            released.append(deployment_id)
+
+        async def _stop(self, deployment_id):
+            return confirmed
+
+        monkeypatch.setattr(_FakeStopService, "stop_instances", _stop)
 
         unpublish_calls: list[str] = []
 
@@ -86,4 +95,7 @@ class TestStopRoute:
         assert r.status_code == 200
         body = r.json()
         assert body["data"]["status"] == "stopped"
+        assert body["data"]["stop_pending"] is not confirmed
+        assert released == (["dep-1"] if confirmed else [])
+        assert dep.health_status is None
         assert unpublish_calls == ["dep-1"]

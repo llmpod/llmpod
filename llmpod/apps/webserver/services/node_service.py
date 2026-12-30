@@ -2,7 +2,6 @@
 
 import asyncio
 
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from llmpod.apps.manager.node_upgrade_service import version_status_of
@@ -11,32 +10,9 @@ from llmpod.apps.webserver.schemas.out_models import GpuRuntimeOut
 from llmpod.apps.webserver.services.cluster_service import get_cluster_name_map
 from llmpod.core.tunnel_status import parse_status, status_key
 from llmpod.db import get_redis
-from llmpod.models.cluster import Cluster
-from llmpod.models.gpu import Gpu
+from llmpod.apps.manager.nodes.gpu_inventory import get_gpu_host_map
+from llmpod.apps.manager.nodes.models import Gpu
 from llmpod.models.node import Node
-
-
-async def get_gpu_host_map(db: AsyncSession, gpu_ids: list[int]) -> dict[int, dict]:
-    """批量取 ``gpu_id → {node_hostname, cluster_id, cluster_name}``。
-
-    一条 join：gpu → node → cluster。未出现的 gpu_id 由调用方补空。
-    """
-    if not gpu_ids:
-        return {}
-    stmt = (
-        select(Gpu.id, Node.hostname, Node.cluster_id, Cluster.name)
-        .join(Node, Node.id == Gpu.node_id)
-        .outerjoin(Cluster, Cluster.id == Node.cluster_id)
-        .where(Gpu.id.in_(gpu_ids))
-    )
-    mapping: dict[int, dict] = {}
-    for gid, hostname, cluster_id, cluster_name in (await db.execute(stmt)).all():
-        mapping[gid] = {
-            "node_hostname": hostname,
-            "cluster_id": cluster_id,
-            "cluster_name": cluster_name,
-        }
-    return mapping
 
 
 async def enrich_gpus(db: AsyncSession, gpus: list[Gpu]) -> list[Gpu]:

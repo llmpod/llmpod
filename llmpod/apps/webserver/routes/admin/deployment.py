@@ -18,7 +18,6 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, Path as PathParam, Query
 from pydantic import BaseModel, Field
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from llmpod.apps.manager.deployment import resource
@@ -41,17 +40,12 @@ from llmpod.apps.webserver.schemas.response import PaginatedResponse
 from llmpod.apps.manager.deployment.constants import (
     DEPLOYMENT_ACTIVE_STATUSES,
     DEPLOYMENT_RESTARTABLE_STATUSES,
-    DEPLOYMENT_STOPPABLE_STATUSES,
-    DeployStep,
     DeploymentPhase,
     DeploymentStatus,
-    LogLevel,
-    LogStatus,
 )
 from llmpod.core.exceptions import Conflict, LLMPodValidationError, NotFound
 from llmpod.utils import format_datetime
 from llmpod.db import get_db
-from llmpod.models.instance import Instance
 from llmpod.models.model import Model
 from llmpod.permission.permissions import (
     MODEL_DEPLOYMENT_CREATE,
@@ -59,7 +53,7 @@ from llmpod.permission.permissions import (
     MODEL_DEPLOYMENT_READ,
     MODEL_DEPLOYMENT_UPDATE,
 )
-from llmpod.apps.manager.deployment import deploy_log_service, deployment_service
+from llmpod.apps.manager.deployment import deploy_log_service, deployment_service, lifecycle
 from llmpod.apps.webserver.services.audit import audit_action
 
 log = logging.getLogger("llmpod.apps.webserver.routes.admin.deployment")
@@ -496,60 +490,7 @@ async def stop_deployment(
     user: SessionData = Depends(get_current_user),
 ):
     """停止部署：标 stopped + 取消进行中的编排 + 任务化停止容器（先标 stopped 让 deploy 见到终态不覆盖）。"""
-    dep, _model = await deployment_service.load_deployment(db, deployment_id)
-    if dep.status not in DEPLOYMENT_STOPPABLE_STATUSES:
-        raise Conflict(f"部署当前状态 {dep.status}，无法停止")
-    # 先标 stopped + phase STOPPING + commit：进行中的 deploy/finalize 见到终态即不覆盖
-    dep.status = DeploymentStatus.STOPPED
-    dep.health_status = None  # 运行时健康仅在 running 期有意义，离开即清
-    await deploy_log_service.append_log(
-        db,
-        deployment_id=deployment_id,
-        step=DeployStep.STOP,
-        level=LogLevel.WARN,
-        status=LogStatus.RUNNING,
-        message="手动停止部署",
-        extra={"trigger": f"user:{user.user_id}", "action": "stop"},
-    )
-    await deployment_service.set_phase(db, deployment_id, DeploymentPhase.STOPPING, trigger=f"user:{user.user_id}")
-    await db.commit()
-
-    from llmpod.apps.manager.deployment.orchestrator import get_orchestrator
-    from llmpod.apps.manager.deployment.stop import StopService
-
-    orch = get_orchestrator()
-    # 取消并等 staging 阶段协程退出（容器阶段 deploy 协程已交接返回，此处 no-op）
-    await orch.request_cancel(deployment_id)
-    await orch.await_deploy(deployment_id, timeout=30.0)
-    # 任务化停止：cancel START task → STOP_INSTANCE task（纯停）→ 轮询 STOPPED。stop 不删容器。
-    # 停止未确认（节点离线/超时）时**不得**释放 VRAM/删 assignment——容器可能还在运行，
-    # 释放会把同卡调度给别人（双容器抢卡）。留 stopped 终态交 controller converge 下轮
-    # 继续收敛（converge 对未确认部署不释放，见 converge_stop_deployment）。
-    all_stopped = await StopService().stop_instances(deployment_id)
-    if all_stopped:
-        # 释放 VRAM 预留（stop 也释放——无运行容器占卡，回收调度额度）
-        await deployment_service.delete_assignments(db, deployment_id)
-    else:
-        await deploy_log_service.append_log(
-            db,
-            deployment_id=deployment_id,
-            step=DeployStep.STOP,
-            level=LogLevel.WARN,
-            status=LogStatus.RUNNING,
-            message="部分实例停止未确认（节点离线/超时），VRAM 暂不释放，待收敛后再回收",
-        )
-    # stop 联动下架：本部署唯一来源的自动发布路由 → unpublished（调用 404 而非 503）
-    await deployment_service.unpublish_deployment_routes(db, deployment_id)
-    await db.commit()
-    if all_stopped:
-        await orch.release_vram(deployment_id)
-    # 停止后重算模型分发需求：无人再需要的下载被取消（仍被其他部署需要的不误杀）
-    from llmpod.apps.manager.deployment.placement import PlacementService
-
-    try:
-        await PlacementService().recompute_demand()
-    except Exception:
-        log.exception("recompute_demand after stop failed (best-effort)")
+    all_stopped = await lifecycle.stop_deployment(db, deployment_id, trigger=f"user:{user.user_id}")
     return success(
         DeploymentActionData(deployment_id=deployment_id, status=DeploymentStatus.STOPPED, stop_pending=not all_stopped)
     )
@@ -816,41 +757,7 @@ async def delete_deployment(
     user: SessionData = Depends(get_current_user),
 ):
     """删除部署：status=deleting → cancel 编排 → 任务化停止容器 → 删 instance/assignment/endpoint → 删部署。"""
-    dep, _model = await deployment_service.load_deployment(db, deployment_id)
-    insts = await deployment_service.list_instances(db, deployment_id)
-    if dep.status == DeploymentStatus.DELETING:
-        raise Conflict("部署正在删除中")
-
-    # 1. 标 deleting + phase STOPPING + 取消进行中的编排
-    dep.status = DeploymentStatus.DELETING
-    dep.health_status = None  # 运行时健康仅在 running 期有意义，离开即清
-    await deployment_service.set_phase(db, deployment_id, DeploymentPhase.STOPPING, trigger=f"user:{user.user_id}")
-    await db.commit()
-    from llmpod.apps.manager.deployment.orchestrator import get_orchestrator
-    from llmpod.apps.manager.deployment.stop import StopService
-
-    orch = get_orchestrator()
-    await orch.request_cancel(deployment_id)
-    # 等 deploy 任务退出再清行——避免 DELETE 与后台 deploy 并发改 status
-    await orch.await_deploy(deployment_id, timeout=30.0)
-
-    # 2. 任务化停止容器（cancel START → STOP_INSTANCE 纯停 → 轮询 STOPPED），
-    #    再显式删容器（delete 独有：label 扫除 cleanup；stop 部署只停不删）
-    await StopService().stop_instances(deployment_id)
-    node_ids = {i.assigned_node for i in insts if i.assigned_node}
-    await orch.cleanup_deployment_containers(deployment_id, node_ids)
-
-    # 3. 删关联行（无 DB FK，显式删）+ 4. 释放 VRAM 预留（同步进程内 ledger）
-    await deployment_service.delete_deployment_cascade(db, deployment_id)
-    await db.commit()
-    await orch.release_vram(deployment_id)
-    # 删除后重算模型分发需求：无人再需要的下载被取消（仍被其他部署需要的不误杀）
-    from llmpod.apps.manager.deployment.placement import PlacementService
-
-    try:
-        await PlacementService().recompute_demand()
-    except Exception:
-        log.exception("recompute_demand after delete failed (best-effort)")
+    await lifecycle.delete_deployment(db, deployment_id, trigger=f"user:{user.user_id}")
     return success(DeploymentDeleteData(deployment_id=deployment_id))
 
 
@@ -1029,7 +936,7 @@ async def deployment_engine_metrics_realtime(
     from llmpod.utils.time import now_local
 
     touch_scraper_demand()
-    insts = list((await db.execute(select(Instance).where(Instance.deployment_id == deployment_id))).scalars())
+    insts = await deployment_service.list_instances(db, deployment_id)
     scraper = get_scraper()
     snapshots = (
         {s.instance_id: s for s in scraper.engine_snapshots_by_deployment(deployment_id)} if scraper is not None else {}

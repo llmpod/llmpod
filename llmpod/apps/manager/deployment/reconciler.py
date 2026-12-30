@@ -74,10 +74,8 @@ from llmpod.config.constants import (
 )
 from llmpod.core.exceptions import Conflict, LLMPodError, LLMPodValidationError, NotFound
 from llmpod.db import get_db_context
-from llmpod.apps.manager.deployment.models import DeploymentGpuAssignment
-from llmpod.models.instance import Instance
+from llmpod.apps.manager.deployment.models import DeploymentGpuAssignment, Instance, ModelDeployment
 from llmpod.models.model import Model
-from llmpod.models.model_deployment import ModelDeployment
 from llmpod.apps.manager.tasks.task import Task
 from llmpod.apps.manager.deployment import deploy_log_service, deployment_projection, deployment_service
 from llmpod.tunnel.schemas import PullImagePayload, ReadinessConfig, StartInstancePayload
