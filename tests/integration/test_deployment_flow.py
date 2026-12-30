@@ -290,7 +290,7 @@ def deployed_stack(monkeypatch):
     monkeypatch.setattr(dispatch_mod, "_get_hub", lambda: fake_hub)
 
     # stub select-based loaders（已下沉 deployment_service，patch 服务函数）
-    from llmpod.services import deployment_service
+    from llmpod.apps.manager.deployment import deployment_service
     from llmpod.apps.manager.deployment.scheduler.gpu import GpuCandidate
 
     async def _gpus(db):
@@ -394,7 +394,7 @@ def deployed_stack_multinode(monkeypatch):
 
     monkeypatch.setattr(dispatch_mod, "_get_hub", lambda: fake_hub)
 
-    from llmpod.services import deployment_service
+    from llmpod.apps.manager.deployment import deployment_service
     from llmpod.apps.manager.deployment.scheduler.gpu import GpuCandidate
 
     async def _gpus(db):
@@ -496,7 +496,7 @@ def deployed_stack_cpu(monkeypatch):
 
     monkeypatch.setattr(dispatch_mod, "_get_hub", lambda: fake_hub)
 
-    from llmpod.services import deployment_service
+    from llmpod.apps.manager.deployment import deployment_service
 
     async def _no_gpus(db):
         return []
@@ -593,7 +593,7 @@ def deployed_stack_hybrid(monkeypatch):
 
     monkeypatch.setattr(dispatch_mod, "_get_hub", lambda: fake_hub)
 
-    from llmpod.services import deployment_service
+    from llmpod.apps.manager.deployment import deployment_service
     from llmpod.apps.manager.deployment.scheduler.gpu import GpuCandidate
 
     async def _gpus(db):
@@ -859,7 +859,7 @@ class TestDeployCpuLane:
         """CPU 调度候选池按部署集群收窄：编排器须带 cluster_id 取池，集群内装不下就失败，
         不得静默落到其它集群的节点（回归：平台级节点池会把副本 binpack 到目标集群外）。"""
         from llmpod.apps.manager.deployment.schemas import NodeCandidate
-        from llmpod.services import deployment_service
+        from llmpod.apps.manager.deployment import deployment_service
 
         seen: dict = {}
 
@@ -900,7 +900,7 @@ class TestDeployCpuLane:
             Node(id="b1", cluster_id=2, hostname="b1", ip="10.0.0.3", status="online", cpu_cores=8, memory_gb=256.0)
         )
 
-        from llmpod.services.deployment_service import load_online_nodes
+        from llmpod.apps.manager.deployment.deployment_service import load_online_nodes
 
         scoped = await load_online_nodes(session, cluster_id=1)
         assert {n.node_id for n in scoped} == {"a1"}  # 集群内 + 在线
@@ -1345,7 +1345,7 @@ class TestDeployHandoff:
     async def test_deploy_with_node_ids_cann_node(self, deployed_stack_multinode, monkeypatch):
         """node_ids 选昇腾节点：arch 按节点在线卡推断（cann），不再按默认 nvidia 报「无卡」。"""
         from llmpod.apps.manager.deployment.scheduler.gpu import GpuCandidate
-        from llmpod.services import deployment_service
+        from llmpod.apps.manager.deployment import deployment_service
 
         async def _gpus(db):
             return [
@@ -1394,7 +1394,7 @@ class TestDeployHandoff:
     async def test_deploy_with_node_ids_rocm_multinode(self, deployed_stack_multinode, monkeypatch):
         """node_ids 跨机选 AMD 节点：rocm 按节点推断（vLLM rocm 放开多机），分片正常。"""
         from llmpod.apps.manager.deployment.scheduler.gpu import GpuCandidate
-        from llmpod.services import deployment_service
+        from llmpod.apps.manager.deployment import deployment_service
 
         def _rocm(uid, nid, idx):
             return GpuCandidate(
@@ -1863,7 +1863,7 @@ class TestReconcilerAdvance:
         self, deployed_stack, monkeypatch, auto_publish, manual_status
     ):
         from llmpod.apps.proxyserver.snapshot import EngineTarget, build_route_entry
-        from llmpod.services import deployment_projection
+        from llmpod.apps.manager.deployment import deployment_projection
 
         session, dep, _hub = deployed_stack
         instance = self._instance(session, dep, status="READY", spec_extra={"assigned_gpu_uuids": ["g0"]})
@@ -2699,7 +2699,7 @@ class TestDeleteDeploymentCascade:
     """删除部署级联：除 instance/assignment/endpoint/log/deployment 外，连带清自动发布的 RouteBinding 与空 Route。"""
 
     async def test_cascade_cleans_binding_and_auto_published_route(self):
-        from llmpod.services import deployment_service
+        from llmpod.apps.manager.deployment import deployment_service
         from llmpod.models.tenant_model_block import TenantModelBlock
 
         session = FakeSession()
@@ -2733,7 +2733,7 @@ class TestDeleteDeploymentCascade:
         assert list(session._store.get(TenantModelBlock, {}).values()) == []  # 封禁引用一并清除
 
     async def test_cascade_keeps_route_with_other_bindings(self):
-        from llmpod.services import deployment_service
+        from llmpod.apps.manager.deployment import deployment_service
 
         session = FakeSession()
         session.preload(Model(id=1, name="m1", model_type="llm"))
@@ -2780,7 +2780,7 @@ class TestDeleteDeploymentCascade:
         assert [r.id for r in session._store.get(Route, {}).values()] == [1]  # route 仍被外部端点绑定，保留
 
     async def test_cascade_keeps_manual_route_when_empty(self):
-        from llmpod.services import deployment_service
+        from llmpod.apps.manager.deployment import deployment_service
 
         session = FakeSession()
         session.preload(Model(id=1, name="m1", model_type="llm"))

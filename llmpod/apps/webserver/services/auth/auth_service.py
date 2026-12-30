@@ -153,7 +153,7 @@ async def change_password(
         raise AuthError("旧密码不正确", error_code=ErrorCode.INVALID_CREDENTIALS)
 
     row.password_hash = await asyncio.to_thread(hash_password, new_password)
-    from llmpod.services import session_version_service
+    from llmpod.apps.webserver.services.auth import session_version_service
 
     await session_version_service.bump_version(user_id, db)
     await db.commit()

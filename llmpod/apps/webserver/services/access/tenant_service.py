@@ -21,8 +21,8 @@ from llmpod.models.balance_transaction import BalanceTransaction
 from llmpod.models.role import Role
 from llmpod.models.tenant import Tenant
 from llmpod.models.user import User
-from llmpod.services.model_block_service import get_blocked_models_map
-from llmpod.services.wallet_service import get_tenant_balance_map
+from llmpod.apps.webserver.services.access.model_blocks import get_blocked_models_map
+from llmpod.apps.webserver.services.wallet_service import get_tenant_balance_map
 from llmpod.utils.time import now_local
 
 log = logging.getLogger("llmpod.services.tenant")

@@ -35,8 +35,8 @@ from llmpod.permission.permissions import (
     PLATFORM_TENANT_UPDATE,
 )
 from llmpod.services.audit_service import audit_action
-from llmpod.services.tenant_service import enrich_tenants, tenant_overview
-from llmpod.services.model_block_service import set_tenant_model_blocks
+from llmpod.apps.webserver.services.access.tenant_service import enrich_tenants, tenant_overview
+from llmpod.apps.webserver.services.access.model_blocks import set_tenant_model_blocks
 
 log = logging.getLogger("llmpod.apps.webserver.admin.tenants")
 

@@ -21,7 +21,7 @@ from llmpod.core.exceptions import LLMPodError
 from llmpod.models.role import Role
 from llmpod.models.user import User
 from llmpod.models.user_role import UserRole
-from llmpod.services.wallet_service import get_tenant_balance_map
+from llmpod.apps.webserver.services.wallet_service import get_tenant_balance_map
 
 log = logging.getLogger("llmpod.services.user")
 

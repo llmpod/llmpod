@@ -14,7 +14,7 @@ from llmpod.models.deployment_gpu_assignment import DeploymentGpuAssignment
 from llmpod.models.gpu import Gpu
 from llmpod.models.instance import Instance
 from llmpod.models.model_deployment import ModelDeployment
-from llmpod.services import deployment_service
+from llmpod.apps.manager.deployment import deployment_service
 
 
 class FakeSession:

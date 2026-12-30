@@ -20,7 +20,7 @@ from llmpod.apps.webserver.schemas import PaginatedResponse, Result, success
 from llmpod.apps.webserver.schemas.out_models import BalanceTransactionOut
 from llmpod.db import get_db
 from llmpod.permission.permissions import TENANT_WALLET_READ
-from llmpod.services.wallet_service import list_transactions, wallet_snapshot
+from llmpod.apps.webserver.services.wallet_service import list_transactions, wallet_snapshot
 
 log = logging.getLogger("llmpod.apps.webserver.tenant.wallet")
 

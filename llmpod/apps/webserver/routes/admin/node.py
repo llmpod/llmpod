@@ -20,7 +20,7 @@ from llmpod.apps.webserver.app import get_settings
 from llmpod.apps.webserver.auth.deps import get_current_user, require_permission
 from llmpod.apps.webserver.auth.session import SessionData
 from llmpod.apps.webserver.utils.bootstrap_params import BootstrapNodeParams
-from llmpod.apps.webserver.utils.bootstrap_token import mint_bootstrap_token, bootstrap_signing_key
+from llmpod.core.tokens.bootstrap import mint_bootstrap_token, bootstrap_signing_key
 from llmpod.apps.webserver.schemas import Result, success
 from llmpod.core.advertise import manager_http_origin, tunnel_url
 from llmpod.core.exceptions import ConfigError, LLMPodValidationError, NotFound
@@ -31,15 +31,9 @@ from llmpod.apps.webserver.schemas.out_models import NodeDetailOut
 from llmpod.config.constants import NodeStatus
 from llmpod.permission.permissions import MODEL_DELETE, NODE_BOOTSTRAP, NODE_DELETE, NODE_READ, NODE_UPDATE
 from llmpod.services.audit_service import audit_action
-from llmpod.services.node_service import (
-    NodeCleanupReport,
-    decommission_node,
-    udocker_deployments,
-    enrich_nodes,
-    enrich_nodes_runtime,
-    enrich_nodes_version_status,
-    validate_cluster,
-)
+from llmpod.services.cluster_access import validate_cluster
+from llmpod.apps.manager.nodes.decommission import NodeCleanupReport, decommission_node, udocker_deployments
+from llmpod.apps.webserver.services.node_service import enrich_nodes, enrich_nodes_runtime, enrich_nodes_version_status
 
 # 节点状态合法值（与 Node ORM 的 ck_node_status 约束一致）
 _NODE_STATUSES = set(NodeStatus)
@@ -307,8 +301,7 @@ async def delete_node(
 ):
     """注销节点（通知在线节点自清理，然后级联删除节点/GPU 记录）。
 
-    守卫与编排见 ``services.node_service.decommission_node``：节点带活跃负载时
-    硬禁删。udocker 节点还需先解除所有关联部署，并等待在线卸载成功回执。
+    正常注销前必须先停止或迁移活跃负载。udocker 节点还需先解除所有关联部署，并等待在线卸载成功回执。
     在线 Docker 节点移除自身容器、本节点的推理容器和空闲的专用数据卷。
     勾选清理数据时还需等待清理回执。仅删除可确认归属的下载副本，保留宿主机挂载目录。
 

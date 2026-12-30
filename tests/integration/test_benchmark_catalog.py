@@ -17,7 +17,7 @@ from llmpod.models import (
     Route,
     RouteBinding,
 )
-from llmpod.services import benchmark_service as svc
+from llmpod.apps.manager.benchmark import benchmark_service as svc
 from tests.integration._fakes import FakeSession
 
 

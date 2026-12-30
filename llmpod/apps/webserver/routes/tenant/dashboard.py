@@ -14,7 +14,7 @@ from llmpod.apps.webserver.auth.deps import current_tenant_id, require_permissio
 from llmpod.apps.webserver.schemas import Result, success
 from llmpod.db import get_db
 from llmpod.permission.permissions import TENANT_DASHBOARD_READ
-from llmpod.services import tenant_dashboard_service as svc
+from llmpod.apps.webserver.services.dashboard import tenant_dashboard_service as svc
 
 router = APIRouter()
 

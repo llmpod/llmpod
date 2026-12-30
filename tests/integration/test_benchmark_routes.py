@@ -105,7 +105,7 @@ async def _existing_run(status: str = "queued") -> tuple[FakeSession, object]:
     真实库里读出来的行时间戳一定有；这里没经过路由的 refresh，手动补上。
     """
     from llmpod.apps.manager.benchmark.contract import CreateBenchmarkRunRequest
-    from llmpod.services import benchmark_service as svc
+    from llmpod.apps.manager.benchmark import benchmark_service as svc
 
     db = FakeSession()
     _seed_target_model(db)

@@ -18,7 +18,7 @@ from llmpod.apps.webserver.schemas.out_models import RequestLogAdminDetailOut, R
 from llmpod.services.tenant_scope import platform_scope_requested
 from llmpod.db import get_db
 from llmpod.permission.permissions import REQUEST_LOG_READ
-from llmpod.services.request_log_service import get_request_log, list_request_logs, decode_body_block, get_body_store
+from llmpod.apps.webserver.services.request_log_service import get_request_log, list_request_logs, decode_body_block, get_body_store
 
 from llmpod.utils.time import ms_to_datetime
 

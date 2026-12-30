@@ -20,7 +20,7 @@ from llmpod.config.constants import ClusterStatus, GpuStatus
 from llmpod.core.exceptions import NotFound
 
 from llmpod.apps.manager.deployment.schemas import DeploymentConfig
-from llmpod.apps.webserver.schemas.topology import (
+from llmpod.apps.manager.deployment.schemas.topology import (
     ClusterSummary,
     ClusterTopology,
     DeploymentSummary,
@@ -38,7 +38,7 @@ from llmpod.models.instance import Instance
 from llmpod.models.model import Model
 from llmpod.models.model_deployment import ModelDeployment
 from llmpod.models.node import Node
-from llmpod.services import deployment_projection
+from llmpod.apps.manager.deployment import deployment_projection
 
 log = logging.getLogger("llmpod.apps.manager.deployment.topology")
 

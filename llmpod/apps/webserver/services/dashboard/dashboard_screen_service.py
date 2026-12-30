@@ -2,7 +2,7 @@
 
 数据源全部复用既有域，不新增存储：metric_rollup（窗口指标，经 metric_query_service
 的 summary_core）、Node/Gpu 表（算力面计数与集群归属，各一次查询在 screen 内拉齐）、
-Manager 心跳缓冲（GPU 实时，经 node_service.node_gpu_summaries 与节点列表同源）、
+Manager 心跳缓冲（GPU 实时，经 node_gpu_summaries 与节点列表同源）、
 model_deployment（部署状态）、audit_log + deploy_log（双源事件流 MERGE）。
 本层只做聚合与文本化。
 """
@@ -23,8 +23,8 @@ from llmpod.config.constants import GpuStatus, NodeStatus
 from llmpod.models import AuditLog, Cluster, DeployLog, ModelDeployment
 from llmpod.models.gpu import Gpu
 from llmpod.models.node import Node
-from llmpod.services import metric_query_service
-from llmpod.services.node_service import node_gpu_summaries
+from llmpod.apps.webserver.services.dashboard import metric_query_service
+from llmpod.apps.manager.nodes.runtime import node_gpu_summaries
 from llmpod.utils.time import format_datetime, now_local
 
 # 事件流·审计源白名单：资源 → 中文标签，只挑「值得上屏」的资源动作（user/api_key/

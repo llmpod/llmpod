@@ -17,11 +17,11 @@ from llmpod.core.exceptions import AuthError, ErrorCode, Maintenance
 from llmpod.db import get_db
 from llmpod.permission import SCOPE_PLATFORM
 from llmpod.services.settings_service import get_maintenance
-from llmpod.services.first_guide_service import open_first_guide
+from llmpod.apps.webserver.services.system.first_guide_service import open_first_guide
 from llmpod.services.audit_service import audit_action, get_audit_ip, write_audit
-from llmpod.services import auth_service
-from llmpod.services.auth_service import authenticate, logout
-from llmpod.services.menu_service import set_user_disabled_menus, user_menus_key, visible_menus_for
+from llmpod.apps.webserver.services.auth import auth_service
+from llmpod.apps.webserver.services.auth.auth_service import authenticate, logout
+from llmpod.apps.webserver.services.access.menu_service import set_user_disabled_menus, user_menus_key, visible_menus_for
 
 log = logging.getLogger("llmpod.apps.webserver.routes.public.auth")
 
@@ -75,7 +75,7 @@ async def login(
     settings = get_settings()
     ip = get_client_ip(http_request)
     # 暴力破解限速：失败计数超限直接拒（不进 bcrypt）；Redis 不可用时放行
-    from llmpod.services import login_throttle_service
+    from llmpod.apps.webserver.services.auth import login_throttle_service
 
     try:
         permit = await login_throttle_service.admit(request.username, ip, settings)

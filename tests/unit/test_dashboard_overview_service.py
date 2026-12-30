@@ -12,8 +12,8 @@ from types import SimpleNamespace
 import pytest
 
 from llmpod.core.exceptions import LLMPodValidationError
-from llmpod.services import dashboard_anomaly_service as anom
-from llmpod.services import dashboard_overview_service as ov
+from llmpod.apps.webserver.services.dashboard import dashboard_anomaly_service as anom
+from llmpod.apps.webserver.services.dashboard import dashboard_overview_service as ov
 
 TZ = timezone.utc
 TODAY0 = datetime(2026, 9, 15, 0, 0, tzinfo=TZ)  # 今日零点

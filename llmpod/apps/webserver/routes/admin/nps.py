@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from llmpod.apps.webserver.schemas import Result, success
 from llmpod.db import get_db
-from llmpod.services.nps_service import NpsFeedbackRequest, submit_feedback
+from llmpod.apps.webserver.services.system.nps_service import NpsFeedbackRequest, submit_feedback
 
 router = APIRouter()
 

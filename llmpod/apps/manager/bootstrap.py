@@ -20,12 +20,12 @@ from llmpod.models.node import Node
 from llmpod.apps.manager.deployment import ascend_inventory
 from llmpod.apps.manager import node_upgrade_service
 from llmpod.core.advertise import tunnel_url
-from llmpod.services.node_service import (
-    node_tombstone_hit,
+from llmpod.services.cluster_access import validate_cluster
+from llmpod.apps.manager.nodes.decommission import node_tombstone_hit
+from llmpod.apps.manager.nodes.registration import (
     register_node,
     sync_gpus,
     mark_node_offline,
-    validate_cluster,
     touch_node_heartbeat,
 )
 from llmpod.apps.manager.nodehub import NodeHub
@@ -38,7 +38,7 @@ from llmpod.tunnel.schemas.system import (
     TUNNEL_VERSION_ERROR,
     GpuInfo,
 )
-from llmpod.apps.webserver.utils.bootstrap_token import bootstrap_signing_key, verify_bootstrap_token
+from llmpod.core.tokens.bootstrap import bootstrap_signing_key, verify_bootstrap_token
 
 log = logging.getLogger("llmpod.apps.manager.bootstrap")
 
@@ -131,7 +131,7 @@ def setup_callbacks(channel: RpcChannel, hub: NodeHub, lifespan):
                 return
 
         # 1. 注销标记拦截：删除节点后残活/自清理失败的容器重连，在此终结
-        # （注销标记读写见 services.node_service，Redis 不可用 fail-open）
+        # （注销标记读写见 nodes.decommission，Redis 不可用 fail-open）
         if node_id and await node_tombstone_hit(str(node_id)):
             log.warning("node_id=%s 命中注销标记，拒绝注册", node_id)
             try:

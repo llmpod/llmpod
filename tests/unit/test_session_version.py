@@ -8,7 +8,7 @@ from llmpod.apps.webserver.auth.session import SessionData
 from llmpod.core.exceptions import AuthError
 from llmpod.db import redis as db_redis
 from llmpod.models.user import User
-from llmpod.services.session_version_service import bump_version
+from llmpod.apps.webserver.services.auth.session_version_service import bump_version
 from tests.unit._minidb import MiniDB
 
 

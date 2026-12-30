@@ -20,8 +20,8 @@ from llmpod.models.model_deployment_replica import ModelDeploymentReplica
 from llmpod.models.model_endpoint import ModelEndpoint
 from llmpod.models.node import Node
 from llmpod.models.route_binding import RouteBinding
-from llmpod.services import deployment_projection
-from llmpod.services.node_service import mark_node_offline, register_node
+from llmpod.apps.manager.deployment import deployment_projection
+from llmpod.apps.manager.nodes.registration import mark_node_offline, register_node
 from llmpod.tunnel.schemas.system import NodeReport
 
 from _fakes import FakeSession

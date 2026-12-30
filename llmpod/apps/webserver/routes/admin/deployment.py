@@ -60,7 +60,7 @@ from llmpod.permission.permissions import (
     MODEL_DEPLOYMENT_READ,
     MODEL_DEPLOYMENT_UPDATE,
 )
-from llmpod.services import deploy_log_service, deployment_service
+from llmpod.apps.manager.deployment import deploy_log_service, deployment_service
 from llmpod.services.audit_service import audit_action
 
 log = logging.getLogger("llmpod.apps.webserver.routes.admin.deployment")
@@ -438,7 +438,7 @@ async def get_deployment(
     # 副本层 DTO 组装：容器分片按引擎归组、端点按副本反查（服务层出原始行，投影链语义
     # 不进 service）。shards_by_engine 对无挂载列的旧容器行返回空——旧数据副本层自然为空
     from llmpod.apps.webserver.schemas.out_models import DeploymentReplicaOut, EngineInstanceOut
-    from llmpod.services.deployment_projection import engines_by_replica, shards_by_engine
+    from llmpod.apps.manager.deployment.deployment_projection import engines_by_replica, shards_by_engine
 
     grouped = shards_by_engine(insts)
     by_replica = engines_by_replica(engine_rows)
@@ -995,7 +995,7 @@ async def deployment_metrics_series(
     granularity: Annotated[str, Query(description="auto | 5m | 1h | 1d")] = "auto",
 ):
     """单部署历史曲线（metric_rollup 过滤 deployment_id；点结构与 /admin/dashboard 一致）。"""
-    from llmpod.services import metric_query_service
+    from llmpod.apps.webserver.services.dashboard import metric_query_service
 
     series = await metric_query_service.dimension_series(
         db,

@@ -185,7 +185,7 @@ class TestHelloIpPinning:
             registered["resolve_ip"] = resolve_ip
             if resolve_ip is not None:
                 info.ip = resolve_ip(info, None)
-            from llmpod.services.node_service import Registration
+            from llmpod.apps.manager.nodes.registration import Registration
 
             return Registration(node_id=node_id or "node-x", is_first=not node_id)
 
@@ -394,7 +394,7 @@ class TestUpgradeRelayOnHello:
             return True
 
         async def _reg(node_id, cluster_id, info, db, resolve_ip=None):
-            from llmpod.services.node_service import Registration
+            from llmpod.apps.manager.nodes.registration import Registration
 
             return Registration(node_id="node-x", is_first=False)
 
@@ -743,7 +743,7 @@ class TestDuplicateKickTiming:
             return True
 
         async def _reg(node_id, cluster_id, info, db, resolve_ip=None):
-            from llmpod.services.node_service import Registration
+            from llmpod.apps.manager.nodes.registration import Registration
 
             return Registration(node_id="node-x", is_first=False)
 

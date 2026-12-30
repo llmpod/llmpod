@@ -39,7 +39,7 @@ class _FakeStopService:
 
 class TestStopRoute:
     async def test_stop_unpublishes_deployment_routes(self, client: AsyncClient, monkeypatch):
-        from llmpod.services import deploy_log_service, deployment_service
+        from llmpod.apps.manager.deployment import deploy_log_service, deployment_service
 
         app.dependency_overrides[get_current_user] = _admin_user
 

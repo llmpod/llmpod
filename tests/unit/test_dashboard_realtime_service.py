@@ -15,8 +15,8 @@ from types import SimpleNamespace
 import pytest
 
 from llmpod.core.exceptions import LLMPodValidationError
-from llmpod.services import dashboard_realtime_service as svc
-from llmpod.services.dashboard_realtime_service import (
+from llmpod.apps.webserver.services.dashboard import dashboard_realtime_service as svc
+from llmpod.apps.webserver.services.dashboard.dashboard_realtime_service import (
     _MAX_TREND_POINTS,
     cold_slot_seconds,
     engine_kpis,
@@ -29,8 +29,8 @@ from llmpod.services.dashboard_realtime_service import (
     slot_hot_points,
     trend_payload,
 )
-from llmpod.services.dashboard_realtime_service import _DASHBOARD_HOUR_MAX_SPAN_SECONDS as _DASHBOARD_HOURLY_LIMIT
-from llmpod.services.metric_query_service import bucket_seconds_for, local_offset_seconds
+from llmpod.apps.webserver.services.dashboard.dashboard_realtime_service import _DASHBOARD_HOUR_MAX_SPAN_SECONDS as _DASHBOARD_HOURLY_LIMIT
+from llmpod.apps.webserver.services.dashboard.metric_query_service import bucket_seconds_for, local_offset_seconds
 from llmpod.utils.time import now_local
 
 TZ = timezone.utc

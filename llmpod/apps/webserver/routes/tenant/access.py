@@ -39,7 +39,7 @@ from llmpod.models.user_role import UserRole
 from llmpod.permission import SCOPE_TENANT
 from llmpod.permission.permissions import TENANT_ACCESS_READ, TENANT_ACCESS_UPDATE
 from llmpod.services.audit_service import audit_action
-from llmpod.services import session_version_service
+from llmpod.apps.webserver.services.auth import session_version_service
 from llmpod.services.permission_service import (
     enrich_roles_permission_ids,
     get_role_permissions,

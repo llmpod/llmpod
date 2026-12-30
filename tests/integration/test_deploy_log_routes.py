@@ -59,7 +59,7 @@ class TestDeployLogRoutes:
         async def _fake(db, **kw):
             return rows, 2
 
-        monkeypatch.setattr("llmpod.services.deploy_log_service.list_logs", _fake)
+        monkeypatch.setattr("llmpod.apps.manager.deployment.deploy_log_service.list_logs", _fake)
         r = await client.get("/api/v1/admin/model-deployments/d1/logs")
         assert r.status_code == 200
         body = r.json()
@@ -78,7 +78,7 @@ class TestDeployLogRoutes:
             captured.update(kw)
             return [], 0
 
-        monkeypatch.setattr("llmpod.services.deploy_log_service.list_logs", _fake)
+        monkeypatch.setattr("llmpod.apps.manager.deployment.deploy_log_service.list_logs", _fake)
         r = await client.get(
             "/api/v1/admin/model-deployments/d1/logs",
             params={"node_id": "n1", "step": "running", "level": "error"},
@@ -104,12 +104,12 @@ class TestDeployLogRoutes:
                 )
             ]
 
-        monkeypatch.setattr("llmpod.services.deploy_log_service.latest_log_by_node", _fake)
+        monkeypatch.setattr("llmpod.apps.manager.deployment.deploy_log_service.latest_log_by_node", _fake)
 
         async def _fake_display(db, node_ids):
             return {"n1": ("host-1", "10.0.0.1")}
 
-        monkeypatch.setattr("llmpod.services.deploy_log_service.node_display_map", _fake_display)
+        monkeypatch.setattr("llmpod.apps.manager.deployment.deploy_log_service.node_display_map", _fake_display)
         r = await client.get("/api/v1/admin/model-deployments/d1/logs/nodes")
         assert r.status_code == 200
         body = r.json()

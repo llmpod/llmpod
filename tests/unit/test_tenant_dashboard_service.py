@@ -10,9 +10,9 @@ from datetime import datetime
 from decimal import Decimal
 from types import SimpleNamespace
 
-from llmpod.services import metric_query_service
-from llmpod.services import tenant_dashboard_service as svc
-from llmpod.services.tenant_dashboard_service import tenant_screen
+from llmpod.apps.webserver.services.dashboard import metric_query_service
+from llmpod.apps.webserver.services.dashboard import tenant_dashboard_service as svc
+from llmpod.apps.webserver.services.dashboard.tenant_dashboard_service import tenant_screen
 
 from tests.unit._fakes import TZ, FakeDB, rollup_row
 

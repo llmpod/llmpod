@@ -1,6 +1,6 @@
 """GPU 查询路由。
 
-GPU 为节点上报的派生资源（由 ``node_service.sync_gpus`` 经隧道同步），
+GPU 为节点上报的派生资源（由 ``manager.nodes.registration.sync_gpus`` 经隧道同步），
 故本路由仅提供读取（list / get），不提供 create / update / delete——
 手改会被节点下次上报覆盖，徒增不一致。
 """
@@ -22,7 +22,7 @@ from llmpod.models.gpu import Gpu
 from llmpod.apps.webserver.schemas.response import PaginatedResponse
 from llmpod.apps.webserver.schemas.out_models import GpuDetailOut
 from llmpod.permission.permissions import GPU_READ
-from llmpod.services.node_service import enrich_gpus, enrich_gpus_runtime
+from llmpod.apps.webserver.services.node_service import enrich_gpus, enrich_gpus_runtime
 
 log = logging.getLogger("llmpod.apps.webserver.routes.admin.gpu")
 

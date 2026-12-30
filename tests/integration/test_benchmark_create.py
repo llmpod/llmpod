@@ -16,7 +16,7 @@ from llmpod.apps.manager.benchmark.contract import (
 from llmpod.apps.webserver.schemas.out_models import BenchmarkRunDetailOut, BenchmarkRunOut
 from llmpod.core.exceptions import Conflict, LLMPodValidationError
 from llmpod.models import BenchmarkRun, ModelEndpoint, Route, RouteBinding
-from llmpod.services import benchmark_service as svc
+from llmpod.apps.manager.benchmark import benchmark_service as svc
 from tests.integration._fakes import FakeSession
 
 ACTOR = {"created_by_user_id": 5, "created_by_username": "admin"}

@@ -19,7 +19,7 @@ from llmpod.apps.manager.deployment.schemas import (
     OccupiedBy,
     Topology,
 )
-from llmpod.apps.webserver.schemas.topology import ClusterTopology
+from llmpod.apps.manager.deployment.schemas.topology import ClusterTopology
 from llmpod.config.constants import GpuStatus
 
 

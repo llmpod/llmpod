@@ -86,7 +86,7 @@ from llmpod.apps.webserver.schemas.deployment_inspect import (
     Recommendation,
     ResolvedSpec,
 )
-from llmpod.services import ascend_deployment_service, deployment_service
+from llmpod.apps.manager.deployment import ascend_deployment_service, deployment_service
 from llmpod.apps.webserver.services.deployment_inspect_placement import build_recommended_placement
 from llmpod.config.constants import ClusterStatus, GpuStatus, NodeStatus
 from llmpod.config.enums import ModelSource
@@ -99,7 +99,7 @@ from llmpod.models.node import Node
 
 if TYPE_CHECKING:
     # 仅 preview 字段的类型注解用，运行时不需要
-    from llmpod.apps.webserver.schemas.topology import ClusterTopology
+    from llmpod.apps.manager.deployment.schemas.topology import ClusterTopology
 
 log = logging.getLogger("llmpod.apps.webserver.services.deployment_inspect")
 

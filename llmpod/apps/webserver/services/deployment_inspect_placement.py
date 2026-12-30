@@ -42,7 +42,7 @@ from llmpod.apps.webserver.schemas.deployment_inspect import (
     UnitPlan,
     UnitPlacement,
 )
-from llmpod.services import deployment_service
+from llmpod.apps.manager.deployment import deployment_service
 from llmpod.core.exceptions import LLMPodValidationError
 
 if TYPE_CHECKING:

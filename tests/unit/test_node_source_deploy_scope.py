@@ -24,7 +24,7 @@ from llmpod.models.gpu import Gpu
 from llmpod.models.model import Model
 from llmpod.models.node import Node
 from llmpod.models.node_model import NodeModel
-from llmpod.services import deployment_service
+from llmpod.apps.manager.deployment import deployment_service
 
 
 def _node_model(*, present: bool = True) -> Model:

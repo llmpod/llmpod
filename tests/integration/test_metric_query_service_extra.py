@@ -24,7 +24,7 @@ from llmpod.config.constants import NodeStatus
 from llmpod.models.metric_rollup import MetricRollup
 from llmpod.models.node import Node
 from llmpod.models.tenant import Tenant
-from llmpod.services import metric_query_service as mqs
+from llmpod.apps.webserver.services.dashboard import metric_query_service as mqs
 
 TZ = timezone(timedelta(hours=8))  # 固定偏移，测试环境无 tzdata 依赖
 NOW = datetime(2026, 9, 5, 12, 0, tzinfo=TZ)

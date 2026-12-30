@@ -204,7 +204,6 @@ class TestOmniIsolation:
         assert all(type(get_adapter(name)) is not VLLMBaseAdapter for name in registered_engines())
 
     def test_wizard_suggestions_and_protected_flags(self):
-        import llmpod.services  # noqa: F401 - 先初始化服务，避免 schemas 与 node_service 循环导入
         from llmpod.apps.manager.deployment.topology import _engine_summary
 
         omni = _engine_summary("vllm-omni")

@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from llmpod.apps.manager import bootstrap
-from llmpod.apps.webserver.utils.bootstrap_token import mint_bootstrap_token
+from llmpod.core.tokens.bootstrap import mint_bootstrap_token
 from llmpod.models.node import Node
 from tests.integration._fakes import FakeSession
 

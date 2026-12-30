@@ -216,7 +216,7 @@ def _distribution_base_url() -> str:
 
 def _mint_download_token(model_id: int) -> str:
     """为 local 源下载签发独立签名域的短期 HMAC token。"""
-    from llmpod.apps.webserver.utils.download_token import mint_download_token, download_signing_key
+    from llmpod.core.tokens.download import mint_download_token, download_signing_key
 
     return mint_download_token(download_signing_key(settings), model_id, settings.download_token_ttl)[0]
 

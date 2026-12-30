@@ -21,13 +21,13 @@ from llmpod.apps.webserver.metrics_scraper import get_scraper, touch_scraper_dem
 from llmpod.apps.webserver.schemas import Result, success
 from llmpod.db import get_db
 from llmpod.permission.permissions import DASHBOARD_READ
-from llmpod.services import dashboard_anomaly_service as anomaly_svc
-from llmpod.services import dashboard_overview_service as overview_svc
-from llmpod.services import dashboard_realtime_service as realtime_svc
-from llmpod.services import dashboard_screen_service as screen_svc
-from llmpod.services import metric_query_service as svc
+from llmpod.apps.webserver.services.dashboard import dashboard_anomaly_service as anomaly_svc
+from llmpod.apps.webserver.services.dashboard import dashboard_overview_service as overview_svc
+from llmpod.apps.webserver.services.dashboard import dashboard_realtime_service as realtime_svc
+from llmpod.apps.webserver.services.dashboard import dashboard_screen_service as screen_svc
+from llmpod.apps.webserver.services.dashboard import metric_query_service as svc
 from llmpod.core.exceptions import LLMPodValidationError
-from llmpod.services.metric_query_service import DASHBOARD_DIMS, DASHBOARD_MAX_SPAN_DAYS
+from llmpod.apps.webserver.services.dashboard.metric_query_service import DASHBOARD_DIMS, DASHBOARD_MAX_SPAN_DAYS
 
 router = APIRouter()
 

@@ -227,7 +227,7 @@ async def delete_role(
     await db.execute(delete(UserRole).where(UserRole.role_id == role_id))
     await db.delete(role)
     await db.flush()
-    from llmpod.services import session_version_service
+    from llmpod.apps.webserver.services.auth import session_version_service
 
     for uid in affected_users:
         await session_version_service.bump_version(uid, db)
@@ -477,7 +477,7 @@ async def assign_user_roles(
         raise Conflict("存在无效或已分配的角色 ID")
     # 追加角色同样 bump：角色集变化即时生效到会话快照（新登录才有新权限，
     # 旧会话凭 bump 重登取新值）
-    from llmpod.services import session_version_service
+    from llmpod.apps.webserver.services.auth import session_version_service
 
     await session_version_service.bump_version(user_id, db)
     await db.commit()
@@ -551,7 +551,7 @@ async def revoke_user_role(
     await db.flush()
     # 角色集变化即时吊销该用户存量会话：access_domain/is_superuser 是登录快照，
     # 不 bump 的话降权最长要等 24h TTL 才生效（细化权限每请求回查 DB 不受影响）
-    from llmpod.services import session_version_service
+    from llmpod.apps.webserver.services.auth import session_version_service
 
     await session_version_service.bump_version(user_id, db)
     await db.commit()

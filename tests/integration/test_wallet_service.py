@@ -9,7 +9,7 @@ from _fakes import FakeSession
 
 from llmpod.core.exceptions import LLMPodValidationError
 from llmpod.models import BalanceTransaction, Wallet
-from llmpod.services.wallet_service import adjust_wallet, get_balance, list_transactions, list_wallets
+from llmpod.apps.webserver.services.wallet_service import adjust_wallet, get_balance, list_transactions, list_wallets
 
 
 class TestAdjustWallet:

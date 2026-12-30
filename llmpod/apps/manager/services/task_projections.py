@@ -44,7 +44,7 @@ from llmpod.models.instance import Instance
 from llmpod.models.model_deployment import ModelDeployment
 from llmpod.models.node_model import NodeModel
 from llmpod.models.task import Task
-from llmpod.services import deploy_log_service
+from llmpod.apps.manager.deployment import deploy_log_service
 from llmpod.tunnel.schemas import TaskEventPayload
 
 log = logging.getLogger("llmpod.apps.manager.services.task_projections")

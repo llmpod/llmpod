@@ -16,8 +16,8 @@ import pytest
 import llmpod
 from llmpod.core.exceptions import LLMPodError
 from llmpod.models.system_config import SystemConfig
-from llmpod.services import nps_service as svc
-from llmpod.services.nps_service import NpsFeedbackRequest
+from llmpod.apps.webserver.services.system import nps_service as svc
+from llmpod.apps.webserver.services.system.nps_service import NpsFeedbackRequest
 from llmpod.services.telemetry_service import TELEMETRY_CONFIG_KEY
 from tests.integration._fakes import FakeSession
 

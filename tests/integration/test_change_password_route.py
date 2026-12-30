@@ -44,7 +44,7 @@ class TestChangePassword:
         assert resp.status_code == 401
 
     async def test_old_password_mismatch_401(self, admin_client, session, monkeypatch):
-        from llmpod.services import auth_service
+        from llmpod.apps.webserver.services.auth import auth_service
 
         audits: list[dict] = []
 
@@ -64,7 +64,7 @@ class TestChangePassword:
         assert audits and audits[-1]["result"] == "failed"
 
     async def test_success_updates_hash_and_revokes_token(self, admin_client, session, monkeypatch):
-        from llmpod.services import auth_service
+        from llmpod.apps.webserver.services.auth import auth_service
 
         audits: list[dict] = []
         revoked: list[str] = []

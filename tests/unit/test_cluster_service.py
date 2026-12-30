@@ -9,7 +9,7 @@ import pytest
 
 from llmpod.core.exceptions import Conflict
 from llmpod.models.cluster import Cluster
-from llmpod.services.cluster_service import delete_cluster
+from llmpod.apps.webserver.services.cluster_service import delete_cluster
 
 
 class _FakeResult:

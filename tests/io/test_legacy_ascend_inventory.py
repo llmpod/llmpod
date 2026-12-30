@@ -23,7 +23,7 @@ from llmpod.models import (
     Node,
 )
 from llmpod.apps.manager.deployment import ascend_inventory
-from llmpod.services import deployment_service
+from llmpod.apps.manager.deployment import deployment_service
 from llmpod.tunnel.schemas.system import GpuInfo
 
 pytestmark = pytest.mark.postgres

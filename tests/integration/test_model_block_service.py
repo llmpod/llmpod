@@ -6,7 +6,7 @@ import pytest
 from _fakes import FakeSession
 
 from llmpod.models import Route, Tenant, TenantModelBlock
-from llmpod.services.model_block_service import get_blocked_models_map, set_tenant_model_blocks
+from llmpod.apps.webserver.services.access.model_blocks import get_blocked_models_map, set_tenant_model_blocks
 
 
 def _tenant(id=3) -> Tenant:

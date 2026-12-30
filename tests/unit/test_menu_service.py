@@ -15,7 +15,7 @@ from llmpod.models.system_config import SystemConfig
 from llmpod.permission import SCOPE_PLATFORM, SCOPE_TENANT
 from llmpod.permission.menu import MenuSpec, declared_menu_paths, menus_by_scope
 from llmpod.permission.platform import CLUSTER_READ, NODE_READ
-from llmpod.services.menu_service import (
+from llmpod.apps.webserver.services.access.menu_service import (
     filter_visible_menus,
     get_user_disabled_menus,
     sanitize_disabled,
@@ -208,7 +208,7 @@ class TestVisibleMenusFor:
                 "tenant:menu:/tenant/console",  # 历史菜单码：已非权限，无效果
             }
 
-        monkeypatch.setattr("llmpod.services.menu_service.get_user_permissions", fake_perms)
+        monkeypatch.setattr("llmpod.apps.webserver.services.access.menu_service.get_user_permissions", fake_perms)
         out = await visible_menus_for(db, scope=SCOPE_PLATFORM, user_id=7, is_superuser=False)
         assert out[DASHBOARD] is True
         assert out[API_KEY] is False  # 有权但被开关关掉：仍下发、标 False
@@ -235,7 +235,7 @@ class TestVisibleMenusFor:
         async def fake_perms(_db, _uid):
             return {"tenant:tenant:read"}
 
-        monkeypatch.setattr("llmpod.services.menu_service.get_user_permissions", fake_perms)
+        monkeypatch.setattr("llmpod.apps.webserver.services.access.menu_service.get_user_permissions", fake_perms)
         out = await visible_menus_for(db, scope=SCOPE_TENANT, user_id=9, is_superuser=False)
         assert out[T_CONSOLE] is True
         assert out[T_PLAYGROUND] is False

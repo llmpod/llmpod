@@ -93,7 +93,7 @@ from llmpod.models.model_deployment_instance import ModelDeploymentInstance
 from llmpod.models.model_deployment_replica import ModelDeploymentReplica
 from llmpod.models.model_endpoint import ModelEndpoint
 from llmpod.apps.manager.deployment import ascend_inventory
-from llmpod.services import deploy_log_service, deployment_projection, deployment_service
+from llmpod.apps.manager.deployment import deploy_log_service, deployment_projection, deployment_service
 from llmpod.utils.crypto import generate_uuid
 from llmpod.utils.docker_naming import deployment_container_name
 

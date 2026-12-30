@@ -18,8 +18,8 @@ from llmpod.apps.webserver.schemas.out_models import BalanceTransactionOut, Wall
 from llmpod.db import get_db
 from llmpod.permission.permissions import WALLET_READ, WALLET_UPDATE
 from llmpod.services.audit_service import audit_action
-from llmpod.services.tenant_service import get_tenant
-from llmpod.services.wallet_service import adjust_wallet, list_transactions, list_wallets, wallet_snapshot
+from llmpod.apps.webserver.services.access.tenant_service import get_tenant
+from llmpod.apps.webserver.services.wallet_service import adjust_wallet, list_transactions, list_wallets, wallet_snapshot
 
 log = logging.getLogger("llmpod.apps.webserver.admin.wallet")
 

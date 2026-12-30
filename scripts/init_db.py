@@ -313,7 +313,7 @@ async def seed_initial_data():
                 print(f"  管理员用户已创建（username={username}）")
 
         # 5. 按名称查找默认集群，ID 由数据库分配。
-        from llmpod.services.cluster_service import get_cluster_by_name
+        from llmpod.apps.webserver.services.cluster_service import get_cluster_by_name
 
         cluster = await get_cluster_by_name(db, "default")
         if cluster is None:

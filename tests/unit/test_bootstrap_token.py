@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from llmpod.apps.webserver.utils.bootstrap_token import (
+from llmpod.core.tokens.bootstrap import (
     alternate_bootstrap_token,
     mint_bootstrap_token,
     verify_bootstrap_token,

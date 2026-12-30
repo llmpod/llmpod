@@ -20,7 +20,7 @@ from fastapi import APIRouter, Query
 from fastapi.responses import FileResponse
 
 from llmpod.apps.manager.model_source.download_manifest import Manifest, build_manifest
-from llmpod.apps.webserver.utils.download_token import verify_download_token, download_signing_key
+from llmpod.core.tokens.download import verify_download_token, download_signing_key
 from llmpod.config.settings import settings
 from llmpod.core.exceptions import AuthError, NotFound
 from llmpod.db import get_db_context

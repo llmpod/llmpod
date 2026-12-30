@@ -22,7 +22,7 @@ from _fakes import admin_session
 
 from llmpod.apps.webserver.auth.deps import get_current_user
 from llmpod.apps.webserver.auth.session import SessionData
-from llmpod.apps.webserver.utils.bootstrap_token import mint_bootstrap_token, bootstrap_signing_key
+from llmpod.core.tokens.bootstrap import mint_bootstrap_token, bootstrap_signing_key
 
 # 公共端点、admin 端点各自 import 后的命名空间符号（patch 目标）
 import llmpod.apps.webserver.routes.public.node as pub_node
@@ -349,7 +349,7 @@ async def test_udocker_registration_command(client, monkeypatch, tmp_path, mode,
     body = result.text
     subprocess.run(["bash", "-n"], input=body, text=True, check=True)
     if deployer == "auto":
-        from llmpod.apps.webserver.utils.bootstrap_token import verify_bootstrap_token
+        from llmpod.core.tokens.bootstrap import verify_bootstrap_token
 
         other = "direct" if mode == "tunnel" else "tunnel"
         alt = re.search(r'ALTERNATE_TOKEN="([^"]+)"', body).group(1)

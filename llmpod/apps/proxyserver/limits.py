@@ -7,7 +7,7 @@
   响应后 settle 真实 usage。
   错误体注明超限维度与余量（区别于限流的瞬时窗口）。
 
-Redis key 归网关自治（命名前缀 llmpod:rl:* / llmpod:quota:*，不与其他端共享）。
+单把 Key 的配额键与管理端重置逻辑共享。短时限流窗口和模型全局计数器由网关维护。
 """
 
 from __future__ import annotations
@@ -16,6 +16,8 @@ import asyncio
 import logging
 import time
 from dataclasses import dataclass, field
+
+from llmpod.core.quota_keys import quota_key, quota_keymodel_key
 
 log = logging.getLogger("llmpod.proxyserver.limits")
 
@@ -205,21 +207,6 @@ class RateLimiter:
         await self._redis.expire(tpm_key, _WINDOW_SECONDS * 2)
         if reserved is not None:
             await reserved.settle(self._redis)
-
-
-def quota_key(key_id: int) -> str:
-    """Key 总量档计数器键（reset_budget 删计数器与 precheck/settle 共用）。"""
-    return f"llmpod:quota:key:{key_id}"
-
-
-def quota_keymodel_key(key_id: int, model: str) -> str:
-    """Key×模型档计数器键。"""
-    return f"llmpod:quota:keymodel:{key_id}:{model}"
-
-
-def quota_keymodel_prefix(key_id: int) -> str:
-    """Key×模型档的 scan 前缀（重置时批量发现该 Key 的所有分桶键）。"""
-    return f"llmpod:quota:keymodel:{key_id}:*"
 
 
 class QuotaCounters:

@@ -88,7 +88,7 @@ def patched(monkeypatch):
     monkeypatch.setattr(inspect_svc, "build_preview_topology", _preview)
     # 占用/现状打在 inspect 消费入口（resolve_card_views）上——inspect 路径不查
     # create 路由用的 resolve_gpu_occupancy，打在 service 源上是从不触发的死桩
-    monkeypatch.setattr("llmpod.services.deployment_service.resolve_card_views", _views)
+    monkeypatch.setattr("llmpod.apps.manager.deployment.deployment_service.resolve_card_views", _views)
     return monkeypatch
 
 

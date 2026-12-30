@@ -35,7 +35,7 @@ from fastapi.responses import FileResponse, Response
 
 from llmpod.config.settings import settings
 from llmpod.db import get_db_context
-from llmpod.services.first_guide_service import (
+from llmpod.apps.webserver.services.system.first_guide_service import (
     FIRST_GUIDE_KEY,
     consume_first_guide,
     first_guide_open,

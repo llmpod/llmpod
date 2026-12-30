@@ -311,7 +311,7 @@ class TestCreateOccupancyPrecheck:
 
         app.dependency_overrides[get_db] = _fake_db
         monkeypatch.setattr("llmpod.apps.manager.deployment.controller.get_controller", lambda: _Ctrl())
-        monkeypatch.setattr("llmpod.services.deployment_service.create_deployment", _fake_create)
+        monkeypatch.setattr("llmpod.apps.manager.deployment.deployment_service.create_deployment", _fake_create)
         try:
             r = await client.post(
                 "/api/v1/admin/model-deployments",
@@ -346,7 +346,7 @@ class TestCreateOccupancyPrecheck:
 
         app.dependency_overrides[get_db] = _fake_db
         monkeypatch.setattr("llmpod.apps.manager.deployment.controller.get_controller", lambda: _Ctrl())
-        monkeypatch.setattr("llmpod.services.deployment_service.create_deployment", _fake_create)
+        monkeypatch.setattr("llmpod.apps.manager.deployment.deployment_service.create_deployment", _fake_create)
         try:
             r = await client.post(
                 "/api/v1/admin/model-deployments",
@@ -407,7 +407,7 @@ class TestCreateCommandOverride:
             return await _fake_create(db, **kw)
 
         monkeypatch.setattr("llmpod.apps.manager.deployment.controller.get_controller", lambda: _Ctrl())
-        monkeypatch.setattr("llmpod.services.deployment_service.create_deployment", _capture)
+        monkeypatch.setattr("llmpod.apps.manager.deployment.deployment_service.create_deployment", _capture)
         command = "myvllm xxxx --port {port}"
         r = await self._post(
             client,
@@ -438,7 +438,7 @@ class TestCreateCommandOverride:
             return await _fake_create(db, **kw)
 
         monkeypatch.setattr("llmpod.apps.manager.deployment.controller.get_controller", lambda: _Ctrl())
-        monkeypatch.setattr("llmpod.services.deployment_service.create_deployment", _capture)
+        monkeypatch.setattr("llmpod.apps.manager.deployment.deployment_service.create_deployment", _capture)
         command = "myvllm xxxx --model {model_path} --port {port}"
         r = await self._post(client, self._session(), {"topology": {"tp": 1}, "command": command})
         assert r.status_code == 200

@@ -15,7 +15,7 @@ from _fakes import FakeSession, admin_session
 from llmpod.apps.webserver.auth.session import LoginResult
 from llmpod.core.exceptions import AuthError, ErrorCode
 from llmpod.models.system_config import SystemConfig
-from llmpod.services.first_guide_service import (
+from llmpod.apps.webserver.services.system.first_guide_service import (
     FIRST_GUIDE_KEY,
     consume_first_guide,
     first_guide_open,

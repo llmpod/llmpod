@@ -1565,7 +1565,7 @@ class TestVoices:
         from llmpod.apps.proxyserver import voices_api
         from llmpod.core.exceptions import Conflict
         from llmpod.models import VoiceMapping
-        from llmpod.services.endpoint_service import delete_endpoint, update_endpoint
+        from llmpod.apps.webserver.services.endpoint_service import delete_endpoint, update_endpoint
 
         c, db, *_ = client
         endpoint = db.all(ModelEndpoint)[0]

@@ -78,7 +78,7 @@ class TestAuthMenus:
 
     async def test_switch_off_marks_false_but_keeps_key(self, client: AsyncClient, monkeypatch):
         """本人开关：关掉的菜单仍在返回中标 enabled=False（呈现层，非数据层）。"""
-        monkeypatch.setattr("llmpod.services.menu_service.get_user_disabled_menus", _dashboard_user_disabled)
+        monkeypatch.setattr("llmpod.apps.webserver.services.access.menu_service.get_user_disabled_menus", _dashboard_user_disabled)
         app.dependency_overrides[get_current_user] = lambda: admin_session()
 
         response = await client.get("/api/v1/auth/menus")
@@ -89,7 +89,7 @@ class TestAuthMenus:
 
     async def test_normal_user_filtered_by_required(self, client: AsyncClient, monkeypatch):
         """非超管：持 dashboard:read → dashboard + 空 required 菜单可见，其余不进返回。"""
-        monkeypatch.setattr("llmpod.services.menu_service.get_user_permissions", _only_dashboard_perms)
+        monkeypatch.setattr("llmpod.apps.webserver.services.access.menu_service.get_user_permissions", _only_dashboard_perms)
         app.dependency_overrides[get_current_user] = lambda: admin_session(is_superuser=False)
         response = await client.get("/api/v1/auth/menus")
         assert response.status_code == 200
@@ -100,8 +100,8 @@ class TestAuthMenus:
 
     async def test_normal_user_switch_off_still_annotated(self, client: AsyncClient, monkeypatch):
         """非超管路径的开关标注：关掉的菜单仍在返回中标 enabled=False。"""
-        monkeypatch.setattr("llmpod.services.menu_service.get_user_permissions", _only_dashboard_perms)
-        monkeypatch.setattr("llmpod.services.menu_service.get_user_disabled_menus", _dashboard_user_disabled)
+        monkeypatch.setattr("llmpod.apps.webserver.services.access.menu_service.get_user_permissions", _only_dashboard_perms)
+        monkeypatch.setattr("llmpod.apps.webserver.services.access.menu_service.get_user_disabled_menus", _dashboard_user_disabled)
         app.dependency_overrides[get_current_user] = lambda: admin_session(is_superuser=False)
         response = await client.get("/api/v1/auth/menus")
         assert response.status_code == 200
@@ -110,7 +110,7 @@ class TestAuthMenus:
     async def test_tenant_scope_overlays_user_switch(self, client: AsyncClient, monkeypatch):
         """租户域下发叠加本人开关：被下线的菜单标 enabled=False（仍下发）。"""
         monkeypatch.setattr(
-            "llmpod.services.menu_service.get_user_disabled_menus",
+            "llmpod.apps.webserver.services.access.menu_service.get_user_disabled_menus",
             _playground_user_disabled,
         )
         app.dependency_overrides[get_current_user] = lambda: tenant_session()

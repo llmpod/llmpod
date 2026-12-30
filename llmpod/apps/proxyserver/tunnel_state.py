@@ -6,7 +6,7 @@ from enum import Enum, auto
 from llmpod.config.constants import NodeStatus
 from llmpod.db import get_db_context
 from llmpod.models.node import Node
-from llmpod.services.node_service import validate_cluster
+from llmpod.services.cluster_access import validate_cluster
 
 
 class TunnelState(Enum):

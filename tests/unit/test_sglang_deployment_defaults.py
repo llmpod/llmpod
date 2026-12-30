@@ -7,7 +7,7 @@ from llmpod.apps.manager.deployment.engine import get_adapter
 from llmpod.apps.manager.deployment.orchestrator import build_run_spec
 from llmpod.apps.manager.deployment.schemas import DeploymentConfig, InstanceSpec
 from llmpod.models.model import Model
-from llmpod.services.deployment_service import create_deployment
+from llmpod.apps.manager.deployment.deployment_service import create_deployment
 from tests.unit._fakes import FakeSession
 
 _HEALTH = "SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION"

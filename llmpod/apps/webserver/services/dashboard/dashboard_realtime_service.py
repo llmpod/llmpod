@@ -35,7 +35,7 @@ from llmpod.apps.webserver.metrics_scraper import (
 )
 from llmpod.core.exceptions import LLMPodValidationError
 from llmpod.models import Instance, MetricEngineRollup, MetricRollup, ModelDeployment
-from llmpod.services.metric_query_service import (
+from llmpod.apps.webserver.services.dashboard.metric_query_service import (
     DASHBOARD_DIMS,
     LATENCY_BUCKET_BOUNDS,
     TRUNCATED_FINISH_REASONS,

@@ -22,8 +22,8 @@ from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from llmpod.models import MetricRollup
-from llmpod.services import metric_query_service as mq
-from llmpod.services.metric_query_service import (
+from llmpod.apps.webserver.services.dashboard import metric_query_service as mq
+from llmpod.apps.webserver.services.dashboard.metric_query_service import (
     resolve_dashboard_range,
     upstream_success_rate,
 )

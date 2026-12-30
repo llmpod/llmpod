@@ -30,7 +30,7 @@ from llmpod.core.exceptions import Conflict, LLMPodError, NotFound
 from llmpod.tunnel.schemas.cleanup import NodeCleanup, UninstallAck
 from llmpod.db import get_db_context
 from llmpod.apps.manager import node_upgrade_service
-from llmpod.services.node_service import version_status_of
+from llmpod.apps.manager.node_upgrade_service import version_status_of
 from llmpod.services.version_service import official_image_ref
 from llmpod.tunnel.contract import ContainerService, NodeService, TaskService, EngineService
 from llmpod.tunnel.schemas.engine import EngineRequest, EngineResponse

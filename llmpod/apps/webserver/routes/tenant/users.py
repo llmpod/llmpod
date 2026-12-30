@@ -33,8 +33,8 @@ from llmpod.permission.permissions import (
     TENANT_USER_UPDATE,
 )
 from llmpod.services.audit_service import audit_action
-from llmpod.services import session_version_service
-from llmpod.services.user_service import (
+from llmpod.apps.webserver.services.auth import session_version_service
+from llmpod.apps.webserver.services.access.user_service import (
     assert_not_last_admin,
     email_unique_violation,
     enrich_users_role_ids,

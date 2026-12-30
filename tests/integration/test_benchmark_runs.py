@@ -8,7 +8,7 @@ from llmpod.apps.manager.benchmark.contract import BenchmarkInterval, IntervalSt
 from llmpod.apps.manager.benchmark.stats import RunCollector
 from llmpod.core.exceptions import Conflict, NotFound
 from llmpod.models import BenchmarkRun
-from llmpod.services import benchmark_service as svc
+from llmpod.apps.manager.benchmark import benchmark_service as svc
 from tests.integration._fakes import FakeSession
 
 

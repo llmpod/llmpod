@@ -12,7 +12,7 @@ import llmpod.apps.webserver.routes.public.distribution as dist
 import llmpod.config.settings as settings_mod
 from llmpod.apps.webserver.errors import register_exception_handlers
 from llmpod.apps.webserver.routes.public.distribution import router as distribution_router
-from llmpod.apps.webserver.utils.download_token import mint_download_token, download_signing_key
+from llmpod.core.tokens.download import mint_download_token, download_signing_key
 from llmpod.models.model import Model
 
 

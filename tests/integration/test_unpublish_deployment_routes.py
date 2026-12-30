@@ -9,7 +9,7 @@ from __future__ import annotations
 from _fakes import FakeSession
 
 from llmpod.models import ModelEndpoint, Route, RouteBinding
-from llmpod.services.deployment_service import unpublish_deployment_routes
+from llmpod.apps.manager.deployment.deployment_service import unpublish_deployment_routes
 
 
 def _endpoint(session, id: int, deployment_id: str):
@@ -70,7 +70,7 @@ class TestUnpublishDeploymentRoutes:
 
 
 async def test_edit_context_preserves_shared_and_admin_routes():
-    from llmpod.services.deployment_service import sync_deployment_context
+    from llmpod.apps.manager.deployment.deployment_service import sync_deployment_context
 
     session = FakeSession()
     _endpoint(session, 10, "dep-1")

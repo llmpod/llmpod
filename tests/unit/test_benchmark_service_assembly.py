@@ -5,7 +5,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 from llmpod.apps.manager.benchmark.contract import BenchmarkModelSnapshot
-from llmpod.services import benchmark_service as svc
+from llmpod.apps.manager.benchmark import benchmark_service as svc
 
 
 def _route(**overrides):

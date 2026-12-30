@@ -11,7 +11,7 @@ import re
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
-from llmpod.services.metric_query_service import LATENCY_BUCKET_BOUNDS
+from llmpod.apps.webserver.services.dashboard.metric_query_service import LATENCY_BUCKET_BOUNDS
 
 TZ = timezone(timedelta(hours=8))  # Asia/Shanghai 固定偏移，测试环境无 tzdata 依赖
 

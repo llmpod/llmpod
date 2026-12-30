@@ -14,10 +14,10 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from llmpod.models import RequestLog, Route
-from llmpod.services import metric_query_service
+from llmpod.apps.webserver.services.dashboard import metric_query_service
 from llmpod.services.model_block_service import active_blocked_route_ids
-from llmpod.services.request_log_service import RECENCY_ORDER
-from llmpod.services.wallet_service import consume_total, wallet_snapshot
+from llmpod.apps.webserver.services.request_log_service import RECENCY_ORDER
+from llmpod.apps.webserver.services.wallet_service import consume_total, wallet_snapshot
 from llmpod.utils.time import format_datetime, now_local
 
 # 控制台整屏的固定装配参数（单请求喂饱，不做 knobs）。

@@ -1,4 +1,4 @@
-"""Docker 升级保护。旧节点没有尝试 ID，丢失回执时无法排除已经替换并回滚。"""
+"""节点版本比对与 Docker 升级保护。旧节点没有尝试 ID，丢失回执时无法排除已经替换并回滚。"""
 
 from uuid import uuid4
 
@@ -6,11 +6,35 @@ from sqlalchemy import update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+import llmpod
 from llmpod.models.node import Node
 from llmpod.models.node_upgrade import NodeUpgrade
+from llmpod.services.version_service import parse_version
 from llmpod.utils import now_utc
 
 REPROPOSE_COOLDOWN = 600.0
+
+
+# manager 自身版本的解析结果：进程生命周期内不变，模块导入时算一次
+# （version_status_of 在节点列表逐行 / 每次 $hello 都会调）
+_MANAGER_VERSION = parse_version(llmpod.__version__)
+
+
+def version_status_of(node_version: str | None) -> str:
+    """节点版本 vs manager 自身版本 → ``ok | outdated | newer | unknown``（唯一定义处）。
+
+    比对基准是 manager ``__version__``（节点与 manager 同版即对齐）；任一侧版本缺失
+    或不可解析 → ``unknown``（fail-open，不告警）。
+    """
+    mine = _MANAGER_VERSION
+    theirs = parse_version(node_version or "")
+    if mine is None or theirs is None:
+        return "unknown"
+    if theirs < mine:
+        return "outdated"
+    if theirs > mine:
+        return "newer"
+    return "ok"
 
 
 async def reserve_upgrade(db: AsyncSession, node_id: str, source: str, target: str, *, auto: bool) -> str | None:

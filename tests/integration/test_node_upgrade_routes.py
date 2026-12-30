@@ -15,6 +15,7 @@ import pytest
 
 import llmpod
 from llmpod.app import app
+from llmpod.apps.manager.nodes import decommission
 from _fakes import FakeSession, admin_session
 
 from llmpod.apps.webserver.auth.deps import get_current_user
@@ -217,7 +218,6 @@ class TestDeleteEndpoint:
     @pytest.mark.parametrize("outcome", ["offline", "legacy", "timeout", "failure", "success"])
     async def test_udocker_delete_requires_ack(self, client, monkeypatch, outcome, audit_writer, caplog):
         from llmpod.apps.manager import dispatch
-        from llmpod.services import node_service
 
         session = FakeSession()
         node = _node()
@@ -231,7 +231,7 @@ class TestDeleteEndpoint:
         tombstone = AsyncMock()
         monkeypatch.setattr(dispatch, "node_online", lambda nid: outcome != "offline")
         monkeypatch.setattr(dispatch, "uninstall_node", send)
-        monkeypatch.setattr(node_service, "set_node_tombstone", tombstone)
+        monkeypatch.setattr(decommission, "set_node_tombstone", tombstone)
         response = await client.post("/api/v1/admin/nodes/n1/delete")
         if outcome == "success":
             assert response.status_code == 200 and response.json()["data"]["cleaned"]
@@ -251,7 +251,6 @@ class TestDeleteEndpoint:
     @pytest.mark.parametrize("models,images", [(True, False), (False, True), (True, True)])
     async def test_optional_cleanup_only_scopes_current_downloads(self, client, monkeypatch, models, images):
         from llmpod.apps.manager import dispatch
-        from llmpod.services import node_service
 
         session = FakeSession()
         node = session.preload(_node())
@@ -272,7 +271,7 @@ class TestDeleteEndpoint:
         send = AsyncMock(return_value=UninstallAck(cleaned=True, cleanup=report))
         monkeypatch.setattr(dispatch, "node_online", lambda nid: True)
         monkeypatch.setattr(dispatch, "uninstall_node", send)
-        monkeypatch.setattr(node_service, "set_node_tombstone", AsyncMock())
+        monkeypatch.setattr(decommission, "set_node_tombstone", AsyncMock())
         response = await client.post(
             "/api/v1/admin/nodes/n1/delete", params={"delete_models": models, "delete_images": images}
         )
@@ -289,7 +288,6 @@ class TestDeleteEndpoint:
     @pytest.mark.parametrize("case", ["force", "offline", "old", "docker", "no_report"])
     async def test_cleanup_cannot_silently_fall_back_to_plain_delete(self, client, monkeypatch, case):
         from llmpod.apps.manager import dispatch
-        from llmpod.services import node_service
 
         session = FakeSession()
         node = session.preload(_node())
@@ -303,7 +301,7 @@ class TestDeleteEndpoint:
         tombstone = AsyncMock()
         monkeypatch.setattr(dispatch, "uninstall_node", send)
         monkeypatch.setattr(dispatch, "node_online", lambda nid: case not in ("offline", "force"))
-        monkeypatch.setattr(node_service, "set_node_tombstone", tombstone)
+        monkeypatch.setattr(decommission, "set_node_tombstone", tombstone)
         response = await client.post(
             "/api/v1/admin/nodes/n1/delete", params={"force": case == "force", "delete_images": True}
         )
@@ -314,7 +312,6 @@ class TestDeleteEndpoint:
     @pytest.mark.parametrize("docker", [True, False])
     async def test_delete_all_requests_downloads_and_installation(self, client, monkeypatch, docker):
         from llmpod.apps.manager import dispatch
-        from llmpod.services import node_service
 
         session = FakeSession()
         node = session.preload(_node())
@@ -330,7 +327,7 @@ class TestDeleteEndpoint:
         send = AsyncMock(return_value=UninstallAck(cleaned=True, cleanup=report))
         monkeypatch.setattr(dispatch, "node_online", lambda nid: True)
         monkeypatch.setattr(dispatch, "uninstall_node", send)
-        monkeypatch.setattr(node_service, "set_node_tombstone", AsyncMock())
+        monkeypatch.setattr(decommission, "set_node_tombstone", AsyncMock())
         response = await client.post("/api/v1/admin/nodes/n1/delete?delete_all=true")
         assert response.status_code == 200, response.text
         assert response.json()["data"]["cleanup"] == report.model_dump()
@@ -392,7 +389,6 @@ class TestDeleteEndpoint:
     async def test_delete_offline_node_cascade(self, client: AsyncClient, monkeypatch):
         """离线节点（无活跃实例）：注销标记 + 级联删 GPU，无通知。"""
         from llmpod.apps.manager import dispatch
-        from llmpod.services import node_service
 
         monkeypatch.setattr(dispatch, "node_online", lambda nid: False)
         tombstones: list[str] = []
@@ -400,7 +396,7 @@ class TestDeleteEndpoint:
         async def fake_tomb(node_id):
             tombstones.append(node_id)
 
-        monkeypatch.setattr(node_service, "set_node_tombstone", fake_tomb)
+        monkeypatch.setattr(decommission, "set_node_tombstone", fake_tomb)
         session = FakeSession()
         session.preload(_node(status=NodeStatus.OFFLINE))
         session.preload(Gpu(uuid="gpu-1", node_id="n1", index=0, name="G", arch="nvidia"))
@@ -416,7 +412,6 @@ class TestDeleteEndpoint:
     async def test_delete_online_node_notifies_and_waits(self, client: AsyncClient, monkeypatch):
         """在线节点：发 decommission 通知，等 WS 断（node_online 翻 False）→ cleaned=True。"""
         from llmpod.apps.manager import dispatch
-        from llmpod.services import node_service
 
         state = {"online": True}
         monkeypatch.setattr(dispatch, "node_online", lambda nid: state["online"])
@@ -431,8 +426,8 @@ class TestDeleteEndpoint:
         async def fake_tomb(node_id):
             pass
 
-        monkeypatch.setattr(node_service, "set_node_tombstone", fake_tomb)
-        monkeypatch.setattr(node_service, "_DECOMMISSION_WAIT_SECONDS", 0.2)
+        monkeypatch.setattr(decommission, "set_node_tombstone", fake_tomb)
+        monkeypatch.setattr(decommission, "_DECOMMISSION_WAIT_SECONDS", 0.2)
         session = FakeSession()
         session.preload(_node())
         _setup(client, session, monkeypatch)
@@ -444,10 +439,9 @@ class TestDeleteEndpoint:
     async def test_delete_online_node_timeout_continues(self, client: AsyncClient, monkeypatch):
         """WS 一直不断（自清理失败）：超时也继续删，cleaned=False（注销标记兜底拦重连）。"""
         from llmpod.apps.manager import dispatch
-        from llmpod.services import node_service
 
         monkeypatch.setattr(dispatch, "node_online", lambda nid: True)  # 永在线
-        monkeypatch.setattr(node_service, "_DECOMMISSION_WAIT_SECONDS", 0.05)
+        monkeypatch.setattr(decommission, "_DECOMMISSION_WAIT_SECONDS", 0.05)
 
         async def fake_send(node_id):
             pass
@@ -457,7 +451,7 @@ class TestDeleteEndpoint:
         async def fake_tomb(node_id):
             pass
 
-        monkeypatch.setattr(node_service, "set_node_tombstone", fake_tomb)
+        monkeypatch.setattr(decommission, "set_node_tombstone", fake_tomb)
         session = FakeSession()
         session.preload(_node())
         _setup(client, session, monkeypatch)
@@ -505,7 +499,7 @@ class TestForceRemove:
     async def test_force_remove_cascades_deployments(self, client: AsyncClient, monkeypatch):
         """离线节点 + 运行中实例：不看实例状态直接删，连带级联删部署（正常注销此时 409）。"""
         from llmpod.apps.manager import dispatch
-        from llmpod.services import deployment_service, node_service
+        from llmpod.apps.manager.deployment import deployment_service
         from llmpod.models.node_model import NodeModel
         from llmpod.models.task import Task
 
@@ -529,8 +523,8 @@ class TestForceRemove:
         monkeypatch.setattr(
             "llmpod.apps.manager.deployment.placement.PlacementService.recompute_demand", fake_recompute
         )
-        monkeypatch.setattr(node_service, "set_node_tombstone", fake_tomb)
-        monkeypatch.setattr(node_service, "_FORCE_CANCEL_WAIT_SECONDS", 0.01)
+        monkeypatch.setattr(decommission, "set_node_tombstone", fake_tomb)
+        monkeypatch.setattr(decommission, "_FORCE_CANCEL_WAIT_SECONDS", 0.01)
 
         session = FakeSession()
         session.preload(_node(status=NodeStatus.OFFLINE))

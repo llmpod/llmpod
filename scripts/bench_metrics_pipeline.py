@@ -22,14 +22,14 @@ from llmpod.apps.proxyserver import metrics
 from llmpod.apps.webserver.metrics_scraper import MetricsScraper, _HotPoint
 from llmpod.config.settings import Settings, settings
 from llmpod.core.proxy_stats import StatsBatch
-from llmpod.services.dashboard_realtime_service import (
+from llmpod.apps.webserver.services.dashboard.dashboard_realtime_service import (
     fold_composition,
     key_slot_requests,
     key_slot_tpm,
     slot_hot_points,
     trend_payload,
 )
-from llmpod.services.metric_query_service import LATENCY_BUCKET_BOUNDS
+from llmpod.apps.webserver.services.dashboard.metric_query_service import LATENCY_BUCKET_BOUNDS
 
 # 直方图边界跟随打点端词表：scraper._bucket_index 按值匹配边界，打点端改了
 # 边界后硬编码副本的样本会被静默丢弃，基准就量不出真实 ingest 成本

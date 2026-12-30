@@ -11,8 +11,8 @@ from decimal import Decimal
 
 from tests.unit._fakes import FakeDB
 
-from llmpod.services import tenant_service
-from llmpod.services.tenant_service import tenant_overview
+from llmpod.apps.webserver.services.access import tenant_service
+from llmpod.apps.webserver.services.access.tenant_service import tenant_overview
 
 TZ = timezone(timedelta(hours=8))  # Asia/Shanghai 固定偏移，测试环境无 tzdata 依赖
 

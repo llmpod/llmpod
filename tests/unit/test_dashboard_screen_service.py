@@ -16,8 +16,8 @@ from tests.unit._fakes import TZ, FakeDB, rollup_row
 from llmpod.apps.manager.deployment.constants import DeploymentStatus, DeployStep, LogLevel
 from llmpod.apps.webserver.routes.admin.dashboard import ScreenOut
 from llmpod.config.constants import NodeStatus
-from llmpod.services import dashboard_screen_service as svc
-from llmpod.services.dashboard_screen_service import screen
+from llmpod.apps.webserver.services.dashboard import dashboard_screen_service as svc
+from llmpod.apps.webserver.services.dashboard.dashboard_screen_service import screen
 
 
 def _node_rows(text):

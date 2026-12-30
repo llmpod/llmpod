@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from llmpod.apps.webserver.utils.download_token import mint_download_token, verify_download_token
+from llmpod.core.tokens.download import mint_download_token, verify_download_token
 
 
 def test_roundtrip_binds_model_and_returns_exp():

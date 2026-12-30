@@ -25,7 +25,7 @@
 
 例如，平台 `operator` 与 `super_admin` 都能进入平台域，只有后者使会话的 `is_superuser` 为真。租户的 `tenant_admin` 角色本身不授予平台超管权限。不要用用户主键、用户名或单独的 `User.tenant_id == 0` 授予平台权限。
 
-依据见[平台常量](../../llmpod/config/constants.py)、[初始化脚本](../../scripts/init_db.py)、[登录判定](../../llmpod/services/auth_service.py)和[路由鉴权](../../llmpod/apps/webserver/auth/deps.py)。回归见[角色与访问域](../../tests/unit/test_auth_service.py)和[平台用户及租户保护](../../tests/integration/test_admin_user_tenant_routes.py)。
+依据见[平台常量](../../llmpod/config/constants.py)、[初始化脚本](../../scripts/init_db.py)、[登录判定](../../llmpod/apps/webserver/services/auth/auth_service.py)和[路由鉴权](../../llmpod/apps/webserver/auth/deps.py)。回归见[角色与访问域](../../tests/unit/test_auth_service.py)和[平台用户及租户保护](../../tests/integration/test_admin_user_tenant_routes.py)。
 
 ### 为什么租户 0 不能读取 NULL 行？
 
@@ -45,7 +45,7 @@
 
 会话保存登录时的角色和权限信息。用户被停用、删除或权限发生变化后，等待令牌自然过期会让旧权限继续生效。`get_current_user` 还会查数据库，核对账号状态以及 `User.auth_version` 与 `session_ver`。需要吊销旧会话时，版本递增与密码或角色变更在同一事务提交。
 
-依据见[会话版本更新](../../llmpod/services/session_version_service.py)和[会话失效测试](../../tests/unit/test_session_version.py)。
+依据见[会话版本更新](../../llmpod/apps/webserver/services/auth/session_version_service.py)和[会话失效测试](../../tests/unit/test_session_version.py)。
 
 ## API Key 与模型授权
 

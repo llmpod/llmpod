@@ -14,8 +14,8 @@ import pytest
 from tests.unit._fakes import rollup_row
 
 from llmpod.core.exceptions import LLMPodValidationError
-from llmpod.services.dashboard_realtime_service import _DASHBOARD_HOUR_MAX_SPAN_SECONDS
-from llmpod.services.metric_query_service import (
+from llmpod.apps.webserver.services.dashboard.dashboard_realtime_service import _DASHBOARD_HOUR_MAX_SPAN_SECONDS
+from llmpod.apps.webserver.services.dashboard.metric_query_service import (
     DASHBOARD_DIMS,
     DASHBOARD_MAX_SPAN_DAYS,
     GRANULARITY_MINUTES,
@@ -291,7 +291,7 @@ class TestResolveDayWindow:
 
     def test_defaults_today_start_to_now(self, monkeypatch):
         now = datetime(2026, 9, 5, 15, 30, tzinfo=timezone.utc)
-        monkeypatch.setattr("llmpod.services.metric_query_service.now_local", lambda: now)
+        monkeypatch.setattr("llmpod.apps.webserver.services.dashboard.metric_query_service.now_local", lambda: now)
         from_, to = resolve_day_window(None, None)
         assert (from_, to) == (datetime(2026, 9, 5, 0, 0, tzinfo=timezone.utc), now)
 
@@ -466,7 +466,7 @@ class TestTokenRows:
         """长尾折叠桶名对账：scraper 席位折叠与查询层 top-N 外折叠用的是同一个
         桶——任一侧改名后长尾会被当成普通序列参与 top-5 排名（且它通常最大）。"""
         from llmpod.apps.webserver.metrics_scraper import _HOT_OTHER_KEY
-        from llmpod.services.dashboard_realtime_service import _OTHER_KEY as query_other
+        from llmpod.apps.webserver.services.dashboard.dashboard_realtime_service import _OTHER_KEY as query_other
 
         assert _HOT_OTHER_KEY == query_other
 
@@ -482,7 +482,7 @@ class TestTokenRows:
 
         # 读侧走热层的最大跨度：写侧保留期必须盖得住它，否则区间还没到头
         # 热层就先丢了点，覆盖率判定会静默回落到冷层（表现为热层时有时无）
-        from llmpod.services.dashboard_realtime_service import _HOT_MAX_AGE_SECONDS
+        from llmpod.apps.webserver.services.dashboard.dashboard_realtime_service import _HOT_MAX_AGE_SECONDS
 
         # 热层闸门按构成维度环的保留深度判（见该常量注释），两者必须同源
         assert _HOT_MAX_AGE_SECONDS == _DIM_RING_RETENTION_SECONDS

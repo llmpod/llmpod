@@ -11,7 +11,7 @@ from __future__ import annotations
 import pytest
 
 from llmpod.core.exceptions import LLMPodError
-from llmpod.services.user_service import (
+from llmpod.apps.webserver.services.access.user_service import (
     assert_not_last_admin,
     enrich_users_role_ids,
     get_role_ids_map,

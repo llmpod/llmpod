@@ -10,7 +10,7 @@ from _fakes import FakeSession
 
 from llmpod.core.exceptions import NotFound
 from llmpod.models import ModelEndpoint, Route, RouteBinding
-from llmpod.services.endpoint_service import (
+from llmpod.apps.webserver.services.endpoint_service import (
     create_endpoint,
     delete_endpoint,
     list_endpoints,

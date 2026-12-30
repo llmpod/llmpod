@@ -8,7 +8,7 @@ from __future__ import annotations
 
 
 from llmpod.models.cluster import Cluster
-from llmpod.services import cluster_service as svc
+from llmpod.apps.webserver.services import cluster_service as svc
 from tests.unit._fakes import FakeDB
 from tests.unit._minidb import MiniDB
 

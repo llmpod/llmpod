@@ -31,7 +31,7 @@ from llmpod.permission.permissions import (
     ADMIN_USER_UPDATE,
 )
 from llmpod.services.audit_service import audit_action
-from llmpod.services.user_service import (
+from llmpod.apps.webserver.services.access.user_service import (
     assert_not_last_admin,
     email_unique_violation,
     enrich_users_role_ids,
@@ -252,7 +252,7 @@ async def update_user(
         raise Conflict("该邮箱在本租户内已被使用")
     # 改密/停用即时吊销该用户全部存量会话（会话版本 bump；只动资料时不吊销）
     if request.password is not None or request.status is not None:
-        from llmpod.services import session_version_service
+        from llmpod.apps.webserver.services.auth import session_version_service
 
         await session_version_service.bump_version(user.id, db)
     # flush 不带回 onupdate 生成的 updated_at，序列化前同步 refresh 加载，避免 MissingGreenlet → 500

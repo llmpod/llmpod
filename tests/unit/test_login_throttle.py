@@ -11,7 +11,7 @@ import pytest
 
 from llmpod.config.settings import Settings
 from llmpod.db import redis as db_redis
-from llmpod.services import login_throttle_service as throttle
+from llmpod.apps.webserver.services.auth import login_throttle_service as throttle
 
 
 class ThrottleRedis:
@@ -112,7 +112,7 @@ class TestTimingPad:
     async def test_unknown_user_verifies_dummy_hash(self, monkeypatch):
         """用户不存在也跑一次 bcrypt（时序抹平）——verify_password 被调用。"""
 
-        import llmpod.services.auth_service as auth_service
+        import llmpod.apps.webserver.services.auth.auth_service as auth_service
 
         calls: list[str] = []
 

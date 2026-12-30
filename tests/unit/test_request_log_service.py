@@ -12,7 +12,7 @@ import pytest
 
 from llmpod.core.exceptions import NotFound
 from llmpod.models import RequestLog
-from llmpod.services import request_log_service as svc
+from llmpod.apps.webserver.services import request_log_service as svc
 from tests.unit._minidb import MiniDB
 
 _T0 = datetime(2026, 9, 10, 10, 0, tzinfo=timezone.utc)

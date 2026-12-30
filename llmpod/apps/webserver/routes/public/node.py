@@ -17,7 +17,7 @@ from fastapi import APIRouter, Query, Response
 import llmpod
 from llmpod.apps.webserver.app import get_settings
 from llmpod.apps.webserver.utils.bootstrap_params import BootstrapNodeParams
-from llmpod.apps.webserver.utils.bootstrap_token import (
+from llmpod.core.tokens.bootstrap import (
     verify_bootstrap_token,
     bootstrap_signing_key,
     alternate_bootstrap_token,
@@ -26,7 +26,7 @@ from llmpod.core.advertise import manager_ws_candidates, manager_ws_url
 from llmpod.core.exceptions import AuthError, ConfigError, NotFound
 from llmpod.core.node_auth import read_node_token
 from llmpod.db import get_db_context
-from llmpod.services.node_service import validate_cluster
+from llmpod.services.cluster_access import validate_cluster
 
 log = logging.getLogger("llmpod.apps.webserver.routes.public.node")
 
@@ -74,7 +74,7 @@ async def get_bootstrap_script(
     if not verify_bootstrap_token(signing_key, token, cluster_id, network_mode):
         raise AuthError("节点引导令牌无效、已过期或接入模式不匹配")
 
-    # 3. 校验集群存在且活跃（复用 node_service.validate_cluster）
+    # 3. 校验集群存在且活跃
     async with get_db_context() as db:
         if not await validate_cluster(cluster_id, db):
             raise NotFound("Cluster", cluster_id)

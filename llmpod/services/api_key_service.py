@@ -26,6 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from llmpod.config.constants import APIKEY_CACHE_PREFIX
 from llmpod.services.tenant_scope import platform_domain_clause, platform_scope_requested
 from llmpod.core.exceptions import LLMPodValidationError, NotFound
+from llmpod.core.quota_keys import quota_key, quota_keymodel_prefix
 from llmpod.core.secrets import encrypt
 from llmpod.models import ApiKey, Route
 from llmpod.services.model_block_service import active_blocked_route_ids
@@ -325,9 +326,6 @@ async def reset_budget(db: AsyncSession, redis, *, key_id: int) -> ApiKey:
     key.quota_baselines = baselines
     await db.flush()
     if redis is not None:
-        # 计数器键格式归网关 limits 单一所有，管理端只借构造函数，不抄布局
-        from llmpod.apps.proxyserver.limits import quota_key, quota_keymodel_prefix
-
         keys = [quota_key(key_id)]
         try:
             async for k in redis.scan_iter(match=quota_keymodel_prefix(key_id)):

@@ -796,7 +796,7 @@ class TestCrashLogCaptureOrdering:
     def _wire(self, monkeypatch, session, *, log_text=_LOG, boom=False):
         from llmpod.apps.manager import dispatch as dispatch_mod
         from llmpod.models.deploy_log import DeployLog
-        from llmpod.services import deploy_log_service as dls_mod
+        from llmpod.apps.manager.deployment import deploy_log_service as dls_mod
 
         order: list[str] = []
         seen: dict = {}

@@ -192,7 +192,7 @@ def scale_stack(monkeypatch):
     orch_mod._orchestrator = None  # 用新 ledger 单例
     # deployment_projection 的 service 函数经 scale_mod 引用调用，共享同一 session
     # stub 调度相关 service 函数（load_online_gpus / load_node_ips）
-    from llmpod.services import deployment_service
+    from llmpod.apps.manager.deployment import deployment_service
 
     class _G:
         def __init__(self, uuid, node_id, index=0, arch="nvidia", total_vram_gb=11.0, status="online"):
@@ -241,7 +241,7 @@ class TestPreviewScale:
         预览应报 free_gpus=1、可扩上限 3 份（新份落 cann 卡，镜像按 cann 解析）。
         """
         session, dep, model = scale_stack
-        from llmpod.services import deployment_service
+        from llmpod.apps.manager.deployment import deployment_service
 
         class _G:
             def __init__(self, uuid, node_id, index=0, arch="nvidia", total_vram_gb=11.0, status="online"):
@@ -296,7 +296,7 @@ class TestPreviewScale:
     async def test_preview_excludes_vram_insufficient_cards(self, scale_stack, monkeypatch):
         """显存不足的卡不得进调度结果/上限（每卡口径 = estimate 值直接比对，不二次除并行度）。"""
         session, dep, model = scale_stack
-        from llmpod.services import deployment_service
+        from llmpod.apps.manager.deployment import deployment_service
 
         class _G:
             def __init__(self, uuid, node_id, index=0, arch="nvidia", total_vram_gb=11.0, status="online"):
@@ -320,7 +320,7 @@ class TestPreviewScale:
         （r1 可用），逐卡把关靠调度 Filter 链——否则预览把扩容落到 r2 上，真扩容器阶段才炸。
         """
         session, dep, model = scale_stack
-        from llmpod.services import deployment_service
+        from llmpod.apps.manager.deployment import deployment_service
 
         class _G:
             def __init__(self, uuid, node_id, index=0, arch="nvidia", total_vram_gb=11.0, status="online"):
@@ -410,7 +410,7 @@ class TestNodeSourceScale:
         """把 stack 模型改造成 source=node（副本在 n1），并让 ncann 节点出现空闲 cann 卡。"""
         session, dep, model = scale_stack
         model.source, model.node_id = "node", "n1"
-        from llmpod.services import deployment_service
+        from llmpod.apps.manager.deployment import deployment_service
 
         class _G:
             def __init__(self, uuid, node_id, index=0, arch="nvidia", total_vram_gb=11.0, status="online"):

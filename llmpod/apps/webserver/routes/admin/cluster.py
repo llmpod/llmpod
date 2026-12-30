@@ -16,7 +16,7 @@ from llmpod.core.exceptions import LLMPodValidationError, NotFound
 from llmpod.db import get_db
 from llmpod.apps.webserver.schemas.response import PaginatedResponse
 from llmpod.apps.webserver.schemas.out_models import ClusterDetailOut
-from llmpod.apps.webserver.schemas.topology import ClusterTopology
+from llmpod.apps.manager.deployment.schemas.topology import ClusterTopology
 from llmpod.permission.permissions import (
     CLUSTER_CREATE,
     CLUSTER_DELETE,
@@ -24,7 +24,7 @@ from llmpod.permission.permissions import (
     CLUSTER_UPDATE,
 )
 from llmpod.services.audit_service import audit_action
-from llmpod.services.cluster_service import (
+from llmpod.apps.webserver.services.cluster_service import (
     create_cluster,
     delete_cluster,
     enrich_clusters,

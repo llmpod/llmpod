@@ -6,6 +6,9 @@ Redis 用手写内存桩（仅 setex/delete，记录调用），经 ``llmpod.db.
 
 from __future__ import annotations
 
+import subprocess
+import sys
+
 import pytest
 
 from llmpod.config.settings import settings
@@ -15,11 +18,32 @@ from llmpod.db import redis as db_redis
 from llmpod.models.role import Role
 from llmpod.models.user import User
 from llmpod.models.user_role import UserRole
-from llmpod.services.auth_service import _determine_access_domain, authenticate, change_password, logout
+from llmpod.apps.webserver.services.auth.auth_service import (
+    _determine_access_domain,
+    authenticate,
+    change_password,
+    logout,
+)
 from tests.unit._minidb import MiniDB
 
 # 模块级算一次真实 bcrypt 哈希（"pw" 的哈希），避免用例内重复百毫秒级 CPU
 _PW_HASH = hash_password("pw")
+
+
+def test_auth_service_import_before_package_exports():
+    """测试收集会预加载服务包，需在新进程验证先导入登录服务的路径。"""
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from llmpod.apps.webserver.services.auth import auth_service\n"
+            "from llmpod.services import authenticate, logout\n"
+            "assert authenticate is auth_service.authenticate\n"
+            "assert logout is auth_service.logout",
+        ],
+        check=True,
+        timeout=30,
+    )
 
 
 class FakeRedis:

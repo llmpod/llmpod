@@ -9,11 +9,9 @@ from __future__ import annotations
 import llmpod
 from llmpod.config.constants import NodeStatus
 from llmpod.models.node import Node
-from llmpod.services.node_service import (
-    enrich_nodes_version_status,
-    register_node,
-    version_status_of,
-)
+from llmpod.apps.manager.node_upgrade_service import version_status_of
+from llmpod.apps.webserver.services.node_service import enrich_nodes_version_status
+from llmpod.apps.manager.nodes.registration import register_node
 from llmpod.tunnel.schemas.system import NodeReport
 from tests.integration._fakes import FakeSession
 
