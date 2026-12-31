@@ -174,6 +174,7 @@ class InstanceCommandOut(BaseModel):
 
 
 class EditPreview(BaseModel):
+    generated_command: str | None = None
     version: int
     max_model_len: int | None
     kv_cache_gb: float

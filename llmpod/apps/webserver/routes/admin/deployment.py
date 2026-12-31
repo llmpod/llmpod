@@ -25,9 +25,9 @@ from llmpod.apps.manager.deployment.command import resource_params, validate_com
 from llmpod.apps.manager.deployment.edit import (
     DeploymentEdit,
     EditForm,
-    edit_form,
     edited_config,
-    launch_arguments,
+    load_edit_form,
+    preview_image_command,
     sync_command_context,
 )
 from llmpod.apps.manager.deployment.feasibility import assess_feasibility
@@ -484,14 +484,7 @@ async def _load_editable(db: AsyncSession, deployment_id: str):
 )
 async def get_edit_form(deployment_id: str, db: AsyncSession = Depends(get_db)):
     dep, model, rows = await _load_editable(db, deployment_id)
-    return success(
-        edit_form(
-            dep,
-            model,
-            stamped_values=[(row.spec or {}).get("vram_percent") for row in rows],
-            launch_args=await launch_arguments(db, dep, model, rows),
-        )
-    )
+    return success(await load_edit_form(db, dep, model, rows))
 
 
 async def _prepare_edit(db, deployment_id, edit: DeploymentEdit, *, preview: bool):
@@ -523,7 +516,10 @@ async def _prepare_edit(db, deployment_id, edit: DeploymentEdit, *, preview: boo
         for card in gpu_pool:
             if card.uuid in own and card.used_vram_gb is not None:
                 card.used_vram_gb = max(0.0, card.used_vram_gb - own[card.uuid])
-    util = edit.gpu_memory_utilization or adapter.effective_memory_utilization(
+    edited_utilization = edit.gpu_memory_utilization
+    if edit.command is not None and adapter.memory_utilization_flag and dep.engine != "vllm-omni":
+        edited_utilization = adapter.memory_utilization_from(config.engine_params, config.command)
+    util = edited_utilization or adapter.effective_memory_utilization(
         config.engine_params, [i.vram_percent for i in instances], config.command
     )
     pinned = {}
@@ -535,7 +531,7 @@ async def _prepare_edit(db, deployment_id, edit: DeploymentEdit, *, preview: boo
             if inst.assigned_node != row.assigned_node or inst.instance_id != row.instance_id:
                 raise Conflict("旧昇腾实例与原节点或实例记录不符，已保留原配置")
             devices = resolve_legacy_devices(inst, gpu_pool)
-            instance_util = edit.gpu_memory_utilization or inst.vram_percent or util
+            instance_util = edited_utilization or inst.vram_percent or util
         for uuid in devices:
             if uuid in pinned:
                 raise Conflict("原部署的多个分片指向同一设备，请核查原设备绑定")
@@ -579,6 +575,10 @@ async def _prepare_edit(db, deployment_id, edit: DeploymentEdit, *, preview: boo
         reserved_ram_gb={},
         warnings=warnings,
     )
+    if edit.image is not None:
+        generated = preview_image_command(adapter, model, config, instances, edited_utilization)
+        if not config.command and edit.command is None:
+            result.generated_command = generated
     max_used = {}
     nodes = {n.node_id: n for n in await deployment_service.load_online_nodes(db, dep.cluster_id)} if instances else {}
     if any(i.assigned_node not in nodes for i in instances):
@@ -618,7 +618,7 @@ async def _prepare_edit(db, deployment_id, edit: DeploymentEdit, *, preview: boo
                 result.warnings.append(f"原节点 {node} 可用内存不足，需 {amount:.2f} GB")
     if result.warnings and not (preview or edit.force):
         raise LLMPodValidationError(result.warnings[0])
-    return config, result, max_used
+    return config, result, max_used, edited_utilization
 
 
 @deployment_router.post(
@@ -628,7 +628,7 @@ async def _prepare_edit(db, deployment_id, edit: DeploymentEdit, *, preview: boo
     dependencies=[Depends(require_permission(MODEL_DEPLOYMENT_UPDATE))],
 )
 async def inspect_edit(deployment_id: str, request: DeploymentEdit, db: AsyncSession = Depends(get_db)):
-    _, result, _ = await _prepare_edit(db, deployment_id, request, preview=True)
+    _, result, _, _ = await _prepare_edit(db, deployment_id, request, preview=True)
     return success(result)
 
 
@@ -647,7 +647,7 @@ async def edit_deployment(
 ):
     from llmpod.apps.manager.deployment.orchestrator import get_orchestrator
 
-    config, _, max_used = await _prepare_edit(db, deployment_id, request, preview=False)
+    config, _, max_used, edited_utilization = await _prepare_edit(db, deployment_id, request, preview=False)
     trigger = f"user:{user.user_id}"
     if request.restart_running:
         await lifecycle.stop_for_edit(db, deployment_id, request.version, trigger)
@@ -658,7 +658,7 @@ async def edit_deployment(
         trigger=trigger,
         edited=config,
         expected_version=request.version,
-        edited_utilization=request.gpu_memory_utilization,
+        edited_utilization=edited_utilization,
     )
     return success(DeploymentActionData(deployment_id=deployment_id, status=DeploymentStatus.CREATING))
 

@@ -1,4 +1,4 @@
-"""部署参数增量编辑。只改参数值，入口、位置参数和编排占位符沿用已有模板。"""
+"""部署参数增量编辑。逐项修改与完整命令共用预检和重启路径。"""
 
 import re
 
@@ -10,6 +10,7 @@ from llmpod.apps.manager.deployment.command import (
     command_needs_shell,
     command_placeholder_names,
     join_command,
+    render_command_template,
 )
 from llmpod.apps.manager.deployment.engine import get_adapter
 from llmpod.apps.manager.deployment.engine.base import StartArgs
@@ -25,6 +26,8 @@ class DeploymentEdit(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     version: int = Field(ge=0, description="详情中的 deployment.version")
+    image: str | None = Field(None, description="完整镜像名，空字符串恢复自动选择")
+    command: str | None = Field(None, exclude=True, description="完整命令模板，空字符串恢复自动生成")
     max_model_len: int | None = Field(None, gt=0)
     kv_cache_dtype: str | None = Field(None, description="引擎精度档，空字符串恢复默认")
     gpu_memory_utilization: float | None = Field(None, gt=0, le=1)
@@ -133,6 +136,13 @@ def _replace(tokens: list[str], names: set[str], additions: list[str]) -> list[s
 class EditForm(BaseModel):
     version: int
     status: str
+    image: str
+    image_editable: bool
+    command: str
+    command_override: bool
+    nnodes: int
+    protected_flags: list[str]
+    kv_args: dict[str, list[str]]
     supports_context: bool
     max_model_len: int | None
     kv_cache_dtype: str
@@ -178,10 +188,10 @@ def sync_command_context(spec, engine: str) -> None:
                 spec.topology.max_model_len = int(value)
 
 
-async def launch_arguments(db, dep, model, rows) -> list[list[str]]:
+async def load_edit_form(db, dep, model, rows) -> EditForm:
     """优先取各实例最近下发的 argv。首次启动前或任务已清理时按实例规格组装。"""
     if not rows:
-        return []
+        return edit_form(dep, model)
     config = DeploymentConfig.model_validate(dep.spec or {})
     adapter = get_adapter(dep.engine)
     keys = [instance_start_key(row) for row in rows]
@@ -191,27 +201,78 @@ async def launch_arguments(db, dep, model, rows) -> list[list[str]]:
         previous = latest.get(task.resource_key)
         if previous is None or task.attempt > previous.attempt:
             latest[task.resource_key] = task
-    result = []
+    snapshots = []
+    images = set()
+    templates = set()
     for key, row in zip(keys, rows):
         task = latest.get(key)
         payload = task.payload if task and isinstance(task.payload, dict) else {}
-        if payload.get("deployment_id") == dep.deployment_id and payload.get("instance_id") == row.instance_id:
-            spec = payload.get("spec")
-            args = spec.get("args") if isinstance(spec, dict) else None
-            if isinstance(args, list) and all(isinstance(arg, str) for arg in args):
-                result.append(args)
-                continue
-        if config.command:
-            result.append(_tokens(config, adapter, model))
-            continue
+        spec = payload.get("spec")
+        if (
+            payload.get("deployment_id") != dep.deployment_id
+            or payload.get("instance_id") != row.instance_id
+            or not isinstance(spec, dict)
+        ):
+            spec = {}
         try:
             inst = InstanceSpec.model_validate(row.spec)
-            _, entry = resolve_instance_image(dep.engine, adapter, config, inst, model_type=model.model_type)
-            result.append(adapter.assemble_args(inst, config.topology, entry, config.engine_params))
-        except (ValidationError, LLMPodValidationError):
+        except ValidationError:
+            # 历史实例规格无法解析时不以其它分片的参数代表整个部署。
+            return edit_form(dep, model)
+        image = spec.get("image") or inst.resolved_image or config.image
+        args = spec.get("args")
+        if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
+            args = None
+        try:
+            if not image or (args is None and not config.command):
+                resolved, entry = resolve_instance_image(dep.engine, adapter, config, inst, model_type=model.model_type)
+                image = image or resolved
+                if args is None and not config.command:
+                    args = adapter.assemble_args(inst, config.topology, entry, config.engine_params)
+        except LLMPodValidationError:
             # 失败部署可能尚未选到镜像，仍允许修正原始配置。
-            result.append(_tokens(config, adapter, model))
-    return result
+            pass
+        if args is None and config.command and not command_needs_shell(config.command):
+            args = command_argv(render_command_template(config.command, inst, adapter))
+            prefix = adapter.command_prefix_at(model.model_type)
+            if args[: len(prefix)] == prefix:
+                args = args[len(prefix) :]
+        images.add(image or "")
+        if args is not None:
+            snapshots.append(args)
+        if not config.command:
+            templates.add(launch_template(adapter, model, inst, args) if args else "")
+    form = edit_form(dep, model, stamped_values=[row.spec.get("vram_percent") for row in rows], launch_args=snapshots)
+    if len(images) == 1:
+        form.image = images.pop()
+    if len(templates) == 1:
+        form.command = templates.pop()
+    return form
+
+
+def launch_template(adapter, model, inst, args):
+    """与新建部署一致，实际端口、路径和多机角色只在下发时展开。"""
+    prefix = adapter.command_prefix_at(model.model_type)
+    if args[: len(prefix)] == prefix:
+        prefix = []
+    if inst.nnodes > 1 and "headless" in adapter.multinode_command_placeholders:
+        args = [token for token in args if token != "--headless"]
+    return adapter.command_template(prefix + args, inst)
+
+
+def preview_image_command(adapter, model, config, instances, edited_utilization):
+    """换镜像后按新目录参数重新组装，找不到可用镜像时在停机前报错。"""
+    templates = set()
+    for inst in instances:
+        if inst.legacy_ascend:
+            raise LLMPodValidationError("旧昇腾部署需保留原镜像")
+        _, entry = resolve_instance_image(adapter.engine_name, adapter, config, inst, model_type=model.model_type)
+        if not config.command:
+            if edited_utilization is not None:
+                inst = inst.model_copy(update={"vram_percent": edited_utilization})
+            args = adapter.assemble_args(inst, config.topology, entry, config.engine_params)
+            templates.add(launch_template(adapter, model, inst, args))
+    return templates.pop() if len(templates) == 1 else ""
 
 
 def edit_form(
@@ -219,7 +280,10 @@ def edit_form(
 ) -> EditForm:
     config = DeploymentConfig.model_validate(dep.spec or {})
     adapter = get_adapter(dep.engine)
-    tokens = _tokens(config, adapter, model)
+    tokens = command_argv(config.command) if config.command else list(config.engine_params.get("extra_args") or [])
+    prefix = adapter.command_prefix_at(model.model_type)
+    if config.command and tokens[: len(prefix)] == prefix:
+        tokens = tokens[len(prefix) :]
     sync_command_context(config, dep.engine)
     flags = StartArgs.parse([t for t in tokens if t != "{headless}"]).flags
     protected = _protected(adapter, model)
@@ -235,7 +299,7 @@ def edit_form(
         if dep.engine == "llamacpp":
             dedicated.update({"-c", "--cache-type-v", "-ctv"})
     args = {k: v for k, v in flags.items() if _flag(k) not in protected}
-    managed = {}
+    managed = {k: v for k, v in flags.items() if _flag(k) in protected - dedicated} if config.command else {}
     inherited = []
     # 下发时展开的端口、路径和各分片的差异不得写回共享模板。
     snapshots = [StartArgs.parse([t for t in argv if t != "{headless}"]).flags for argv in launch_args or []]
@@ -255,13 +319,21 @@ def edit_form(
             else:
                 args[k] = value
                 inherited.append(k)
+    options = adapter.kv_cache_options_for(model.model_type) if supports else []
     return EditForm(
+        image=config.image or "",
+        image_editable=not dep.legacy_ascend,
+        command=config.command or "",
+        command_override=bool(config.command),
+        nnodes=max(config.topology.nnodes_values(), default=1),
+        protected_flags=sorted(k for k in protected if k),
+        kv_args={o.value: o.args for o in options},
         version=dep.version or 0,
         status=dep.status,
         supports_context=supports,
         max_model_len=config.topology.max_model_len,
         kv_cache_dtype=kv or "",
-        kv_options={o.value: o.label for o in adapter.kv_cache_options_for(model.model_type)} if supports else {},
+        kv_options={o.value: o.label for o in options},
         gpu_memory_utilization=util,
         memory_utilization_flag=util_flag,
         args=args,
@@ -286,10 +358,24 @@ def edited_config(dep, model, edit: DeploymentEdit) -> DeploymentConfig:
         kv_flags.update({"--cache-type-v", "-ctv"})
     protected = _protected(adapter, model)
     changed = set(edit.remove_args) | edit.set_args.keys()
-    if not (
-        changed or edit.env or edit.max_model_len or edit.kv_cache_dtype is not None or edit.gpu_memory_utilization
-    ):
+    patch_args = bool(changed or edit.max_model_len or edit.kv_cache_dtype is not None or edit.gpu_memory_utilization)
+    if not (patch_args or edit.env or edit.image is not None or edit.command is not None):
         raise LLMPodValidationError("请至少修改一项部署参数")
+    if edit.image is not None:
+        if dep.legacy_ascend:
+            raise LLMPodValidationError("旧昇腾部署需保留原镜像")
+        image = edit.image.strip()
+        if image and not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._/:@-]{0,255}", image):
+            raise LLMPodValidationError("镜像名格式无效")
+        config.image = image or None
+        config.image_tag = None
+    if edit.command is not None:
+        if patch_args:
+            raise LLMPodValidationError("完整启动命令与逐项参数不能同时提交")
+        if "\x00" in edit.command:
+            raise LLMPodValidationError("启动命令不能包含空字符")
+        config.command = edit.command.strip() or None
+        params.pop("extra_args", None)
     for name in changed:
         if not re.fullmatch(r"--?[a-zA-Z0-9][a-zA-Z0-9_.-]*", name) or _flag(name) in protected:
             raise LLMPodValidationError(f"参数 {name} 由平台管理或名称无效，请使用对应配置项")
@@ -313,7 +399,7 @@ def edited_config(dep, model, edit: DeploymentEdit) -> DeploymentConfig:
     if edit.env:
         params["env"] = env
 
-    tokens = _tokens(config, adapter, model)
+    tokens = command_argv(config.command) if config.command and not patch_args else _tokens(config, adapter, model)
     remove = {_flag(name) for name in changed}
     if edit.max_model_len is not None:
         if not context or not _supports_context(adapter, model):
@@ -352,11 +438,11 @@ def edited_config(dep, model, edit: DeploymentEdit) -> DeploymentConfig:
         raw = adapter.raw_memory_utilization({"extra_args": tokens})
         if raw is None or raw > adapter.default_gpu_memory_utilization:
             raise LLMPodValidationError("请修正显存利用率后再部署")
-    if config.command:
+    if config.command and patch_args:
         config.command = join_command(tokens)
         if command_needs_shell(config.command) or command_argv(config.command) != tokens:
             raise LLMPodValidationError("修改后无法保持命令参数，请检查参数值")
-    else:
+    elif not config.command and patch_args:
         params["extra_args"] = tokens
     sync_command_context(config, dep.engine)
     config.force = edit.force

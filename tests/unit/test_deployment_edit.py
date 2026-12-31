@@ -8,7 +8,7 @@ from pydantic import ValidationError
 
 from llmpod.apps.manager.deployment import feasibility, orchestrator
 from llmpod.apps.manager.deployment.command import command_argv, resource_params
-from llmpod.apps.manager.deployment.edit import DeploymentEdit, edit_form, edited_config
+from llmpod.apps.manager.deployment.edit import DeploymentEdit, edit_form, edited_config, load_edit_form
 from llmpod.apps.manager.deployment.engine import get_adapter
 from llmpod.apps.manager.deployment.schemas import DeploymentConfig, InstanceSpec
 from llmpod.apps.manager.deployment.task_ops import instance_start_key
@@ -52,6 +52,7 @@ async def _submit(db, dep, edit):
     assert entry.resource_id == dep.deployment_id and entry.result == "success"
     assert "env" not in entry.detail["params"]["request"]
     assert "set_args" not in entry.detail["params"]["request"]
+    assert "command" not in entry.detail["params"]["request"]
 
 
 @pytest.fixture
@@ -433,3 +434,175 @@ def test_legacy_command_drives_display_and_estimate(data):
     next_config = edited_config(dep, model, DeploymentEdit(version=3, kv_cache_dtype=""))
     assert next_config.topology.max_model_len == 4096
     assert "--kv-cache-dtype" not in next_config.command
+
+
+async def test_full_command_and_image_drive_preview_and_restart(data):
+    db, dep, model, inst, manager = data
+    inst.spec.update(model_path="/models/demo", served_model_name="model-31", port=8000)
+    dep.spec.update(image="registry/old:v1", image_tag="v1", engine_params={"extra_args": ["--old"]})
+    old = deepcopy(dep.spec)
+    command = (
+        "vllm serve --model {model_path} --served-model-name {served_model_name} --host 127.0.0.1 "
+        "--port {port} --tensor-parallel-size {tp} --runner pooling --convert embed "
+        "--gpu-memory-utilization=0.5 --max-num-seqs 32 --max-model-len 8192 "
+        """--compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}'"""
+    )
+    change = DeploymentEdit(version=3, image="registry.example:5000/team/vllm:v2", command=command, env={"X": "1"})
+    preview = (await api.inspect_edit(dep.deployment_id, change, db))["data"]
+    assert preview["reserved_vram_gb"] == {"g1": 11.0}
+    assert preview["max_model_len"] == 8192
+    assert dep.spec == old and not manager.ledger.has_reservation(dep.deployment_id)
+    await _submit(db, dep, change)
+    assert dep.spec["command"] == command and not dep.spec.get("image_tag")
+    assert not dep.spec["engine_params"].get("extra_args")
+    assert inst.spec["vram_percent"] == 0.5
+    assert manager.ledger.get_reserved_for_deployment(dep.deployment_id) == preview["reserved_vram_gb"]
+    run = orchestrator.build_run_spec(dep, model, InstanceSpec.model_validate(inst.spec))
+    assert run.image == change.image and run.env["X"] == "1"
+    assert run.args == [
+        "--model",
+        "/models/demo",
+        "--served-model-name",
+        "model-31",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "8000",
+        "--tensor-parallel-size",
+        "1",
+        "--runner",
+        "pooling",
+        "--convert",
+        "embed",
+        "--gpu-memory-utilization=0.5",
+        "--max-num-seqs",
+        "32",
+        "--max-model-len",
+        "8192",
+        "--compilation-config",
+        '{"cudagraph_mode": "FULL_DECODE_ONLY"}',
+    ]
+
+
+async def test_edit_embedding_template_from_task_and_image_only_change(data):
+    db, dep, model, inst, _ = data
+    model.model_type = "embedding"
+    inst.spec.update(model_path="/models/demo", served_model_name="model-31", port=8000, task="embed")
+    args = [
+        "--model",
+        "/models/demo",
+        "--served-model-name",
+        "model-31",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "8000",
+        "--tensor-parallel-size",
+        "1",
+        "--runner",
+        "pooling",
+        "--convert",
+        "embed",
+        "--gpu-memory-utilization",
+        "0.8",
+        "--max-num-seqs",
+        "32",
+        "--compilation-config",
+        '{"cudagraph_mode": "FULL_DECODE_ONLY"}',
+    ]
+    db.preload(
+        Task(
+            id="1",
+            resource_key=instance_start_key(inst),
+            attempt=1,
+            payload={
+                "deployment_id": dep.deployment_id,
+                "instance_id": inst.instance_id,
+                "spec": {"image": "registry/vllm:v1", "args": args},
+            },
+        )
+    )
+    form = (await api.get_edit_form(dep.deployment_id, db))["data"]
+    assert form["image"] == "registry/vllm:v1" and not form["command_override"]
+    assert form["managed_args"]["--model"] == "/models/demo"
+    assert form["managed_args"]["--port"] == "8000"
+    assert form["args"]["--max-num-seqs"] == "32"
+    assert command_argv(form["command"]) == [
+        "vllm",
+        "serve",
+        "--model",
+        "{model_path}",
+        "--served-model-name",
+        "{served_model_name}",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "{port}",
+        "--tensor-parallel-size",
+        "{tp}",
+        *args[10:],
+    ]
+    change = DeploymentEdit(version=3, image="registry/vllm:v2")
+    preview = (await api.inspect_edit(dep.deployment_id, change, db))["data"]
+    assert "--port {port}" in preview["generated_command"]
+    assert "--compilation-config" not in preview["generated_command"]
+    await _submit(db, dep, change)
+    assert not dep.spec.get("command") and dep.spec["image"] == change.image
+    assert inst.spec["vram_percent"] == 0.8
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"image": "repo/invalid tag"},
+        {"command": "vllm serve --port 8000"},
+        {"command": "vllm serve --port {port} --gpu-memory-utilization 1"},
+        {"command": "vllm serve --port {port}", "set_args": {"--max-num-seqs": "8"}},
+    ],
+)
+async def test_invalid_launch_edit_fails_before_restart(data, fields):
+    db, dep, *_ = data
+    before = deepcopy(dep.spec)
+    with pytest.raises(LLMPodValidationError):
+        await api.inspect_edit(dep.deployment_id, DeploymentEdit(version=3, force=True, **fields), db)
+    assert dep.spec == before
+
+
+async def test_custom_command_remains_editable_and_keeps_quotes(data):
+    db, dep, model, *_ = data
+    dep.spec["command"] = "custom --port {port} | tee 'my log'"
+    form = (await api.get_edit_form(dep.deployment_id, db))["data"]
+    assert form["command"] == dep.spec["command"] and form["command_override"]
+    config = edited_config(dep, model, DeploymentEdit(version=3, env={"X": "1"}))
+    assert config.command == dep.spec["command"]
+    config = edited_config(dep, model, DeploymentEdit(version=3, command=""))
+    assert config.command is None
+
+
+async def test_multinode_form_keeps_port_and_worker_role_dynamic(data):
+    db, dep, model, head, _ = data
+    dep.spec["topology"].update(nnodes=2, tp=2)
+    head.spec.update(nnodes=2, tp=2, port=8000, node_rank=0)
+    worker = Instance(
+        instance_id="i-1", deployment_id=dep.deployment_id, spec={**head.spec, "node_rank": 1, "port": 8001}
+    )
+    for rank, inst in enumerate([head, worker]):
+        args = ["--port", str(inst.spec["port"]), "--node-rank", str(rank)]
+        if rank:
+            args.append("--headless")
+        db.preload(
+            Task(
+                id=str(rank),
+                resource_key=instance_start_key(inst),
+                attempt=1,
+                payload={
+                    "deployment_id": dep.deployment_id,
+                    "instance_id": inst.instance_id,
+                    "spec": {"image": "registry/vllm:v1", "args": args},
+                },
+            )
+        )
+    form = await load_edit_form(db, dep, model, [head, worker])
+    assert form.nnodes == 2
+    assert form.managed_args["--port"] == "各实例不同"
+    assert form.command == "vllm serve --port {port} --node-rank {node_rank} {headless}"
