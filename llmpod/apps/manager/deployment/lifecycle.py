@@ -1,11 +1,14 @@
 """Manager 处理手动停止和删除部署。先提交终态，再等待编排退出并回收资源。"""
 
+import asyncio
 import logging
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from llmpod.apps.manager.deployment import deploy_log_service, deployment_service, stop
 from llmpod.apps.manager.deployment.constants import (
+    DEPLOYMENT_RESTARTABLE_STATUSES,
     DEPLOYMENT_STOPPABLE_STATUSES,
     DeploymentPhase,
     DeploymentStatus,
@@ -13,9 +16,49 @@ from llmpod.apps.manager.deployment.constants import (
     LogLevel,
     LogStatus,
 )
-from llmpod.core.exceptions import Conflict
+from llmpod.apps.manager.deployment.models import ModelDeployment
+from llmpod.core.exceptions import Conflict, ErrorCode
 
 log = logging.getLogger(__name__)
+
+
+def require_editable(dep: ModelDeployment) -> None:
+    if dep.status in DEPLOYMENT_RESTARTABLE_STATUSES:
+        return
+    if (
+        dep.status != DeploymentStatus.RUNNING
+        or dep.phase in (DeploymentPhase.SCALING, DeploymentPhase.STOPPING)
+        or dep.scale_target is not None
+    ):
+        raise Conflict("部署当前不可编辑，请等待启动、停止或扩缩容完成")
+
+
+async def stop_for_edit(db: AsyncSession, deployment_id: str, version: int, trigger: str) -> None:
+    """预检完成后重新锁定并校验，防止旧表单停掉已被他人修改的部署。"""
+    stmt = select(ModelDeployment).where(ModelDeployment.deployment_id == deployment_id)
+    dep = (await db.execute(stmt.with_for_update().execution_options(populate_existing=True))).scalar_one_or_none()
+    if dep is None or dep.status != DeploymentStatus.RUNNING or (dep.version or 0) != version:
+        raise Conflict("部署已变更，请刷新后再编辑")
+    require_editable(dep)
+    if not await stop_deployment(db, deployment_id, trigger=trigger):
+        raise Conflict(
+            "部署仍在停止，修改未保存。请等待所有实例停止后重新提交",
+            error_code=ErrorCode.DEPLOYMENT_STOP_PENDING,
+        )
+
+
+async def wait_for_gpu_release(max_used: dict[str, float]) -> None:
+    """等待停止前的显存采样刷新。超时仍由 restart 按实况复核，不跳过容量检查。"""
+    from llmpod.apps.manager.deployment.feasibility import load_used_vram_by_uuid
+
+    if not max_used:
+        return
+    # 节点的 GPU 采样默认缓存 30 秒，再留一次心跳周期。
+    for _ in range(40):
+        used = load_used_vram_by_uuid()
+        if all((used.get(uuid) or 0) <= limit + 1e-6 for uuid, limit in max_used.items()):
+            return
+        await asyncio.sleep(1)
 
 
 async def _cancel_deploy(db: AsyncSession, deployment_id: str, trigger: str):

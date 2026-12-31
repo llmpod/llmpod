@@ -144,6 +144,17 @@ class ResourceLedger:
                 claims[move.current] = claims.get(move.current, 0) + move.gb
                 self._add_total(self._gpu_totals, move.current, move.gb)
 
+    async def preview_without(self, deployment_id: str) -> "ResourceLedger":
+        """模拟本部署停止后的容量。release 只弹出整份预留，在副本上重算两个维度的总量。"""
+        view = ResourceLedger()
+        view._reserved = self._reserved.copy()
+        view._ram_reserved = self._ram_reserved.copy()
+        view._gpu_totals = self._gpu_totals.copy()
+        view._ram_totals = self._ram_totals.copy()
+        view._unified_cards = self._unified_cards.copy()
+        await view.release(deployment_id)
+        return view
+
     async def release(self, deployment_id: str) -> None:
         """释放某部署的全部预留（显存 + 内存；rollback/停止/删除时调）。"""
         async with self._guard:

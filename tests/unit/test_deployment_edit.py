@@ -11,6 +11,8 @@ from llmpod.apps.manager.deployment.command import command_argv, resource_params
 from llmpod.apps.manager.deployment.edit import DeploymentEdit, edit_form, edited_config
 from llmpod.apps.manager.deployment.engine import get_adapter
 from llmpod.apps.manager.deployment.schemas import DeploymentConfig, InstanceSpec
+from llmpod.apps.manager.deployment.task_ops import instance_start_key
+from llmpod.apps.manager.tasks.task import Task
 from llmpod.apps.webserver.routes.admin import deployment as api
 from llmpod.core.exceptions import Conflict, ErrorCode, LLMPodValidationError
 from llmpod.apps.manager.deployment.models import DeploymentGpuAssignment, Instance, ModelDeployment
@@ -196,9 +198,141 @@ async def test_state_and_version_guard(data):
         await api.inspect_edit(dep.deployment_id, DeploymentEdit(version=2, max_model_len=2048), db)
     with pytest.raises(Conflict):
         await manager.restart(dep.deployment_id, edited=DeploymentConfig(), expected_version=2)
-    dep.status = "running"
+    dep.status, dep.phase = "running", "SCALING"
     with pytest.raises(Conflict):
         await api.inspect_edit(dep.deployment_id, DeploymentEdit(version=3, max_model_len=2048), db)
+
+
+async def test_edit_form_uses_last_launch_snapshot_without_persisting_generated_args(data):
+    db, dep, model, inst, _ = data
+    dep.status, dep.phase = "running", "RUNNING"
+    for attempt, value in [(2, "32"), (1, "16")]:
+        db.preload(
+            Task(
+                id=str(attempt),
+                resource_key=instance_start_key(inst),
+                attempt=attempt,
+                payload={
+                    "deployment_id": dep.deployment_id,
+                    "instance_id": inst.instance_id,
+                    "spec": {
+                        "args": [
+                            "--port",
+                            "8800",
+                            "--gpu-memory-utilization",
+                            "0.8",
+                            "--max-num-seqs",
+                            value,
+                            "--enable-auto-tool-choice",
+                        ]
+                    },
+                },
+            )
+        )
+    form = (await api.get_edit_form(dep.deployment_id, db))["data"]
+    assert form["status"] == "running"
+    assert form["args"] == {"--max-num-seqs": "32"}
+    assert form["inherited_args"] == ["--max-num-seqs"]
+    assert form["managed_args"] == {"--port": "8800", "--enable-auto-tool-choice": None}
+    assert form["memory_utilization_flag"] == "--gpu-memory-utilization"
+    assert form["gpu_memory_utilization"] == 0.8
+    config = edited_config(dep, model, DeploymentEdit(version=3, env={"LOG_LEVEL": "info"}))
+    assert not config.engine_params.get("extra_args")
+
+
+@pytest.mark.parametrize(
+    ("engine", "flag"), [("vllm", "--gpu-memory-utilization"), ("sglang", "--mem-fraction-static")]
+)
+async def test_edit_form_falls_back_to_engine_args_and_keeps_managed_flags(data, engine, flag):
+    db, dep, model, inst, _ = data
+    dep.engine = engine
+    inst.spec.update(model_path="/models/demo", port=8123, target_gpu_model="NVIDIA A100", target_driver_version="595")
+    form = (await api.get_edit_form(dep.deployment_id, db))["data"]
+    assert form["managed_args"]["--port"] == "8123"
+    assert form["args"]["--tool-call-parser"]
+    assert form["memory_utilization_flag"] == flag
+    assert flag not in form["args"] and flag not in form["managed_args"]
+    flags = edit_form(dep, model, launch_args=[["--port", "8100"], ["--port", "8200"]])
+    assert flags.managed_args["--port"] == "各实例不同"
+
+
+async def test_running_edit_previews_own_capacity_and_restarts_on_original_gpu(data, monkeypatch):
+    db, dep, _, inst, manager = data
+    dep.status, dep.phase, inst.status = "running", "RUNNING", "READY"
+    await manager.ledger.force_reserve(dep.deployment_id, "g1", 17.6)
+    db.preload(DeploymentGpuAssignment(id=5, deployment_id=dep.deployment_id, gpu_uuid="g1", allocated_vram_gb=17.6))
+    monkeypatch.setattr(feasibility, "load_used_vram_by_uuid", lambda: {"g1": 17.6})
+    edit = DeploymentEdit(version=3, max_model_len=8192)
+    preview = (await api.inspect_edit(dep.deployment_id, edit, db))["data"]
+    assert not preview["warnings"]
+    assert manager.ledger.get_reserved_for_deployment(dep.deployment_id) == {"g1": 17.6}
+    assert dep.status == "running" and dep.version == 3
+    with pytest.raises(Conflict, match="状态已变更"):
+        await api._prepare_edit(db, dep.deployment_id, edit, preview=False)
+    edit.restart_running = True
+
+    async def stopped(deployment_id):
+        assert dep.status == "stopped" and dep.spec["topology"]["max_model_len"] == 16384
+        inst.status = "STOPPED"
+        monkeypatch.setattr(feasibility, "load_used_vram_by_uuid", lambda: {"g1": 0})
+        return True
+
+    monkeypatch.setattr(api.lifecycle.stop.StopService, "stop_instances", AsyncMock(side_effect=stopped))
+    monkeypatch.setattr(api.lifecycle, "_recompute_demand", AsyncMock())
+    monkeypatch.setattr(api.deployment_service, "unpublish_deployment_routes", AsyncMock())
+    await _submit(db, dep, edit)
+    assert dep.status == "creating" and dep.version == 4
+    assert dep.spec["topology"]["max_model_len"] == 8192
+    assert inst.spec["assigned_gpu_uuids"] == ["g1"]
+    assert manager.ledger.get_reserved_for_deployment(dep.deployment_id) == {"g1": 17.6}
+
+
+async def test_running_edit_keeps_other_reservations_and_requires_confirmed_stop(data, monkeypatch):
+    db, dep, _, inst, manager = data
+    dep.status, dep.phase, inst.status = "running", "RUNNING", "READY"
+    await manager.ledger.force_reserve(dep.deployment_id, "g1", 17.6)
+    await manager.ledger.force_reserve("other", "g1", 8)
+    original = deepcopy(dep.spec)
+    change = DeploymentEdit(version=3, max_model_len=8192, restart_running=True)
+    stop = AsyncMock(return_value=False)
+    monkeypatch.setattr(api.lifecycle, "stop_deployment", stop)
+    with pytest.raises(LLMPodValidationError):
+        await api._prepare_edit(db, dep.deployment_id, change, preview=False)
+    with pytest.raises(Conflict):
+        await api.lifecycle.stop_for_edit(db, dep.deployment_id, 2, "user:1")
+    stop.assert_not_awaited()
+    change.force = True
+    with pytest.raises(Conflict, match="修改未保存"):
+        await api.edit_deployment(deployment_id=dep.deployment_id, request=change, db=db, user=admin_session())
+    stop.assert_awaited_once()
+    assert dep.spec == original and dep.version == 3
+    assert manager.ledger.get_reserved_for_deployment("other") == {"g1": 8}
+
+
+async def test_running_cpu_preview_reclaims_only_its_own_ram(data, monkeypatch):
+    db, dep, model, inst, manager = data
+    dep.status, dep.phase, inst.status = "running", "RUNNING", "READY"
+    dep.engine, model.format, model.num_layers = "llamacpp", "gguf", 32
+    dep.spec.update(allow_cpu=True, offload_preference="cpu_only")
+    inst.spec.update(gpu_arch="cpu", assigned_gpus=[], assigned_gpu_uuids=[], ram_claim_gb=10)
+    await manager.ledger.force_reserve_ram(dep.deployment_id, "n1", 10)
+    cpu = feasibility.NodeResource(1, "test", "n1", "test", 0, 0, 0, 1, 64, False, True)
+    monkeypatch.setattr(feasibility, "collect_node_resources", AsyncMock(return_value=[cpu]))
+    edit = DeploymentEdit(version=3, max_model_len=8192)
+    preview = (await api.inspect_edit(dep.deployment_id, edit, db))["data"]
+    assert not preview["warnings"]
+    assert cpu.avail_ram_gb == 1
+    assert manager.ledger.get_ram_reserved_for_deployment(dep.deployment_id) == {"n1": 10}
+    await manager.ledger.force_reserve_ram("other", "n1", 55)
+    assert (await api.inspect_edit(dep.deployment_id, edit, db))["data"]["warnings"]
+
+
+async def test_restart_waits_for_previous_gpu_sample_to_refresh(monkeypatch):
+    with patch.object(feasibility, "load_used_vram_by_uuid", side_effect=[{"g1": 18}, {"g1": 1}]):
+        sleep = AsyncMock()
+        monkeypatch.setattr(api.lifecycle.asyncio, "sleep", sleep)
+        await api.lifecycle.wait_for_gpu_release({"g1": 4})
+        sleep.assert_awaited_once()
 
 
 async def test_pending_stop_blocks_edit_and_force(data):

@@ -2,7 +2,8 @@
 
 import re
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from sqlalchemy import select
 
 from llmpod.apps.manager.deployment.command import (
     command_argv,
@@ -12,7 +13,10 @@ from llmpod.apps.manager.deployment.command import (
 )
 from llmpod.apps.manager.deployment.engine import get_adapter
 from llmpod.apps.manager.deployment.engine.base import StartArgs
-from llmpod.apps.manager.deployment.schemas import DeploymentConfig
+from llmpod.apps.manager.deployment.image_catalog import resolve_instance_image
+from llmpod.apps.manager.deployment.schemas import DeploymentConfig, InstanceSpec
+from llmpod.apps.manager.deployment.task_ops import instance_start_key
+from llmpod.apps.manager.tasks.task import Task
 from llmpod.config.enums import ModelType
 from llmpod.core.exceptions import LLMPodValidationError
 
@@ -30,6 +34,7 @@ class DeploymentEdit(BaseModel):
     remove_args: list[str] = Field(default_factory=list)
     env: dict[str, str | None] = Field(default_factory=dict, exclude=True, description="增改环境变量，null 删除")
     force: bool = False
+    restart_running: bool = Field(False, description="明确请求停止运行中的实例并按新配置重启")
 
 
 _CONTEXT = {"vllm": "--max-model-len", "sglang": "--context-length", "llamacpp": "--ctx-size"}
@@ -127,12 +132,16 @@ def _replace(tokens: list[str], names: set[str], additions: list[str]) -> list[s
 
 class EditForm(BaseModel):
     version: int
+    status: str
     supports_context: bool
     max_model_len: int | None
     kv_cache_dtype: str
     kv_options: dict[str, str]
     gpu_memory_utilization: float | None
+    memory_utilization_flag: str | None
     args: dict[str, str | None]
+    managed_args: dict[str, str | None]
+    inherited_args: list[str]
     env: dict[str, str]
 
 
@@ -169,7 +178,45 @@ def sync_command_context(spec, engine: str) -> None:
                 spec.topology.max_model_len = int(value)
 
 
-def edit_form(dep, model, *, stamped_values: list[float | None] | None = None) -> EditForm:
+async def launch_arguments(db, dep, model, rows) -> list[list[str]]:
+    """优先取各实例最近下发的 argv。首次启动前或任务已清理时按实例规格组装。"""
+    if not rows:
+        return []
+    config = DeploymentConfig.model_validate(dep.spec or {})
+    adapter = get_adapter(dep.engine)
+    keys = [instance_start_key(row) for row in rows]
+    tasks = (await db.execute(select(Task).where(Task.resource_key.in_(keys)))).scalars()
+    latest = {}
+    for task in tasks:
+        previous = latest.get(task.resource_key)
+        if previous is None or task.attempt > previous.attempt:
+            latest[task.resource_key] = task
+    result = []
+    for key, row in zip(keys, rows):
+        task = latest.get(key)
+        payload = task.payload if task and isinstance(task.payload, dict) else {}
+        if payload.get("deployment_id") == dep.deployment_id and payload.get("instance_id") == row.instance_id:
+            spec = payload.get("spec")
+            args = spec.get("args") if isinstance(spec, dict) else None
+            if isinstance(args, list) and all(isinstance(arg, str) for arg in args):
+                result.append(args)
+                continue
+        if config.command:
+            result.append(_tokens(config, adapter, model))
+            continue
+        try:
+            inst = InstanceSpec.model_validate(row.spec)
+            _, entry = resolve_instance_image(dep.engine, adapter, config, inst, model_type=model.model_type)
+            result.append(adapter.assemble_args(inst, config.topology, entry, config.engine_params))
+        except (ValidationError, LLMPodValidationError):
+            # 失败部署可能尚未选到镜像，仍允许修正原始配置。
+            result.append(_tokens(config, adapter, model))
+    return result
+
+
+def edit_form(
+    dep, model, *, stamped_values: list[float | None] | None = None, launch_args: list[list[str]] | None = None
+) -> EditForm:
     config = DeploymentConfig.model_validate(dep.spec or {})
     adapter = get_adapter(dep.engine)
     tokens = _tokens(config, adapter, model)
@@ -181,14 +228,45 @@ def edit_form(dep, model, *, stamped_values: list[float | None] | None = None) -
     util = None
     if adapter.memory_utilization_flag and dep.engine != "vllm-omni":
         util = adapter.effective_memory_utilization(config.engine_params, stamped_values or [], config.command)
+    util_flag = adapter.memory_utilization_flag if util is not None else None
+    dedicated = {util_flag}
+    if supports:
+        dedicated.update({_CONTEXT[dep.engine], *adapter.kv_cache_dtype_flags})
+        if dep.engine == "llamacpp":
+            dedicated.update({"-c", "--cache-type-v", "-ctv"})
+    args = {k: v for k, v in flags.items() if _flag(k) not in protected}
+    managed = {}
+    inherited = []
+    # 下发时展开的端口、路径和各分片的差异不得写回共享模板。
+    snapshots = [StartArgs.parse([t for t in argv if t != "{headless}"]).flags for argv in launch_args or []]
+    original = {_flag(k) for k in flags}
+    for k in dict.fromkeys(k for snapshot in snapshots for k in snapshot):
+        if _flag(k) in dedicated:
+            continue
+        value = snapshots[0].get(k)
+        if any(k not in snapshot or snapshot[k] != value for snapshot in snapshots):
+            managed[k] = "各实例不同"
+            args.pop(k, None)
+        elif _flag(k) in protected:
+            managed[k] = value
+        elif _flag(k) not in original:
+            if value is None or config.command:
+                managed[k] = value
+            else:
+                args[k] = value
+                inherited.append(k)
     return EditForm(
         version=dep.version or 0,
+        status=dep.status,
         supports_context=supports,
         max_model_len=config.topology.max_model_len,
         kv_cache_dtype=kv or "",
         kv_options={o.value: o.label for o in adapter.kv_cache_options_for(model.model_type)} if supports else {},
         gpu_memory_utilization=util,
-        args={k: v for k, v in flags.items() if _flag(k) not in protected},
+        memory_utilization_flag=util_flag,
+        args=args,
+        managed_args=managed,
+        inherited_args=inherited,
         env={
             k: v
             for k, v in (config.engine_params.get("env") or {}).items()

@@ -34,7 +34,7 @@ from __future__ import annotations
 import logging
 from collections import defaultdict
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
@@ -735,6 +735,7 @@ async def assess_feasibility(
     total_layers: int | None = None,
     node_resources: list[NodeResource] | None = None,
     used_vram: dict[str, float] | None = None,
+    releasing_ram: dict[str, float] | None = None,
     allow_cpu: bool = False,
     parallel: int = 1,
     ngram_table_gb: float | None = None,
@@ -795,6 +796,12 @@ async def assess_feasibility(
             node_resources = await collect_node_resources(
                 db, cluster_id, gpu_archs=offload_adapter.offload_gpu_archs(), used_vram=used_vram
             )
+        if releasing_ram:
+            # 运行中编辑按停止后的容量预估，只加回本部署占用，且不能超过物理内存。
+            node_resources = [
+                replace(n, avail_ram_gb=min(n.memory_gb, n.avail_ram_gb + releasing_ram.get(n.node_id, 0)))
+                for n in node_resources
+            ]
         offload_nodes = _assess_offload_nodes(
             node_resources,
             required_gb,

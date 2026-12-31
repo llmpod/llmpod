@@ -163,6 +163,12 @@ NVIDIA 部署指定了 `image` 或 `image_tag` 时，更新[镜像目录](../../
 
 依据见[昇腾兼容处理](../../llmpod/apps/manager/deployment/ascend_compat.py)、[新建默认参数](../../tests/unit/test_sglang_deployment_defaults.py)、[旧镜像和命令](../../tests/unit/test_legacy_ascend_engine.py)及[设备绑定测试](../../tests/unit/test_legacy_ascend_binding.py)。
 
+### 运行中编辑部署何时会中断推理？
+
+打开编辑表单和预检都不停止实例。启动参数优先取最近下发的实例快照，缺少快照时按实例规格组装。端口、路径和各实例不同的参数归入 `managed_args`，逐项修改时只提交改动项。显存占比通过 `gpu_memory_utilization` 单独校验和核算。
+
+运行中提交须明确传入 `restart_running=true`。预检模拟释放本部署的预留，保留其他部署的占用。保存时再次核对状态与版本，停止所有实例后按原设备重启，期间推理会中断。停止未确认时保留原配置，不下发新实例。见[编辑部署测试](../../tests/unit/test_deployment_edit.py)。
+
 ### 心跳缺少 GPU 清单时，能否把旧卡置为离线？
 
 注册和心跳中省略 `gpus` 表示本轮没有取得采样，例如采集超时或采集器抛出异常。管理端保留上次清单，等待下一次采样。显式上报 `gpus: []` 表示本轮清单为空，仍按原规则同步设备移除。见[心跳与设备清单测试](../../tests/unit/test_bootstrap_heartbeat.py)。

@@ -873,7 +873,9 @@ async def unpublish_deployment_routes(db: AsyncSession, deployment_id: str) -> N
 # 持有 GPU 声明占用的部署态（stopped/failed/deleting 的残留声明行不计占用）
 
 
-async def resolve_gpu_occupancy(db: AsyncSession, gpu_uuids) -> dict[str, GpuOccupancy]:
+async def resolve_gpu_occupancy(
+    db: AsyncSession, gpu_uuids, *, exclude_deployment_id: str | None = None
+) -> dict[str, GpuOccupancy]:
     """解析一批 GPU 的声明占用（status-aware，inspect 回显 / create 校验共用）。
 
     只聚合 ``DEPLOYMENT_ACTIVE_STATUSES`` 部署的 ``DeploymentGpuAssignment`` 声明显存——声明占用的
@@ -889,6 +891,8 @@ async def resolve_gpu_occupancy(db: AsyncSession, gpu_uuids) -> dict[str, GpuOcc
         g.uuid: (g.total_vram_gb or 0.0) for g in (await db.execute(select(Gpu).where(Gpu.uuid.in_(uuids)))).scalars()
     }
     rows, deps = await _load_assignments_and_deployments(db, uuids)
+    if exclude_deployment_id:
+        rows = [r for r in rows if r.deployment_id != exclude_deployment_id]
     return occupancy_from_rows(rows, deps, totals)
 
 

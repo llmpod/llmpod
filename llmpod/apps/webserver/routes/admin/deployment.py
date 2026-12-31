@@ -22,7 +22,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from llmpod.apps.manager.deployment import resource
 from llmpod.apps.manager.deployment.ascend_compat import resolve_legacy_devices
 from llmpod.apps.manager.deployment.command import resource_params, validate_command_for_topology
-from llmpod.apps.manager.deployment.edit import DeploymentEdit, EditForm, edit_form, edited_config, sync_command_context
+from llmpod.apps.manager.deployment.edit import (
+    DeploymentEdit,
+    EditForm,
+    edit_form,
+    edited_config,
+    launch_arguments,
+    sync_command_context,
+)
 from llmpod.apps.manager.deployment.feasibility import assess_feasibility
 from llmpod.apps.manager.deployment.schemas import GpuCandidate, GpuSelector, InstanceSpec
 from llmpod.apps.webserver.auth.deps import get_current_user, require_permission
@@ -49,7 +56,6 @@ from llmpod.apps.webserver.schemas.deployment import (
 from llmpod.apps.webserver.schemas.response import PaginatedResponse
 from llmpod.apps.manager.deployment.constants import (
     DEPLOYMENT_ACTIVE_STATUSES,
-    DEPLOYMENT_RESTARTABLE_STATUSES,
     DeploymentPhase,
     DeploymentStatus,
 )
@@ -99,6 +105,8 @@ async def _validate_deployment(
     preview: bool = False,
     manual_pool: list[GpuCandidate] | None = None,
     pinned_util: dict[str, float] | None = None,
+    replacing: str | None = None,
+    releasing_ram: dict[str, float] | None = None,
 ) -> list[str]:
     """新建和原地编辑共用的提交检查。仅可强制的检查进入 warnings，硬约束始终抛错。"""
     warnings = []
@@ -213,6 +221,10 @@ async def _validate_deployment(
                 allow_cpu=request.spec.cpu_lane_requested,
                 parallel=unit_parallel(request.spec.topology),
                 ngram_table_gb=getattr(model, "ngram_table_gb", None),
+                releasing_ram=releasing_ram,
+                used_vram={g.uuid: g.used_vram_gb for g in manual_pool if g.used_vram_gb is not None}
+                if replacing and manual_pool
+                else None,
             )
             if not report.deployable:
                 warnings.append(f"部署预检不通过：{report.message}")
@@ -249,7 +261,7 @@ async def _validate_deployment(
     if sel_uuids:
         try:
             util = adapter.memory_utilization_from(request.spec.engine_params, request.spec.command)
-            occupancy = await deployment_service.resolve_gpu_occupancy(db, sel_uuids)
+            occupancy = await deployment_service.resolve_gpu_occupancy(db, sel_uuids, exclude_deployment_id=replacing)
             totals = {g.uuid: (g.total_vram_gb or 0.0) for g in manual_pool if g.uuid in sel_uuids}
             names = {g.uuid: (g.name or "") for g in manual_pool if g.uuid in sel_uuids}
             conflicts = []
@@ -453,8 +465,7 @@ async def start_deployment(
 
 async def _load_editable(db: AsyncSession, deployment_id: str):
     dep, model = await deployment_service.load_deployment(db, deployment_id)
-    if dep.status not in DEPLOYMENT_RESTARTABLE_STATUSES:
-        raise Conflict("仅已停止或失败的部署可以编辑")
+    lifecycle.require_editable(dep)
     await deployment_service.require_stop_complete(db, dep)
     rows = await deployment_service.list_instances(db, deployment_id)
     if dep.legacy_ascend and not rows:
@@ -473,7 +484,14 @@ async def _load_editable(db: AsyncSession, deployment_id: str):
 )
 async def get_edit_form(deployment_id: str, db: AsyncSession = Depends(get_db)):
     dep, model, rows = await _load_editable(db, deployment_id)
-    return success(edit_form(dep, model, stamped_values=[(row.spec or {}).get("vram_percent") for row in rows]))
+    return success(
+        edit_form(
+            dep,
+            model,
+            stamped_values=[(row.spec or {}).get("vram_percent") for row in rows],
+            launch_args=await launch_arguments(db, dep, model, rows),
+        )
+    )
 
 
 async def _prepare_edit(db, deployment_id, edit: DeploymentEdit, *, preview: bool):
@@ -484,11 +502,27 @@ async def _prepare_edit(db, deployment_id, edit: DeploymentEdit, *, preview: boo
     dep, model, rows = await _load_editable(db, deployment_id)
     if edit.version != (dep.version or 0):
         raise Conflict("部署已变更，请刷新后再编辑")
+    running = dep.status == DeploymentStatus.RUNNING
+    if not preview and running != edit.restart_running:
+        raise Conflict("部署状态已变更，请刷新后再编辑")
+    if running and not rows:
+        raise Conflict("运行中的部署缺少原实例，无法原地重启")
+    if running and not preview:
+        await deployment_service.require_model_copy_present(db, model)
     config = edited_config(dep, model, edit)
     adapter = get_adapter(dep.engine)
     instances = [InstanceSpec.model_validate(row.spec) for row in rows]
     # 自动调度和在线扩缩后的原卡集合以已落盘的实例为准。只给预检钉卡，保留原调度配置。
     gpu_pool = await deployment_service.load_online_gpus(db) if any(i.gpu_arch != "cpu" for i in instances) else []
+    ledger = get_orchestrator().ledger
+    releasing_ram = ledger.get_ram_reserved_for_deployment(deployment_id) if running else None
+    if running:
+        # 仅预估停止后释放的本部署份额，调度账本和真实心跳不变。重启时再次校验实况。
+        own = ledger.get_reserved_for_deployment(deployment_id)
+        ledger = await ledger.preview_without(deployment_id)
+        for card in gpu_pool:
+            if card.uuid in own and card.used_vram_gb is not None:
+                card.used_vram_gb = max(0.0, card.used_vram_gb - own[card.uuid])
     util = edit.gpu_memory_utilization or adapter.effective_memory_utilization(
         config.engine_params, [i.vram_percent for i in instances], config.command
     )
@@ -522,7 +556,13 @@ async def _prepare_edit(db, deployment_id, edit: DeploymentEdit, *, preview: boo
         cluster_id=dep.cluster_id, name=dep.name, model_id=model.id, engine=dep.engine, spec=check, force=edit.force
     )
     warnings = await _validate_deployment(
-        db, request, preview=preview, manual_pool=gpu_pool if pinned else None, pinned_util=pinned_util
+        db,
+        request,
+        preview=preview,
+        manual_pool=gpu_pool if pinned else None,
+        pinned_util=pinned_util,
+        replacing=deployment_id if running else None,
+        releasing_ram=releasing_ram,
     )
     config.engine_params = request.spec.engine_params
     params = resource_params(config)
@@ -539,7 +579,7 @@ async def _prepare_edit(db, deployment_id, edit: DeploymentEdit, *, preview: boo
         reserved_ram_gb={},
         warnings=warnings,
     )
-    ledger = get_orchestrator().ledger
+    max_used = {}
     nodes = {n.node_id: n for n in await deployment_service.load_online_nodes(db, dep.cluster_id)} if instances else {}
     if any(i.assigned_node not in nodes for i in instances):
         raise Conflict("原节点已离线或不在当前集群，无法原地编辑")
@@ -559,6 +599,8 @@ async def _prepare_edit(db, deployment_id, edit: DeploymentEdit, *, preview: boo
             required = (by_copy or {}).get(str(inst.replica_idx or 0), need)
             result.required_vram_gb[uuid] = required
             result.reserved_vram_gb[uuid] = card_reserve(card, util)
+            if running and not edit.force:
+                max_used[uuid] = card.total_vram_gb - result.reserved_vram_gb[uuid]
             if not scheduler.card_fits(card, required, util):
                 result.warnings.append(
                     f"原卡 {uuid} 预计需求 {required:.2f} GB，预留 {result.reserved_vram_gb[uuid]:.2f} GB，显存检查未通过"
@@ -576,7 +618,7 @@ async def _prepare_edit(db, deployment_id, edit: DeploymentEdit, *, preview: boo
                 result.warnings.append(f"原节点 {node} 可用内存不足，需 {amount:.2f} GB")
     if result.warnings and not (preview or edit.force):
         raise LLMPodValidationError(result.warnings[0])
-    return config, result
+    return config, result, max_used
 
 
 @deployment_router.post(
@@ -586,7 +628,7 @@ async def _prepare_edit(db, deployment_id, edit: DeploymentEdit, *, preview: boo
     dependencies=[Depends(require_permission(MODEL_DEPLOYMENT_UPDATE))],
 )
 async def inspect_edit(deployment_id: str, request: DeploymentEdit, db: AsyncSession = Depends(get_db)):
-    _, result = await _prepare_edit(db, deployment_id, request, preview=True)
+    _, result, _ = await _prepare_edit(db, deployment_id, request, preview=True)
     return success(result)
 
 
@@ -605,11 +647,15 @@ async def edit_deployment(
 ):
     from llmpod.apps.manager.deployment.orchestrator import get_orchestrator
 
-    config, _ = await _prepare_edit(db, deployment_id, request, preview=False)
+    config, _, max_used = await _prepare_edit(db, deployment_id, request, preview=False)
+    trigger = f"user:{user.user_id}"
+    if request.restart_running:
+        await lifecycle.stop_for_edit(db, deployment_id, request.version, trigger)
+        await lifecycle.wait_for_gpu_release(max_used)
     await get_orchestrator().restart(
         deployment_id,
         force=request.force,
-        trigger=f"user:{user.user_id}",
+        trigger=trigger,
         edited=config,
         expected_version=request.version,
         edited_utilization=request.gpu_memory_utilization,
