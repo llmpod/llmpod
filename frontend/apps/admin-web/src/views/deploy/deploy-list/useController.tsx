@@ -308,6 +308,8 @@ export function useController() {
   const {
     LmTable,
     LmPage,
+    LmRefresh,
+    LmColumn,
     LmBatch,
     LmSearch,
     param,
@@ -332,6 +334,7 @@ export function useController() {
           title: '部署名',
           key: 'name',
           minWidth: 140,
+          hideable: false,
           render: (row) =>
             h(
               'span',
@@ -446,6 +449,8 @@ export function useController() {
         pagination: { pageSize: 10 },
         request: { pageSizeField: 'page_size' },
         tableProps: { flexHeight: false },
+        // 同路由 deploy 下挂部署列表与模型管理两张带列设置的表:显式指定独立 key 避免互相覆盖
+        columnSetting: { storageKey: 'llmpod:admin:deploy:list' },
       },
     })
 
@@ -527,6 +532,8 @@ export function useController() {
     LmTableGroup,
     LmTable,
     LmPage,
+    LmRefresh,
+    LmColumn,
     LmBatch,
     LmSearch,
     statusOptions,

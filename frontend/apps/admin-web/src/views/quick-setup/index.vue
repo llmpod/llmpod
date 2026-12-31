@@ -31,9 +31,12 @@ watch(currentStep, (to, from) => {
       </n-steps>
 
       <div class="mt-[2rem]">
-        <!-- 步骤过渡:前进新步从右滑入、后退从左滑入,节奏与 node-pool view-slide 一致 -->
+        <!-- 步骤过渡:前进新步从右滑入、后退从左滑入,节奏与 node-pool view-slide 一致;
+             外包具名 div 保证直接子节点恒为单元素(不依赖步骤组件模板根节点形态),避免 Vue 开发态 DEV_ROOT_FRAGMENT 致 mode="out-in" 离场卡死 -->
         <Transition :name="forward ? 'step-slide-left' : 'step-slide-right'" mode="out-in">
-          <component :is="stepComponents[currentStep - 1]" ref="stepRef" :key="currentStep" />
+          <div :key="currentStep">
+            <component :is="stepComponents[currentStep - 1]" ref="stepRef" />
+          </div>
         </Transition>
       </div>
 

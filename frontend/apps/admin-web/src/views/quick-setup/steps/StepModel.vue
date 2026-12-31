@@ -14,6 +14,10 @@ import {
 } from '@/views/model-management/useStore'
 import { useStore } from '../useStore'
 
+const AddModelDialog = defineAsyncComponent(
+  () => import('@/views/model-management/add-model/AddModelDialog.vue'),
+)
+
 const { model, uploading, uploadProgress, applyModel, uploadModelFile } = useStore()
 const modelStore = useModelStore()
 
@@ -214,8 +218,8 @@ defineExpose({ canNext, nextDisabledTip, nextText, validate, prevAction })
     </LmTableGroup>
   </div>
 
-  <!-- mock 演示:本地上传 -->
   <div v-else>
+    <!-- mock 演示:本地上传(注释置于节点内部,避免开发态 DEV_ROOT_FRAGMENT 卡死外层 Transition) -->
     <div
       v-if="model"
       class="flex flex-col items-center gap-[.8rem] py-[1.6rem]"

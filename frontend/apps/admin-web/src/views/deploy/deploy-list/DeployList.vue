@@ -8,6 +8,8 @@ const {
   LmTableGroup,
   LmTable,
   LmPage,
+  LmRefresh,
+  LmColumn,
   LmBatch,
   LmSearch,
   statusOptions,
@@ -110,6 +112,8 @@ const {
                 class="!w-[12rem]"
                 @update:value="handleStatusChange"
               />
+              <LmRefresh />
+              <LmColumn />
             </template>
             <template #content>
               <LmTable>

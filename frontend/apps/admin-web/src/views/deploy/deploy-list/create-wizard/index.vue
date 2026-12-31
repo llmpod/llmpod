@@ -29,14 +29,14 @@ watch(currentStep, (to, from) => {
 </script>
 
 <template>
-  <!-- 仅第二步(选择算力)占满视口剩余高度:高度上限 = 视口 - 页面框架开销(header 5.6 + 内容区 padding 3.2 + 页脚 3.1 + 页签头及 pane padding 6.6 + 卡片 padding 3.9 ≈ 22.4,取 23 留余量);其余步骤按内容自然高度。
-       第二步允许纵向滚动兜底:画布有 24rem 下限,窄屏/规格行换行时溢出部分滚出而非把画布压成 0/按钮顶出容器。
-       overflow-x-hidden 必须同挂:overflow-y-auto 使另一轴 visible 计算为 auto,步骤过渡 translateX(1.6rem)
-       会瞬时把内容推出右边界,横向滚动条闪现;显式 hidden 裁掉该瞬态溢出 -->
   <div
     class="flex flex-col"
     :class="{ 'h-[calc(100vh-23rem)]': currentStep === 2, 'overflow-y-auto overflow-x-hidden': currentStep === 2 }"
   >
+    <!-- 仅第二步(选择算力)占满视口剩余高度:高度上限 = 视口 - 页面框架开销(header 5.6 + 内容区 padding 3.2 + 页脚 3.1 + 页签头及 pane padding 6.6 + 卡片 padding 3.9 ≈ 22.4,取 23 留余量);其余步骤按内容自然高度。
+         第二步允许纵向滚动兜底:画布有 24rem 下限,窄屏/规格行换行时溢出部分滚出而非把画布压成 0/按钮顶出容器。
+         overflow-x-hidden 必须同挂:overflow-y-auto 使另一轴 visible 计算为 auto,步骤过渡 translateX(1.6rem)
+         会瞬时把内容推出右边界,横向滚动条闪现;显式 hidden 裁掉该瞬态溢出 -->
     <div class="text-[1.6rem] font-semibold text-strong shrink-0">新建部署</div>
 
     <n-steps class="mt-[1.6rem] shrink-0" :current="currentStep" size="small">

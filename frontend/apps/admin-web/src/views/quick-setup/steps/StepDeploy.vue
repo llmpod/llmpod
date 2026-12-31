@@ -143,17 +143,18 @@ defineExpose({ canNext, nextDisabledTip, nextText, validate, prevAction })
 </script>
 
 <template>
-  <!-- 内嵌第 2 步(选择算力)需占满视口剩余高度:Vue Flow 按容器百分比取高,
-       高度链断裂时画布解析为 0 高(节点图空白,控制台 warn "parent container needs a width and a height");
-       与独立向导 create-wizard/index.vue 的 h-[calc(100vh-23rem)] 同模式,
-       偏移按本页 chrome 实测(标题/steps/按钮栏在 quick-setup 外层 ≈ 30rem)。
-       overflow-y-auto 兜底:规格行换行时溢出部分滚出而非压画布;overflow-x-hidden 裁掉过渡瞬态横向溢出 -->
   <div
     class="flex flex-col"
     :class="{
       'h-[calc(100vh-30rem)] overflow-y-auto overflow-x-hidden': innerStep === 2,
     }"
   >
+    <!-- 内嵌第 2 步(选择算力)需占满视口剩余高度:Vue Flow 按容器百分比取高,
+         高度链断裂时画布解析为 0 高(节点图空白,控制台 warn "parent container needs a width and a height");
+         与独立向导 create-wizard/index.vue 的 h-[calc(100vh-23rem)] 同模式,
+         偏移按本页 chrome 实测(标题/steps/按钮栏在 quick-setup 外层 ≈ 30rem)。
+         overflow-y-auto 兜底:规格行换行时溢出部分滚出而非压画布;overflow-x-hidden 裁掉过渡瞬态横向溢出。
+         注释放在根 div 内部:避免 Vue 开发态生成 DEV_ROOT_FRAGMENT,导致外层 Transition(mode="out-in") 离场后卡死空白 -->
     <!-- 内嵌步骤过渡:前进新步从右滑入、后退从左滑入,节奏与外层向导一致 -->
     <Transition
       :name="forward ? 'step-slide-left' : 'step-slide-right'"
