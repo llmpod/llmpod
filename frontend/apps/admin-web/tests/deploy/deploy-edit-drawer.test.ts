@@ -152,6 +152,11 @@ function makeEditConfig(overrides: Partial<DeploymentEditConfigOut> = {}): Deplo
       fp8_e4m3: 'FP8 E4M3',
       fp8_e5m2: 'FP8 E5M2',
     },
+    kv_args: {
+      '': [],
+      fp8_e4m3: ['--kv-cache-dtype', 'fp8_e4m3'],
+      fp8_e5m2: ['--kv-cache-dtype', 'fp8_e5m2'],
+    },
     gpu_memory_utilization: 0.85,
     memory_utilization_flag: '--gpu-memory-utilization',
     managed_args: {
@@ -161,10 +166,9 @@ function makeEditConfig(overrides: Partial<DeploymentEditConfigOut> = {}): Deplo
       '--port': '{port}',
       '--tensor-parallel-size': '{tp}',
     },
-    inherited_args: {
-      '--dtype': 'auto',
-    },
+    inherited_args: ['--dtype'],
     args: {
+      '--dtype': 'auto',
       '--enforce-eager': null,
       '--max-num-seqs': '16',
     },
@@ -516,7 +520,8 @@ describe('editDeployment 镜像名、四类启动参数行与增量 diff', () =>
     const baseline = makeEditConfig({
       version: 3,
       gpu_memory_utilization: 0.85,
-      args: {},
+      inherited_args: ['--dtype'],
+      args: { '--dtype': 'auto' },
     })
     const draft = createEditDraft(baseline, 'vllm')
     draft.gpu_memory_utilization = 0.8
@@ -538,41 +543,87 @@ describe('editDeployment 镜像名、四类启动参数行与增量 diff', () =>
     expect(res.payload).not.toHaveProperty('command')
   })
 
-  it('引擎默认行 inherited_args:修改后经 set_args 回传,改回默认值不回传;手输重名 custom 行报错但不自锁', () => {
+  it('引擎默认行 inherited_args(string[]):遍历 args 取值并按数组标识默认项,不产生伪下标行或重复校验错误', () => {
+    // 复现真实后端响应契约:inherited_args 为默认参数名数组,实际值在 args 中
+    const realConfig = makeEditConfig({
+      version: 3,
+      managed_args: {
+        '--model': '{model_path}',
+        '--served-model-name': '{served_model_name}',
+        '--host': '0.0.0.0',
+        '--port': '{port}',
+        '--tensor-parallel-size': '{tp}',
+      },
+      gpu_memory_utilization: 0.85,
+      memory_utilization_flag: '--gpu-memory-utilization',
+      inherited_args: ['--hf-overrides', '--max-num-seqs', '--compilation-config'],
+      args: {
+        '--hf-overrides': '{"architectures": ["Qwen2ForCausalLM"]}',
+        '--max-num-seqs': '64',
+        '--compilation-config': '{"cudagraph_mode": "FULL_DECODE_ONLY"}',
+        '--enforce-eager': null,
+        '--dtype': 'auto',
+      },
+      command:
+        `vllm serve --model {model_path} --served-model-name {served_model_name} --host 0.0.0.0 --port {port} --tensor-parallel-size {tp} --gpu-memory-utilization 0.85 --hf-overrides '{"architectures": ["Qwen2ForCausalLM"]}' --max-num-seqs 64 --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' --enforce-eager --dtype auto`,
+    })
+
+    const draft = createEditDraft(realConfig, 'vllm')
+    // 5 managed + 1 memory_utilization + 3 inherited + 2 custom = 11 项(绝无数组下标 0/1/2 伪行)
+    expect(draft.args).toHaveLength(11)
+    expect(draft.args.some((r) => /^\d+$/.test(r.name))).toBe(false)
+    expect(draft.args.filter((r) => r.kind === 'inherited').map((r) => [r.name, r.value])).toEqual([
+      ['--hf-overrides', '{"architectures": ["Qwen2ForCausalLM"]}'],
+      ['--max-num-seqs', '64'],
+      ['--compilation-config', '{"cudagraph_mode": "FULL_DECODE_ONLY"}'],
+    ])
+    expect(draft.args.filter((r) => r.kind === 'custom').map((r) => r.name)).toEqual([
+      '--enforce-eager',
+      '--dtype',
+    ])
+
+    // 初始 0 校验错误且未改动
+    const initEval = evaluateEditDraft(realConfig, draft, 'vllm')
+    expect(initEval.valid).toBe(true)
+    expect(initEval.errors).toEqual([])
+    expect(initEval.hasChanges).toBe(false)
+
+    // 单独修改引擎默认参数 --max-num-seqs → 校验通过,仅提交该参数
+    const maxSeqsRow = draft.args.find((r) => r.kind === 'inherited' && r.name === '--max-num-seqs')!
+    maxSeqsRow.value = '32'
+    maxSeqsRow.userOverridden = true
+    const changedEval = evaluateEditDraft(realConfig, draft, 'vllm')
+    expect(changedEval.valid).toBe(true)
+    expect(changedEval.payload).toEqual({
+      version: 3,
+      set_args: { '--max-num-seqs': '32' },
+    })
+
+    // 改回原值 64 → 无改动不回传
+    maxSeqsRow.value = '64'
+    maxSeqsRow.userOverridden = false
+    expect(evaluateEditDraft(realConfig, draft, 'vllm').hasChanges).toBe(false)
+
+    // 手改完整启动命令后反向解析仍正确识别 inherited_args 中的三项为引擎默认行
+    applyManualCommandInput(
+      draft,
+      realConfig,
+      'vllm',
+      `vllm serve --model {model_path} --served-model-name {served_model_name} --host 0.0.0.0 --port {port} --tensor-parallel-size {tp} --gpu-memory-utilization 0.85 --hf-overrides '{"architectures": ["Qwen2ForCausalLM"]}' --max-num-seqs 128 --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' --enforce-eager`,
+    )
+    expect(draft.args.filter((r) => r.kind === 'inherited').map((r) => [r.name, r.value])).toEqual([
+      ['--hf-overrides', '{"architectures": ["Qwen2ForCausalLM"]}'],
+      ['--max-num-seqs', '128'],
+      ['--compilation-config', '{"cudagraph_mode": "FULL_DECODE_ONLY"}'],
+    ])
+    expect(evaluateEditDraft(realConfig, draft, 'vllm').valid).toBe(true)
+
+    // 新增 custom 行手输与 inherited 重名的 --max_num_seqs(_/- 等价) → 报错但仍为 custom 行(可修改/可删除)
     const baseline = makeEditConfig()
-    const draft = createEditDraft(baseline, 'vllm')
-    const dtypeRow = draft.args.find((r) => r.kind === 'inherited' && r.name === '--dtype')!
-    dtypeRow.value = 'half'
-    dtypeRow.userOverridden = true
-    expect(evaluateEditDraft(baseline, draft, 'vllm').payload).toEqual({
-      version: 3,
-      set_args: { '--dtype': 'half' },
-    })
-
-    // 改回默认值 auto
-    dtypeRow.value = 'auto'
-    dtypeRow.userOverridden = false
-    expect(evaluateEditDraft(baseline, draft, 'vllm').hasChanges).toBe(false)
-
-    // 若进入抽屉时 inherited 行原本已被 args 覆盖为 half,改回默认值 auto 必须通过 set_args 提交
-    const overriddenBase = makeEditConfig({
-      inherited_args: { '--dtype': 'auto' },
-      args: { '--dtype': 'half' },
-    })
-    const overriddenDraft = createEditDraft(overriddenBase, 'vllm')
-    expect(evaluateEditDraft(overriddenBase, overriddenDraft, 'vllm').hasChanges).toBe(false)
-    const overriddenRow = overriddenDraft.args.find((r) => r.kind === 'inherited' && r.name === '--dtype')!
-    overriddenRow.value = 'auto'
-    overriddenRow.userOverridden = false
-    expect(evaluateEditDraft(overriddenBase, overriddenDraft, 'vllm').payload).toEqual({
-      version: 3,
-      set_args: { '--dtype': 'auto' },
-    })
-
-    // 新增 custom 行手输与 inherited 重名的 --dtype(含 _/- 等价) → 报错但仍为 custom 行(可修改/可删除)
+    const dupDraft = createEditDraft(baseline, 'vllm')
     const dupRow = { id: nextEditRowId(), kind: 'custom' as const, name: '--dtype', value: 'bfloat16' }
-    draft.args.push(dupRow)
-    const dupEval = evaluateEditDraft(baseline, draft, 'vllm')
+    dupDraft.args.push(dupRow)
+    const dupEval = evaluateEditDraft(baseline, dupDraft, 'vllm')
     expect(dupEval.valid).toBe(false)
     expect(dupEval.argRowErrors[dupRow.id]).toContain('重复')
     expect(dupRow.kind).toBe('custom')
@@ -772,8 +823,12 @@ describe('启动参数与完整启动命令双向联动与换镜像默认项更�
   it('换镜像后预检 generated_command 仅更新自动模式下未改动默认项,保留用户覆盖,切回原镜像恢复原默认值', () => {
     const baseline = makeEditConfig({
       image: 'reg/vllm:0.8',
-      inherited_args: { '--dtype': 'auto', '--trust-remote-code': null },
-      args: { '--max-num-seqs': '16' },
+      inherited_args: ['--dtype', '--trust-remote-code'],
+      args: {
+        '--dtype': 'auto',
+        '--trust-remote-code': null,
+        '--max-num-seqs': '16',
+      },
       command:
         'vllm serve --model {model_path} --port {port} --gpu-memory-utilization 0.85 --max-model-len 16384 --dtype auto --trust-remote-code --max-num-seqs 16',
     })
@@ -1179,8 +1234,12 @@ describe('DeployEditDrawer 界面结构、后台校验、运行中重启与提�
     vi.mocked(getDeploymentEditConfig).mockResolvedValueOnce(
       makeEditConfig({
         image: 'reg/vllm:0.8',
-        inherited_args: { '--dtype': 'auto', '--trust-remote-code': null },
-        args: { '--max-num-seqs': '16' },
+        inherited_args: ['--dtype', '--trust-remote-code'],
+        args: {
+          '--dtype': 'auto',
+          '--trust-remote-code': null,
+          '--max-num-seqs': '16',
+        },
         command:
           'vllm serve --model {model_path} --port {port} --gpu-memory-utilization 0.85 --max-model-len 16384 --dtype auto --trust-remote-code --max-num-seqs 16',
       }),

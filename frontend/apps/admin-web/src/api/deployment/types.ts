@@ -643,15 +643,17 @@ export interface DeploymentEditConfigOut {
   kv_cache_dtype: string | null
   /** KV 缓存精度可选项映射(选项键 → 名称;空对象表示不可改) */
   kv_options: Record<string, string>
+  /** 各 KV 缓存精度档位对应的引擎启动参数序列(选项键 → argv 数组) */
+  kv_args?: Record<string, string[]>
   /** 当前显存占比(小数,有数值时放入启动参数,null 表示不展示显存占比行) */
   gpu_memory_utilization: number | null
   /** 显存占比对应的启动参数名(如 --gpu-memory-utilization / --mem-fraction-static) */
   memory_utilization_flag?: string | null
   /** 平台管理只读启动参数(两格灰底只读,不可删) */
   managed_args?: Record<string, string | null>
-  /** 引擎默认启动参数(锁定名称,可改值,不可删) */
-  inherited_args?: Record<string, string | null>
-  /** 其他可编辑启动参数(可增删改名;值为 null 表示无值开关) */
+  /** 属于引擎默认项的参数名列表(仅记录参数名,实际参数值存放在 args 中;前端锁定名称、可改值、不可删) */
+  inherited_args?: string[]
+  /** 可编辑启动参数(包含引擎默认项与用户普通参数;值为 null 表示无值开关) */
   args: Record<string, string | null>
   /** 可编辑的用户环境变量 */
   env: Record<string, string>
@@ -700,6 +702,10 @@ export interface DeploymentEditInspectPayload {
 
 /** 编辑部署预检响应(POST /api/v1/admin/model-deployments/{deployment_id}/edit/inspect) */
 export interface DeploymentEditInspectOut {
+  /** 当前版本号 */
+  version?: number
+  /** 生效最大上下文长度 */
+  max_model_len?: number | null
   /** KV 缓存预计需求(GB) */
   kv_cache_gb?: number | null
   /** 预计显存需求(GB;兼容按 GPU UUID 映射或统一数值口径) */

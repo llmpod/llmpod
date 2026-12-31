@@ -13,8 +13,10 @@ import type { ImageEntryOut } from '@/api/inference-image'
 import {
   commandPlaceholderIssues,
   entryPrefix,
+  flagName,
   hasShellSyntax,
   isCustomEntry,
+  isFlagToken,
   matchesStandardEngineEntry,
   parseCommandFlags,
   patchFlagGroupInCommand,
@@ -520,7 +522,7 @@ function stringToArgVal(val: string): string | null {
   return val === '' ? null : val
 }
 
-/** 构造启动参数基准映射(区分 inherited 默认项覆盖与纯 custom 普通项) */
+/** 构造启动参数基准映射:遍历 args 获取参数名和值,通过 inherited_args(string[]) 判断是否属于引擎默认项 */
 function splitBaselineArgs(config: DeploymentEditConfigOut, memFlag: string | null) {
   const managedCanon = new Set<string>()
   for (const key of Object.keys(config.managed_args ?? {})) {
@@ -528,30 +530,31 @@ function splitBaselineArgs(config: DeploymentEditConfigOut, memFlag: string | nu
   }
   const memCanon = memFlag ? canonicalArgName(memFlag) : null
 
-  const inheritedByCanon = new Map<string, { rawName: string; value: string | null }>()
-  for (const [rawName, rawVal] of Object.entries(config.inherited_args ?? {})) {
-    const canon = canonicalArgName(rawName)
-    if (!canon || managedCanon.has(canon) || canon === memCanon) continue
-    inheritedByCanon.set(canon, {
-      rawName,
-      value: rawVal === null || rawVal === undefined ? null : String(rawVal),
-    })
+  const inheritedFlagCanons = new Set<string>()
+  if (Array.isArray(config.inherited_args)) {
+    for (const flag of config.inherited_args) {
+      if (typeof flag !== 'string') continue
+      const canon = canonicalArgName(flag)
+      if (canon && !managedCanon.has(canon) && canon !== memCanon) {
+        inheritedFlagCanons.add(canon)
+      }
+    }
   }
 
+  const inheritedByCanon = new Map<string, { rawName: string; value: string | null }>()
   const customByCanon = new Map<string, { rawName: string; value: string | null }>()
-  const inheritedOverrideByCanon = new Map<string, { rawName: string; value: string | null }>()
   for (const [rawName, rawVal] of Object.entries(config.args ?? {})) {
     const canon = canonicalArgName(rawName)
     if (!canon || managedCanon.has(canon) || canon === memCanon) continue
     const normalized = rawVal === null || rawVal === undefined ? null : String(rawVal)
-    if (inheritedByCanon.has(canon)) {
-      inheritedOverrideByCanon.set(canon, { rawName, value: normalized })
+    if (inheritedFlagCanons.has(canon)) {
+      inheritedByCanon.set(canon, { rawName, value: normalized })
     } else {
       customByCanon.set(canon, { rawName, value: normalized })
     }
   }
 
-  return { managedCanon, memCanon, inheritedByCanon, inheritedOverrideByCanon, customByCanon }
+  return { managedCanon, memCanon, inheritedFlagCanons, inheritedByCanon, customByCanon }
 }
 
 /** 根据 GET /edit 响应构造独立编辑草稿 */
@@ -561,10 +564,7 @@ export function createEditDraft(
 ): EditDeploymentDraft {
   const memEditable = isGpuUtilEditable(config)
   const memFlag = memEditable ? resolveMemoryUtilizationFlag(config, engine) : null
-  const { inheritedByCanon, inheritedOverrideByCanon, customByCanon } = splitBaselineArgs(
-    config,
-    memFlag,
-  )
+  const { inheritedByCanon, customByCanon } = splitBaselineArgs(config, memFlag)
 
   const rows: EditArgRow[] = []
   const seenCanon = new Set<string>()
@@ -594,20 +594,18 @@ export function createEditDraft(
     })
   }
 
-  // 3. 引擎默认行(锁定名称,可改值,不可删除)
+  // 3. 引擎默认行(参数名与值来自 args,通过 inherited_args 识别:锁定名称,可改值,不可删除)
   for (const [canon, entry] of inheritedByCanon.entries()) {
     if (seenCanon.has(canon)) continue
     seenCanon.add(canon)
-    const override = inheritedOverrideByCanon.get(canon)
-    const effectiveVal = override ? override.value : entry.value
     rows.push({
       id: nextEditRowId(),
       kind: 'inherited',
-      name: override?.rawName ?? entry.rawName,
-      value: argValToString(effectiveVal),
-      baselineValue: effectiveVal,
+      name: entry.rawName,
+      value: argValToString(entry.value),
+      baselineValue: entry.value,
       defaultValue: entry.value,
-      userOverridden: Boolean(override && override.value !== entry.value),
+      userOverridden: false,
     })
   }
 
@@ -734,34 +732,51 @@ export function syncContextToCommand(
   }
 }
 
+/** 解析 KV 精度档位对应的命令替换参数组(优先采用 GET /edit 下发的 kv_args,缺失时按引擎回退) */
+function resolveKvPatchSpec(
+  baseline: DeploymentEditConfigOut,
+  engine: string | null | undefined,
+  val: string | null,
+): { related: string[]; tokens: string[] } {
+  const kvArgsMap = baseline.kv_args
+  if (kvArgsMap && Object.keys(kvArgsMap).length > 0) {
+    const relatedSet = new Set<string>()
+    for (const argv of Object.values(kvArgsMap)) {
+      for (const token of argv ?? []) {
+        if (isFlagToken(token)) relatedSet.add(flagName(token))
+      }
+    }
+    const tokens =
+      val !== null && Object.prototype.hasOwnProperty.call(kvArgsMap, val)
+        ? [...(kvArgsMap[val] ?? [])]
+        : []
+    if (relatedSet.size > 0) {
+      return { related: [...relatedSet], tokens }
+    }
+  }
+
+  const normEngine = (engine ?? '').trim().toLowerCase()
+  if (normEngine === 'llamacpp' || normEngine === 'llama.cpp') {
+    const related = ['--cache-type-k', '-ctk', '--cache-type-v', '-ctv']
+    return {
+      related,
+      tokens: val && val.trim() ? ['--cache-type-k', val, '--cache-type-v', val] : [],
+    }
+  }
+  return {
+    related: ['--kv-cache-dtype'],
+    tokens: val && val.trim() ? ['--kv-cache-dtype', val] : [],
+  }
+}
+
 /** 正向同步 KV 缓存精度变更到完整启动命令 */
 export function syncKvToCommand(
   draft: EditDeploymentDraft,
   baseline: DeploymentEditConfigOut,
   engine: string | null | undefined,
 ): void {
-  const normEngine = (engine ?? '').trim().toLowerCase()
-  const val = draft.kv_cache_dtype
-  if (normEngine === 'llamacpp' || normEngine === 'llama.cpp') {
-    const related = ['--cache-type-k', '-ctk', '--cache-type-v', '-ctv']
-    if (val && val.trim()) {
-      syncCommandFromFormPatch(draft, baseline, engine, related, [
-        '--cache-type-k',
-        val,
-        '--cache-type-v',
-        val,
-      ])
-    } else {
-      syncCommandFromFormPatch(draft, baseline, engine, related, [])
-    }
-    return
-  }
-  const related = ['--kv-cache-dtype']
-  if (val && val.trim()) {
-    syncCommandFromFormPatch(draft, baseline, engine, related, ['--kv-cache-dtype', val])
-  } else {
-    syncCommandFromFormPatch(draft, baseline, engine, related, [])
-  }
+  const { related, tokens } = resolveKvPatchSpec(baseline, engine, draft.kv_cache_dtype)
+  syncCommandFromFormPatch(draft, baseline, engine, related, tokens)
 }
 
 /** 正向同步显存占比变更到完整启动命令 */
@@ -836,13 +851,7 @@ export function applyManualCommandInput(
   const baselineManagedCanons = new Set(
     Object.keys(baseline.managed_args ?? {}).map(canonicalArgName),
   )
-  const baselineInheritedMap = new Map<string, { rawName: string; value: string | null }>()
-  for (const [k, v] of Object.entries(baseline.inherited_args ?? {})) {
-    baselineInheritedMap.set(canonicalArgName(k), {
-      rawName: k,
-      value: v === null || v === undefined ? null : String(v),
-    })
-  }
+  const { inheritedFlagCanons, inheritedByCanon } = splitBaselineArgs(baseline, memFlag)
   const existingRowByCanon = new Map<string, EditArgRow>()
   for (const row of draft.args) {
     const canon = canonicalArgName(row.name)
@@ -983,11 +992,13 @@ export function applyManualCommandInput(
       continue
     }
 
-    const baseInherited = baselineInheritedMap.get(canon)
-    if (baseInherited) {
+    if (inheritedFlagCanons.has(canon)) {
       placedCanons.add(canon)
-      const defaultVal = prev?.kind === 'inherited' ? prev.defaultValue : baseInherited.value
-      const baselineVal = prev?.kind === 'inherited' ? prev.baselineValue : baseInherited.value
+      const baseInherited = inheritedByCanon.get(canon)
+      const defaultVal =
+        prev?.kind === 'inherited' ? prev.defaultValue : (baseInherited?.value ?? null)
+      const baselineVal =
+        prev?.kind === 'inherited' ? prev.baselineValue : (baseInherited?.value ?? null)
       inheritedRows.push({
         id: prev?.id ?? nextEditRowId(),
         kind: 'inherited',
@@ -1052,20 +1063,8 @@ function projectUserOverridesOntoCommand(
 
   // KV 精度
   if (isKvDtypeEditable(baseline) && draft.kv_cache_dtype !== normalizeBaselineKvValue(baseline)) {
-    if (normEngine === 'llamacpp' || normEngine === 'llama.cpp') {
-      const related = ['--cache-type-k', '-ctk', '--cache-type-v', '-ctv']
-      cmd = patchFlagGroupInCommand(
-        cmd,
-        draft.kv_cache_dtype ? ['--cache-type-k', draft.kv_cache_dtype, '--cache-type-v', draft.kv_cache_dtype] : [],
-        related,
-      )
-    } else {
-      cmd = patchFlagGroupInCommand(
-        cmd,
-        draft.kv_cache_dtype ? ['--kv-cache-dtype', draft.kv_cache_dtype] : [],
-        ['--kv-cache-dtype'],
-      )
-    }
+    const { related, tokens } = resolveKvPatchSpec(baseline, engine, draft.kv_cache_dtype)
+    cmd = patchFlagGroupInCommand(cmd, tokens, related)
   }
 
   // 显存占比
@@ -1259,10 +1258,7 @@ export function restoreOriginalImageDefaults(
   draft.mirrorAutoCommand = null
   if (draft.commandMode !== 'auto') return
 
-  const { inheritedByCanon, inheritedOverrideByCanon } = splitBaselineArgs(
-    baseline,
-    draft.memory_utilization_flag,
-  )
+  const { inheritedByCanon } = splitBaselineArgs(baseline, draft.memory_utilization_flag)
 
   const overriddenInheritedByCanon = new Map<string, EditArgRow>()
   for (const row of draft.args) {
@@ -1294,13 +1290,11 @@ export function restoreOriginalImageDefaults(
   for (const [canon, entry] of inheritedByCanon.entries()) {
     const userRow = overriddenInheritedByCanon.get(canon)
     const prev = existingRowByCanon.get(canon)
-    const initOverride = inheritedOverrideByCanon.get(canon)
-    const initBaselineVal = initOverride ? initOverride.value : entry.value
     if (userRow) {
       const curVal = stringToArgVal(userRow.value)
       nextInherited.push({
         ...userRow,
-        baselineValue: initBaselineVal,
+        baselineValue: entry.value,
         defaultValue: entry.value,
         userOverridden: curVal !== entry.value,
       })
@@ -1308,11 +1302,11 @@ export function restoreOriginalImageDefaults(
       nextInherited.push({
         id: prev?.id ?? nextEditRowId(),
         kind: 'inherited',
-        name: initOverride?.rawName ?? entry.rawName,
-        value: argValToString(initBaselineVal),
-        baselineValue: initBaselineVal,
+        name: entry.rawName,
+        value: argValToString(entry.value),
+        baselineValue: entry.value,
         defaultValue: entry.value,
-        userOverridden: Boolean(initOverride && initOverride.value !== entry.value),
+        userOverridden: false,
       })
     }
   }
