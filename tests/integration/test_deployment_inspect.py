@@ -7,13 +7,20 @@ HTTP 层只验路由注册 + 鉴权依赖链 + 请求 schema（extra=forbid 拒�
 
 from __future__ import annotations
 
+from unittest.mock import AsyncMock
+
+import pytest
 from httpx import AsyncClient
 
 from llmpod.app import app
 from _fakes import admin_session
 
+from llmpod.apps.manager.deployment.models import ModelDeployment
+from llmpod.apps.manager.deployment.topology import _engine_summary
 from llmpod.apps.webserver.auth.deps import get_current_user
 from llmpod.apps.webserver.auth.session import SessionData
+from llmpod.apps.webserver.routes.admin import deployment
+from llmpod.models.model import Model
 
 
 def _admin_user() -> SessionData:
@@ -100,6 +107,18 @@ class TestInspectDeploymentEndpoint:
 
 class TestDeploymentEditEndpoint:
     url = "/api/v1/admin/model-deployments/dep-1/edit"
+
+    @pytest.mark.parametrize("engine,model_type", [("vllm", "llm"), ("sglang", "llm"), ("sglang", "image")])
+    async def test_edit_suggestions_match_creation_preview(self, admin_client, monkeypatch, engine, model_type):
+        dep = ModelDeployment(engine=engine, status="stopped", spec={})
+        model = Model(model_type=model_type)
+        monkeypatch.setattr(deployment, "_load_editable", AsyncMock(return_value=(dep, model, [])))
+
+        resp = await admin_client.get(self.url)
+        assert resp.status_code == 200
+        data = resp.json()["data"]
+        assert data["param_suggestions"] == _engine_summary(engine, model_type).param_suggestions
+        assert data["args"] == {}
 
     async def test_no_auth(self, client):
         assert (await client.get(self.url)).status_code == 401

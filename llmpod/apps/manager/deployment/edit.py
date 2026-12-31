@@ -13,7 +13,7 @@ from llmpod.apps.manager.deployment.command import (
     render_command_template,
 )
 from llmpod.apps.manager.deployment.engine import get_adapter
-from llmpod.apps.manager.deployment.engine.base import StartArgs
+from llmpod.apps.manager.deployment.engine.base import ParamSuggestion, StartArgs
 from llmpod.apps.manager.deployment.image_catalog import resolve_instance_image
 from llmpod.apps.manager.deployment.schemas import DeploymentConfig, InstanceSpec
 from llmpod.apps.manager.deployment.task_ops import instance_start_key
@@ -142,6 +142,7 @@ class EditForm(BaseModel):
     command_override: bool
     nnodes: int
     protected_flags: list[str]
+    param_suggestions: list[ParamSuggestion]
     kv_args: dict[str, list[str]]
     supports_context: bool
     max_model_len: int | None
@@ -327,6 +328,7 @@ def edit_form(
         command_override=bool(config.command),
         nnodes=max(config.topology.nnodes_values(), default=1),
         protected_flags=sorted(k for k in protected if k),
+        param_suggestions=adapter.param_suggestions_for(model.model_type),
         kv_args={o.value: o.args for o in options},
         version=dep.version or 0,
         status=dep.status,
