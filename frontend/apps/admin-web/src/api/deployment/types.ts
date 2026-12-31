@@ -631,6 +631,10 @@ export interface ScalePreviewOut {
 export interface DeploymentEditConfigOut {
   /** 乐观锁版本(非负整数,含 0;预检与提交原样回传,不得自行递增) */
   version: number
+  /** 当前完整镜像名(允许修改仓库、名称和标签;可为空) */
+  image?: string | null
+  /** 镜像名是否允许编辑(false 时锁定) */
+  image_editable?: boolean
   /** 是否允许修改最大上下文长度 */
   supports_context: boolean
   /** 当前最大上下文长度(supports_context=true 时 null 表示沿用引擎默认值) */
@@ -639,19 +643,35 @@ export interface DeploymentEditConfigOut {
   kv_cache_dtype: string | null
   /** KV 缓存精度可选项映射(选项键 → 名称;空对象表示不可改) */
   kv_options: Record<string, string>
-  /** 当前显存占比(小数,有数值时可改,null 表示不可改) */
+  /** 当前显存占比(小数,有数值时放入启动参数,null 表示不展示显存占比行) */
   gpu_memory_utilization: number | null
-  /** 可编辑启动参数(已过滤平台托管项;值为 null 表示无值开关) */
+  /** 显存占比对应的启动参数名(如 --gpu-memory-utilization / --mem-fraction-static) */
+  memory_utilization_flag?: string | null
+  /** 平台管理只读启动参数(两格灰底只读,不可删) */
+  managed_args?: Record<string, string | null>
+  /** 引擎默认启动参数(锁定名称,可改值,不可删) */
+  inherited_args?: Record<string, string | null>
+  /** 其他可编辑启动参数(可增删改名;值为 null 表示无值开关) */
   args: Record<string, string | null>
   /** 可编辑的用户环境变量 */
   env: Record<string, string>
+  /** 当前完整启动命令模板原文(保留占位符与 JSON 引号;多实例无统一模板时允许为空) */
+  command?: string | null
+  /** 当前部署是否启用了自定义启动命令覆盖(true 时清空命令提交 command: "") */
+  command_override?: boolean
+  /** 按引擎与模型类别返回的参数推荐列表(与新建第三步同结构) */
+  param_suggestions?: Record<string, unknown>[]
+  /** 后端声明的受保护参数名列表(参数补全与校验排除) */
+  protected_flags?: string[]
   /** 可选部署元数据(后端若返回则优先采用,否则回退当前记录快照) */
   deployment_id?: string
   name?: string
   engine?: string
   copies?: number
   replicas?: number
+  nnodes?: number
   status?: DeploymentStatus
+  phase?: string
   stop_pending?: boolean
   last_error?: string | null
 }
@@ -660,18 +680,22 @@ export interface DeploymentEditConfigOut {
 export interface DeploymentEditInspectPayload {
   /** 本次读取的乐观锁版本(非负整数,含 0) */
   version: number
-  /** 最大上下文长度(正整数 token;仅改动时传) */
+  /** 完整镜像名(仅改动时传;"" 表示清空恢复自动选择) */
+  image?: string
+  /** 最大上下文长度(正整数 token;仅增量模式改动时传,与 command 互斥) */
   max_model_len?: number
-  /** KV 缓存精度键(仅改动时传;仅当 kv_options 含空串键时可传 "") */
+  /** KV 缓存精度键(仅增量模式改动时传,与 command 互斥) */
   kv_cache_dtype?: string
-  /** 显存占比(大于 0 的小数;仅改动时传) */
+  /** 显存占比(大于 0 的小数;仅增量模式改动时传,与 command 互斥) */
   gpu_memory_utilization?: number
-  /** 新增或修改的启动参数(值为字符串;null 表示启用无值开关) */
+  /** 新增或修改的启动参数(值为字符串;null 表示启用无值开关;与 command 互斥) */
   set_args?: Record<string, string | null>
-  /** 删除的原启动参数名列表 */
+  /** 删除的原启动参数名列表(与 command 互斥) */
   remove_args?: string[]
-  /** 环境变量增量(string 设值 / "" 设为空串 / null 删除) */
+  /** 环境变量增量(string 设值 / "" 设为空串 / null 删除;可与 command 同传) */
   env?: Record<string, string | null>
+  /** 完整启动命令覆盖(手改命令时传;command_override=true 清空时传 "";与增量参数字段互斥) */
+  command?: string
 }
 
 /** 编辑部署预检响应(POST /api/v1/admin/model-deployments/{deployment_id}/edit/inspect) */
@@ -686,12 +710,16 @@ export interface DeploymentEditInspectOut {
   reserved_ram_gb?: Record<string, number> | null
   /** 预检警告列表(非空时需由用户确认后带 force=true 强制提交) */
   warnings?: string[]
+  /** 换镜像等场景下后端按新配置生成的命令模板(仅用于更新自动模式下未改动的默认项) */
+  generated_command?: string | null
 }
 
 /** 编辑部署提交请求(POST /api/v1/admin/model-deployments/{deployment_id}/edit) */
 export interface DeploymentEditSubmitPayload extends DeploymentEditInspectPayload {
   /** 默认 false;预检返回警告且用户确认强制部署后才传 true */
   force: boolean
+  /** 仅运行中部署保存并重启时传 true(客户端超时设为 120 秒) */
+  restart_running?: boolean
 }
 
 /** 编辑部署提交响应(POST /api/v1/admin/model-deployments/{deployment_id}/edit) */

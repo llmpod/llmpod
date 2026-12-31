@@ -225,7 +225,7 @@ export function useController() {
     openDetailView(nextRecord)
   }
 
-  /** 行操作:启动(失败/已停止) / 编辑部署(已停止/失败且非 stop_pending) / 停止(运行中/部署中) / 部署详情 / 删除(删除中隐藏) */
+  /** 行操作:启动(失败/已停止) / 编辑部署(运行中/已停止/失败且非扩缩容中、非 stop_pending) / 停止(运行中/部署中) / 部署详情 / 删除(删除中隐藏) */
   // 启动/停止/删除的 onClick 返回 Promise:慢接口期间按钮由 LmTableSelect 自动转 loading 并防连点
   const selectActions: LmSelectAction<DeployRecord>[] = [
     {

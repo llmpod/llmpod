@@ -1,14 +1,12 @@
 <script setup lang="ts">
 import {
   AddOutline,
-  EyeOffOutline,
-  EyeOutline,
   RefreshOutline,
   TrashOutline,
   WarningOutline,
 } from '@vicons/ionicons5'
 import type { DeploymentEditSubmitOut } from '@/api/deployment'
-import type { DeployRecord } from '../useStore'
+import { deployStatusMap, type DeployRecord } from '../useStore'
 import { useEditController } from './useController'
 
 const props = defineProps<{
@@ -29,72 +27,122 @@ const {
   loadError,
   draft,
   expandedGroups,
-  inspectStatus,
-  inspectError,
+  inspectWarnings,
   versionConflict,
-  forceConfirmOpen,
+  versionConflictMessage,
+  confirmDialogMode,
+  confirmDialogOpen,
   submitting,
   drawerLocked,
   displayName,
   displayEngine,
   displayCopies,
+  displayStatus,
   displayLastError,
+  isRunningDeployment,
   editableNow,
+  imageEditable,
   supportsContext,
   kvEditable,
   kvSelectOptions,
-  gpuUtilEditable,
+  showSpecControls,
   evaluation,
-  inspectSummary,
-  hasWarnings,
+  commandLockReason,
+  formArgsLocked,
+  canRestoreOriginalCommand,
   hasArgErrors,
   hasEnvErrors,
   submitButtonLabel,
   canSubmit,
-  canReinspect,
   loadConfig,
-  reinspect,
+  getArgNameOptions,
+  getArgValueOptions,
+  setImage,
   setMaxModelLen,
   setKvCacheDtype,
   setGpuUtil,
   addArgRow,
   updateArgName,
+  selectArgNameSuggestion,
   updateArgValue,
   removeArgRow,
   addEnvRow,
   updateEnvName,
   updateEnvValue,
-  toggleEnvReveal,
   removeEnvRow,
+  setCommand,
+  handleRestoreOriginalCommand,
   onPrimarySubmitClick,
-  closeForceConfirm,
-  confirmForceSubmit,
+  closeConfirmDialog,
+  confirmSubmit,
   requestClose,
   handleDrawerUpdateShow,
 } = useEditController(props, {
   onUpdateShow: (value) => emit('update:show', value),
   onSubmitted: (result) => emit('submitted', result),
 })
+
+const statusTagConf = computed(() => {
+  const status = displayStatus.value
+  if (!status) return null
+  return deployStatusMap[status] ?? { label: status, type: 'default' as const }
+})
+
+const confirmDialogTitle = computed(() => {
+  if (confirmDialogMode.value === 'force_restart') return '确认强制保存并重启'
+  if (confirmDialogMode.value === 'restart') return '确认保存并重启'
+  return '确认强制部署'
+})
+
+const confirmDialogActionLabel = computed(() => {
+  if (confirmDialogMode.value === 'force_restart') return '强制保存并重启'
+  if (confirmDialogMode.value === 'restart') return '保存并重启'
+  return '强制部署'
+})
+
+const confirmDialogIsRestart = computed(
+  () => confirmDialogMode.value === 'restart' || confirmDialogMode.value === 'force_restart',
+)
+
+const confirmDialogHasWarnings = computed(
+  () => confirmDialogMode.value === 'force' || confirmDialogMode.value === 'force_restart',
+)
+
+const commandPlaceholder = computed(() => {
+  if (baseline.value?.command_override) {
+    return '多行完整启动命令；清空后提交将恢复平台自动生成'
+  }
+  return '留空将由后端按实例自动生成；可直接编辑完整启动命令，需保留 {port}'
+})
 </script>
 
 <template>
   <n-drawer
     :show="show"
-    :width="680"
+    :width="720"
     :mask-closable="!drawerLocked"
     :close-on-esc="!drawerLocked"
     @update:show="handleDrawerUpdateShow"
   >
     <n-drawer-content :closable="!drawerLocked">
       <template #header>
-        <div class="flex items-center gap-[.8rem]">
-          <span class="text-lg font-semibold text-strong">编辑部署</span>
+        <div class="flex items-center gap-[.8rem] min-w-0">
+          <span class="text-lg font-semibold text-strong shrink-0">编辑部署</span>
           <span class="text-small text-secondary truncate">{{ displayName }}</span>
+          <n-tag
+            v-if="statusTagConf"
+            :type="statusTagConf.type"
+            size="small"
+            :bordered="false"
+            class="shrink-0"
+          >
+            {{ statusTagConf.label }}
+          </n-tag>
         </div>
       </template>
 
       <div class="flex flex-col gap-[1.6rem]">
-        <!-- 部署摘要与不可变范围说明 -->
+        <!-- 部署摘要 -->
         <div class="rounded-[.8rem] border border-line bg-fill-2 px-[1.2rem] py-[1rem] flex flex-col gap-[.6rem]">
           <div class="flex items-center flex-wrap gap-x-[1.6rem] gap-y-[.4rem] text-small">
             <span>
@@ -111,11 +159,16 @@ const {
             </span>
           </div>
           <div class="text-xs text-secondary">
-            本次仅修改推理参数，原算力（节点与 GPU）及并行配置保持不变；提交成功后将立即尝试重新部署。
+            沿用原有算力（节点与 GPU）及并行配置，未分配实例时由后端重新规划；打开、输入和校验均不会停止服务。
           </div>
         </div>
 
-        <!-- 上次失败原因(便于对照修改) -->
+        <!-- 运行中状态提示:明示推理会中断 -->
+        <LmAlert v-if="isRunningDeployment && editableNow" type="warning">
+          当前部署运行中，点击「保存并重启」会先停止服务并在原设备重启，期间推理服务会中断。
+        </LmAlert>
+
+        <!-- 上次失败原因(便于对照修正) -->
         <LmAlert v-if="displayLastError" type="error">
           <div class="flex flex-col gap-[.2rem]">
             <span class="font-medium">上次失败原因</span>
@@ -123,9 +176,29 @@ const {
           </div>
         </LmAlert>
 
-        <!-- 状态不可编辑守卫(如读取到最新状态为 stop_pending 或非可编辑状态) -->
+        <!-- 状态不可编辑守卫(启动、停止、扩缩容中或 stop_pending) -->
         <LmAlert v-if="baseline && !editableNow" type="warning">
-          当前部署状态不可编辑（可能正在停止中或已切换状态），无法提交修改。
+          当前部署状态不可编辑（可能正在启动、停止、扩缩容中或停止未完成），无法提交修改。
+        </LmAlert>
+
+        <!-- 乐观锁版本冲突提示(禁用旧版本提交,引导重新加载) -->
+        <LmAlert v-if="versionConflict" type="warning">
+          <div class="flex items-center justify-between gap-[1rem]">
+            <span class="break-all">
+              {{ versionConflictMessage || '配置版本已失效，请重新加载最新配置' }}
+            </span>
+            <n-button
+              size="small"
+              type="primary"
+              :disabled="drawerLocked"
+              @click="loadConfig"
+            >
+              <template #icon>
+                <n-icon :component="RefreshOutline" />
+              </template>
+              重新加载最新配置
+            </n-button>
+          </div>
         </LmAlert>
 
         <!-- 配置加载失败态 -->
@@ -147,21 +220,33 @@ const {
 
         <n-spin :show="loadingConfig">
           <div v-if="baseline && draft && evaluation" class="flex flex-col gap-[1.6rem]">
-            <!-- 推理核心参数 -->
-            <div class="flex flex-col gap-[1.2rem]">
-              <div class="text-small font-semibold text-strong">推理参数</div>
+            <!-- 镜像名 -->
+            <div class="flex flex-col gap-[.6rem]">
+              <div class="flex items-center gap-[.6rem]">
+                <span class="text-small font-semibold text-strong">镜像名</span>
+                <n-tag v-if="!imageEditable" size="tiny" :bordered="false">已锁定</n-tag>
+              </div>
+              <n-input
+                :value="draft.image"
+                :disabled="drawerLocked || !imageEditable"
+                :clearable="imageEditable"
+                class="font-mono"
+                placeholder="完整镜像名（仓库/名称:标签），清空恢复自动选择"
+                @update:value="setImage"
+              />
+              <div v-if="evaluation.fieldErrors.image" class="text-xs text-error">
+                {{ evaluation.fieldErrors.image }}
+              </div>
+            </div>
 
+            <!-- 上下文与 KV 精度(仅依据 supports_context / kv_options 展示可用项;无可用项时整体隐藏) -->
+            <div v-if="showSpecControls" class="flex flex-col gap-[1.2rem]">
               <!-- 最大上下文长度 -->
               <div v-if="supportsContext" class="flex flex-col gap-[.6rem]">
-                <div class="flex items-baseline justify-between gap-[.8rem]">
-                  <span class="text-small text-default">最大上下文长度（tokens）</span>
-                  <span class="text-xs text-secondary">
-                    原值：{{ baseline.max_model_len === null ? '引擎默认' : baseline.max_model_len }}
-                  </span>
-                </div>
+                <span class="text-small text-default">最大上下文长度（tokens）</span>
                 <n-input-number
                   :value="draft.max_model_len"
-                  :disabled="drawerLocked"
+                  :disabled="drawerLocked || formArgsLocked"
                   :clearable="baseline.max_model_len === null"
                   :show-button="false"
                   placeholder="引擎默认"
@@ -175,7 +260,7 @@ const {
                     size="tiny"
                     :type="draft.max_model_len === preset.value ? 'primary' : 'default'"
                     :ghost="draft.max_model_len === preset.value"
-                    :disabled="drawerLocked"
+                    :disabled="drawerLocked || formArgsLocked"
                     @click="setMaxModelLen(preset.value)"
                   >
                     {{ preset.label }}
@@ -184,7 +269,7 @@ const {
                     v-if="baseline.max_model_len === null && draft.max_model_len !== null"
                     size="tiny"
                     quaternary
-                    :disabled="drawerLocked"
+                    :disabled="drawerLocked || formArgsLocked"
                     @click="setMaxModelLen(null)"
                   >
                     恢复引擎默认
@@ -201,7 +286,7 @@ const {
                 <LmSelect
                   :value="draft.kv_cache_dtype"
                   :options="kvSelectOptions"
-                  :disabled="drawerLocked"
+                  :disabled="drawerLocked || formArgsLocked"
                   placeholder="请选择 KV 缓存精度"
                   @update:value="setKvCacheDtype"
                 />
@@ -209,46 +294,15 @@ const {
                   {{ evaluation.fieldErrors.kv_cache_dtype }}
                 </div>
               </div>
-
-              <!-- 显存占比 -->
-              <div v-if="gpuUtilEditable" class="flex flex-col gap-[.6rem]">
-                <div class="flex items-baseline justify-between gap-[.8rem]">
-                  <span class="text-small text-default">显存占比</span>
-                  <span class="text-xs text-secondary">
-                    原值：{{ baseline.gpu_memory_utilization }}
-                  </span>
-                </div>
-                <n-input-number
-                  :value="draft.gpu_memory_utilization"
-                  :step="GPU_UTIL_STEP"
-                  :disabled="drawerLocked"
-                  placeholder="请输入大于 0 且不超过 1 的小数，如 0.8"
-                  class="w-full"
-                  @update:value="setGpuUtil"
-                />
-                <div class="text-xs text-secondary">
-                  按小数填写（步长 0.05，大于 0 且不超过 1），具体设备上限由预检校验。
-                </div>
-                <div v-if="evaluation.fieldErrors.gpu_memory_utilization" class="text-xs text-error">
-                  {{ evaluation.fieldErrors.gpu_memory_utilization }}
-                </div>
-              </div>
-
-              <div
-                v-if="!supportsContext && !kvEditable && !gpuUtilEditable"
-                class="text-xs text-secondary rounded-[.8rem] border border-line bg-fill-2 px-[1.2rem] py-[.8rem]"
-              >
-                当前引擎或模型类别不支持修改最大上下文、KV 缓存精度与显存占比，可在下方调整启动参数和环境变量。
-              </div>
             </div>
 
-            <!-- 启动参数与环境变量分组(默认展示条目数,展开后逐行编辑) -->
+            <!-- 启动参数与环境变量分组(默认展开) -->
             <div class="rounded-[.8rem] border border-line bg-fill-1 px-[1.2rem] py-[.8rem]">
               <n-collapse v-model:expanded-names="expandedGroups">
-                <!-- 启动参数组 -->
+                <!-- 启动参数组:参数名、值、删除按钮三列对齐 -->
                 <n-collapse-item name="args">
                   <template #header>
-                    <div class="flex items-center gap-[.8rem]">
+                    <div class="flex items-center gap-[.8rem] flex-wrap">
                       <span class="text-small font-medium text-strong">启动参数</span>
                       <n-tag size="tiny" :bordered="false">{{ draft.args.length }} 项</n-tag>
                       <n-tag v-if="hasArgErrors" size="tiny" type="error" :bordered="false">
@@ -262,6 +316,9 @@ const {
                       >
                         已修改
                       </n-tag>
+                      <span v-if="commandLockReason" class="text-xs text-warning">
+                        {{ commandLockReason }}
+                      </span>
                     </div>
                   </template>
 
@@ -271,49 +328,125 @@ const {
                       :key="row.id"
                       class="flex flex-col gap-[.3rem]"
                     >
-                      <div class="flex items-center gap-[.6rem]">
+                      <!-- 平台管理只读行:两格均为灰底只读输入框,不可删除 -->
+                      <div
+                        v-if="row.kind === 'managed'"
+                        class="grid grid-cols-[minmax(0,2fr)_minmax(0,3fr)_3.2rem] items-center gap-[.6rem]"
+                      >
                         <n-input
                           :value="row.name"
-                          :disabled="drawerLocked"
-                          class="font-mono flex-[2] min-w-0"
-                          placeholder="参数名，如 --max-num-seqs"
-                          @update:value="updateArgName(row.id, $event)"
+                          disabled
+                          class="font-mono"
                         />
                         <n-input
                           :value="row.value"
-                          :disabled="drawerLocked"
-                          class="font-mono flex-[3] min-w-0"
-                          placeholder="留空表示无值开关"
-                          @update:value="updateArgValue(row.id, $event)"
+                          disabled
+                          class="font-mono"
                         />
-                        <n-button
-                          quaternary
-                          type="error"
-                          size="small"
-                          class="shrink-0"
-                          :disabled="drawerLocked"
-                          :aria-label="`删除启动参数 ${row.name || row.id}`"
-                          @click="removeArgRow(row.id)"
+                        <div class="w-[3.2rem]" />
+                      </div>
+
+                      <!-- 显存占比专用行:名称灰底只读,值数字输入框步长 0.05,仅出错时提示 -->
+                      <template v-else-if="row.kind === 'memory_utilization'">
+                        <div class="grid grid-cols-[minmax(0,2fr)_minmax(0,3fr)_3.2rem] items-center gap-[.6rem]">
+                          <n-input
+                            :value="row.name"
+                            disabled
+                            class="font-mono"
+                          />
+                          <n-input-number
+                            :value="draft.gpu_memory_utilization"
+                            :step="GPU_UTIL_STEP"
+                            :disabled="drawerLocked || formArgsLocked"
+                            placeholder="0 ~ 1 的小数，如 0.85"
+                            class="w-full font-mono"
+                            @update:value="setGpuUtil"
+                          />
+                          <div class="w-[3.2rem]" />
+                        </div>
+                        <div
+                          v-if="evaluation.fieldErrors.gpu_memory_utilization"
+                          class="text-xs text-error"
                         >
-                          <template #icon>
-                            <n-icon :component="TrashOutline" />
-                          </template>
-                        </n-button>
-                      </div>
-                      <div v-if="evaluation.argRowErrors[row.id]" class="text-xs text-error">
-                        {{ evaluation.argRowErrors[row.id] }}
-                      </div>
+                          {{ evaluation.fieldErrors.gpu_memory_utilization }}
+                        </div>
+                      </template>
+
+                      <!-- 引擎默认行(inherited_args):锁定名称,可改值,不可删除 -->
+                      <template v-else-if="row.kind === 'inherited'">
+                        <div class="grid grid-cols-[minmax(0,2fr)_minmax(0,3fr)_3.2rem] items-center gap-[.6rem]">
+                          <n-input
+                            :value="row.name"
+                            disabled
+                            class="font-mono"
+                          />
+                          <n-auto-complete
+                            :value="row.value"
+                            :options="getArgValueOptions(row)"
+                            :get-show="() => getArgValueOptions(row).length > 0"
+                            :disabled="drawerLocked || formArgsLocked"
+                            class="font-mono min-w-0"
+                            placeholder="留空表示无值开关"
+                            @update:value="updateArgValue(row.id, $event)"
+                          />
+                          <div class="w-[3.2rem]" />
+                        </div>
+                        <div v-if="evaluation.argRowErrors[row.id]" class="text-xs text-error">
+                          {{ evaluation.argRowErrors[row.id] }}
+                        </div>
+                      </template>
+
+                      <!-- 普通可编辑启动参数:可增删改名,参数名与值均支持补全并保留手输 -->
+                      <template v-else>
+                        <div class="grid grid-cols-[minmax(0,2fr)_minmax(0,3fr)_3.2rem] items-center gap-[.6rem]">
+                          <n-auto-complete
+                            :value="row.name"
+                            :options="getArgNameOptions(row)"
+                            :get-show="() => getArgNameOptions(row).length > 0"
+                            :disabled="drawerLocked || formArgsLocked"
+                            class="font-mono min-w-0"
+                            placeholder="参数名，如 --max-num-seqs"
+                            @update:value="updateArgName(row.id, $event)"
+                            @select="selectArgNameSuggestion(row.id, $event)"
+                          />
+                          <n-auto-complete
+                            :value="row.value"
+                            :options="getArgValueOptions(row)"
+                            :get-show="() => getArgValueOptions(row).length > 0"
+                            :disabled="drawerLocked || formArgsLocked"
+                            class="font-mono min-w-0"
+                            placeholder="留空表示无值开关"
+                            @update:value="updateArgValue(row.id, $event)"
+                          />
+                          <n-button
+                            quaternary
+                            type="error"
+                            size="small"
+                            class="w-[3.2rem] shrink-0"
+                            :disabled="drawerLocked || formArgsLocked"
+                            :aria-label="`删除启动参数 ${row.name || row.id}`"
+                            @click="removeArgRow(row.id)"
+                          >
+                            <template #icon>
+                              <n-icon :component="TrashOutline" />
+                            </template>
+                          </n-button>
+                        </div>
+                        <div v-if="evaluation.argRowErrors[row.id]" class="text-xs text-error">
+                          {{ evaluation.argRowErrors[row.id] }}
+                        </div>
+                      </template>
                     </div>
 
                     <div v-if="!draft.args.length" class="text-xs text-secondary">
-                      暂无可编辑启动参数，可点击下方按钮新增。
+                      暂无启动参数，可点击下方按钮新增。
                     </div>
 
                     <div>
                       <n-button
                         dashed
                         size="small"
-                        :disabled="drawerLocked"
+                        :disabled="drawerLocked || formArgsLocked"
                         @click="addArgRow"
                       >
                         <template #icon>
@@ -322,13 +455,10 @@ const {
                         添加启动参数
                       </n-button>
                     </div>
-                    <div class="text-xs text-secondary">
-                      保留前导 - 或 --，名称与值分开填写；留空表示无值开关，改名按删除旧键并新增新键处理。
-                    </div>
                   </div>
                 </n-collapse-item>
 
-                <!-- 环境变量组 -->
+                <!-- 环境变量组:默认展开,明文直接显示,不放眼睛图标或长说明 -->
                 <n-collapse-item name="env">
                   <template #header>
                     <div class="flex items-center gap-[.8rem]">
@@ -354,40 +484,27 @@ const {
                       :key="row.id"
                       class="flex flex-col gap-[.3rem]"
                     >
-                      <div class="flex items-center gap-[.6rem]">
+                      <div class="grid grid-cols-[minmax(0,2fr)_auto_minmax(0,3fr)_3.2rem] items-center gap-[.6rem]">
                         <n-input
                           :value="row.name"
                           :disabled="drawerLocked"
-                          class="font-mono flex-[2] min-w-0"
+                          class="font-mono"
                           placeholder="变量名，如 APP_LOG_LEVEL"
                           @update:value="updateEnvName(row.id, $event)"
                         />
                         <span class="text-secondary shrink-0">=</span>
                         <n-input
                           :value="row.value"
-                          :type="row.revealed ? 'text' : 'password'"
                           :disabled="drawerLocked"
-                          class="font-mono flex-[3] min-w-0"
-                          placeholder="留空表示设为空字符串"
+                          class="font-mono"
+                          placeholder="留空表示空字符串"
                           @update:value="updateEnvValue(row.id, $event)"
                         />
                         <n-button
                           quaternary
-                          size="small"
-                          class="shrink-0"
-                          :disabled="drawerLocked"
-                          :aria-label="row.revealed ? '隐藏环境变量值' : '查看环境变量值'"
-                          @click="toggleEnvReveal(row.id)"
-                        >
-                          <template #icon>
-                            <n-icon :component="row.revealed ? EyeOffOutline : EyeOutline" />
-                          </template>
-                        </n-button>
-                        <n-button
-                          quaternary
                           type="error"
                           size="small"
-                          class="shrink-0"
+                          class="w-[3.2rem] shrink-0"
                           :disabled="drawerLocked"
                           :aria-label="`删除环境变量 ${row.name || row.id}`"
                           @click="removeEnvRow(row.id)"
@@ -403,7 +520,7 @@ const {
                     </div>
 
                     <div v-if="!draft.env.length" class="text-xs text-secondary">
-                      暂无可编辑环境变量，可点击下方按钮新增。
+                      暂无环境变量，可点击下方按钮新增。
                     </div>
 
                     <div>
@@ -419,9 +536,6 @@ const {
                         添加环境变量
                       </n-button>
                     </div>
-                    <div class="text-xs text-secondary">
-                      环境变量值默认遮蔽，点击眼睛图标可查看；值留空表示保留变量并设为空字符串，删除需移除整行。
-                    </div>
                   </div>
                 </n-collapse-item>
               </n-collapse>
@@ -432,180 +546,49 @@ const {
               <div v-for="err in evaluation.removedProtectedErrors" :key="err">{{ err }}</div>
             </LmAlert>
 
-            <!-- 资源与配置预检区 -->
-            <div class="rounded-[.8rem] border border-line bg-fill-2 px-[1.2rem] py-[1rem] flex flex-col gap-[1rem]">
+            <!-- 完整启动命令:多行可编辑,保留占位符和 JSON 引号,支持恢复原命令 -->
+            <div class="flex flex-col gap-[.6rem]">
               <div class="flex items-center justify-between gap-[.8rem]">
-                <span class="text-small font-semibold text-strong">资源与配置预检</span>
+                <div class="flex items-center gap-[.6rem]">
+                  <span class="text-small font-semibold text-strong">完整启动命令</span>
+                  <n-tag
+                    v-if="draft.commandMode === 'manual'"
+                    size="tiny"
+                    type="warning"
+                    :bordered="false"
+                  >
+                    已手改
+                  </n-tag>
+                  <n-tag
+                    v-else-if="draft.commandMode === 'cleared'"
+                    size="tiny"
+                    type="info"
+                    :bordered="false"
+                  >
+                    已清空自定义命令
+                  </n-tag>
+                </div>
                 <n-button
-                  v-if="canReinspect"
                   size="tiny"
-                  @click="reinspect"
+                  quaternary
+                  :disabled="drawerLocked || !canRestoreOriginalCommand"
+                  @click="handleRestoreOriginalCommand"
                 >
-                  <template #icon>
-                    <n-icon :component="RefreshOutline" />
-                  </template>
-                  重新预检
+                  恢复原命令
                 </n-button>
               </div>
-
-              <!-- 版本冲突:禁止用旧版本重试或强制覆盖,引导重新加载 -->
-              <LmAlert v-if="versionConflict" type="error">
-                <div class="flex flex-col gap-[.8rem]">
-                  <div class="break-all">{{ inspectError }}</div>
-                  <div class="text-xs">
-                    旧版本配置已失效，请重新加载最新配置与版本号，核对改动后再预检。
-                  </div>
-                  <div>
-                    <n-button
-                      size="small"
-                      type="primary"
-                      :disabled="drawerLocked"
-                      @click="loadConfig"
-                    >
-                      <template #icon>
-                        <n-icon :component="RefreshOutline" />
-                      </template>
-                      重新加载最新配置
-                    </n-button>
-                  </div>
-                </div>
-              </LmAlert>
-
-              <!-- 未修改或全部改回原值 -->
-              <div v-else-if="!evaluation.hasChanges" class="text-xs text-secondary">
-                当前未做修改；调整至少一项配置后将自动发起资源预检。
+              <n-input
+                :value="draft.command"
+                type="textarea"
+                :autosize="{ minRows: 4 }"
+                :disabled="drawerLocked"
+                class="font-mono"
+                :placeholder="commandPlaceholder"
+                @update:value="setCommand"
+              />
+              <div v-if="evaluation.fieldErrors.command" class="text-xs text-error">
+                {{ evaluation.fieldErrors.command }}
               </div>
-
-              <!-- 输入存在本地校验错误 -->
-              <LmAlert v-else-if="!evaluation.valid" type="error">
-                <div class="flex flex-col gap-[.3rem]">
-                  <span class="font-medium">请先修正输入错误：</span>
-                  <div v-for="err in evaluation.errors" :key="err">{{ err }}</div>
-                </div>
-              </LmAlert>
-
-              <!-- 防抖等待或预检请求进行中 -->
-              <div
-                v-else-if="inspectStatus === 'debouncing' || inspectStatus === 'loading'"
-                class="flex items-center gap-[.8rem] text-small text-secondary py-[.4rem]"
-              >
-                <n-spin size="small" />
-                <span>正在预检当前改动，请稍候…</span>
-              </div>
-
-              <!-- 预检或提交失败(非版本冲突) -->
-              <LmAlert v-else-if="inspectStatus === 'error'" type="error">
-                <div class="flex items-center justify-between gap-[1rem]">
-                  <span class="break-all">{{ inspectError }}</span>
-                  <n-button
-                    v-if="canReinspect"
-                    size="small"
-                    @click="reinspect"
-                  >
-                    重新预检
-                  </n-button>
-                </div>
-              </LmAlert>
-
-              <!-- 预检结果明细 -->
-              <template v-else-if="inspectSummary">
-                <div class="text-xs text-secondary">
-                  预检不保存配置、不占用资源。预留量为预算值，实际用量以运行监控为准。
-                </div>
-
-                <!-- 上下文 / 显存占比变更前后对照 -->
-                <div
-                  v-if="inspectSummary.changedSpecs.length"
-                  class="flex flex-col gap-[.4rem] rounded-[.6rem] border border-line bg-fill-1 px-[1rem] py-[.8rem] text-small"
-                >
-                  <div
-                    v-for="item in inspectSummary.changedSpecs"
-                    :key="item.label"
-                    class="flex items-center justify-between gap-[.8rem]"
-                  >
-                    <span class="text-secondary">{{ item.label }}</span>
-                    <span class="font-mono text-strong">
-                      {{ item.before }} → {{ item.after }}
-                    </span>
-                  </div>
-                </div>
-
-                <!-- KV 缓存预计需求 -->
-                <div
-                  v-if="inspectSummary.showKvCache"
-                  class="flex items-center justify-between rounded-[.6rem] border border-line bg-fill-1 px-[1rem] py-[.8rem] text-small"
-                >
-                  <span class="text-secondary">KV 缓存预计需求</span>
-                  <span class="font-mono text-strong">{{ inspectSummary.kvCacheText }}</span>
-                </div>
-
-                <!-- 已分配 GPU:按 UUID 对照预计需求与预留显存 -->
-                <div
-                  v-if="inspectSummary.gpuRows.length"
-                  class="flex flex-col gap-[.6rem]"
-                >
-                  <div class="text-xs font-medium text-secondary">已分配 GPU 显存对照</div>
-                  <div class="rounded-[.6rem] border border-line bg-fill-1 overflow-hidden">
-                    <div class="grid grid-cols-[1fr_9rem_9rem] gap-[.8rem] bg-fill-2 px-[1rem] py-[.6rem] text-xs text-secondary font-medium">
-                      <span>GPU UUID</span>
-                      <span class="text-right">预计需求</span>
-                      <span class="text-right">预留显存</span>
-                    </div>
-                    <div
-                      v-for="row in inspectSummary.gpuRows"
-                      :key="row.uuid"
-                      class="grid grid-cols-[1fr_9rem_9rem] gap-[.8rem] border-t border-line px-[1rem] py-[.6rem] text-xs font-mono"
-                    >
-                      <span class="truncate text-default" :title="row.uuid">{{ row.uuid }}</span>
-                      <span
-                        class="text-right"
-                        :class="row.overReserved ? 'text-warning font-medium' : 'text-strong'"
-                      >
-                        {{ row.requiredText }}
-                      </span>
-                      <span class="text-right text-strong">{{ row.reservedText }}</span>
-                    </div>
-                  </div>
-                </div>
-
-                <!-- 已分配 CPU:按节点 ID 显示预留内存 -->
-                <div
-                  v-if="inspectSummary.cpuRows.length"
-                  class="flex flex-col gap-[.6rem]"
-                >
-                  <div class="text-xs font-medium text-secondary">已分配 CPU 内存预留</div>
-                  <div class="rounded-[.6rem] border border-line bg-fill-1 overflow-hidden">
-                    <div class="grid grid-cols-[1fr_10rem] gap-[.8rem] bg-fill-2 px-[1rem] py-[.6rem] text-xs text-secondary font-medium">
-                      <span>节点 ID</span>
-                      <span class="text-right">预留内存</span>
-                    </div>
-                    <div
-                      v-for="row in inspectSummary.cpuRows"
-                      :key="row.nodeId"
-                      class="grid grid-cols-[1fr_10rem] gap-[.8rem] border-t border-line px-[1rem] py-[.6rem] text-xs font-mono"
-                    >
-                      <span class="truncate text-default" :title="row.nodeId">{{ row.nodeId }}</span>
-                      <span class="text-right text-strong">{{ row.reservedRamText }}</span>
-                    </div>
-                  </div>
-                </div>
-
-                <!-- 两份预留表均为空 -->
-                <LmAlert v-if="inspectSummary.rescheduleOnSubmit" type="info">
-                  上次未完成算力分配，提交后将按原配置重新调度。
-                </LmAlert>
-
-                <!-- 预检警告列表(仅抽屉内展示,不自动弹窗) -->
-                <LmAlert v-if="inspectSummary.warnings.length" type="warning">
-                  <div class="flex flex-col gap-[.3rem]">
-                    <span class="font-medium">预检存在以下警告，如需继续请点击「强制部署」：</span>
-                    <div v-for="warn in inspectSummary.warnings" :key="warn">{{ warn }}</div>
-                  </div>
-                </LmAlert>
-                <LmAlert v-else type="success">
-                  预检通过，无警告项。
-                </LmAlert>
-              </template>
             </div>
           </div>
         </n-spin>
@@ -617,8 +600,8 @@ const {
             取消
           </n-button>
           <n-button
-            :type="hasWarnings ? 'warning' : 'primary'"
-            :loading="submitting && !forceConfirmOpen"
+            :type="isRunningDeployment ? 'warning' : 'primary'"
+            :loading="submitting && !confirmDialogOpen"
             :disabled="!canSubmit"
             @click="onPrimarySubmitClick"
           >
@@ -629,46 +612,51 @@ const {
     </n-drawer-content>
   </n-drawer>
 
-  <!-- 仅当最新预检有警告且用户主动点击「强制部署」时弹出 -->
+  <!-- 确认弹窗:运行中保存并重启明示中断 / 预检存在可强制警告时二次确认 -->
   <LmDialog
-    :show="forceConfirmOpen"
-    title="确认强制部署"
+    :show="confirmDialogOpen"
+    :title="confirmDialogTitle"
     :closable="!submitting"
     :close-on-esc="!submitting"
     :mask-closable="false"
     class="w-[48rem]"
-    @update:show="!$event && closeForceConfirm()"
-    @close="closeForceConfirm"
+    @update:show="!$event && closeConfirmDialog()"
+    @close="closeConfirmDialog"
   >
     <div class="flex flex-col gap-[1.2rem]">
       <div class="flex items-start gap-[.8rem] text-small text-default">
         <n-icon :size="20" class="text-warning shrink-0 mt-[.2rem]">
           <WarningOutline />
         </n-icon>
-        <span>
-          最新预检返回以下警告，强制部署可能导致引擎启动失败，请确认是否继续？
-        </span>
+        <div class="flex flex-col gap-[.4rem]">
+          <span v-if="confirmDialogIsRestart">
+            保存修改将先停止当前运行中的实例并在原设备重启，期间推理服务会中断。确认继续吗？
+          </span>
+          <span v-if="confirmDialogHasWarnings">
+            当前配置存在以下警告，强制继续可能导致引擎启动失败，请确认是否继续？
+          </span>
+        </div>
       </div>
       <div
-        v-if="inspectSummary?.warnings.length"
+        v-if="confirmDialogHasWarnings && inspectWarnings.length"
         class="rounded-[.8rem] border border-line bg-fill-2 px-[1.2rem] py-[1rem] flex flex-col gap-[.4rem] text-small text-warning"
       >
-        <div v-for="warn in inspectSummary.warnings" :key="warn">• {{ warn }}</div>
+        <div v-for="warn in inspectWarnings" :key="warn">• {{ warn }}</div>
       </div>
     </div>
 
     <template #footer>
       <div class="flex items-center justify-end gap-[.8rem]">
-        <n-button :disabled="submitting" @click="closeForceConfirm">
+        <n-button :disabled="submitting" @click="closeConfirmDialog">
           返回修改
         </n-button>
         <n-button
           type="warning"
           :loading="submitting"
           :disabled="submitting"
-          @click="confirmForceSubmit"
+          @click="confirmSubmit"
         >
-          强制部署
+          {{ confirmDialogActionLabel }}
         </n-button>
       </div>
     </template>

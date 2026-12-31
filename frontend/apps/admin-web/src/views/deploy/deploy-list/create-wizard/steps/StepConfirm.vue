@@ -136,13 +136,9 @@ const replicaDiff = computed(() => {
   }
 })
 
-/** 参数行 AutoComplete 选项:空输入出全部推荐,输入后按包含过滤(不区分大小写) */
-function argOptions(value: string) {
-  const keyword = value.trim().toLowerCase()
-  if (!keyword) return store.argSuggestionOptions.value
-  return store.argSuggestionOptions.value.filter((option) =>
-    option.value.toLowerCase().includes(keyword),
-  )
+/** 参数行 AutoComplete 选项:与编辑抽屉共用候选生成与过滤(排除受保护项与其他行已有参数,按名或值包含匹配) */
+function argOptions(rowIndex: number, value: string) {
+  return store.argSuggestionOptionsFor(rowIndex, value)
 }
 
 /** 逐行参数区是否锁定(命令为空/含 shell 语法/自定义入口):锁定后逐行输入禁用并展示原因 */
@@ -433,7 +429,7 @@ defineExpose({
                 >
                   <n-auto-complete
                     :value="editArgs[index - 1]"
-                    :options="argOptions(editArgs[index - 1])"
+                    :options="argOptions(index - 1, editArgs[index - 1])"
                     :get-show="() => true"
                     :disabled="commandLocked || store.isArgRowProtected(index - 1)"
                     class="font-mono min-w-0"

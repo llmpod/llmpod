@@ -5,7 +5,7 @@
  * 顶部 @unocss-include:paramSuggestionOptions 的下拉项 render 内联了 UnoCSS 工具类,
  * 纯 .ts 不在 unocss 默认扫描范围(vue|svelte|[jt]sx|md|html),需该注释显式纳入提取。
  */
-import { computed, h, reactive, ref, shallowRef, type VNode, type VNodeChild } from 'vue'
+import { computed, reactive, ref, shallowRef } from 'vue'
 import { listClusters, type ClusterData } from '@/api/cluster'
 import {
   inspectDeployment,
@@ -41,7 +41,14 @@ import {
   tokenize,
   writeFlagGroup,
 } from './commandTemplate'
+import {
+  canonicalFlagName,
+  paramSuggestionOptions,
+  type ArgSuggestionOption,
+} from '../shared/paramSuggestions'
 import { useStore as useDeployStore } from '../useStore'
+
+export { paramSuggestionOptions, type ArgSuggestionOption }
 
 /**
  * 扁平 argv → 参数行(与后端三层合并器解析规则同口径):
@@ -115,73 +122,6 @@ export function isProtectedArgLine(line: string, protectedFlags: string[]): bool
   if (!isFlagToken(first)) return false
   const name = flagName(first)
   return protectedFlags.some((flag) => flagName(flag) === name)
-}
-
-/** 启动参数推荐选项(AutoComplete 下拉项);type alias 以兼容 naive-ui option 的索引签名 */
-export type ArgSuggestionOption = {
-  /** 选中后填入输入框的参数行(naive-ui AutoComplete 按 label 填充,必须为纯参数行) */
-  label: string
-  value: string
-  /**
-   * 下拉项自定义渲染(hint 说明仅展示,不影响填充值)。
-   * 必须基于 info.node 重建:naive-ui 的 option 样式与点击/悬停处理都挂在默认 node 上,
-   * 直接返回裸节点会丢失样式且点击无效。
-   */
-  render?: (info: { node: VNode; selected: boolean }) => VNodeChild
-}
-
-/**
- * 引擎推荐参数(param_suggestions,后端自由对象 {name/hint/default/choices}) → AutoComplete 选项:
- * 有 choices 逐值展开,否则用 default,都无则仅 flag 本身。
- * label/value 为纯参数行(`--flag value`);hint 中文仅在 dropdown 内右侧展示,不参与填充。
- * name 缺失的项跳过。
- */
-export function paramSuggestionOptions(
-  suggestions: Record<string, unknown>[] | null | undefined,
-): ArgSuggestionOption[] {
-  if (!suggestions?.length) return []
-  const options: ArgSuggestionOption[] = []
-  for (const raw of suggestions) {
-    const name = typeof raw.name === 'string' ? raw.name.trim() : ''
-    if (!name) continue
-    const hint = typeof raw.hint === 'string' && raw.hint.trim() ? raw.hint.trim() : ''
-    const choices = Array.isArray(raw.choices) ? raw.choices : []
-    const defaultText =
-      raw.default === null || raw.default === undefined ? '' : String(raw.default).trim()
-    const values = choices.length
-      ? choices
-          .map((choice) => (choice === null || choice === undefined ? '' : String(choice).trim()))
-          .filter(Boolean)
-      : defaultText
-        ? [defaultText]
-        : []
-    const lines = values.length ? values.map((value) => `${name} ${value}`) : [name]
-    for (const value of lines) {
-      options.push({
-        label: value,
-        value,
-        ...(hint
-          ? {
-              // 同 type/props 重建 node 以保留内置样式与点击处理,hint 作为追加子项右对齐展示;
-              // z-1 与内置 __content 同层:悬浮态 option::before 的 pending 背景层是绝对定位,
-              // 会盖住无 z-index 的 flex 子项(flex item 的 z-index 对 static 定位同样生效)
-              render: (info) =>
-                // node 由 naive-ui 以 h("div", ...) 创建,type 运行时必为元素标签,cast 收窄 VNodeTypes;
-                // children 含 Slots 形态时不在数组子节点类型内,cast 收窄为 VNodeChild
-                h(info.node.type as string, info.node.props, [
-                  info.node.children as VNodeChild,
-                  h(
-                    'span',
-                    { class: 'z-1 ml-auto text-small text-secondary shrink-0 pl-[1rem]' },
-                    hint,
-                  ),
-                ]),
-            }
-          : {}),
-      })
-    }
-  }
-  return options
 }
 
 /** 命令校验结果:blocking 为本地阻断项(缺 {port} 等,后端必 422),issues 为全部展示项 */
@@ -732,10 +672,27 @@ export function useWizardStore() {
   /** 系统必控 flag:命中前缀的参数行只读不可删 */
   const protectedFlags = computed(() => previewEngine.value?.protected_flags ?? [])
 
-  /** 启动参数推荐选项(AutoComplete 下拉数据源) */
+  /** 启动参数推荐选项(AutoComplete 下拉数据源,全量视图供兼容与测试) */
   const argSuggestionOptions = computed(() =>
     paramSuggestionOptions(previewEngine.value?.param_suggestions),
   )
+
+  /**
+   * 按指定参数行生成过滤后的推荐选项(与编辑抽屉共用过滤口径):
+   * 排除 protected_flags 与其他行已有的参数(统一 _ 和 -),并按参数名或值做不区分大小写包含匹配。
+   */
+  function argSuggestionOptionsFor(rowIndex: number, keyword: string): ArgSuggestionOption[] {
+    const excluded = new Set<string>(protectedFlags.value.map(canonicalFlagName).filter(Boolean))
+    editArgs.value.forEach((line, idx) => {
+      if (idx === rowIndex) return
+      const flag = argLineFlag(line)
+      if (flag) excluded.add(canonicalFlagName(flag))
+    })
+    return paramSuggestionOptions(previewEngine.value?.param_suggestions, {
+      excludedFlags: excluded,
+      keyword,
+    })
+  }
 
 
   /** 参数行是否只读(命中系统必控 flag) */
@@ -2194,6 +2151,7 @@ export function useWizardStore() {
     hasKvCache,
     protectedFlags,
     argSuggestionOptions,
+    argSuggestionOptionsFor,
     autoImage,
     imageOverride,
     editCommand,

@@ -4,6 +4,9 @@ import {
   entryPrefix,
   hasShellSyntax,
   isCustomEntry,
+  matchesStandardEngineEntry,
+  parseCommandFlags,
+  patchFlagGroupInCommand,
   tokenize,
   writeFlagGroup,
 } from '@/views/deploy/deploy-list/create-wizard/commandTemplate'
@@ -198,10 +201,86 @@ describe('commandPlaceholderIssues 占位符阻断', () => {
 
   it('多机 vLLM 缺 {headless} 阻断,单机不要求', () => {
     expect(commandPlaceholderIssues(VLLM_COMMAND, 2, 'vllm')).toHaveLength(1)
+    expect(commandPlaceholderIssues(VLLM_COMMAND, 2, 'vllm-omni')).toHaveLength(1)
     expect(
       commandPlaceholderIssues(`${VLLM_COMMAND} {headless}`, 2, 'vllm'),
     ).toEqual([])
     // 非 vllm 引擎不要求 headless
     expect(commandPlaceholderIssues(VLLM_COMMAND, 2, 'sglang')).toEqual([])
+  })
+})
+
+describe('vLLM-Omni 与 Python 模块入口识别、命令解析与局部保原文替换', () => {
+  it('正确识别 vLLM-Omni 与 Python 模块标准入口,拒绝非目标模块与脚本入口', () => {
+    expect(
+      matchesStandardEngineEntry(
+        'python3 -m vllm.entrypoints.openai.api_server --port {port}',
+        'vllm',
+      ),
+    ).toBe(true)
+    expect(
+      matchesStandardEngineEntry(
+        'python3 -u -m vllm_omni.entrypoints.openai.api_server --port {port}',
+        'vllm-omni',
+      ),
+    ).toBe(true)
+    expect(
+      matchesStandardEngineEntry('vllm-omni serve {model_path} --port {port}', 'vllm-omni'),
+    ).toBe(true)
+    expect(
+      matchesStandardEngineEntry('vllm serve {model_path} --omni --port {port}', 'vllm'),
+    ).toBe(true)
+
+    // 即使 platformCommand 也是 python3 -m ...,换成自定义模块必须判定为自定义入口
+    const pyPlatform = 'python3 -m vllm.entrypoints.openai.api_server --port {port}'
+    expect(entryPrefix(pyPlatform)).toBe('python3 -m vllm.entrypoints.openai.api_server')
+    expect(
+      isCustomEntry('python3 -m custom_runner.server --port {port}', 'vllm', pyPlatform),
+    ).toBe(true)
+    expect(isCustomEntry('python3 /app/serve.py --port {port}', 'vllm', pyPlatform)).toBe(true)
+    expect(isCustomEntry('python3 -c "print(1)"', 'vllm', pyPlatform)).toBe(true)
+  })
+
+  it('hasShellSyntax 覆盖分号、或运算、输入重定向与反引号,不误伤 ${VAR}', () => {
+    expect(hasShellSyntax('vllm serve --port {port}; echo done')).toBe(true)
+    expect(hasShellSyntax('vllm serve --port {port} || exit 1')).toBe(true)
+    expect(hasShellSyntax('vllm serve --port `cat port`')).toBe(true)
+    expect(hasShellSyntax('vllm serve --api-key ${API_KEY}')).toBe(false)
+  })
+
+  it('parseCommandFlags 解析 --k v、--k=v、无值开关与带引号 JSON,跳过 Python -m 与 {headless}', () => {
+    const cmd = `python3 -m vllm.entrypoints.openai.api_server --port={port} --enforce-eager --compilation-config '{"cudagraph_mode": "FULL"}' --gpu_memory_utilization 0.85 {headless}`
+    expect(parseCommandFlags(cmd)).toEqual([
+      { rawName: '--port', canonicalName: '--port', value: '{port}', inlineEquals: true },
+      { rawName: '--enforce-eager', canonicalName: '--enforce-eager', value: null, inlineEquals: false },
+      {
+        rawName: '--compilation-config',
+        canonicalName: '--compilation-config',
+        value: '{"cudagraph_mode": "FULL"}',
+        inlineEquals: false,
+      },
+      {
+        rawName: '--gpu_memory_utilization',
+        canonicalName: '--gpu-memory-utilization',
+        value: '0.85',
+        inlineEquals: false,
+      },
+    ])
+  })
+
+  it('patchFlagGroupInCommand 按 _/- 等价局部更新并保留无关项原始双引号与换行', () => {
+    const original = `vllm serve --port {port}\n--override-config "{\\"a\\": 1}" --max_num_seqs 16 {headless}`
+    const updated = patchFlagGroupInCommand(
+      original,
+      ['--max-num-seqs', '32'],
+      ['--max-num-seqs'],
+    )
+    expect(updated).toBe(
+      `vllm serve --port {port}\n--override-config "{\\"a\\": 1}" --max-num-seqs 32 {headless}`,
+    )
+
+    // 删除该 flag 不动无关项和 {headless}
+    const removed = patchFlagGroupInCommand(updated, [], ['--max-num-seqs'])
+    expect(removed).toBe(`vllm serve --port {port}\n--override-config "{\\"a\\": 1}" {headless}`)
   })
 })

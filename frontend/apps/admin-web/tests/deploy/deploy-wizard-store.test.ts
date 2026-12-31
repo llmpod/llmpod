@@ -2474,6 +2474,34 @@ describe('preview_engine 派生(protected_flags/param_suggestions)', () => {
     ])
   })
 
+  it('argSuggestionOptionsFor 与编辑抽屉共用过滤:排除 protected_flags 与其他行已有参数(统一 _ 与 -),按名或值匹配', () => {
+    store.inspect.value = makeInspect({
+      preview_topology: makeTopology({
+        engines: [
+          {
+            engine: 'vllm',
+            display_name: 'vLLM',
+            image: 'reg/vllm:latest',
+            protected_flags: ['--model'],
+            param_suggestions: [
+              { name: '--model', default: '/m' },
+              { name: '--dtype', choices: ['auto', 'half'], hint: '权重精度' },
+              { name: '--max-num-seqs', default: 64 },
+            ],
+          },
+        ],
+      }),
+    })
+    store.editArgs.value = ['--max_num_seqs 32', '']
+    // 第 1 行(空行)排除 --model(受保护)与 --max-num-seqs(第 0 行已有,统一 _/-),保留 --dtype
+    expect(store.argSuggestionOptionsFor(1, '').map((o) => o.value)).toEqual([
+      '--dtype auto',
+      '--dtype half',
+    ])
+    // 按值不区分大小写包含匹配
+    expect(store.argSuggestionOptionsFor(1, 'HALF').map((o) => o.value)).toEqual(['--dtype half'])
+  })
+
   it('未匹配到生效引擎时回退首项;preview_topology 缺失时为空集合不误伤', () => {
     store.inspect.value = makeInspect({
       preview_topology: makeTopology({

@@ -107,10 +107,10 @@ export function useController(record: DeployRecord, onExit: () => void) {
   /** 可启动状态(后端 start 仅允许 stopped/failed) */
   const startable = computed(() => ['failed', 'stopped'].includes(deployment.value.status))
 
-  /** 可编辑状态(stopped/failed 且 stop_pending!==true 且具编辑权限) */
+  /** 可编辑状态(running/stopped/failed 且非扩缩容中/非 stop_pending 且具编辑权限) */
   const editable = computed(() => isDeploymentEditable(deployment.value, authStore?.userInfo))
 
-  /** 详情编辑入口文案:stopped 显示「编辑部署」,failed 显示「修改配置并重试」 */
+  /** 详情编辑入口文案:running/stopped 显示「编辑部署」,failed 显示「修改配置并重试」 */
   const editButtonLabel = computed(() => editActionLabel(deployment.value.status, 'detail'))
 
   /** 可删除状态(删除中隐藏,与列表行内口径一致) */

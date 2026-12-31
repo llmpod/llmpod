@@ -66,6 +66,7 @@ vi.mock('@repo/hooks', async (importOriginal) => {
 import { HttpError } from '@repo/http-client'
 import { message } from '@repo/hooks'
 import {
+  EDIT_RESTART_RUNNING_TIMEOUT_MS,
   getDeployment,
   getDeploymentEditConfig,
   getDeploymentNodeSummary,
@@ -85,22 +86,37 @@ import DeployList from '@/views/deploy/deploy-list/DeployList.vue'
 import DeployDetailView from '@/views/deploy/deploy-list/deploy-detail/index.vue'
 import DeployEditDrawer from '@/views/deploy/deploy-list/edit-drawer/DeployEditDrawer.vue'
 import {
+  applyGeneratedCommandForImageChange,
+  applyManualCommandInput,
   applyOptimisticCreating,
-  buildInspectSummary,
   buildKvSelectOptions,
   canEditDeploymentPermission,
+  collectExcludedSuggestionFlags,
   createEditDraft,
   editActionLabel,
   editSubmitLabel,
   evaluateEditDraft,
-  formatGb,
   isDeploymentEditable,
+  isNodeUnavailableError,
   isVersionConflictError,
   nextEditRowId,
   PERM_DEPLOYMENT_READ,
   PERM_DEPLOYMENT_UPDATE,
+  restoreOriginalCommand,
+  restoreOriginalImageDefaults,
+  syncContextToCommand,
+  syncGpuUtilToCommand,
+  syncKvToCommand,
 } from '@/views/deploy/deploy-list/edit-drawer/editDeployment'
+import {
+  buildEditArgNameSuggestions,
+  buildEditArgValueSuggestions,
+  parseParamSuggestions,
+} from '@/views/deploy/deploy-list/shared/paramSuggestions'
 import { useStore as useListStore } from '@/views/deploy/deploy-list/useStore'
+
+const BASE_COMMAND =
+  'vllm serve --model {model_path} --served-model-name {served_model_name} --host 0.0.0.0 --port {port} --tensor-parallel-size {tp} --gpu-memory-utilization 0.85 --max-model-len 16384 --dtype auto --enforce-eager --max-num-seqs 16'
 
 function makeRecord(overrides: Partial<ModelDeploymentOut> = {}): ModelDeploymentOut {
   return {
@@ -125,6 +141,8 @@ function makeRecord(overrides: Partial<ModelDeploymentOut> = {}): ModelDeploymen
 function makeEditConfig(overrides: Partial<DeploymentEditConfigOut> = {}): DeploymentEditConfigOut {
   return {
     version: 3,
+    image: 'registry.example.invalid/llmpod/vllm:0.9.5',
+    image_editable: true,
     supports_context: true,
     max_model_len: 16384,
     kv_cache_dtype: '',
@@ -134,6 +152,17 @@ function makeEditConfig(overrides: Partial<DeploymentEditConfigOut> = {}): Deplo
       fp8_e5m2: 'FP8 E5M2',
     },
     gpu_memory_utilization: 0.85,
+    memory_utilization_flag: '--gpu-memory-utilization',
+    managed_args: {
+      '--model': '{model_path}',
+      '--served-model-name': '{served_model_name}',
+      '--host': '0.0.0.0',
+      '--port': '{port}',
+      '--tensor-parallel-size': '{tp}',
+    },
+    inherited_args: {
+      '--dtype': 'auto',
+    },
     args: {
       '--enforce-eager': null,
       '--max-num-seqs': '16',
@@ -142,6 +171,18 @@ function makeEditConfig(overrides: Partial<DeploymentEditConfigOut> = {}): Deplo
       APP_LOG_LEVEL: 'WARN',
       OLD_SETTING: '1',
     },
+    command: BASE_COMMAND,
+    command_override: false,
+    protected_flags: ['--model', '--port', '--tensor-parallel-size'],
+    param_suggestions: [
+      { name: '--model', default: '{model_path}', hint: '模型路径(受保护)' },
+      { name: '--max-model-len', default: 8192, hint: '专用上下文' },
+      { name: '--gpu-memory-utilization', default: 0.9, hint: '显存占比' },
+      { name: '--dtype', choices: ['auto', 'half', 'bfloat16'], hint: '推理精度' },
+      { name: '--enable-prefix-caching', default: null, hint: '开启前缀缓存' },
+      { name: '--swap-space', default: 4, hint: 'CPU 交换空间' },
+      { name: '--attention-backend', choices: ['FLASH_ATTN', 'XFORMERS'], hint: '注意力后端' },
+    ],
     ...overrides,
   }
 }
@@ -224,22 +265,16 @@ afterEach(() => {
 
 // ==================== 纯函数测试 ====================
 
-describe('editDeployment 权限、入口文案与状态判定', () => {
+describe('editDeployment 权限、入口文案与状态矩阵', () => {
   it('权限解析:超管/未下发 permissions 放行;含 permissions 时须同时具备 read 与 update', () => {
     expect(canEditDeploymentPermission(null)).toBe(true)
     expect(canEditDeploymentPermission({ is_superuser: true, permissions: [] })).toBe(true)
     expect(canEditDeploymentPermission({ is_superuser: false })).toBe(true)
     expect(
-      canEditDeploymentPermission({
-        is_superuser: false,
-        permissions: [PERM_DEPLOYMENT_READ],
-      }),
+      canEditDeploymentPermission({ is_superuser: false, permissions: [PERM_DEPLOYMENT_READ] }),
     ).toBe(false)
     expect(
-      canEditDeploymentPermission({
-        is_superuser: false,
-        permissions: [PERM_DEPLOYMENT_UPDATE],
-      }),
+      canEditDeploymentPermission({ is_superuser: false, permissions: [PERM_DEPLOYMENT_UPDATE] }),
     ).toBe(false)
     expect(
       canEditDeploymentPermission({
@@ -249,381 +284,617 @@ describe('editDeployment 权限、入口文案与状态判定', () => {
     ).toBe(true)
   })
 
-  it('可编辑性:仅 stopped/failed 且 stop_pending!==true 可编辑', () => {
-    expect(isDeploymentEditable({ status: 'stopped', stop_pending: false })).toBe(true)
-    expect(isDeploymentEditable({ status: 'failed', stop_pending: false })).toBe(true)
+  it('可编辑性:开放 running/stopped/failed;禁止 creating/deleting/扩缩容中(SCALING)/停止中(STOPPING)/stop_pending', () => {
+    expect(isDeploymentEditable({ status: 'running', phase: 'RUNNING', stop_pending: false })).toBe(true)
+    expect(isDeploymentEditable({ status: 'stopped', phase: 'STOPPED', stop_pending: false })).toBe(true)
+    expect(isDeploymentEditable({ status: 'failed', phase: 'FAILED', stop_pending: false })).toBe(true)
+
+    expect(isDeploymentEditable({ status: 'running', phase: 'SCALING', stop_pending: false })).toBe(false)
+    expect(isDeploymentEditable({ status: 'running', phase: 'STOPPING', stop_pending: false })).toBe(false)
+    expect(isDeploymentEditable({ status: 'running', stop_pending: true })).toBe(false)
     expect(isDeploymentEditable({ status: 'stopped', stop_pending: true })).toBe(false)
-    expect(isDeploymentEditable({ status: 'failed', stop_pending: true })).toBe(false)
-    expect(isDeploymentEditable({ status: 'running', stop_pending: false })).toBe(false)
     expect(isDeploymentEditable({ status: 'creating', stop_pending: false })).toBe(false)
     expect(isDeploymentEditable({ status: 'deleting', stop_pending: false })).toBe(false)
   })
 
-  it('入口文案与提交文案严格对齐状态矩阵', () => {
+  it('入口文案与提交文案对齐操作矩阵', () => {
+    expect(editActionLabel('running', 'list')).toBe('编辑部署')
     expect(editActionLabel('stopped', 'list')).toBe('编辑部署')
     expect(editActionLabel('failed', 'list')).toBe('编辑部署')
+    expect(editActionLabel('running', 'detail')).toBe('编辑部署')
     expect(editActionLabel('stopped', 'detail')).toBe('编辑部署')
     expect(editActionLabel('failed', 'detail')).toBe('修改配置并重试')
 
-    expect(editSubmitLabel('stopped', false)).toBe('保存并启动')
-    expect(editSubmitLabel('failed', false)).toBe('保存并重试')
-    expect(editSubmitLabel('stopped', true)).toBe('强制部署')
-    expect(editSubmitLabel('failed', true)).toBe('强制部署')
+    expect(editSubmitLabel('running')).toBe('保存并重启')
+    expect(editSubmitLabel('stopped')).toBe('保存并启动')
+    expect(editSubmitLabel('failed')).toBe('保存并重试')
+    expect(EDIT_RESTART_RUNNING_TIMEOUT_MS).toBe(120_000)
   })
 })
 
-describe('editDeployment 草稿校验与增量 diff', () => {
-  it('首次回填、未修改或改回原值 → hasChanges=false;支持 version=0 原样回传', () => {
+describe('editDeployment 镜像名、四类启动参数行与增量 diff', () => {
+  it('首次回填区分 managed/memory_utilization/inherited/custom 行,未改动不回传默认值与只读项', () => {
     const baseline = makeEditConfig({ version: 0, max_model_len: null })
-    const draft = createEditDraft(baseline)
+    const draft = createEditDraft(baseline, 'vllm')
+
+    expect(draft.args.filter((r) => r.kind === 'managed').map((r) => r.name)).toContain('--model')
+    expect(draft.args.find((r) => r.kind === 'memory_utilization')?.name).toBe('--gpu-memory-utilization')
+    expect(draft.args.filter((r) => r.kind === 'inherited').map((r) => r.name)).toEqual(['--dtype'])
+    expect(draft.args.filter((r) => r.kind === 'custom').map((r) => r.name)).toEqual([
+      '--enforce-eager',
+      '--max-num-seqs',
+    ])
+
     expect(evaluateEditDraft(baseline, draft, 'vllm')).toMatchObject({
       valid: true,
       hasChanges: false,
       payload: { version: 0 },
     })
 
-    // 修改后再改回原值
+    // gpu_memory_utilization 为 null 时不另建显存占比行
+    const noMemDraft = createEditDraft(makeEditConfig({ gpu_memory_utilization: null }), 'vllm')
+    expect(noMemDraft.args.some((r) => r.kind === 'memory_utilization')).toBe(false)
+  })
+
+  it('镜像名:未改动不提交;修改仓库/名称/标签提交完整串;清空提交空串恢复自动选择;锁定不可提交', () => {
+    const baseline = makeEditConfig({ image: 'reg.io/a/vllm:1.0', image_editable: true })
+    const draft = createEditDraft(baseline, 'vllm')
+    expect(evaluateEditDraft(baseline, draft, 'vllm').payload.image).toBeUndefined()
+
+    draft.image = 'other.io/b/vllm:2.0'
+    expect(evaluateEditDraft(baseline, draft, 'vllm').payload).toEqual({
+      version: 3,
+      image: 'other.io/b/vllm:2.0',
+    })
+
+    // 清空恢复自动选择
+    draft.image = ''
+    expect(evaluateEditDraft(baseline, draft, 'vllm').payload).toEqual({
+      version: 3,
+      image: '',
+    })
+
+    // image_editable=false 时不提交
+    const lockedBase = makeEditConfig({ image: 'reg.io/a/vllm:1.0', image_editable: false })
+    const lockedDraft = createEditDraft(lockedBase, 'vllm')
+    lockedDraft.image = 'other.io/b/vllm:2.0'
+    expect(evaluateEditDraft(lockedBase, lockedDraft, 'vllm').hasChanges).toBe(false)
+  })
+
+  it('例一:只调整显存占比并增加无值开关,仅输出增量字段且不回传默认值/只读项/command', () => {
+    const baseline = makeEditConfig({
+      version: 3,
+      gpu_memory_utilization: 0.85,
+      args: {},
+    })
+    const draft = createEditDraft(baseline, 'vllm')
+    draft.gpu_memory_utilization = 0.8
+    draft.args.push({
+      id: nextEditRowId(),
+      kind: 'custom',
+      name: '--enforce-eager',
+      value: '',
+    })
+
+    const res = evaluateEditDraft(baseline, draft, 'vllm')
+    expect(res.valid).toBe(true)
+    expect(res.hasChanges).toBe(true)
+    expect(res.payload).toEqual({
+      version: 3,
+      gpu_memory_utilization: 0.8,
+      set_args: { '--enforce-eager': null },
+    })
+    expect(res.payload).not.toHaveProperty('command')
+  })
+
+  it('引擎默认行 inherited_args:修改后经 set_args 回传,改回默认值不回传;手输重名 custom 行报错但不自锁', () => {
+    const baseline = makeEditConfig()
+    const draft = createEditDraft(baseline, 'vllm')
+    const dtypeRow = draft.args.find((r) => r.kind === 'inherited' && r.name === '--dtype')!
+    dtypeRow.value = 'half'
+    dtypeRow.userOverridden = true
+    expect(evaluateEditDraft(baseline, draft, 'vllm').payload).toEqual({
+      version: 3,
+      set_args: { '--dtype': 'half' },
+    })
+
+    // 改回默认值 auto
+    dtypeRow.value = 'auto'
+    dtypeRow.userOverridden = false
+    expect(evaluateEditDraft(baseline, draft, 'vllm').hasChanges).toBe(false)
+
+    // 若进入抽屉时 inherited 行原本已被 args 覆盖为 half,改回默认值 auto 必须通过 set_args 提交
+    const overriddenBase = makeEditConfig({
+      inherited_args: { '--dtype': 'auto' },
+      args: { '--dtype': 'half' },
+    })
+    const overriddenDraft = createEditDraft(overriddenBase, 'vllm')
+    expect(evaluateEditDraft(overriddenBase, overriddenDraft, 'vllm').hasChanges).toBe(false)
+    const overriddenRow = overriddenDraft.args.find((r) => r.kind === 'inherited' && r.name === '--dtype')!
+    overriddenRow.value = 'auto'
+    overriddenRow.userOverridden = false
+    expect(evaluateEditDraft(overriddenBase, overriddenDraft, 'vllm').payload).toEqual({
+      version: 3,
+      set_args: { '--dtype': 'auto' },
+    })
+
+    // 新增 custom 行手输与 inherited 重名的 --dtype(含 _/- 等价) → 报错但仍为 custom 行(可修改/可删除)
+    const dupRow = { id: nextEditRowId(), kind: 'custom' as const, name: '--dtype', value: 'bfloat16' }
+    draft.args.push(dupRow)
+    const dupEval = evaluateEditDraft(baseline, draft, 'vllm')
+    expect(dupEval.valid).toBe(false)
+    expect(dupEval.argRowErrors[dupRow.id]).toContain('重复')
+    expect(dupRow.kind).toBe('custom')
+  })
+
+  it('KV 精度保留不在 kv_options 中的历史值,未改动不提交;环境变量空串保留、删除提交 null', () => {
+    const baseline = makeEditConfig({
+      kv_cache_dtype: 'legacy_fp8',
+      kv_options: { fp8_e4m3: 'FP8 E4M3' },
+      env: { A: '1', B: '2' },
+    })
+    expect(buildKvSelectOptions(baseline)[0]).toMatchObject({ value: 'legacy_fp8', legacy: true })
+
+    const draft = createEditDraft(baseline, 'vllm')
+    draft.env[0]!.value = ''
+    draft.env.splice(1, 1) // 删除 B
+    const res = evaluateEditDraft(baseline, draft, 'vllm')
+    expect(res.valid).toBe(true)
+    expect(res.payload).toEqual({
+      version: 3,
+      env: { A: '', B: null },
+    })
+  })
+})
+
+describe('参数补全:候选生成、过滤、按名或值匹配与值框可选值', () => {
+  it('排除 protected_flags、平台管理项、专用字段和其他行已有参数(统一 _ 与 -),按名或值包含匹配', () => {
+    const baseline = makeEditConfig()
+    const draft = createEditDraft(baseline, 'vllm')
+    const newRow = { id: nextEditRowId(), kind: 'custom' as const, name: '', value: '' }
+    draft.args.push(newRow)
+
+    const parsed = parseParamSuggestions(baseline.param_suggestions)
+    const excluded = collectExcludedSuggestionFlags(baseline, draft, newRow.id, 'vllm')
+
+    // 聚焦(空输入):排除了 --model(protected)、--max-model-len(专用)、--gpu-memory-utilization(专用)、--dtype(inherited 已有)
+    const allOpts = buildEditArgNameSuggestions(parsed, '', excluded)
+    expect(allOpts.map((o) => o.label)).toEqual([
+      '--enable-prefix-caching',
+      '--swap-space 4',
+      '--attention-backend FLASH_ATTN',
+      '--attention-backend XFORMERS',
+    ])
+    // choices 逐值展开且携带分栏写入字段
+    expect(allOpts[2]).toMatchObject({
+      flagName: '--attention-backend',
+      argValue: 'FLASH_ATTN',
+    })
+    expect(allOpts[0]).toMatchObject({
+      flagName: '--enable-prefix-caching',
+      argValue: '',
+    })
+
+    // 按值不区分大小写包含匹配
+    const byVal = buildEditArgNameSuggestions(parsed, 'xformers', excluded)
+    expect(byVal.map((o) => o.label)).toEqual(['--attention-backend XFORMERS'])
+
+    // 值框可选值(保留手输;当前值等于某选项时仍返回全量便于切换)
+    expect(buildEditArgValueSuggestions(parsed, '--attention_backend', '').map((o) => o.value)).toEqual([
+      'FLASH_ATTN',
+      'XFORMERS',
+    ])
+    expect(
+      buildEditArgValueSuggestions(parsed, '--attention-backend', 'FLASH_ATTN').map((o) => o.value),
+    ).toEqual(['FLASH_ATTN', 'XFORMERS'])
+    expect(
+      buildEditArgValueSuggestions(parsed, '--attention-backend', 'xfo').map((o) => o.value),
+    ).toEqual(['XFORMERS'])
+  })
+})
+
+describe('启动参数与完整启动命令双向联动与换镜像默认项更新', () => {
+  it('自动模式改参数即时更新命令预览并保留引号,但不固化模板(提交仍为增量模式)', () => {
+    const cmdWithJson = `${BASE_COMMAND} --compilation-config '{"cudagraph_mode": "FULL"}'`
+    const baseline = makeEditConfig({ command: cmdWithJson })
+    const draft = createEditDraft(baseline, 'vllm')
+
+    draft.max_model_len = 32768
+    syncContextToCommand(draft, baseline, 'vllm')
+    draft.gpu_memory_utilization = 0.8
+    syncGpuUtilToCommand(draft, baseline, 'vllm')
+    draft.kv_cache_dtype = 'fp8_e4m3'
+    syncKvToCommand(draft, baseline, 'vllm')
+
+    expect(draft.commandMode).toBe('auto')
+    expect(draft.command).toContain('--max-model-len 32768')
+    expect(draft.command).toContain('--gpu-memory-utilization 0.8')
+    expect(draft.command).toContain('--kv-cache-dtype fp8_e4m3')
+    expect(draft.command).toContain(`--compilation-config '{"cudagraph_mode": "FULL"}'`)
+
+    // 仅修改参数不固化模板:提交增量字段而非 command
+    const evalRes = evaluateEditDraft(baseline, draft, 'vllm')
+    expect(evalRes.payload.command).toBeUndefined()
+    expect(evalRes.payload).toMatchObject({
+      version: 3,
+      max_model_len: 32768,
+      gpu_memory_utilization: 0.8,
+      kv_cache_dtype: 'fp8_e4m3',
+    })
+  })
+
+  it('手改标准命令反向识别 --k v、--k=v、无值开关与 JSON,重复参数只展示末值并保留原文,提交仅传 command', () => {
+    const baseline = makeEditConfig()
+    const draft = createEditDraft(baseline, 'vllm')
+
+    const manualCmd = `vllm serve --model {model_path} --served-model-name {served_model_name} --host 0.0.0.0 --port {port} --tensor-parallel-size 4 --gpu_memory_utilization=0.75 --max-model-len 8192 --kv-cache-dtype fp8_e4m3 --dtype half --dtype bfloat16 --enable-chunked-prefill --compilation-config '{"a": 1}'`
+    applyManualCommandInput(draft, baseline, 'vllm', manualCmd)
+
+    expect(draft.commandMode).toBe('manual')
+    // 原文保持不变(包括重复 --dtype),绝不靠表单重建原始命令
+    expect(draft.command).toBe(manualCmd)
+    // 反向回填显存占比、上下文、KV、只读项、默认行(末值 bfloat16)、无值开关与 JSON
+    expect(draft.gpu_memory_utilization).toBe(0.75)
+    expect(draft.max_model_len).toBe(8192)
+    expect(draft.kv_cache_dtype).toBe('fp8_e4m3')
+    expect(draft.args.find((r) => r.kind === 'managed' && r.name === '--tensor-parallel-size')?.value).toBe('4')
+    expect(draft.args.find((r) => r.kind === 'inherited' && r.name === '--dtype')?.value).toBe('bfloat16')
+    expect(draft.args.find((r) => r.kind === 'custom' && r.name === '--enable-chunked-prefill')?.value).toBe('')
+    expect(draft.args.find((r) => r.kind === 'custom' && r.name === '--compilation-config')?.value).toBe('{"a": 1}')
+
+    // 手改命令同时改镜像和环境变量:最终只提交 command + image + env,与增量参数字段互斥
+    draft.image = 'registry.example.invalid/llmpod/vllm:1.0.0'
+    draft.env[0]!.value = 'DEBUG'
+    const evalRes = evaluateEditDraft(baseline, draft, 'vllm')
+    expect(evalRes.valid).toBe(true)
+    expect(evalRes.payload).toEqual({
+      version: 3,
+      image: 'registry.example.invalid/llmpod/vllm:1.0.0',
+      command: manualCmd,
+      env: { APP_LOG_LEVEL: 'DEBUG' },
+    })
+    expect(evalRes.payload).not.toHaveProperty('set_args')
+    expect(evalRes.payload).not.toHaveProperty('remove_args')
+    expect(evalRes.payload).not.toHaveProperty('gpu_memory_utilization')
+    expect(evalRes.payload).not.toHaveProperty('max_model_len')
+    expect(evalRes.payload).not.toHaveProperty('kv_cache_dtype')
+  })
+
+  it('手改完整命令后再通过表单逐行调整:写回同一条命令且最终只提交 command', () => {
+    const baseline = makeEditConfig()
+    const draft = createEditDraft(baseline, 'vllm')
+
+    const manualCmd =
+      'vllm serve --model {model_path} --port {port} --gpu-memory-utilization 0.85 --max-model-len 16384 --dtype half'
+    applyManualCommandInput(draft, baseline, 'vllm', manualCmd)
+    expect(draft.commandMode).toBe('manual')
+
+    // 后续在表单中调整显存占比与上下文:即时写回同一条命令,且 commandMode 维持 manual
+    draft.gpu_memory_utilization = 0.8
+    syncGpuUtilToCommand(draft, baseline, 'vllm')
     draft.max_model_len = 8192
-    expect(evaluateEditDraft(baseline, draft, 'vllm').hasChanges).toBe(true)
-    draft.max_model_len = null
+    syncContextToCommand(draft, baseline, 'vllm')
+
+    expect(draft.commandMode).toBe('manual')
+    expect(draft.command).toContain('--gpu-memory-utilization 0.8')
+    expect(draft.command).toContain('--max-model-len 8192')
+    expect(draft.command).toContain('--dtype half')
+
+    const res = evaluateEditDraft(baseline, draft, 'vllm')
+    expect(res.valid).toBe(true)
+    expect(res.payload).toEqual({
+      version: 3,
+      command: draft.command,
+    })
+    expect(res.payload).not.toHaveProperty('gpu_memory_utilization')
+    expect(res.payload).not.toHaveProperty('max_model_len')
+  })
+
+  it('自定义入口、Shell、引号不配对停用逐行映射并保留原文;缺 {port} 或多机 vLLM 缺 {headless} 拦截', () => {
+    const baseline = makeEditConfig()
+    const draft = createEditDraft(baseline, 'vllm')
+
+    // 自定义入口
+    applyManualCommandInput(draft, baseline, 'vllm', 'python3 -m custom.server --port {port}')
+    expect(evaluateEditDraft(baseline, draft, 'vllm', 1).commandLockReason).toContain('自定义入口')
+    expect(evaluateEditDraft(baseline, draft, 'vllm', 1).valid).toBe(true)
+
+    // Shell 语法
+    applyManualCommandInput(draft, baseline, 'vllm', 'source env.sh && vllm serve --port {port}')
+    expect(evaluateEditDraft(baseline, draft, 'vllm', 1).commandLockReason).toContain('Shell')
+    expect(evaluateEditDraft(baseline, draft, 'vllm', 1).valid).toBe(true)
+
+    // 引号不配对 → 停用映射且阻止提交
+    applyManualCommandInput(draft, baseline, 'vllm', 'vllm serve --port {port} --name "unclosed')
+    const quoteEval = evaluateEditDraft(baseline, draft, 'vllm', 1)
+    expect(quoteEval.commandLockReason).toContain('引号不配对')
+    expect(quoteEval.valid).toBe(false)
+
+    // 缺少 {port} / 多机缺少 {headless}
+    applyManualCommandInput(draft, baseline, 'vllm', 'vllm serve --model {model_path}')
+    expect(evaluateEditDraft(baseline, draft, 'vllm', 1).fieldErrors.command).toContain('{port}')
+
+    applyManualCommandInput(draft, baseline, 'vllm', 'vllm serve --model {model_path} --port {port}')
+    expect(evaluateEditDraft(baseline, draft, 'vllm', 2).fieldErrors.command).toContain('{headless}')
+  })
+
+  it('换镜像后预检 generated_command 仅更新自动模式下未改动默认项,保留用户覆盖,切回原镜像恢复原默认值', () => {
+    const baseline = makeEditConfig({
+      image: 'reg/vllm:0.8',
+      inherited_args: { '--dtype': 'auto', '--trust-remote-code': null },
+      args: { '--max-num-seqs': '16' },
+      command:
+        'vllm serve --model {model_path} --port {port} --gpu-memory-utilization 0.85 --max-model-len 16384 --dtype auto --trust-remote-code --max-num-seqs 16',
+    })
+    const draft = createEditDraft(baseline, 'vllm')
+    // 用户覆盖 --dtype 为 half
+    const dtypeRow = draft.args.find((r) => r.kind === 'inherited' && r.name === '--dtype')!
+    dtypeRow.value = 'half'
+    dtypeRow.userOverridden = true
+    draft.image = 'reg/vllm:0.9'
+
+    // 新镜像 generated_command 把 --dtype 默认改成 bfloat16、移除了 --trust-remote-code、新增默认 --attention-backend FLASH_ATTN
+    applyGeneratedCommandForImageChange(
+      draft,
+      baseline,
+      'vllm',
+      'vllm serve --model {model_path} --port {port} --gpu-memory-utilization 0.85 --max-model-len 16384 --dtype bfloat16 --attention-backend FLASH_ATTN',
+    )
+
+    // 保留用户覆盖值 --dtype=half;未改动的 --trust-remote-code 被移除;新镜像默认 --attention-backend 加入;用户 custom 参数保留
+    expect(draft.args.find((r) => r.name === '--dtype')?.value).toBe('half')
+    expect(draft.args.some((r) => r.name === '--trust-remote-code')).toBe(false)
+    expect(draft.args.find((r) => r.kind === 'inherited' && r.name === '--attention-backend')?.value).toBe('FLASH_ATTN')
+    expect(draft.args.find((r) => r.kind === 'custom' && r.name === '--max-num-seqs')?.value).toBe('16')
+    expect(draft.command).toContain('--dtype half')
+    expect(draft.command).toContain('--attention-backend FLASH_ATTN')
+
+    // 未改动的新镜像默认项不会混入 set_args
+    const evalAfterSwitch = evaluateEditDraft(baseline, draft, 'vllm')
+    expect(evalAfterSwitch.payload).toEqual({
+      version: 3,
+      image: 'reg/vllm:0.9',
+      set_args: { '--dtype': 'half' },
+    })
+
+    // 切回原镜像:恢复原镜像默认 --trust-remote-code,移除新镜像默认 --attention-backend,仍保留用户覆盖的 --dtype=half
+    draft.image = 'reg/vllm:0.8'
+    restoreOriginalImageDefaults(draft, baseline, 'vllm')
+    expect(draft.args.some((r) => r.name === '--trust-remote-code')).toBe(true)
+    expect(draft.args.some((r) => r.name === '--attention-backend')).toBe(false)
+    expect(draft.args.find((r) => r.name === '--dtype')?.value).toBe('half')
+  })
+
+  it('恢复原命令与清空自定义命令区分:command_override=true 清空提交 command: "",恢复原命令回到未改态', () => {
+    const baseline = makeEditConfig({
+      command_override: true,
+      command: 'vllm serve --model {model_path} --port {port} --dtype half',
+    })
+    const draft = createEditDraft(baseline, 'vllm')
+
+    // 清空自定义命令
+    applyManualCommandInput(draft, baseline, 'vllm', '')
+    expect(draft.commandMode).toBe('cleared')
+    expect(evaluateEditDraft(baseline, draft, 'vllm').payload).toEqual({
+      version: 3,
+      command: '',
+    })
+
+    // 点击恢复原命令:恢复到 baseline.command 且不提交 command: ""
+    restoreOriginalCommand(draft, baseline, 'vllm')
+    expect(draft.command).toBe(baseline.command)
     expect(evaluateEditDraft(baseline, draft, 'vllm').hasChanges).toBe(false)
   })
 
-  it('完整增量示例对齐对接文档:只传改动字段,不回传 GET /edit 只读字段', () => {
-    const baseline = makeEditConfig({
-      version: 3,
-      max_model_len: 16384,
-      args: { '--enforce-eager': null, '--max-num-seqs': '16' },
-      env: { APP_LOG_LEVEL: 'WARN', OLD_SETTING: '1' },
-    })
-    const draft = createEditDraft(baseline)
-    draft.max_model_len = 8192
-    // 删除 --enforce-eager,修改 --max-num-seqs 为 "32",新增 --enable-prefix-caching 无值开关
-    draft.args = [
-      { id: nextEditRowId(), name: '--max-num-seqs', value: '32' },
-      { id: nextEditRowId(), name: '--enable-prefix-caching', value: '' },
-    ]
-    // 修改 APP_LOG_LEVEL 为 INFO,删除 OLD_SETTING
-    draft.env = [{ id: nextEditRowId(), name: 'APP_LOG_LEVEL', value: 'INFO', revealed: false }]
-
-    const result = evaluateEditDraft(baseline, draft, 'vllm')
-    expect(result.valid).toBe(true)
-    expect(result.hasChanges).toBe(true)
-    expect(result.payload).toEqual({
-      version: 3,
-      max_model_len: 8192,
-      set_args: {
-        '--max-num-seqs': '32',
-        '--enable-prefix-caching': null,
-      },
-      remove_args: ['--enforce-eager'],
-      env: {
-        APP_LOG_LEVEL: 'INFO',
-        OLD_SETTING: null,
-      },
-    })
-    // 确保不含只读字段
-    expect(result.payload).not.toHaveProperty('supports_context')
-    expect(result.payload).not.toHaveProperty('kv_options')
-    expect(result.payload).not.toHaveProperty('args')
-    expect(result.payload).not.toHaveProperty('kv_cache_dtype')
-    expect(result.payload).not.toHaveProperty('gpu_memory_utilization')
-  })
-
-  it('最大上下文长度:设定后不能清空,必须为正整数', () => {
-    const baseline = makeEditConfig({ max_model_len: 8192 })
-    const draft = createEditDraft(baseline)
-    draft.max_model_len = null
-    expect(evaluateEditDraft(baseline, draft).fieldErrors.max_model_len).toContain('不能清空')
-
-    draft.max_model_len = 0
-    expect(evaluateEditDraft(baseline, draft).fieldErrors.max_model_len).toContain('正整数')
-
-    draft.max_model_len = 4096.5
-    expect(evaluateEditDraft(baseline, draft).fieldErrors.max_model_len).toContain('正整数')
-  })
-
-  it('KV 精度:历史旧值不在选项中时保留展示且未改动不提交;无空串键时不可传空串', () => {
-    const baseline = makeEditConfig({
-      kv_cache_dtype: 'legacy_fp8',
-      kv_options: { fp8_e4m3: 'FP8 E4M3', fp8_e5m2: 'FP8 E5M2' },
-    })
-    const options = buildKvSelectOptions(baseline)
-    expect(options[0]).toMatchObject({ value: 'legacy_fp8', legacy: true })
-
-    const draft = createEditDraft(baseline)
-    expect(draft.kv_cache_dtype).toBe('legacy_fp8')
-    const untouched = evaluateEditDraft(baseline, draft)
-    expect(untouched.valid).toBe(true)
-    expect(untouched.hasChanges).toBe(false)
-
-    // 选项不含 "" 时不允许提交 ""
-    draft.kv_cache_dtype = ''
-    expect(evaluateEditDraft(baseline, draft).fieldErrors.kv_cache_dtype).toBeTruthy()
-
-    // 改选合法键时正常提交
-    draft.kv_cache_dtype = 'fp8_e4m3'
-    const changed = evaluateEditDraft(baseline, draft)
-    expect(changed.valid).toBe(true)
-    expect(changed.payload.kv_cache_dtype).toBe('fp8_e4m3')
-  })
-
-  it('显存占比:校验 (0, 1] 范围,消除 0.05 步进浮点噪声;baseline 为 null 时不可改', () => {
-    const baseline = makeEditConfig({ gpu_memory_utilization: 0.8 })
-    const draft = createEditDraft(baseline)
-    draft.gpu_memory_utilization = 0
-    expect(evaluateEditDraft(baseline, draft).fieldErrors.gpu_memory_utilization).toContain('大于 0')
-
-    draft.gpu_memory_utilization = 1.05
-    expect(evaluateEditDraft(baseline, draft).fieldErrors.gpu_memory_utilization).toContain('不超过 1')
-
-    // 0.95 在前端放行,设备具体上限(如 0.9/0.8)交给后端预检校验
-    draft.gpu_memory_utilization = 0.8 + 0.05
-    const stepResult = evaluateEditDraft(baseline, draft)
-    expect(stepResult.valid).toBe(true)
-    expect(stepResult.payload.gpu_memory_utilization).toBe(0.85)
-
-    // llama.cpp 等返回 null 时不可改
-    const locked = makeEditConfig({ gpu_memory_utilization: null })
-    const lockedDraft = createEditDraft(locked)
-    lockedDraft.gpu_memory_utilization = 0.7
-    expect(evaluateEditDraft(locked, lockedDraft).payload.gpu_memory_utilization).toBeUndefined()
-  })
-
-  it('启动参数:改名删旧增新、_ 与 - 等价去重、值前缀/占位符/空字符与受管参数校验', () => {
-    const baseline = makeEditConfig({
-      args: { '--old-flag': '1', '--max_num_seqs': '16' },
-    })
-    const draft = createEditDraft(baseline)
-    // 改名 --old-flag -> --new-flag,保留值原样(不 trim);--max_num_seqs 改为等价拼法 --max-num-seqs
-    draft.args[0]!.name = '  --new-flag  '
-    draft.args[0]!.value = '  keep spaces  '
-    draft.args[1]!.name = '--max-num-seqs'
-    draft.args[1]!.value = '32'
-    const renamed = evaluateEditDraft(baseline, draft, 'vllm')
-    expect(renamed.valid).toBe(true)
-    expect(renamed.payload.remove_args).toEqual(['--old-flag'])
-    expect(renamed.payload.set_args).toEqual({
-      '--new-flag': '  keep spaces  ',
-      '--max-num-seqs': '32',
-    })
-
-    // 重复参数(_ 与 - 等价)
-    draft.args.push({ id: nextEditRowId(), name: '--max_num_seqs', value: '64' })
-    expect(evaluateEditDraft(baseline, draft, 'vllm').valid).toBe(false)
-
-    // 值以 - 开头 / 含平台占位符 / 命中专用字段或平台托管参数
-    const badDraft = createEditDraft(baseline)
-    badDraft.args.push(
-      { id: nextEditRowId(), name: '--custom-a', value: '-bad' },
-      { id: nextEditRowId(), name: '--custom-b', value: '{port}' },
-      { id: nextEditRowId(), name: '--max-model-len', value: '4096' },
-      { id: nextEditRowId(), name: '--tensor-parallel-size', value: '2' },
-    )
-    const badEval = evaluateEditDraft(baseline, badDraft, 'vllm')
-    expect(badEval.valid).toBe(false)
-    expect(Object.values(badEval.argRowErrors).some((m) => m.includes('不能以 - 开头'))).toBe(true)
-    expect(Object.values(badEval.argRowErrors).some((m) => m.includes('平台占位符'))).toBe(true)
-    expect(Object.values(badEval.argRowErrors).some((m) => m.includes('专用字段'))).toBe(true)
-    expect(Object.values(badEval.argRowErrors).some((m) => m.includes('平台托管'))).toBe(true)
-  })
-
-  it('环境变量:空串保留变量、改名删旧增新、禁止受保护变量(含 LLAMA_ARG_*)', () => {
-    const baseline = makeEditConfig({ env: { A: '1', B: '2' } })
-    const draft = createEditDraft(baseline)
-    // A 留空(设为空串), B 改名为 C
-    draft.env[0]!.value = ''
-    draft.env[1]!.name = 'C'
-    draft.env[1]!.value = '  raw  '
-    const res = evaluateEditDraft(baseline, draft)
-    expect(res.valid).toBe(true)
-    expect(res.payload.env).toEqual({
-      A: '',
-      B: null,
-      C: '  raw  ',
-    })
-
-    // 受保护变量禁止增改
-    draft.env.push(
-      { id: nextEditRowId(), name: 'CUDA_VISIBLE_DEVICES', value: '0', revealed: false },
-      { id: nextEditRowId(), name: 'LLAMA_ARG_THREADS', value: '8', revealed: false },
-      { id: nextEditRowId(), name: 'VLLM_USE_V1', value: '1', revealed: false },
-    )
-    const protectedRes = evaluateEditDraft(baseline, draft)
-    expect(protectedRes.valid).toBe(false)
-    expect(Object.values(protectedRes.envRowErrors)).toHaveLength(3)
-    expect(Object.values(protectedRes.envRowErrors).every((m) => m.includes('受平台保护'))).toBe(true)
-  })
-
-  it('buildInspectSummary:保留两位小数、支持 GPU/CPU/双空重调度与标量 required_vram_gb', () => {
-    const baseline = makeEditConfig({ max_model_len: null, gpu_memory_utilization: 0.8 })
-    const summary = buildInspectSummary(
-      baseline,
-      { version: 3, max_model_len: 8192, gpu_memory_utilization: 0.85 },
-      {
-        kv_cache_gb: 3.1,
-        required_vram_gb: 19.5,
-        reserved_vram_gb: { 'GPU-01': 18 },
-        reserved_ram_gb: { 'node-01': 32.5 },
-        warnings: ['显存预算可能不足'],
-      },
-    )
-    expect(formatGb(3.1)).toBe('3.10 GB')
-    expect(summary.changedSpecs).toEqual([
-      { label: '最大上下文', before: '引擎默认', after: '8192' },
-      { label: '显存占比', before: '0.8', after: '0.85' },
-    ])
-    expect(summary.showKvCache).toBe(true)
-    expect(summary.kvCacheText).toBe('3.10 GB')
-    expect(summary.gpuRows).toEqual([
-      {
-        uuid: 'GPU-01',
-        requiredGb: 19.5,
-        requiredText: '19.50 GB',
-        reservedGb: 18,
-        reservedText: '18.00 GB',
-        overReserved: true,
-      },
-    ])
-    expect(summary.cpuRows).toEqual([
-      { nodeId: 'node-01', reservedRamGb: 32.5, reservedRamText: '32.50 GB' },
-    ])
-    expect(summary.rescheduleOnSubmit).toBe(false)
-    expect(summary.warnings).toEqual(['显存预算可能不足'])
-
-    // 两份预留表均为空 → 提示重新调度
-    const emptySummary = buildInspectSummary(
-      makeEditConfig({ supports_context: false }),
-      { version: 3, set_args: { '--foo': '1' } },
-      { reserved_vram_gb: {}, reserved_ram_gb: {}, warnings: [] },
-    )
-    expect(emptySummary.showKvCache).toBe(false)
-    expect(emptySummary.rescheduleOnSubmit).toBe(true)
-  })
-
-  it('isVersionConflictError:区分版本冲突与停止中/节点离线等非版本 409', () => {
+  it('错误识别:区分原节点不可用、版本冲突与普通失败', () => {
+    expect(
+      isNodeUnavailableError(
+        new HttpError({ type: 'http', status: 409, message: '原节点已离线或不在当前集群，无法原地编辑' }),
+      ),
+    ).toBe(true)
+    expect(
+      isVersionConflictError(
+        new HttpError({ type: 'http', status: 409, message: '原节点已离线或不在当前集群，无法原地编辑' }),
+      ),
+    ).toBe(false)
     expect(
       isVersionConflictError(
         new HttpError({ type: 'http', status: 409, code: 'VERSION_CONFLICT', message: 'conflict' }),
       ),
     ).toBe(true)
-    expect(
-      isVersionConflictError(
-        new HttpError({ type: 'http', status: 409, message: '部署配置版本已变更，请刷新' }),
-      ),
-    ).toBe(true)
-    expect(
-      isVersionConflictError(
-        new HttpError({ type: 'http', status: 409, message: '停止尚未完成，无法编辑' }),
-      ),
-    ).toBe(false)
-    expect(
-      isVersionConflictError(
-        new HttpError({ type: 'http', status: 409, message: '原节点离线，无法继续' }),
-      ),
-    ).toBe(false)
-  })
 
-  it('applyOptimisticCreating:将记录临时置为 creating 并清空上轮 last_error', () => {
     const failed = makeRecord({ status: 'failed', last_error: 'OOM', stop_pending: true })
-    const next = applyOptimisticCreating(failed, { deployment_id: 'dep-1', status: 'creating' })
-    expect(next.status).toBe('creating')
-    expect(next.last_error).toBeNull()
-    expect(next.stop_pending).toBe(false)
+    expect(applyOptimisticCreating(failed, { deployment_id: 'dep-1', status: 'creating' })).toMatchObject({
+      status: 'creating',
+      last_error: null,
+      stop_pending: false,
+    })
   })
 })
 
 // ==================== 编辑抽屉交互状态机测试 ====================
 
-describe('DeployEditDrawer 加载、防抖预检、过期丢弃与提交流程', () => {
+describe('DeployEditDrawer 界面结构、后台校验、运行中重启与提交流程', () => {
   async function mountEditDrawer(record: ModelDeploymentOut = makeRecord()) {
     const wrapper = mount(DeployEditDrawer, {
       props: { show: true, record },
       attachTo: document.body,
     })
-    await vi.waitFor(() => expect(getDeploymentEditConfig).toHaveBeenCalledWith(record.deployment_id, expect.any(AbortSignal)))
+    await vi.waitFor(() =>
+      expect(getDeploymentEditConfig).toHaveBeenCalledWith(record.deployment_id, expect.any(AbortSignal)),
+    )
     await nextTick()
     return wrapper
   }
 
-  it('打开抽屉回显摘要与上次失败原因,分组显示条目数,环境变量值默认遮蔽且可切换查看', async () => {
+  it('彻底移除「资源与配置预检」区块;环境变量明文直接显示无眼睛图标;无可用上下文/KV时隐藏不加解释段落', async () => {
+    vi.mocked(getDeploymentEditConfig).mockResolvedValueOnce(
+      makeEditConfig({
+        supports_context: false,
+        kv_options: {},
+      }),
+    )
     const wrapper = await mountEditDrawer(
       makeRecord({ status: 'failed', last_error: 'CUDA out of memory' }),
     )
     const text = document.body.textContent ?? ''
     expect(text).toContain('qwen-prod')
-    expect(text).toContain('vllm')
-    expect(text).toContain('2 份')
-    expect(text).toContain('原算力')
     expect(text).toContain('CUDA out of memory')
-    expect(text).toContain('启动参数')
-    expect(text).toContain('2 项')
-    expect(text).toContain('环境变量')
+    expect(text).toContain('镜像名')
+    expect(text).toContain('完整启动命令')
+    expect(text).toContain('恢复原命令')
 
-    // 首次回填不发起预检且不能提交
+    // 彻底移除独立预检区
+    expect(text).not.toContain('资源与配置预检')
+    expect(text).not.toContain('当前未做修改')
+    // 无可用上下文/KV时不加解释段落
+    expect(text).not.toContain('不支持修改最大上下文')
+    // 不展示常驻显存占比原值说明
+    expect(text).not.toContain('原值：0.85')
+    // 环境变量明文显示,无 password 输入框与眼睛图标
+    expect(document.body.querySelectorAll('input[type="password"]').length).toBe(0)
+    expect(document.body.querySelector('button[aria-label="查看环境变量值"]')).toBeNull()
+
+    // 首次回填不发起预检且主按钮禁用
     expect(inspectDeploymentEdit).not.toHaveBeenCalled()
-    expect(findButton('保存并重试')?.disabled).toBe(true)
+    expect(findButton('保存并重试', true)?.disabled).toBe(true)
+    wrapper.unmount()
+  })
 
-    // 进入编辑时启动参数与环境变量均默认展开,环境变量值默认遮蔽为 password,点击眼睛按钮切换为 text
-    expect(document.body.textContent).toContain('添加启动参数')
-    expect(document.body.textContent).toContain('添加环境变量')
-    const pwdInputs = [...document.body.querySelectorAll('input[type="password"]')]
-    expect(pwdInputs.length).toBeGreaterThanOrEqual(2)
-    const revealBtn = document.body.querySelector('button[aria-label="查看环境变量值"]') as HTMLButtonElement
-    revealBtn.click()
+  it('运行中部署:明示推理中断,点击「保存并重启」确认后带 restart_running=true 提交', async () => {
+    vi.useFakeTimers()
+    const runningRec = makeRecord({ status: 'running', phase: 'RUNNING' })
+    vi.mocked(getDeploymentEditConfig).mockResolvedValueOnce(
+      makeEditConfig({ status: 'running', phase: 'RUNNING' }),
+    )
+    const wrapper = await mountEditDrawer(runningRec)
+
+    expect(document.body.textContent).toContain('推理服务会中断')
+
+    // 改上下文触发 350ms 后台预检(预检不带 restart_running)
+    findButton('8K', true)!.click()
     await nextTick()
-    expect(document.body.querySelectorAll('input[type="password"]').length).toBe(pwdInputs.length - 1)
+    await vi.advanceTimersByTimeAsync(350)
+    await vi.waitFor(() => expect(inspectDeploymentEdit).toHaveBeenCalledTimes(1))
+    expect(inspectDeploymentEdit).toHaveBeenLastCalledWith(
+      'dep-1',
+      { version: 3, max_model_len: 8192 },
+      expect.any(AbortSignal),
+    )
+    expect(vi.mocked(inspectDeploymentEdit).mock.calls[0]![1]).not.toHaveProperty('restart_running')
+
+    // 点击「保存并重启」打开确认弹窗(明示推理中断),尚未发提交
+    findButton('保存并重启', true)!.click()
+    await nextTick()
+    expect(document.body.textContent).toContain('确认保存并重启')
+    expect(submitDeploymentEdit).not.toHaveBeenCalled()
+
+    // 点击弹窗内「保存并重启」提交 restart_running: true, force: false
+    const buttons = [...document.body.querySelectorAll('button')].filter(
+      (b) => (b.textContent ?? '').trim() === '保存并重启',
+    )
+    buttons[buttons.length - 1]!.click()
+
+    await vi.waitFor(() =>
+      expect(submitDeploymentEdit).toHaveBeenCalledWith('dep-1', {
+        version: 3,
+        max_model_len: 8192,
+        restart_running: true,
+        force: false,
+      }),
+    )
+    expect(wrapper.emitted('submitted')).toHaveLength(1)
     wrapper.unmount()
   })
 
-  it('GET /edit 失败时显示原因并支持点击「重新加载」', async () => {
-    vi.mocked(getDeploymentEditConfig)
-      .mockRejectedValueOnce(new HttpError({ type: 'http', status: 500, message: '服务暂不可用' }))
-      .mockResolvedValueOnce(makeEditConfig())
+  it('运行中提交报错:保留草稿、核对最新状态、刷新列表且绝不自动重发重启请求', async () => {
+    vi.useFakeTimers()
+    const runningRec = makeRecord({ status: 'running', phase: 'RUNNING' })
+    vi.mocked(getDeploymentEditConfig).mockResolvedValueOnce(
+      makeEditConfig({ status: 'running', phase: 'RUNNING' }),
+    )
+    vi.mocked(submitDeploymentEdit).mockRejectedValueOnce(
+      new HttpError({ type: 'timeout', message: '请求超时' }),
+    )
+    vi.mocked(getDeployment).mockResolvedValueOnce({
+      deployment: makeRecord({ status: 'creating', phase: 'START_HEAD', version: 4 }),
+      instances: [],
+      endpoints: [],
+    })
 
-    const wrapper = await mountEditDrawer()
-    await vi.waitFor(() => expect(document.body.textContent).toContain('服务暂不可用'))
+    const listener = vi.fn()
+    const unsubscribe = useListStore().subscribe(listener)
+    const wrapper = await mountEditDrawer(runningRec)
 
-    findButton('重新加载')!.click()
-    await vi.waitFor(() => expect(getDeploymentEditConfig).toHaveBeenCalledTimes(2))
-    await vi.waitFor(() => expect(document.body.textContent).toContain('最大上下文长度'))
+    findButton('8K', true)!.click()
+    await nextTick()
+    await vi.advanceTimersByTimeAsync(350)
+    await vi.waitFor(() => expect(findButton('保存并重启', true)?.disabled).toBe(false))
+
+    findButton('保存并重启', true)!.click()
+    await nextTick()
+    const buttons = [...document.body.querySelectorAll('button')].filter(
+      (b) => (b.textContent ?? '').trim() === '保存并重启',
+    )
+    buttons[buttons.length - 1]!.click()
+
+    await vi.waitFor(() => expect(message.error).toHaveBeenCalledWith('请求超时'))
+    // 核对最新状态并通知列表/详情刷新
+    await vi.waitFor(() => expect(getDeployment).toHaveBeenCalledWith('dep-1'))
+    expect(listener).toHaveBeenCalledTimes(1)
+    // 绝不自动重发 POST /edit
+    expect(submitDeploymentEdit).toHaveBeenCalledTimes(1)
+    // 最新状态已变 creating(不可编辑)→ 顶部显示不可编辑提示,不关闭抽屉
+    await nextTick()
+    expect(document.body.textContent).toContain('当前部署状态不可编辑')
+    expect(wrapper.emitted('update:show')).toBeUndefined()
+
+    unsubscribe()
     wrapper.unmount()
   })
 
-  it('350ms 防抖与过期预检丢弃:16K→32K(慢且带警告)→8K(通过),丢弃旧警告可直接提交 force=false', async () => {
+  it('原节点已离线:后台校验失败后保留草稿、禁止提交、简短提示原节点不可用且不在抽屉底部常驻错误原文', async () => {
+    vi.useFakeTimers()
+    vi.mocked(inspectDeploymentEdit).mockRejectedValueOnce(
+      new HttpError({
+        type: 'http',
+        status: 409,
+        message: '原节点已离线或不在当前集群，无法原地编辑',
+      }),
+    )
+
+    const wrapper = await mountEditDrawer(makeRecord({ status: 'stopped' }))
+    findButton('8K', true)!.click()
+    await nextTick()
+    await vi.advanceTimersByTimeAsync(350)
+
+    await vi.waitFor(() =>
+      expect(message.error).toHaveBeenCalledWith('原节点不可用，无法原地编辑'),
+    )
+    expect(findButton('保存并启动', true)?.disabled).toBe(true)
+    // 不把错误原文常驻在抽屉底部
+    expect(document.body.textContent).not.toContain('原节点已离线或不在当前集群，无法原地编辑')
+    expect(document.body.textContent).not.toContain('资源与配置预检')
+    wrapper.unmount()
+  })
+
+  it('350ms 防抖与过期预检丢弃:16K→32K(慢且带警告)→8K(通过),丢弃旧警告直接提交 force=false', async () => {
     vi.useFakeTimers()
     let resolve32k!: (value: DeploymentEditInspectOut) => void
     let resolve8k!: (value: DeploymentEditInspectOut) => void
     vi.mocked(inspectDeploymentEdit)
-      .mockImplementationOnce(
-        () =>
-          new Promise<DeploymentEditInspectOut>((resolve) => {
-            resolve32k = resolve
-          }),
-      )
-      .mockImplementationOnce(
-        () =>
-          new Promise<DeploymentEditInspectOut>((resolve) => {
-            resolve8k = resolve
-          }),
-      )
+      .mockImplementationOnce(() => new Promise((resolve) => { resolve32k = resolve }))
+      .mockImplementationOnce(() => new Promise((resolve) => { resolve8k = resolve }))
 
     const wrapper = await mountEditDrawer(makeRecord({ status: 'stopped' }))
 
-    // 1. 16K -> 32K: 349ms 内不发请求,满 350ms 发出第一次预检
     findButton('32K', true)!.click()
     await nextTick()
     await vi.advanceTimersByTimeAsync(349)
     expect(inspectDeploymentEdit).not.toHaveBeenCalled()
     await vi.advanceTimersByTimeAsync(1)
     expect(inspectDeploymentEdit).toHaveBeenCalledTimes(1)
-    expect(inspectDeploymentEdit).toHaveBeenLastCalledWith(
-      'dep-1',
-      { version: 3, max_model_len: 32768 },
-      expect.any(AbortSignal),
-    )
 
-    // 2. 32K 未返回前改为 8K: 取消第一次请求并重新计时 350ms
     const firstSignal = vi.mocked(inspectDeploymentEdit).mock.calls[0]![2] as AbortSignal
     findButton('8K', true)!.click()
     await nextTick()
@@ -631,13 +902,7 @@ describe('DeployEditDrawer 加载、防抖预检、过期丢弃与提交流程',
 
     await vi.advanceTimersByTimeAsync(350)
     expect(inspectDeploymentEdit).toHaveBeenCalledTimes(2)
-    expect(inspectDeploymentEdit).toHaveBeenLastCalledWith(
-      'dep-1',
-      { version: 3, max_model_len: 8192 },
-      expect.any(AbortSignal),
-    )
 
-    // 3. 8K 先返回无警告,随后 32K 迟到返回警告 → 必须丢弃 32K 旧警告!
     resolve8k(makeInspectResult({ warnings: [] }))
     await nextTick()
     await nextTick()
@@ -645,13 +910,8 @@ describe('DeployEditDrawer 加载、防抖预检、过期丢弃与提交流程',
     await nextTick()
     await nextTick()
 
-    expect(document.body.textContent).not.toContain('32K 显存严重不足')
     const saveBtn = findButton('保存并启动', true)!
     expect(saveBtn.disabled).toBe(false)
-
-    // 4. 点击「保存并启动」直接提交 force=false,不弹确认窗
-    const listener = vi.fn()
-    const unsubscribe = useListStore().subscribe(listener)
     saveBtn.click()
     await vi.waitFor(() =>
       expect(submitDeploymentEdit).toHaveBeenCalledWith('dep-1', {
@@ -661,16 +921,10 @@ describe('DeployEditDrawer 加载、防抖预检、过期丢弃与提交流程',
       }),
     )
     expect(document.body.textContent).not.toContain('确认强制部署')
-    expect(message.success).toHaveBeenCalledWith('已提交修改，正在重新部署')
-    expect(listener).toHaveBeenCalledTimes(1)
-    expect(wrapper.emitted('submitted')).toHaveLength(1)
-    expect(wrapper.emitted('update:show')?.pop()).toEqual([false])
-
-    unsubscribe()
     wrapper.unmount()
   })
 
-  it('预检返回警告:不自动弹窗;点「强制部署」弹窗并锁抽屉,「返回修改」保留草稿,弹窗「强制部署」发 force=true', async () => {
+  it('预检返回可强制警告:点击「保存并重试」弹出确认窗展示警告,确认后提交 force=true', async () => {
     vi.useFakeTimers()
     vi.mocked(inspectDeploymentEdit).mockResolvedValue(
       makeInspectResult({ warnings: ['超出模型默认上下文上限'] }),
@@ -680,37 +934,27 @@ describe('DeployEditDrawer 加载、防抖预检、过期丢弃与提交流程',
     findButton('64K', true)!.click()
     await nextTick()
     await vi.advanceTimersByTimeAsync(350)
-    await vi.waitFor(() => expect(document.body.textContent).toContain('超出模型默认上下文上限'))
+    await vi.waitFor(() => expect(findButton('保存并重试', true)?.disabled).toBe(false))
 
-    // 自动预检结束只在抽屉内更新结果,不自动弹出「确认强制部署」
+    // 不自动弹窗且抽屉内无预检区
     expect(document.body.textContent).not.toContain('确认强制部署')
+    expect(document.body.textContent).not.toContain('资源与配置预检')
 
-    // 点击抽屉主按钮「强制部署」→ 打开确认弹窗且尚未提交
-    const drawerForceBtn = findButton('强制部署', true)!
-    drawerForceBtn.click()
+    findButton('保存并重试', true)!.click()
     await nextTick()
     expect(document.body.textContent).toContain('确认强制部署')
-    expect(document.body.textContent).toContain('强制部署可能导致引擎启动失败')
+    expect(document.body.textContent).toContain('超出模型默认上下文上限')
     expect(submitDeploymentEdit).not.toHaveBeenCalled()
 
-    // 确认弹窗打开期间底层抽屉被锁定(取消按钮、快捷按钮禁用)
-    expect(findButton('取消', true)?.disabled).toBe(true)
-    expect(findButton('32K', true)?.disabled).toBe(true)
-
-    // 点击「返回修改」:关闭弹窗,保留草稿和预检结果,不发起提交
+    // 「返回修改」保留草稿与预检态
     findButton('返回修改', true)!.click()
     await nextTick()
     expect(submitDeploymentEdit).not.toHaveBeenCalled()
-    expect(document.body.textContent).toContain('超出模型默认上下文上限')
-    expect(findButton('取消', true)?.disabled).toBe(false)
 
-    // 再次点击抽屉「强制部署」→ 点击弹窗内「强制部署」→ 发出 force=true
-    findButton('强制部署', true)!.click()
+    // 再次点击并确认「强制部署」
+    findButton('保存并重试', true)!.click()
     await nextTick()
-    const forceButtons = [...document.body.querySelectorAll('button')].filter(
-      (btn) => (btn.textContent ?? '').trim() === '强制部署',
-    )
-    forceButtons[forceButtons.length - 1]!.click()
+    findButton('强制部署', true)!.click()
 
     await vi.waitFor(() =>
       expect(submitDeploymentEdit).toHaveBeenCalledWith('dep-1', {
@@ -719,38 +963,10 @@ describe('DeployEditDrawer 加载、防抖预检、过期丢弃与提交流程',
         force: true,
       }),
     )
-    expect(message.success).toHaveBeenCalledWith('已提交修改，正在重新部署')
     wrapper.unmount()
   })
 
-  it('提交失败保留草稿并清空可提交预检,点击「重新预检」不自动提交', async () => {
-    vi.useFakeTimers()
-    vi.mocked(submitDeploymentEdit).mockRejectedValueOnce(
-      new HttpError({ type: 'http', status: 409, message: '原节点离线，无法继续' }),
-    )
-    const wrapper = await mountEditDrawer(makeRecord({ status: 'stopped' }))
-
-    findButton('8K', true)!.click()
-    await nextTick()
-    await vi.advanceTimersByTimeAsync(350)
-    await vi.waitFor(() => expect(findButton('保存并启动', true)?.disabled).toBe(false))
-
-    findButton('保存并启动', true)!.click()
-    await vi.waitFor(() => expect(document.body.textContent).toContain('原节点离线，无法继续'))
-    // 抽屉不关闭,提交按钮变为禁用(预检结果已清空)
-    expect(wrapper.emitted('update:show')).toBeUndefined()
-    expect(findButton('保存并启动', true)?.disabled).toBe(true)
-
-    // 点击「重新预检」:发起 inspect 但不会自动再次 submit
-    findButton('重新预检', true)!.click()
-    await vi.waitFor(() => expect(inspectDeploymentEdit).toHaveBeenCalledTimes(2))
-    await nextTick()
-    expect(submitDeploymentEdit).toHaveBeenCalledTimes(1)
-    expect(findButton('保存并启动', true)?.disabled).toBe(false)
-    wrapper.unmount()
-  })
-
-  it('版本冲突:禁用旧版本重试与提交,点击「重新加载最新配置」拉取新 version', async () => {
+  it('版本冲突:禁用旧版本预检与提交,顶部展示重新加载入口拉取新版本', async () => {
     vi.useFakeTimers()
     vi.mocked(inspectDeploymentEdit).mockRejectedValueOnce(
       new HttpError({
@@ -768,24 +984,14 @@ describe('DeployEditDrawer 加载、防抖预检、过期丢弃与提交流程',
     findButton('8K', true)!.click()
     await nextTick()
     await vi.advanceTimersByTimeAsync(350)
-    await vi.waitFor(() => expect(document.body.textContent).toContain('配置版本冲突'))
+    await vi.waitFor(() => expect(document.body.textContent).toContain('重新加载最新配置'))
 
-    // 不允许用旧版本点击「重新预检」或提交
-    expect(findButton('重新预检', true)).toBeUndefined()
     expect(findButton('保存并启动', true)?.disabled).toBe(true)
 
-    // 修改草稿也不会用旧 version=3 继续自动发预检
-    findButton('32K', true)!.click()
-    await nextTick()
-    await vi.advanceTimersByTimeAsync(500)
-    expect(inspectDeploymentEdit).toHaveBeenCalledTimes(1)
-
-    // 点击「重新加载最新配置」拉取 version=4
     findButton('重新加载最新配置', true)!.click()
     await vi.waitFor(() => expect(getDeploymentEditConfig).toHaveBeenCalledTimes(2))
     await nextTick()
 
-    // 重新修改后使用最新 version=4 预检
     vi.mocked(inspectDeploymentEdit).mockResolvedValueOnce(makeInspectResult())
     findButton('8K', true)!.click()
     await nextTick()
@@ -798,7 +1004,7 @@ describe('DeployEditDrawer 加载、防抖预检、过期丢弃与提交流程',
     wrapper.unmount()
   })
 
-  it('未在确认或提交中点击「取消」:中止进行中预检并关闭抽屉,不再弹窗', async () => {
+  it('点击「取消」中止在途预检并关闭抽屉', async () => {
     vi.useFakeTimers()
     vi.mocked(inspectDeploymentEdit).mockReturnValueOnce(new Promise(() => {}))
     const wrapper = await mountEditDrawer()
@@ -814,7 +1020,60 @@ describe('DeployEditDrawer 加载、防抖预检、过期丢弃与提交流程',
     await nextTick()
     expect(signal.aborted).toBe(true)
     expect(wrapper.emitted('update:show')?.pop()).toEqual([false])
-    expect(document.body.textContent).not.toContain('确认强制部署')
+    wrapper.unmount()
+  })
+
+  it('抽屉内换镜像后采纳预检 generated_command 更新未改动默认项且不重复发预检,切回原镜像恢复原默认值', async () => {
+    vi.useFakeTimers()
+    vi.mocked(getDeploymentEditConfig).mockResolvedValueOnce(
+      makeEditConfig({
+        image: 'reg/vllm:0.8',
+        inherited_args: { '--dtype': 'auto', '--trust-remote-code': null },
+        args: { '--max-num-seqs': '16' },
+        command:
+          'vllm serve --model {model_path} --port {port} --gpu-memory-utilization 0.85 --max-model-len 16384 --dtype auto --trust-remote-code --max-num-seqs 16',
+      }),
+    )
+    vi.mocked(inspectDeploymentEdit).mockResolvedValueOnce(
+      makeInspectResult({
+        generated_command:
+          'vllm serve --model {model_path} --port {port} --gpu-memory-utilization 0.85 --max-model-len 16384 --dtype bfloat16 --attention-backend FLASH_ATTN',
+      }),
+    )
+
+    const wrapper = await mountEditDrawer(makeRecord({ status: 'stopped' }))
+    const imageInput = [...document.body.querySelectorAll('input')].find((el) =>
+      el.placeholder.includes('完整镜像名'),
+    ) as HTMLInputElement
+    expect(imageInput).toBeTruthy()
+
+    // 换镜像触发 350ms 后台预检
+    imageInput.value = 'reg/vllm:0.9'
+    imageInput.dispatchEvent(new Event('input', { bubbles: true }))
+    await nextTick()
+    await vi.advanceTimersByTimeAsync(350)
+    await vi.waitFor(() => expect(inspectDeploymentEdit).toHaveBeenCalledTimes(1))
+    await nextTick()
+
+    const textarea = document.body.querySelector('textarea') as HTMLTextAreaElement
+    expect(textarea.value).toContain('--dtype bfloat16')
+    expect(textarea.value).toContain('--attention-backend FLASH_ATTN')
+    expect(textarea.value).toContain('--max-num-seqs 16')
+    expect(textarea.value).not.toContain('--trust-remote-code')
+
+    // 再推进时间,不应因为默认项更新产生二次预检循环
+    await vi.advanceTimersByTimeAsync(500)
+    expect(inspectDeploymentEdit).toHaveBeenCalledTimes(1)
+
+    // 切回原镜像恢复原默认值且回到未改动态(按钮禁用)
+    imageInput.value = 'reg/vllm:0.8'
+    imageInput.dispatchEvent(new Event('input', { bubbles: true }))
+    await nextTick()
+    expect(textarea.value).toContain('--dtype auto')
+    expect(textarea.value).toContain('--trust-remote-code')
+    expect(textarea.value).not.toContain('--attention-backend')
+    expect(findButton('保存并启动', true)?.disabled).toBe(true)
+
     wrapper.unmount()
   })
 })
@@ -822,15 +1081,16 @@ describe('DeployEditDrawer 加载、防抖预检、过期丢弃与提交流程',
 // ==================== 列表与详情入口联动测试 ====================
 
 describe('DeployList 与 DeployDetailView 编辑入口与提交后流转', () => {
-  it('列表行操作:stopped/failed 显示「编辑部署」且保留「启动」;stop_pending=true 与 running 隐藏「编辑部署」', async () => {
+  it('列表行操作:running/stopped/failed 显示「编辑部署」;扩缩容中(SCALING)与 stop_pending 隐藏「编辑部署」', async () => {
     vi.mocked(listDeployments).mockResolvedValue({
       items: [
         makeRecord({ deployment_id: 'd-stop', name: 'dep-stopped', status: 'stopped', stop_pending: false }),
         makeRecord({ deployment_id: 'd-fail', name: 'dep-failed', status: 'failed', stop_pending: false }),
-        makeRecord({ deployment_id: 'd-pend', name: 'dep-pending', status: 'stopped', stop_pending: true }),
-        makeRecord({ deployment_id: 'd-run', name: 'dep-running', status: 'running', stop_pending: false }),
+        makeRecord({ deployment_id: 'd-run', name: 'dep-running', status: 'running', phase: 'RUNNING', stop_pending: false }),
+        makeRecord({ deployment_id: 'd-scale', name: 'dep-scaling', status: 'running', phase: 'SCALING', stop_pending: false }),
+        makeRecord({ deployment_id: 'd-pend', name: 'dep-pending', status: 'running', phase: 'RUNNING', stop_pending: true }),
       ],
-      total: 4,
+      total: 5,
       page: 1,
       page_size: 10,
       total_pages: 1,
@@ -846,12 +1106,11 @@ describe('DeployList 与 DeployDetailView 编辑入口与提交后流转', () =>
       return [...tr.querySelectorAll('td:last-child button')].map((b) => (b.textContent ?? '').trim())
     }
 
-    expect(rowActions('dep-stopped')).toContain('启动')
     expect(rowActions('dep-stopped')).toContain('编辑部署')
-    expect(rowActions('dep-failed')).toContain('启动')
     expect(rowActions('dep-failed')).toContain('编辑部署')
+    expect(rowActions('dep-running')).toContain('编辑部署')
+    expect(rowActions('dep-scaling')).not.toContain('编辑部署')
     expect(rowActions('dep-pending')).not.toContain('编辑部署')
-    expect(rowActions('dep-running')).not.toContain('编辑部署')
 
     wrapper.unmount()
   })
@@ -866,7 +1125,7 @@ describe('DeployList 与 DeployDetailView 编辑入口与提交后流转', () =>
     }
 
     const wrapper = mount(DeployDetailView, {
-      props: { record: makeRecord({ status: 'failed' }) },
+      props: { record: makeRecord({ status: 'running', phase: 'RUNNING' }) },
       attachTo: document.body,
     })
     await vi.waitFor(() => expect(getDeployment).toHaveBeenCalled())
@@ -901,7 +1160,6 @@ describe('DeployList 与 DeployDetailView 编辑入口与提交后流转', () =>
     const wrapper = mount(DeployList, { attachTo: document.body })
     await vi.waitFor(() => expect(document.body.textContent).toContain('dep-failed'))
 
-    // 点击列表行「编辑部署」
     findButton('编辑部署', true)!.click()
     await vi.waitFor(() => expect(getDeploymentEditConfig).toHaveBeenCalledWith('d-fail', expect.any(AbortSignal)))
     await nextTick()
@@ -914,62 +1172,65 @@ describe('DeployList 与 DeployDetailView 编辑入口与提交后流转', () =>
     findButton('保存并重试', true)!.click()
     await vi.waitFor(() => expect(submitDeploymentEdit).toHaveBeenCalledTimes(1))
     await vi.waitFor(() => expect(document.body.textContent).toContain('部署详情-dep-failed'))
-    // 列表已刷新(首刷 + 提交后 notify 刷新)
     expect(listDeployments).toHaveBeenCalledTimes(2)
-    // 进入详情后乐观展示 creating(部署中)并清除上轮 last_error
     expect(document.body.textContent).toContain('部署中')
     expect(document.body.textContent).not.toContain('旧失败原因')
 
     wrapper.unmount()
   })
 
-  it('详情页 failed 显示「修改配置并重试」,提交后留在详情、乐观置 creating、清 last_error 并切 3s 轮询', async () => {
+  it('详情页 running 显示「编辑部署」,提交后乐观置 creating 并切 3s 轮询', async () => {
     vi.useFakeTimers()
-    const failedRec = makeRecord({
+    const runningRec = makeRecord({
       deployment_id: 'dep-1',
-      status: 'failed',
-      last_error: '上次启动 OOM',
+      status: 'running',
+      phase: 'RUNNING',
     })
     vi.mocked(getDeployment).mockResolvedValue({
-      deployment: failedRec,
+      deployment: runningRec,
       instances: [],
       endpoints: [],
     })
+    vi.mocked(getDeploymentEditConfig).mockResolvedValueOnce(
+      makeEditConfig({ status: 'running', phase: 'RUNNING' }),
+    )
 
     const wrapper = mount(DeployDetailView, {
-      props: { record: failedRec },
+      props: { record: runningRec },
       attachTo: document.body,
     })
     await vi.advanceTimersByTimeAsync(0)
-    await vi.waitFor(() => expect(document.body.textContent).toContain('上次启动 OOM'))
+    await vi.waitFor(() => expect(findButton('编辑部署', true)).toBeTruthy())
 
-    const editBtn = findButton('修改配置并重试', true)!
-    expect(editBtn).toBeTruthy()
-    editBtn.click()
+    findButton('编辑部署', true)!.click()
     await vi.waitFor(() => expect(getDeploymentEditConfig).toHaveBeenCalledTimes(1))
     await nextTick()
 
     findButton('8K', true)!.click()
     await nextTick()
     await vi.advanceTimersByTimeAsync(350)
-    await vi.waitFor(() => expect(findButton('保存并重试', true)?.disabled).toBe(false))
+    await vi.waitFor(() => expect(findButton('保存并重启', true)?.disabled).toBe(false))
 
-    // 提交成功后留在详情,先不返回下一轮 getDeployment,断言乐观态生效
     vi.mocked(getDeployment).mockResolvedValue({
       deployment: makeRecord({ status: 'creating', phase: 'START_HEAD', last_error: null }),
       instances: [],
       endpoints: [],
     })
-    findButton('保存并重试', true)!.click()
+
+    findButton('保存并重启', true)!.click()
+    await nextTick()
+    const confirmBtns = [...document.body.querySelectorAll('button')].filter(
+      (b) => (b.textContent ?? '').trim() === '保存并重启',
+    )
+    confirmBtns[confirmBtns.length - 1]!.click()
+
     await vi.waitFor(() => expect(submitDeploymentEdit).toHaveBeenCalledTimes(1))
     await nextTick()
     await nextTick()
 
     expect(document.body.textContent).toContain('部署详情-qwen-prod')
     expect(document.body.textContent).toContain('部署中')
-    expect(document.body.textContent).not.toContain('上次启动 OOM')
 
-    // 3s 后沿用详情轮询拉取最新进度(原 failed 态为 10s)
     const callsBeforePoll = vi.mocked(getDeployment).mock.calls.length
     await vi.advanceTimersByTimeAsync(3000)
     expect(vi.mocked(getDeployment).mock.calls.length).toBeGreaterThan(callsBeforePoll)

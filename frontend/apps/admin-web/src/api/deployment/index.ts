@@ -202,10 +202,14 @@ export function inspectDeploymentEdit(
   })
 }
 
+/** 运行中部署保存并重启的客户端请求超时(毫秒):等待停止并在原设备重启,固定 120 秒 */
+export const EDIT_RESTART_RUNNING_TIMEOUT_MS = 120_000
+
 /**
  * 提交编辑部署并立即尝试重新部署(POST /api/v1/admin/model-deployments/{deployment_id}/edit):
- * 仅提交增量改动、原 version 与 force 标记;返回原 deployment_id 与 status=creating。
- * silentError:提交失败与版本冲突由编辑抽屉内联展示并保留草稿。
+ * 仅提交增量改动(或完整 command)、原 version、force 与可选 restart_running;
+ * 运行中重启请求超时设为 120 秒;返回原 deployment_id 与 status=creating。
+ * silentError:提交失败与版本冲突由编辑抽屉统一反馈并保留草稿。
  */
 export function submitDeploymentEdit(
   deploymentId: string,
@@ -215,6 +219,7 @@ export function submitDeploymentEdit(
     url: `/admin/model-deployments/${deploymentId}/edit`,
     method: 'POST',
     data,
+    ...(data.restart_running ? { timeout: EDIT_RESTART_RUNNING_TIMEOUT_MS } : {}),
     meta: { silentError: true },
   })
 }
