@@ -455,6 +455,57 @@ async def test_edit_form_displays_command_utilization_before_reservation(data, e
     assert inst.spec["vram_percent"] == 0.9
 
 
+@pytest.mark.parametrize(
+    ("engine", "gpu", "requested", "reserved", "mode"),
+    [
+        ("vllm", "A100", 0.98, 0.9, "command"),
+        ("vllm", "A100", 0.98, 0.9, "env"),
+        ("vllm", "A100", 1.0, 0.9, "field"),
+        ("sglang", "NVIDIA GB10", 0.85, 0.8, "field"),
+    ],
+)
+async def test_high_utilization_keeps_launch_value_and_caps_reservation(data, engine, gpu, requested, reserved, mode):
+    db, dep, model, inst, manager = data
+    dep.engine = engine
+    db.all(Gpu)[0].name = gpu
+    inst.spec.update(model_path="/models/demo", port=8000, target_gpu_model=gpu, target_driver_version="595")
+    if mode == "field":
+        edit = DeploymentEdit(version=3, gpu_memory_utilization=requested)
+    else:
+        inst.spec["vram_percent"] = reserved
+        command = f"vllm serve {{model_path}} --port {{port}} --gpu-memory-utilization {requested} --max-num-seqs 32"
+        dep.spec["command"] = command
+        if mode == "command":
+            edit = DeploymentEdit(version=3, command=command.replace("seqs 32", "seqs 64"))
+        else:
+            edit = DeploymentEdit(version=3, env={"LOG_LEVEL": "info"})
+
+    preview = (await api.inspect_edit(dep.deployment_id, edit, db))["data"]
+    assert not preview["warnings"]
+    assert any(str(reserved) in note for note in preview["advisories"])
+    assert preview["reserved_vram_gb"] == {"g1": pytest.approx(22 * reserved)}
+    await _submit(db, dep, edit)
+    assert inst.spec["vram_percent"] == reserved
+    assert db.all(DeploymentGpuAssignment)[0].gpu_memory_utilization == reserved
+    assert manager.ledger.get_reserved_for_deployment(dep.deployment_id) == preview["reserved_vram_gb"]
+    run = orchestrator.build_run_spec(dep, model, InstanceSpec.model_validate(inst.spec))
+    assert get_adapter(engine).raw_memory_utilization({"extra_args": run.args}) == requested
+    assert edit_form(dep, model, stamped_values=[reserved]).gpu_memory_utilization == requested
+
+
+async def test_omni_command_recalculates_reservation_without_changing_stage_limits(data):
+    db, dep, model, inst, manager = data
+    dep.engine, model.model_type = "vllm-omni", "image"
+    inst.spec.update(task="render", vram_percent=0.6)
+    command = "vllm serve {model_path} --omni --port {port} --gpu-memory-utilization 0.98"
+    change = DeploymentEdit(version=3, command=command)
+    preview = (await api.inspect_edit(dep.deployment_id, change, db))["data"]
+    assert preview["reserved_vram_gb"] == {"g1": pytest.approx(19.8)}
+    await _submit(db, dep, change)
+    assert dep.spec["command"] == command
+    assert manager.ledger.get_reserved_for_deployment(dep.deployment_id) == preview["reserved_vram_gb"]
+
+
 async def test_full_command_and_image_drive_preview_and_restart(data):
     db, dep, model, inst, manager = data
     inst.spec.update(model_path="/models/demo", served_model_name="model-31", port=8000)
@@ -575,7 +626,7 @@ async def test_edit_embedding_template_from_task_and_image_only_change(data):
     [
         {"image": "repo/invalid tag"},
         {"command": "vllm serve --port 8000"},
-        {"command": "vllm serve --port {port} --gpu-memory-utilization 1"},
+        {"command": "vllm serve --port {port} --gpu-memory-utilization 1.01"},
         {"command": "vllm serve --port {port}", "set_args": {"--max-num-seqs": "8"}},
     ],
 )

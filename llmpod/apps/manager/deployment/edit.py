@@ -292,8 +292,8 @@ def edit_form(
     kv = next((v for k, v in flags.items() if _flag(k) in adapter.kv_cache_dtype_flags), "")
     util = None
     if adapter.memory_utilization_flag and dep.engine != "vllm-omni":
-        # 自定义命令按原文下发，不能用账本封顶后的预留占比覆盖显式参数。
-        if config.command and not command_needs_shell(config.command):
+        # 完整命令和逐项参数都保留显式值，账本封顶只影响资源预留。
+        if not config.command or not command_needs_shell(config.command):
             util = parse_memory_utilization(tokens, adapter.memory_utilization_flag)
         if util is None:
             util = adapter.effective_memory_utilization(config.engine_params, stamped_values or [], config.command)
@@ -428,12 +428,8 @@ def edited_config(dep, model, edit: DeploymentEdit) -> DeploymentConfig:
             if value is not None:
                 additions.append(value)
     if edit.gpu_memory_utilization is not None:
-        if (
-            dep.engine == "vllm-omni"
-            or not util
-            or edit.gpu_memory_utilization > adapter.default_gpu_memory_utilization
-        ):
-            raise LLMPodValidationError("该引擎不支持此显存占比或超过平台上限")
+        if dep.engine == "vllm-omni" or not util:
+            raise LLMPodValidationError("该引擎不支持逐项修改显存占比")
         remove.add(util)
         additions += [util, str(edit.gpu_memory_utilization)]
 
@@ -441,9 +437,8 @@ def edited_config(dep, model, edit: DeploymentEdit) -> DeploymentConfig:
     if any(_flag(t) in {"--kv-cache-memory-bytes", "--cpu-offload-gb", "--kv-offloading-size"} for t in tokens):
         raise LLMPodValidationError("已有自定义缓存预算或卸载参数，无法可靠核算资源")
     if util and any(_flag(t) == util for t in tokens):
-        raw = adapter.raw_memory_utilization({"extra_args": tokens})
-        if raw is None or raw > adapter.default_gpu_memory_utilization:
-            raise LLMPodValidationError("请修正显存利用率后再部署")
+        if parse_memory_utilization(tokens, util) is None:
+            raise LLMPodValidationError(f"{util} 必须大于 0 且不超过 1")
     if config.command and patch_args:
         config.command = join_command(tokens)
         if command_needs_shell(config.command) or command_argv(config.command) != tokens:

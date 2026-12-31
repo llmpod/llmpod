@@ -490,7 +490,7 @@ async def get_edit_form(deployment_id: str, db: AsyncSession = Depends(get_db)):
 async def _prepare_edit(db, deployment_id, edit: DeploymentEdit, *, preview: bool):
     from llmpod.apps.manager.deployment.engine import get_adapter
     from llmpod.apps.manager.deployment.orchestrator import get_orchestrator
-    from llmpod.apps.manager.deployment.scheduler.gpu import GpuScheduler, card_reserve
+    from llmpod.apps.manager.deployment.scheduler.gpu import GpuScheduler, card_reserve, vram_utilization_for_card
 
     dep, model, rows = await _load_editable(db, deployment_id)
     if edit.version != (dep.version or 0):
@@ -516,8 +516,13 @@ async def _prepare_edit(db, deployment_id, edit: DeploymentEdit, *, preview: boo
         for card in gpu_pool:
             if card.uuid in own and card.used_vram_gb is not None:
                 card.used_vram_gb = max(0.0, card.used_vram_gb - own[card.uuid])
-    edited_utilization = edit.gpu_memory_utilization
-    if edit.command is not None and adapter.memory_utilization_flag and dep.engine != "vllm-omni":
+    # 启动参数保留用户原值，预检和重启都沿用新建部署的资源预留规则。
+    edited_utilization = None
+    raw = adapter.raw_memory_utilization(config.engine_params, config.command)
+    # Omni 按阶段配置显存，仅当命令显式指定预留比例时更新原实例的预留。
+    if edit.gpu_memory_utilization is not None or (
+        edit.command is not None and adapter.memory_utilization_flag and (dep.engine != "vllm-omni" or raw is not None)
+    ):
         edited_utilization = adapter.memory_utilization_from(config.engine_params, config.command)
     util = edited_utilization or adapter.effective_memory_utilization(
         config.engine_params, [i.vram_percent for i in instances], config.command
@@ -580,12 +585,12 @@ async def _prepare_edit(db, deployment_id, edit: DeploymentEdit, *, preview: boo
         if not config.command and edit.command is None:
             result.generated_command = generated
     max_used = {}
+    recommended_util = adapter.default_gpu_memory_utilization
     nodes = {n.node_id: n for n in await deployment_service.load_online_nodes(db, dep.cluster_id)} if instances else {}
     if any(i.assigned_node not in nodes for i in instances):
         raise Conflict("原节点已离线或不在当前集群，无法原地编辑")
     if pinned:
         pool = {g.uuid: g for g in gpu_pool}
-        raw = adapter.raw_memory_utilization(config.engine_params, config.command)
         scheduler = GpuScheduler(ledger)
         need = adapter.vram_per_gpu(model, config.topology, engine_params=params, kv_cache=config.kv_cache)
         by_copy = adapter.vram_per_gpu_by_copy(model, config.topology, engine_params=params, kv_cache=config.kv_cache)
@@ -594,8 +599,7 @@ async def _prepare_edit(db, deployment_id, edit: DeploymentEdit, *, preview: boo
             card = pool.get(uuid)
             if not card or card.node_id != inst.assigned_node or card.arch != (inst.gpu_arch or adapter.default_arch):
                 raise Conflict(f"原卡 {uuid} 已不可用，无法原地编辑")
-            if raw and raw > resource.vram_utilization_for(card.name, adapter.default_gpu_memory_utilization):
-                raise LLMPodValidationError(f"显存占比超过原卡 {uuid} 的平台上限")
+            recommended_util = min(recommended_util, vram_utilization_for_card(card))
             required = (by_copy or {}).get(str(inst.replica_idx or 0), need)
             result.required_vram_gb[uuid] = required
             result.reserved_vram_gb[uuid] = card_reserve(card, util)
@@ -616,6 +620,8 @@ async def _prepare_edit(db, deployment_id, edit: DeploymentEdit, *, preview: boo
         for node, amount in result.reserved_ram_gb.items():
             if amount > ledger.get_available_ram(node, nodes[node].memory_gb):
                 result.warnings.append(f"原节点 {node} 可用内存不足，需 {amount:.2f} GB")
+    if preview and (advisory := resource.vram_utilization_advisory(raw, recommended_util)):
+        result.advisories.append(advisory)
     if result.warnings and not (preview or edit.force):
         raise LLMPodValidationError(result.warnings[0])
     return config, result, max_used, edited_utilization

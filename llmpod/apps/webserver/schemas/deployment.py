@@ -182,3 +182,4 @@ class EditPreview(BaseModel):
     reserved_vram_gb: dict[str, float]
     reserved_ram_gb: dict[str, float]
     warnings: list[str]
+    advisories: list[str] = Field(default_factory=list, description="仅供提示的风险，无需强制提交")

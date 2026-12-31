@@ -54,10 +54,17 @@ PREFERENCES: tuple[str, ...] = (PREF_AUTO, *SCENARIOS)
 
 
 def vram_utilization_for(name: str | None, default_util: float) -> float:
-    """这张卡的显存占比上限：统一内存卡 0.8，其余用调用方的默认值（独显 0.9）。"""
+    """这张卡的显存预留上限：统一内存卡 0.8，其余用调用方的默认值（独显 0.9）。"""
     if is_unified_memory_gpu(name):
         return UNIFIED_MEMORY_UTILIZATION
     return default_util
+
+
+def vram_utilization_advisory(requested: float | None, recommended: float) -> str | None:
+    """超过建议值仅提示风险，仍按用户指定的占比启动。"""
+    if requested is None or requested <= recommended:
+        return None
+    return f"显存占比 {requested:g} 超过建议值 {recommended:g}，可能因显存不足而启动失败。"
 
 
 def clamp_vram_utilization(util: float | None, name: str | None) -> float | None:

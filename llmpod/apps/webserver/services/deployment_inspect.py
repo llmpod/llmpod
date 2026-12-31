@@ -300,9 +300,7 @@ def _prepare_baseline(c: InspectState) -> None:
     adapter = get_adapter(engine)
     c.adapter = adapter
     sync_command_context(c.request, engine)
-    # 生效显存占比：**只用于回显**「启动命令长什么样」（用户自己填的 flag 属于他的输入，
-    # 照旧出现在预览里）。inspect 的一切判定都按平台默认口径算——一张卡只推荐一个部署，
-    # 不看用户覆盖：改显存占比是「我知道要共享这张卡」的显式表达，只在 create 落账本时生效。
+    # 资源计算使用预留占比。启动命令预览单独读取用户显式参数。
     c.util = adapter.memory_utilization_from(c.request.engine_params, c.request.command)
     # 生效 KV 精度档（字节数）与模型架构形状：KV 估算的唯一定义处，贯穿推荐/预检/逐卡/推导
     c.kv_dtype_bytes = adapter.kv_cache_dtype_bytes_from(resource_params(c.request))
@@ -1104,12 +1102,7 @@ def _resolve_target_arch(c: InspectState) -> None:
 
 
 def _preview_util_target(c: InspectState) -> str | None:
-    """预览命令的显存占比封顶用什么卡名判（目标卡未定时兜底）。
-
-    目标卡已定（手选/调度已收敛）→ 用它；未定（auto 预览/镜像解析失败）→ 集群内有
-    统一内存卡就取**命中的真实卡名**（宁可预览 0.8，不显示实际部署必然被压回的
-    0.9——assign 期对真实落到的卡做同一封顶，预览命令与实际命令才会一致）。
-    """
+    """按目标卡选取默认显存占比和建议值，未定时优先参考统一内存卡。"""
     if c.target_gpu_model:
         return c.target_gpu_model
     for cg in c.cluster_gpus:
@@ -1126,14 +1119,15 @@ def _dry_run_resolve(c: InspectState) -> None:
     """
     if not (c.request.engine and c.request.topology):
         return
+    requested_util = c.adapter.raw_memory_utilization(c.request.engine_params, c.request.command)
     if not c.preview_variants:
-        _resolve_one_preview(c)
+        _resolve_one_preview(c, requested_util)
         return
 
     # 多构建仍逐个校验启动参数和自定义命令，只省略无法跨实例共享的预览。
     for name, driver in c.preview_variants:
         variant = replace(c, target_gpu_model=name, target_driver=driver, issues=[], warnings=[])
-        _resolve_one_preview(variant)
+        _resolve_one_preview(variant, requested_util)
         for issue in variant.issues:
             if issue not in c.issues:
                 c.fail(issue)
@@ -1145,17 +1139,21 @@ def _dry_run_resolve(c: InspectState) -> None:
         image=c.request.image,
         command=c.request.command,
         env=dict((c.request.engine_params or {}).get("env") or {}),
-        gpu_memory_utilization=c.util,
+        gpu_memory_utilization=requested_util or c.util,
     )
 
 
-def _resolve_one_preview(c: InspectState) -> None:
+def _resolve_one_preview(c: InspectState, requested_util: float | None) -> None:
     request, adapter, topo = c.request, c.adapter, c.topo
     # 占位 InstanceSpec：不落库、不调度，仅供 assemble_args/assemble_env 三层合并
     unit_nnodes = topo.nnodes_values()
     multi_node = any(nnodes > 1 for nnodes in unit_nnodes)
 
     preview_target = _preview_util_target(c)
+    recommended = resource.vram_utilization_for(preview_target, adapter.default_gpu_memory_utilization)
+    preview_util = requested_util or resource.clamp_vram_utilization(c.util, preview_target)
+    if advisory := resource.vram_utilization_advisory(requested_util, recommended):
+        c.warn(advisory)
     if adapter.memory_reservation_hint:
         c.warn(adapter.memory_reservation_hint)
     # 层数回显：只在两端（0=纯 CPU / 999=全量上卡），与编排器取解同口径
@@ -1177,7 +1175,7 @@ def _resolve_one_preview(c: InspectState) -> None:
         node_rank=0,
         master_addr="<master-addr>" if multi_node else None,
         master_port=adapter.default_master_port if multi_node else None,
-        vram_percent=resource.clamp_vram_utilization(c.util, preview_target),
+        vram_percent=preview_util,
         target_gpu_model=c.target_gpu_model,
         target_driver_version=c.target_driver,
         **lane_fields,
@@ -1215,7 +1213,10 @@ def _resolve_one_preview(c: InspectState) -> None:
     assembly_failed = False
     try:
         params = request.engine_params
-        if not request.command:
+        if request.command:
+            # 完整命令优先，旧 extra_args 不能在预览时覆盖命令中的显存占比。
+            params = {**params, "extra_args": []}
+        else:
             params = adapter.initial_engine_params(c.model.model_type, params)
         final_args = adapter.assemble_args(inst, topo, entry, params)
     except LLMPodValidationError as e:
@@ -1255,14 +1256,13 @@ def _resolve_one_preview(c: InspectState) -> None:
     # 定稿的 SOCKET_IFNAME、随健康检查联动的 VLLM_ENGINE_READY_TIMEOUT_S 等）会被
     # 固化成快照，跨环境部署时网卡名对不上直接把引擎打崩（gloo 找不到 eth0）。
     user_env = dict((request.engine_params or {}).get("env") or {})
-    # 回显的生效占比与预览命令同一封顶口径（见 _preview_util_target）
     c.resolved = ResolvedSpec(
         image=image_ref,
         args=final_args,
         command=command_template,
         env=user_env,
         protected_overlap=overlap,
-        gpu_memory_utilization=resource.clamp_vram_utilization(c.util, preview_target),
+        gpu_memory_utilization=preview_util,
     )
     if multi_node:
         c.warn("多机 rendezvous 参数（--master-addr/--node-rank/--master-port）为占位值，部署期按实际调度节点定稿")

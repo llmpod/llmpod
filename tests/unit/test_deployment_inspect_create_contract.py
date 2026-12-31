@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import pytest
 
+from llmpod.apps.manager.deployment.engine import get_adapter
 from llmpod.apps.manager.deployment.schemas import GpuCandidate, GpuSelector, InstanceSpec, Topology
 from llmpod.apps.manager.deployment.scheduler.gpu import GpuScheduler
 from llmpod.apps.manager.deployment.resource_ledger import ResourceLedger
@@ -41,7 +42,7 @@ FIRST_SLICE = 24.0
 _MODEL = Model(id=1, name="demo", model_type="llm", size_gb=14.5, format="safetensors")
 
 
-def _seed_cluster(session, uuids=("g1",)):
+def _seed_cluster(session, uuids=("g1",), *, gpu_name="A100"):
     """n1 上的 48GB 在线 nvidia 卡（每卡可用 = 48，心跳未上报）。"""
     session.preload(_MODEL)
     session.preload(Node(id="n1", hostname="node1", ip="10.0.0.1", cluster_id=1, status="online", memory_gb=64.0))
@@ -52,7 +53,7 @@ def _seed_cluster(session, uuids=("g1",)):
                 uuid=uuid,
                 node_id="n1",
                 index=i,
-                name="A100",
+                name=gpu_name,
                 arch="nvidia",
                 driver_version="595.84",
                 total_vram_gb=48.0,
@@ -138,6 +139,35 @@ class TestGreenPathAgreement:
         )
         assert assignments[0].gpu_uuids == ["g1"]
         assert assignments[0].allocated == {"g1": pytest.approx(FIRST_SLICE)}
+
+    @pytest.mark.parametrize("command", [True, False])
+    @pytest.mark.parametrize(("name", "reserved"), [("A100", 0.9), ("NVIDIA GB10", 0.8)])
+    async def test_high_utilization_is_advisory_and_preserved(self, command, name, reserved):
+        s = FakeSession()
+        _seed_cluster(s, gpu_name=name)
+        flag = "--gpu-memory-utilization"
+        cmd = f"vllm serve {{model_path}} --port {{port}} {flag}=0.98" if command else None
+        # 同时收到旧参数时，预览与实际启动都以完整命令为准。
+        params = {"extra_args": [flag, "0.5" if command else "0.98"]}
+        resp = await _inspect(s, command=cmd, engine_params=params)
+        assert resp.deployable
+        assert any(str(reserved) in msg and "0.98" in msg for msg in resp.warnings)
+        assert resp.resolved.gpu_memory_utilization == 0.98
+        adapter = get_adapter("vllm")
+        assert adapter.raw_memory_utilization({}, resp.resolved.command) == 0.98
+        assert adapter.raw_memory_utilization({"extra_args": resp.resolved.args}) == 0.98
+
+        pool = _pool()
+        pool[0].name = name
+        assignments = await _scheduler().assign(
+            "dep-x",
+            [InstanceSpec(instance_id="i1", tp=1)],
+            pool,
+            NEED,
+            arch="nvidia",
+            vram_percent=adapter.memory_utilization_from(params, cmd),
+        )
+        assert assignments[0].allocated == {"g1": pytest.approx(48 * reserved)}
 
     async def test_two_free_cards_replicas_agree(self):
         """replicas=2 双卡：inspect 逐份推荐与 create 逐实例调度同集。"""
