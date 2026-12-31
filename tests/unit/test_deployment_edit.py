@@ -436,6 +436,25 @@ def test_legacy_command_drives_display_and_estimate(data):
     assert "--kv-cache-dtype" not in next_config.command
 
 
+@pytest.mark.parametrize(
+    ("engine", "command", "expected"),
+    [
+        ("vllm", "vllm serve {model_path} --port {port} --gpu-memory-utilization 0.98", 0.98),
+        ("sglang", "python -m sglang.launch_server --port {port} --mem-fraction-static=0.6", 0.6),
+        ("vllm", "vllm serve {model_path} --port {port}", 0.9),
+    ],
+)
+async def test_edit_form_displays_command_utilization_before_reservation(data, engine, command, expected):
+    db, dep, _, inst, _ = data
+    dep.engine = engine
+    dep.spec["command"] = command
+    inst.spec["vram_percent"] = 0.9
+    form = (await api.get_edit_form(dep.deployment_id, db))["data"]
+    assert form["command_override"] and form["command"] == command
+    assert form["gpu_memory_utilization"] == expected
+    assert inst.spec["vram_percent"] == 0.9
+
+
 async def test_full_command_and_image_drive_preview_and_restart(data):
     db, dep, model, inst, manager = data
     inst.spec.update(model_path="/models/demo", served_model_name="model-31", port=8000)

@@ -13,7 +13,7 @@ from llmpod.apps.manager.deployment.command import (
     render_command_template,
 )
 from llmpod.apps.manager.deployment.engine import get_adapter
-from llmpod.apps.manager.deployment.engine.base import ParamSuggestion, StartArgs
+from llmpod.apps.manager.deployment.engine.base import ParamSuggestion, StartArgs, parse_memory_utilization
 from llmpod.apps.manager.deployment.image_catalog import resolve_instance_image
 from llmpod.apps.manager.deployment.schemas import DeploymentConfig, InstanceSpec
 from llmpod.apps.manager.deployment.task_ops import instance_start_key
@@ -292,7 +292,11 @@ def edit_form(
     kv = next((v for k, v in flags.items() if _flag(k) in adapter.kv_cache_dtype_flags), "")
     util = None
     if adapter.memory_utilization_flag and dep.engine != "vllm-omni":
-        util = adapter.effective_memory_utilization(config.engine_params, stamped_values or [], config.command)
+        # 自定义命令按原文下发，不能用账本封顶后的预留占比覆盖显式参数。
+        if config.command and not command_needs_shell(config.command):
+            util = parse_memory_utilization(tokens, adapter.memory_utilization_flag)
+        if util is None:
+            util = adapter.effective_memory_utilization(config.engine_params, stamped_values or [], config.command)
     util_flag = adapter.memory_utilization_flag if util is not None else None
     dedicated = {util_flag}
     if supports:
