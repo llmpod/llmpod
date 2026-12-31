@@ -4,9 +4,12 @@ import type {
   DeploymentEditConfigOut,
   DeploymentEditInspectPayload,
   DeploymentEditSubmitOut,
+  DeploymentInstance,
+  DeploymentReplica,
   DeploymentStatus,
   ModelDeploymentOut,
 } from '@/api/deployment'
+import type { ImageEntryOut } from '@/api/inference-image'
 import {
   commandPlaceholderIssues,
   entryPrefix,
@@ -231,7 +234,8 @@ export function canEditDeploymentPermission(
 /**
  * 判断部署是否提供编辑入口:
  * - 允许状态:running / stopped / failed;
- * - 禁止状态:启动(creating)、停止/删除(deleting/stopping)、扩缩容中(phase=SCALING)、停止中(phase=STOPPING)或 stop_pending=true;
+ * - 禁止状态:启动中(creating)、删除中(deleting)、stop_pending=true;
+ * - SCALING / STOPPING 阶段拦截仅针对运行中的部署(已停止/失败终态后端可能保留历史 STOPPING 阶段值);
  * - 且须具备平台部署读+写权限。
  */
 export function isDeploymentEditable(
@@ -240,8 +244,10 @@ export function isDeploymentEditable(
 ): boolean {
   if (!record) return false
   if (record.stop_pending === true) return false
-  if (record.phase === 'SCALING' || record.phase === 'STOPPING') return false
   if (record.status !== 'running' && record.status !== 'stopped' && record.status !== 'failed') {
+    return false
+  }
+  if (record.status === 'running' && (record.phase === 'SCALING' || record.phase === 'STOPPING')) {
     return false
   }
   return canEditDeploymentPermission(userInfo)
@@ -277,6 +283,96 @@ export function isProtectedEnvName(name: string): boolean {
 /** 镜像名是否允许编辑(后端未返回 image_editable 时默认可编辑,显式 false 时锁定) */
 export function isImageEditable(config: DeploymentEditConfigOut | null | undefined): boolean {
   return config?.image_editable !== false
+}
+
+/** 镜像名回填上下文 */
+export interface ResolveEditImageInput {
+  config: Pick<DeploymentEditConfigOut, 'image' | 'engine'>
+  record?: Pick<ModelDeploymentOut, 'engine' | 'spec'> | null
+  instances?: Array<Pick<DeploymentInstance, 'spec'>> | null
+  replicas?: Array<Pick<DeploymentReplica, 'engines'>> | null
+  imageEntries?: ImageEntryOut[] | null
+}
+
+/** 尝试从部署配置或副本层提取明确且唯一的硬件架构(多架构异构部署返回 null) */
+function inferSingleDeployArch(
+  spec: ModelDeploymentOut['spec'] | null | undefined,
+  replicas: Array<Pick<DeploymentReplica, 'engines'>> | null | undefined,
+): string | null {
+  if (
+    spec?.offload_preference === 'cpu_only' ||
+    (spec?.allow_cpu && !spec?.gpu_selector?.gpu_uuids?.length)
+  ) {
+    return 'cpu'
+  }
+  const archs = new Set<string>()
+  for (const replica of replicas ?? []) {
+    for (const eng of replica.engines ?? []) {
+      const arch = eng.gpu_arch?.trim().toLowerCase()
+      if (arch) archs.add(arch)
+    }
+  }
+  return archs.size === 1 ? [...archs][0]! : null
+}
+
+/**
+ * 编辑部署镜像名 4 级回填(结果同时作为表单初始值与变更比较基准):
+ * 1. 编辑接口返回的完整镜像名(config.image);
+ * 2. 实例的 spec.resolved_image(所有已解析实例须一致,异构多镜像时不以首实例覆盖其余实例);
+ * 3. 部署配置的 spec.image;
+ * 4. 根据 spec.image_tag 从对应引擎镜像目录反查完整镜像名:
+ *    存在多个不同镜像名的硬件变体时,仅在明确单一架构下镜像唯一时回填,绝不盲选第一个候选镜像。
+ */
+export function resolveEditImage(input: ResolveEditImageInput): string | null {
+  // 1. 编辑接口返回的完整镜像名
+  const fromEdit = input.config.image?.trim()
+  if (fromEdit) return fromEdit
+
+  // 2. 实例的 spec.resolved_image
+  const resolvedImages = new Set<string>()
+  for (const inst of input.instances ?? []) {
+    const img = inst?.spec?.resolved_image?.trim()
+    if (img) resolvedImages.add(img)
+  }
+  if (resolvedImages.size === 1) {
+    return [...resolvedImages][0]!
+  }
+
+  // 3. 部署配置的 spec.image
+  const fromSpec = input.record?.spec?.image?.trim()
+  if (fromSpec) return fromSpec
+
+  // 4. 根据 spec.image_tag 从对应引擎镜像目录反查
+  const tag = input.record?.spec?.image_tag?.trim()
+  if (!tag) return null
+  const entries = input.imageEntries ?? []
+  if (!entries.length) return null
+
+  const targetEngine = (input.config.engine ?? input.record?.engine ?? '').trim().toLowerCase()
+  const matched = entries.filter((entry) => {
+    if (entry.engine_version !== tag) return false
+    if (!entry.image?.trim()) return false
+    if (targetEngine && entry.engine && entry.engine.trim().toLowerCase() !== targetEngine) {
+      return false
+    }
+    return true
+  })
+  if (!matched.length) return null
+
+  const uniqueAll = new Set(matched.map((entry) => entry.image.trim()))
+  if (uniqueAll.size === 1) return [...uniqueAll][0]!
+
+  // 多硬件变体保护:仅当能按唯一架构消歧且该架构下镜像唯一时回填,避免盲选第一个候选
+  const knownArch = inferSingleDeployArch(input.record?.spec, input.replicas)
+  if (knownArch) {
+    const archMatched = matched.filter(
+      (entry) => entry.arch.trim().toLowerCase() === knownArch,
+    )
+    const uniqueByArch = new Set(archMatched.map((entry) => entry.image.trim()))
+    if (uniqueByArch.size === 1) return [...uniqueByArch][0]!
+  }
+
+  return null
 }
 
 /** 显存占比是否可编辑(GET /edit 返回有限数值时在启动参数中建行,null 不另建行) */

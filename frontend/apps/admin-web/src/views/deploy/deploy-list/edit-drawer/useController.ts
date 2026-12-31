@@ -10,6 +10,8 @@ import {
   type DeploymentEditInspectOut,
   type DeploymentEditInspectPayload,
   type DeploymentEditSubmitOut,
+  type DeploymentInstance,
+  type DeploymentReplica,
   type ModelDeploymentOut,
 } from '@/api/deployment'
 import { useAuthStore } from '@/store/auth'
@@ -46,6 +48,7 @@ import {
   isVersionConflictError,
   MAX_MODEL_LEN_PRESETS,
   nextEditRowId,
+  resolveEditImage,
   restoreOriginalCommand,
   restoreOriginalImageDefaults,
   syncCommandFromFormPatch,
@@ -65,6 +68,10 @@ export type ConfirmDialogMode = 'none' | 'restart' | 'force' | 'force_restart'
 export interface EditDrawerProps {
   show: boolean
   record: DeployRecord | null
+  /** 详情视图已加载的实例列表(可选,用于镜像名第 2 级 spec.resolved_image 回填) */
+  instances?: DeploymentInstance[]
+  /** 详情视图已加载的副本层(可选,用于多硬件变体镜像目录反查时的单架构消歧) */
+  replicas?: DeploymentReplica[]
 }
 
 export interface EditDrawerCallbacks {
@@ -84,7 +91,7 @@ const SYNC_ARG_NAME_REGEX = /^--?[a-zA-Z0-9][a-zA-Z0-9_.-]*$/
 export function useEditController(props: EditDrawerProps, callbacks: EditDrawerCallbacks) {
   const activePinia = getActivePinia()
   const authStore = activePinia ? useAuthStore(activePinia) : null
-  const { notify } = useListStore()
+  const { notify, imageEntriesOf } = useListStore()
 
   const baseline = shallowRef<DeploymentEditConfigOut | null>(null)
   /** 运行中提交报错后通过 getDeployment 核对到的最新状态快照,优先覆盖界面状态展示 */
@@ -326,8 +333,56 @@ export function useEditController(props: EditDrawerProps, callbacks: EditDrawerC
     try {
       const config = await getDeploymentEditConfig(deploymentId, controller.signal)
       if (seq !== loadSeq || controller.signal.aborted) return
-      baseline.value = config
-      draft.value = createEditDraft(config, config.engine ?? props.record?.engine)
+
+      // 当编辑接口未返回完整镜像名时,按 实例 resolved_image → 部署 spec.image → 镜像目录(image_tag) 逐级回填,
+      // 回填结果同时作为表单初始值与变更比较基准(未修改时不提交 image 字段)
+      let effectiveConfig = config
+      if (!config.image?.trim()) {
+        const effectiveEngine = config.engine ?? props.record?.engine
+        let instances = props.instances
+        let replicas = props.replicas
+        let recordForImage = props.record
+
+        if (instances === undefined) {
+          const detail = await getDeployment(deploymentId, {
+            signal: controller.signal,
+            silentError: true,
+          }).catch(() => null)
+          if (seq !== loadSeq || controller.signal.aborted) return
+          if (detail) {
+            instances = detail.instances
+            replicas = detail.replicas
+            recordForImage = detail.deployment ?? recordForImage
+          }
+        }
+
+        let fallbackImage = resolveEditImage({
+          config,
+          record: recordForImage,
+          instances,
+          replicas,
+        })
+        if (!fallbackImage && recordForImage?.spec?.image_tag?.trim() && effectiveEngine) {
+          const entries = await imageEntriesOf(effectiveEngine)
+          if (seq !== loadSeq || controller.signal.aborted) return
+          fallbackImage = resolveEditImage({
+            config,
+            record: recordForImage,
+            instances,
+            replicas,
+            imageEntries: entries,
+          })
+        }
+        if (fallbackImage) {
+          effectiveConfig = { ...config, image: fallbackImage }
+        }
+      }
+
+      baseline.value = effectiveConfig
+      draft.value = createEditDraft(
+        effectiveConfig,
+        effectiveConfig.engine ?? props.record?.engine,
+      )
     } catch (error) {
       if (seq !== loadSeq || controller.signal.aborted || isCanceledError(error)) return
       baseline.value = null

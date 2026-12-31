@@ -225,8 +225,10 @@ export function useController(record: DeployRecord, onExit: () => void) {
     scheduleNext()
   }
 
-  /** 实例列表(日志区「容器 stdout」Tab 选项来源;轮询随详情刷新) */
+  /** 实例列表(日志区「容器 stdout」Tab 与编辑抽屉镜像回填来源;轮询随详情刷新) */
   const instances = computed(() => detail.value?.instances ?? [])
+  /** 副本层信息(透传编辑抽屉用于镜像目录多变体架构消歧) */
+  const replicas = computed(() => detail.value?.replicas)
 
   /**
    * 实际使用镜像(详情面板「镜像」行):
@@ -507,6 +509,7 @@ export function useController(record: DeployRecord, onExit: () => void) {
     openEditDrawer,
     onEditSubmitted,
     instances,
+    replicas,
     nodes,
     edges,
     initialLoading,

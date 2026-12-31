@@ -83,8 +83,16 @@ export function listDeployments(
 }
 
 /** 部署详情(GET /api/v1/admin/model-deployments/{deployment_id}):deployment + instances + endpoint */
-export function getDeployment(deploymentId: string): Promise<DeploymentDetailOut> {
-  return request({ url: `/admin/model-deployments/${deploymentId}`, method: 'GET' })
+export function getDeployment(
+  deploymentId: string,
+  options?: { signal?: AbortSignal; silentError?: boolean },
+): Promise<DeploymentDetailOut> {
+  return request({
+    url: `/admin/model-deployments/${deploymentId}`,
+    method: 'GET',
+    ...(options?.signal ? { signal: options.signal } : {}),
+    ...(options?.silentError ? { meta: { silentError: true } } : {}),
+  })
 }
 
 /** 实例启动命令(GET /admin/model-deployments/{id}/instances/{iid}/command):该容器实际下发的完整 docker run */

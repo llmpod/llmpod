@@ -58,6 +58,8 @@ const {
   editDrawerShow,
   openEditDrawer,
   onEditSubmitted,
+  instances,
+  replicas,
   nodes,
   edges,
   initialLoading,
@@ -306,6 +308,8 @@ const endpointHealth = computed(() =>
     <DeployEditDrawer
       v-model:show="editDrawerShow"
       :record="deployment"
+      :instances="instances"
+      :replicas="replicas"
       @submitted="onEditSubmitted"
     />
   </div>

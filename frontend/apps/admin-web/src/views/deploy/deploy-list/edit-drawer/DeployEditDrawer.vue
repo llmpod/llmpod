@@ -5,13 +5,19 @@ import {
   TrashOutline,
   WarningOutline,
 } from '@vicons/ionicons5'
-import type { DeploymentEditSubmitOut } from '@/api/deployment'
+import type {
+  DeploymentEditSubmitOut,
+  DeploymentInstance,
+  DeploymentReplica,
+} from '@/api/deployment'
 import { deployStatusMap, type DeployRecord } from '../useStore'
 import { useEditController } from './useController'
 
 const props = defineProps<{
   show: boolean
   record: DeployRecord | null
+  instances?: DeploymentInstance[]
+  replicas?: DeploymentReplica[]
 }>()
 
 const emit = defineEmits<{

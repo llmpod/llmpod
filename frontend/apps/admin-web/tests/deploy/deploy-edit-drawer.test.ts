@@ -102,6 +102,7 @@ import {
   nextEditRowId,
   PERM_DEPLOYMENT_READ,
   PERM_DEPLOYMENT_UPDATE,
+  resolveEditImage,
   restoreOriginalCommand,
   restoreOriginalImageDefaults,
   syncContextToCommand,
@@ -284,15 +285,20 @@ describe('editDeployment 权限、入口文案与状态矩阵', () => {
     ).toBe(true)
   })
 
-  it('可编辑性:开放 running/stopped/failed;禁止 creating/deleting/扩缩容中(SCALING)/停止中(STOPPING)/stop_pending', () => {
+  it('可编辑性:开放 running/stopped/failed;SCALING/STOPPING 仅拦截 running 态;保留 stop_pending 拦截', () => {
     expect(isDeploymentEditable({ status: 'running', phase: 'RUNNING', stop_pending: false })).toBe(true)
     expect(isDeploymentEditable({ status: 'stopped', phase: 'STOPPED', stop_pending: false })).toBe(true)
     expect(isDeploymentEditable({ status: 'failed', phase: 'FAILED', stop_pending: false })).toBe(true)
+    // 后端在停止完成后可能保留 phase=STOPPING(或历史 SCALING),已停止/失败态仍应开放编辑入口
+    expect(isDeploymentEditable({ status: 'stopped', phase: 'STOPPING', stop_pending: false })).toBe(true)
+    expect(isDeploymentEditable({ status: 'failed', phase: 'STOPPING', stop_pending: false })).toBe(true)
+    expect(isDeploymentEditable({ status: 'stopped', phase: 'SCALING', stop_pending: false })).toBe(true)
 
     expect(isDeploymentEditable({ status: 'running', phase: 'SCALING', stop_pending: false })).toBe(false)
     expect(isDeploymentEditable({ status: 'running', phase: 'STOPPING', stop_pending: false })).toBe(false)
     expect(isDeploymentEditable({ status: 'running', stop_pending: true })).toBe(false)
-    expect(isDeploymentEditable({ status: 'stopped', stop_pending: true })).toBe(false)
+    expect(isDeploymentEditable({ status: 'stopped', phase: 'STOPPING', stop_pending: true })).toBe(false)
+    expect(isDeploymentEditable({ status: 'failed', phase: 'STOPPING', stop_pending: true })).toBe(false)
     expect(isDeploymentEditable({ status: 'creating', stop_pending: false })).toBe(false)
     expect(isDeploymentEditable({ status: 'deleting', stop_pending: false })).toBe(false)
   })
@@ -359,6 +365,151 @@ describe('editDeployment 镜像名、四类启动参数行与增量 diff', () =>
     const lockedDraft = createEditDraft(lockedBase, 'vllm')
     lockedDraft.image = 'other.io/b/vllm:2.0'
     expect(evaluateEditDraft(lockedBase, lockedDraft, 'vllm').hasChanges).toBe(false)
+  })
+
+  it('resolveEditImage 四级回填优先级及多硬件变体不盲选首个候选', () => {
+    const entries = [
+      {
+        id: 'vllm-single',
+        engine: 'vllm',
+        arch: 'nvidia',
+        gpu_model: ['*'],
+        driver: '>=550',
+        engine_version: '0.9.5',
+        image: 'reg.example.invalid/vllm:0.9.5',
+        default: true,
+        notes: '',
+      },
+      {
+        id: 'vllm-nv',
+        engine: 'vllm',
+        arch: 'nvidia',
+        gpu_model: ['*'],
+        driver: '>=550',
+        engine_version: '0.10.0',
+        image: 'reg.example.invalid/vllm-cuda:0.10.0',
+        default: true,
+        notes: '',
+      },
+      {
+        id: 'vllm-cann',
+        engine: 'vllm',
+        arch: 'cann',
+        gpu_model: ['*910B*'],
+        driver: null,
+        engine_version: '0.10.0',
+        image: 'reg.example.invalid/vllm-ascend:0.10.0',
+        default: false,
+        notes: '',
+      },
+      {
+        id: 'vllm-nv-old',
+        engine: 'vllm',
+        arch: 'nvidia',
+        gpu_model: ['*A100*'],
+        driver: '>=530,<570',
+        engine_version: '0.11.0',
+        image: 'reg.example.invalid/vllm-cuda121:0.11.0',
+        default: false,
+        notes: '',
+      },
+      {
+        id: 'vllm-nv-new',
+        engine: 'vllm',
+        arch: 'nvidia',
+        gpu_model: ['*H100*'],
+        driver: '>=570',
+        engine_version: '0.11.0',
+        image: 'reg.example.invalid/vllm-cuda128:0.11.0',
+        default: true,
+        notes: '',
+      },
+    ]
+
+    // 优先级 1: 编辑接口返回的完整镜像名最优先
+    expect(
+      resolveEditImage({
+        config: { image: 'reg/from-edit:1', engine: 'vllm' },
+        record: makeRecord({ spec: { image: 'reg/from-spec:3', image_tag: '0.9.5' } as never }),
+        instances: [{ spec: { resolved_image: 'reg/from-inst:2' } }],
+        imageEntries: entries,
+      }),
+    ).toBe('reg/from-edit:1')
+
+    // 优先级 2: 实例 spec.resolved_image 优先于部署 spec.image
+    expect(
+      resolveEditImage({
+        config: { image: null, engine: 'vllm' },
+        record: makeRecord({ spec: { image: 'reg/from-spec:3', image_tag: '0.9.5' } as never }),
+        instances: [{ spec: { resolved_image: 'reg/from-inst:2' } }],
+        imageEntries: entries,
+      }),
+    ).toBe('reg/from-inst:2')
+
+    // 异构多实例 resolved_image 不一致时不强取第一个实例,回落到后续优先级
+    expect(
+      resolveEditImage({
+        config: { image: null, engine: 'vllm' },
+        record: makeRecord({ spec: { image: 'reg/from-spec:3', image_tag: '0.9.5' } as never }),
+        instances: [
+          { spec: { resolved_image: 'reg/vllm-cuda:1' } },
+          { spec: { resolved_image: 'reg/vllm-ascend:1' } },
+        ],
+        imageEntries: entries,
+      }),
+    ).toBe('reg/from-spec:3')
+
+    // 优先级 3: 部署配置 spec.image 优先于目录 image_tag 反查
+    expect(
+      resolveEditImage({
+        config: { image: '', engine: 'vllm' },
+        record: makeRecord({ spec: { image: 'reg/from-spec:3', image_tag: '0.9.5' } as never }),
+        instances: [],
+        imageEntries: entries,
+      }),
+    ).toBe('reg/from-spec:3')
+
+    // 优先级 4(单变体): 按 spec.image_tag 唯一匹配引擎镜像目录
+    expect(
+      resolveEditImage({
+        config: { image: null, engine: 'vllm' },
+        record: makeRecord({ spec: { image: null, image_tag: '0.9.5' } as never }),
+        instances: [],
+        imageEntries: entries,
+      }),
+    ).toBe('reg.example.invalid/vllm:0.9.5')
+
+    // 优先级 4(多硬件变体且无单一架构上下文): 避免盲选第一个候选,返回 null
+    expect(
+      resolveEditImage({
+        config: { image: null, engine: 'vllm' },
+        record: makeRecord({ spec: { image: null, image_tag: '0.10.0' } as never }),
+        instances: [],
+        imageEntries: entries,
+      }),
+    ).toBeNull()
+
+    // 多硬件变体存在明确单一架构(replicas.engines[].gpu_arch)且该架构下镜像唯一 → 可精确消歧
+    expect(
+      resolveEditImage({
+        config: { image: null, engine: 'vllm' },
+        record: makeRecord({ spec: { image: null, image_tag: '0.10.0' } as never }),
+        instances: [],
+        replicas: [{ engines: [{ gpu_arch: 'cann' } as never] }],
+        imageEntries: entries,
+      }),
+    ).toBe('reg.example.invalid/vllm-ascend:0.10.0')
+
+    // 同架构下仍有多个不同镜像变体(如不同 GPU 型号/驱动) → 依然不盲选第一个,返回 null
+    expect(
+      resolveEditImage({
+        config: { image: null, engine: 'vllm' },
+        record: makeRecord({ spec: { image: null, image_tag: '0.11.0' } as never }),
+        instances: [],
+        replicas: [{ engines: [{ gpu_arch: 'nvidia' } as never] }],
+        imageEntries: entries,
+      }),
+    ).toBeNull()
   })
 
   it('例一:只调整显存占比并增加无值开关,仅输出增量字段且不回传默认值/只读项/command', () => {
@@ -1076,21 +1227,190 @@ describe('DeployEditDrawer 界面结构、后台校验、运行中重启与提�
 
     wrapper.unmount()
   })
+
+  it('编辑接口 image 为空且无实例时:按 image_tag 反查单变体镜像作为初值与比较基准,未改镜像不提交 image 字段', async () => {
+    vi.useFakeTimers()
+    const tagRecord = makeRecord({
+      engine: 'sglang',
+      status: 'stopped',
+      phase: 'STOPPING',
+      spec: {
+        image: null,
+        image_tag: '0.4.6',
+        topology: { tp: 1, pp: 1, replicas: 1, nnodes: 1, max_model_len: 16384 },
+      },
+    })
+    vi.mocked(getDeploymentEditConfig).mockResolvedValueOnce(
+      makeEditConfig({ engine: 'sglang', image: null }),
+    )
+    vi.mocked(getDeployment).mockResolvedValueOnce({
+      deployment: tagRecord,
+      instances: [],
+      endpoints: [],
+    })
+    vi.mocked(listInferenceImages).mockResolvedValueOnce([
+      {
+        id: 'sg-1',
+        engine: 'sglang',
+        arch: 'nvidia',
+        gpu_model: ['*'],
+        driver: '>=550',
+        engine_version: '0.4.6',
+        image: 'reg.example.invalid/sglang:0.4.6',
+        default: true,
+        notes: '',
+      },
+    ])
+
+    const wrapper = await mountEditDrawer(tagRecord)
+    let imageInput!: HTMLInputElement
+    await vi.waitFor(() => {
+      const el = [...document.body.querySelectorAll('input')].find((item) =>
+        item.placeholder.includes('完整镜像名'),
+      ) as HTMLInputElement | undefined
+      expect(el).toBeTruthy()
+      imageInput = el!
+    })
+    expect(imageInput.value).toBe('reg.example.invalid/sglang:0.4.6')
+    // 初次打开不发预检、不可提交
+    expect(inspectDeploymentEdit).not.toHaveBeenCalled()
+    expect(findButton('保存并启动', true)?.disabled).toBe(true)
+
+    // 仅调整上下文为 8K(未改镜像) → 预检与提交均不携带 image 字段
+    findButton('8K', true)!.click()
+    await nextTick()
+    await vi.advanceTimersByTimeAsync(350)
+    await vi.waitFor(() => expect(inspectDeploymentEdit).toHaveBeenCalledTimes(1))
+    expect(inspectDeploymentEdit).toHaveBeenLastCalledWith(
+      'dep-1',
+      { version: 3, max_model_len: 8192 },
+      expect.any(AbortSignal),
+    )
+
+    findButton('保存并启动', true)!.click()
+    await vi.waitFor(() =>
+      expect(submitDeploymentEdit).toHaveBeenCalledWith('dep-1', {
+        version: 3,
+        max_model_len: 8192,
+        force: false,
+      }),
+    )
+    wrapper.unmount()
+  })
+
+  it('编辑接口 image 为空且镜像目录同 image_tag 有多硬件变体时:不盲选首个候选,保持镜像框为空', async () => {
+    const multiVariantRecord = makeRecord({
+      engine: 'llamacpp',
+      status: 'stopped',
+      spec: {
+        image: null,
+        image_tag: 'b5000',
+        topology: { tp: 1, pp: 1, replicas: 1, nnodes: 1, max_model_len: 16384 },
+      },
+    })
+    vi.mocked(getDeploymentEditConfig).mockResolvedValueOnce(
+      makeEditConfig({ engine: 'llamacpp', image: null }),
+    )
+    vi.mocked(getDeployment).mockResolvedValueOnce({
+      deployment: multiVariantRecord,
+      instances: [],
+      endpoints: [],
+    })
+    vi.mocked(listInferenceImages).mockResolvedValueOnce([
+      {
+        id: 'lc-nv',
+        engine: 'llamacpp',
+        arch: 'nvidia',
+        gpu_model: ['*'],
+        driver: '>=550',
+        engine_version: 'b5000',
+        image: 'reg.example.invalid/llama-cuda:b5000',
+        default: true,
+        notes: '',
+      },
+      {
+        id: 'lc-cpu',
+        engine: 'llamacpp',
+        arch: 'cpu',
+        gpu_model: [],
+        driver: null,
+        engine_version: 'b5000',
+        image: 'reg.example.invalid/llama-cpu:b5000',
+        default: false,
+        notes: '',
+      },
+    ])
+
+    const wrapper = await mountEditDrawer(multiVariantRecord)
+    let imageInput!: HTMLInputElement
+    await vi.waitFor(() => {
+      const el = [...document.body.querySelectorAll('input')].find((item) =>
+        item.placeholder.includes('完整镜像名'),
+      ) as HTMLInputElement | undefined
+      expect(el).toBeTruthy()
+      imageInput = el!
+    })
+    expect(imageInput.value).toBe('')
+    wrapper.unmount()
+  })
+
+  it('详情入口透传实例 resolved_image 时优先使用实例镜像且免重复拉取 getDeployment', async () => {
+    vi.mocked(getDeploymentEditConfig).mockResolvedValueOnce(
+      makeEditConfig({ image: null }),
+    )
+    const wrapper = mount(DeployEditDrawer, {
+      props: {
+        show: true,
+        record: makeRecord({
+          status: 'stopped',
+          spec: { image: 'reg/from-spec:old', image_tag: '0.9.5' } as never,
+        }),
+        instances: [
+          {
+            instance_id: 'inst-1',
+            deployment_id: 'dep-1',
+            role: 'full',
+            rank: 0,
+            assigned_node: 'n1',
+            status: 'STOPPED',
+            container_id: null,
+            endpoint: null,
+            last_error: null,
+            started_at: null,
+            ready_at: null,
+            stopped_at: null,
+            spec: { resolved_image: 'reg.example.invalid/vllm-resolved:0.9.5' },
+          },
+        ],
+      },
+      attachTo: document.body,
+    })
+    await vi.waitFor(() => expect(getDeploymentEditConfig).toHaveBeenCalledTimes(1))
+    await vi.waitFor(() => {
+      const input = [...document.body.querySelectorAll('input')].find((el) =>
+        el.placeholder.includes('完整镜像名'),
+      ) as HTMLInputElement | undefined
+      expect(input?.value).toBe('reg.example.invalid/vllm-resolved:0.9.5')
+    })
+    expect(getDeployment).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
 })
 
 // ==================== 列表与详情入口联动测试 ====================
 
 describe('DeployList 与 DeployDetailView 编辑入口与提交后流转', () => {
-  it('列表行操作:running/stopped/failed 显示「编辑部署」;扩缩容中(SCALING)与 stop_pending 隐藏「编辑部署」', async () => {
+  it('列表行操作:running/stopped/failed(含残留 phase=STOPPING)显示「编辑部署」;运行中扩缩容/停止中与 stop_pending 隐藏', async () => {
     vi.mocked(listDeployments).mockResolvedValue({
       items: [
-        makeRecord({ deployment_id: 'd-stop', name: 'dep-stopped', status: 'stopped', stop_pending: false }),
-        makeRecord({ deployment_id: 'd-fail', name: 'dep-failed', status: 'failed', stop_pending: false }),
+        makeRecord({ deployment_id: 'd-stop', name: 'dep-stopped', status: 'stopped', phase: 'STOPPING', stop_pending: false }),
+        makeRecord({ deployment_id: 'd-fail', name: 'dep-failed', status: 'failed', phase: 'STOPPING', stop_pending: false }),
         makeRecord({ deployment_id: 'd-run', name: 'dep-running', status: 'running', phase: 'RUNNING', stop_pending: false }),
         makeRecord({ deployment_id: 'd-scale', name: 'dep-scaling', status: 'running', phase: 'SCALING', stop_pending: false }),
-        makeRecord({ deployment_id: 'd-pend', name: 'dep-pending', status: 'running', phase: 'RUNNING', stop_pending: true }),
+        makeRecord({ deployment_id: 'd-stopping', name: 'dep-run-stopping', status: 'running', phase: 'STOPPING', stop_pending: false }),
+        makeRecord({ deployment_id: 'd-pend', name: 'dep-pending', status: 'stopped', phase: 'STOPPING', stop_pending: true }),
       ],
-      total: 5,
+      total: 6,
       page: 1,
       page_size: 10,
       total_pages: 1,
@@ -1110,6 +1430,7 @@ describe('DeployList 与 DeployDetailView 编辑入口与提交后流转', () =>
     expect(rowActions('dep-failed')).toContain('编辑部署')
     expect(rowActions('dep-running')).toContain('编辑部署')
     expect(rowActions('dep-scaling')).not.toContain('编辑部署')
+    expect(rowActions('dep-run-stopping')).not.toContain('编辑部署')
     expect(rowActions('dep-pending')).not.toContain('编辑部署')
 
     wrapper.unmount()
