@@ -82,7 +82,7 @@ async def list_nodes(
     total_result = await db.execute(count_stmt)
     total = total_result.scalar() or 0
 
-    stmt = stmt.order_by(Node.created_at.desc()).offset((page - 1) * page_size).limit(page_size)
+    stmt = stmt.order_by(Node.created_at.desc(), Node.id.desc()).offset((page - 1) * page_size).limit(page_size)
     result = await db.execute(stmt)
     nodes = list(result.scalars())
     # 批量装配 cluster_name（一条 IN 查询，零 N+1），供前端表直接显示所属集群

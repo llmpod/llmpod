@@ -96,8 +96,9 @@ class TestRoleCrud:
     async def test_list_roles_scoped_and_enriched(self, client: AsyncClient, session):
         resp = await client.get(f"{BASE}/roles")
         assert resp.status_code == 200
-        by_id = {r["id"]: r for r in resp.json()["data"]}
-        assert set(by_id) == {21, 22}  # 平台侧角色 23 不进租户视图
+        data = resp.json()["data"]
+        by_id = {r["id"]: r for r in data}
+        assert [r["id"] for r in data] == [22, 21]  # 平台侧角色 23 不进租户视图
         assert by_id[21]["permission_ids"] == [301]
 
     async def test_create_role_binds_current_tenant(self, client: AsyncClient, session):

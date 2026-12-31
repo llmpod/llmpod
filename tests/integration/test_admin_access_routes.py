@@ -126,7 +126,7 @@ class TestRoleCrud:
         assert resp.status_code == 200
         data = resp.json()["data"]
         by_id = {r["id"]: r for r in data}
-        assert set(by_id) == {11, 12}  # 租户侧角色 13 不出现在管理端
+        assert [r["id"] for r in data] == [12, 11]  # 租户侧角色 13 不出现在管理端
         assert by_id[11]["permission_ids"] == [101]
         assert by_id[12]["permission_ids"] == []
 

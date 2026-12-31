@@ -206,8 +206,12 @@ async def ensure_route_and_binding(db: AsyncSession, *, name: str, endpoint_id: 
     return route, binding
 
 
-async def list_routes(db: AsyncSession) -> list[Route]:
-    return list((await db.execute(select(Route))).scalars())
+async def list_routes(db: AsyncSession, *, published_only: bool = False) -> list[Route]:
+    """按添加顺序倒序列出路由，租户侧只取已发布的路由。"""
+    stmt = select(Route).order_by(Route.id.desc())
+    if published_only:
+        stmt = stmt.where(Route.status == "published")
+    return list((await db.execute(stmt)).scalars())
 
 
 async def _get_route(db: AsyncSession, route_id: int) -> Route:

@@ -578,13 +578,15 @@ class TestVersionVisibility:
     async def test_list_nodes_carries_version_status(self, client: AsyncClient):
         """列表装配 version/version_status（落后/同版/未知三态）。"""
         session = FakeSession()
-        session.preload(_node("n1", version="0.0.1"))
-        session.preload(_node("n2", version=llmpod.__version__))
+        first = session.preload(_node("n1", version="0.0.1"))
+        second = session.preload(_node("n2", version=llmpod.__version__))
+        second.created_at = first.created_at
         session.preload(_node("n3", version=None))
         _setup(client, session, None)
         response = await client.get("/api/v1/admin/nodes")
         assert response.status_code == 200
         items = response.json()["data"]["items"]
+        assert [i["id"] for i in items] == ["n3", "n2", "n1"]
         by_id = {i["id"]: i for i in items}
         assert by_id["n1"]["version"] == "0.0.1"
         assert by_id["n1"]["version_status"] == "outdated"

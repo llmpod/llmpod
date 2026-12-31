@@ -464,7 +464,7 @@ async def list_models(
         stmt = stmt.where(cond)
         cnt = cnt.where(cond)
     total = (await db.execute(cnt)).scalar() or 0
-    stmt = stmt.order_by(Model.created_at.desc()).offset((page - 1) * page_size).limit(page_size)
+    stmt = stmt.order_by(Model.created_at.desc(), Model.id.desc()).offset((page - 1) * page_size).limit(page_size)
     models = list((await db.execute(stmt)).scalars())
 
     counts = await model_copies.count_present(db, [m.id for m in models])

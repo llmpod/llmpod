@@ -115,8 +115,8 @@ async def list_roles(
     db: AsyncSession = Depends(get_db),
     tenant_id: int = Depends(current_tenant_id),
 ):
-    """列出当前租户下的角色（按 id 排序）。"""
-    stmt = select(Role).where(Role.tenant_id == tenant_id).order_by(Role.id)
+    """列出当前租户下的角色（按 id 倒序）。"""
+    stmt = select(Role).where(Role.tenant_id == tenant_id).order_by(Role.id.desc())
     result = await db.execute(stmt)
     roles = list(result.scalars())
     roles = await enrich_roles_permission_ids(db, roles)

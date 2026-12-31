@@ -357,7 +357,11 @@ async def list_deployments(
         stmt = stmt.where(cond)
         cnt = cnt.where(cond)
     total = (await db.execute(cnt)).scalar() or 0
-    stmt = stmt.order_by(ModelDeployment.created_at.desc()).offset((page - 1) * page_size).limit(page_size)
+    stmt = (
+        stmt.order_by(ModelDeployment.created_at.desc(), ModelDeployment.deployment_id.desc())
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+    )
     items = list((await db.execute(stmt)).scalars())
     return items, total
 

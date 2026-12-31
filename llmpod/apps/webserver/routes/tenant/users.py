@@ -71,7 +71,7 @@ async def list_tenant_users(
     tenant_id: int = Depends(current_tenant_id),
 ):
     """列出当前租户下的用户（需要租户权限）。"""
-    stmt = select(User).where(User.tenant_id == tenant_id).order_by(User.id)
+    stmt = select(User).where(User.tenant_id == tenant_id).order_by(User.id.desc())
     result = await db.execute(stmt)
     users = list(result.scalars())
     # 批量装配 role_ids + 所属租户余额（各一条 IN 查询，零 N+1），供前端回显

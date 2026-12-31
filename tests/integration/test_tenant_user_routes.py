@@ -105,7 +105,7 @@ class TestListAndGet:
         resp = await client.get(BASE)
         assert resp.status_code == 200
         data = resp.json()["data"]
-        assert {u["id"] for u in data} == {9, 10}  # 平台域用户不进租户列表
+        assert [u["id"] for u in data] == [10, 9]  # 平台域用户不进租户列表
         owner = next(u for u in data if u["id"] == 9)
         assert owner["role_ids"] == [21]
         # 钱包三段装配（与钱包路由同口径）

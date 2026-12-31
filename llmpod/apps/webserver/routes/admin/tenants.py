@@ -71,7 +71,7 @@ async def list_tenants(
     total_result = await db.execute(count_stmt)
     total = total_result.scalar() or 0
 
-    stmt = stmt.order_by(Tenant.id).offset((page - 1) * page_size).limit(page_size)
+    stmt = stmt.order_by(Tenant.id.desc()).offset((page - 1) * page_size).limit(page_size)
     result = await db.execute(stmt)
     tenants = list(result.scalars())
     # 批量装配 user_count / role_count（各一条 GROUP BY，零 N+1）

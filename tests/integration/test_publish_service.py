@@ -391,4 +391,4 @@ class TestListRoutes:
         await ensure_route_and_binding(db, name="m1", endpoint_id=11)
         await ensure_route_and_binding(db, name="m2", endpoint_id=12)
 
-        assert len(await list_routes(db)) == 2
+        assert [route.name for route in await list_routes(db)] == ["m2", "m1"]

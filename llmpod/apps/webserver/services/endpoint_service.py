@@ -48,7 +48,7 @@ async def create_endpoint(
 
 
 async def list_endpoints(db: AsyncSession) -> list[ModelEndpoint]:
-    return list((await db.execute(select(ModelEndpoint).order_by(ModelEndpoint.id))).scalars())
+    return list((await db.execute(select(ModelEndpoint).order_by(ModelEndpoint.id.desc()))).scalars())
 
 
 async def find_external_endpoints_by_models(

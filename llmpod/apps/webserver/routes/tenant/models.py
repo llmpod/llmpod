@@ -9,16 +9,15 @@ from __future__ import annotations
 import logging
 
 from fastapi import APIRouter, Depends
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from llmpod.apps.webserver.auth.deps import current_tenant_id, require_permission
 from llmpod.apps.webserver.schemas import Result, success
 from llmpod.apps.webserver.schemas.publishes import RouteOut
 from llmpod.db import get_db
-from llmpod.models import Route
 from llmpod.permission.permissions import TENANT_MODEL_READ
 from llmpod.services.model_block_service import active_blocked_route_ids
+from llmpod.services.publish_service import list_routes
 
 log = logging.getLogger("llmpod.apps.webserver.tenant.models")
 
@@ -39,8 +38,6 @@ async def list_available_models(
     （与租户看板同源）。
     """
     blocked_ids = await active_blocked_route_ids(db, tenant_id)
-    # FakeSession 兼容：in_ 过滤在桩上不可靠，统一取行后 Python 过滤（封禁集
-    # 很小，无性能问题）；SQL 侧等价于 published 且不在封禁集内。
-    routes = list((await db.execute(select(Route).where(Route.status == "published"))).scalars())
+    routes = await list_routes(db, published_only=True)
     available = [r for r in routes if r.id not in blocked_ids]
     return success([RouteOut.model_validate(r) for r in available])

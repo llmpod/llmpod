@@ -108,7 +108,7 @@ async def list_roles(
     管理员端只看自己域的角色，不暴露租户端角色（租户角色由租户端
     ``/tenant/access/roles`` 自治管理）。
     """
-    stmt = select(Role).where(Role.tenant_id == PLATFORM_TENANT_ID).order_by(Role.id)
+    stmt = select(Role).where(Role.tenant_id == PLATFORM_TENANT_ID).order_by(Role.id.desc())
     result = await db.execute(stmt)
     roles = list(result.scalars())
     # 批量装配 permission_ids（一条 IN 查询，零 N+1），供前端回显角色已授权权限

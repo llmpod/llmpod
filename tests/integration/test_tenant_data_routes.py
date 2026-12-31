@@ -16,6 +16,7 @@ from _fakes import (
     KEY_QUOTA_FIELDS,
     KEY_QUOTA_MAX_CASES,
     NUMERIC_OVERSIZED,
+    FakeSession,
     admin_session,
     tenant_session,
 )
@@ -23,7 +24,7 @@ from _fakes import (
 from llmpod.app import app
 from llmpod.apps.webserver.auth.deps import get_current_user
 from llmpod.core.exceptions import NotFound
-from llmpod.db import get_redis
+from llmpod.db import get_db, get_redis
 from llmpod.models import ApiKey, RequestLog, Route, TenantModelBlock, Wallet
 from llmpod.services.api_key_service import UNSET
 
@@ -223,7 +224,6 @@ class TestTenantApiKeysRoutes:
     async def test_delete_foreign_key_404(self, client: AsyncClient, monkeypatch, stub_redis):
         """跨租户 Key 视同不存在：作用域查询由路由的 _load_tenant_key 强制。"""
         app.dependency_overrides[get_current_user] = lambda: tenant_session()
-        from tests.integration._fakes import FakeSession
 
         foreign_db = FakeSession()
         # 预置一行他租户 Key：若路由漏了 tenant_id 过滤，按 id 能查到 → 不再 404，
@@ -432,62 +432,24 @@ class TestTenantModelsRoutes:
         resp = await client.get("/api/v1/tenant/models")
         assert resp.status_code == 401
 
-    async def test_lists_published_minus_blocked_routes(self, client: AsyncClient, monkeypatch):
+    async def test_lists_published_minus_blocked_routes(self, client: AsyncClient):
         """可用模型 = 已发布 − 本租户 active 封禁；含定价（模型市场展示）。"""
         app.dependency_overrides[get_current_user] = lambda: tenant_session()
 
-        class _FakeResult:
-            def __init__(self, rows):
-                self._rows = rows
-
-            def scalars(self):
-                return self
-
-            def __iter__(self):
-                return iter(self._rows)
-
-        async def _fake_execute(entity_stmt):
-            # db.execute 的桩：select(实体) 按首列实体分流；select(TenantModelBlock.route_id)
-            # 精简列查询（entity 仍解析为 TenantModelBlock）按列名分流返回 route_id 标量流
-            desc = entity_stmt.column_descriptions[0]
-            if desc["entity"] is TenantModelBlock and desc.get("name") == "route_id":
-                return _FakeResult([1])  # 仅 active 封禁 m1；disabled 不计
-            entity = desc["entity"]
-            if entity is TenantModelBlock:
-                return _FakeResult(
-                    [
-                        _stub_block(id=1, route_id=1),  # m1 被封禁
-                        _stub_block(id=2, route_id=2, status="disabled"),  # disabled 不封禁
-                    ]
-                )
-            if entity is Route:
-                # published 过滤在 SQL where（桩不解析条件），按「已发布集」喂行：
-                # m1/m2 已发布，m3 未发布不会出现在该查询结果里
-                return _FakeResult(
-                    [
-                        _stub_route(id=1, name="m1"),  # published 但被 active 封禁
-                        _stub_route(id=2, name="m2"),  # published 且未被封禁
-                    ]
-                )
-            return _FakeResult([])
-
-        class _FakeDB:
-            async def execute(self, stmt):
-                return await _fake_execute(stmt)
-
-        # 路由内的 db 来自 Depends(get_db)；这里直接覆盖 get_db 返回桩 session
-        from llmpod.db import get_db as _get_db
-
-        async def _db_gen():
-            yield _FakeDB()
-
-        app.dependency_overrides[_get_db] = _db_gen
+        db = FakeSession()
+        db.preload(_stub_route(id=1, name="m1"))
+        db.preload(_stub_route(id=2, name="m2"))
+        db.preload(_stub_route(id=3, name="m3", status="unpublished"))
+        db.preload(_stub_route(id=4, name="m4"))
+        db.preload(_stub_block(id=1, route_id=1))
+        db.preload(_stub_block(id=2, route_id=2, status="disabled"))
+        app.dependency_overrides[get_db] = lambda: db
 
         resp = await client.get("/api/v1/tenant/models")
         assert resp.status_code == 200
         items = resp.json()["data"]
         # active 封禁（m1）与 unpublished（m3）都被过滤，disabled 封禁（m2）保留
-        assert [i["name"] for i in items] == ["m2"]
+        assert [i["name"] for i in items] == ["m4", "m2"]
         assert items[0]["input_price_per_mtok"] == "1"
 
 

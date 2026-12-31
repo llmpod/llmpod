@@ -321,12 +321,14 @@ class TestTenantListOverview:
             return tenants
 
         monkeypatch.setattr("llmpod.apps.webserver.routes.admin.tenants.enrich_tenants", _fake_enrich)
-        resp = await client.get(TENANTS, params={"status": "active"})
-        assert resp.status_code == 200
-        data = resp.json()["data"]
-        assert data["total"] == 1  # 只有 T1 是 active
-        assert [t["id"] for t in data["items"]] == [1]
-        assert data["items"][0]["user_count"] == 1
+        session.preload(Tenant(id=6, name="T6", status="active", created_at=TS, updated_at=TS))
+        for page, expected_id in [(1, 6), (2, 1)]:
+            resp = await client.get(TENANTS, params={"status": "active", "page": page, "page_size": 1})
+            assert resp.status_code == 200
+            data = resp.json()["data"]
+            assert data["total"] == 2
+            assert [t["id"] for t in data["items"]] == [expected_id]
+            assert data["items"][0]["user_count"] == 1
 
     async def test_overview_aggregate(self, client: AsyncClient, session, monkeypatch):
         async def _fake_overview(db, *, days, top_n):

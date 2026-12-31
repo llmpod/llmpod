@@ -65,7 +65,7 @@ class TestCreateEndpoint:
         await create_endpoint(db, protocol="openai", api_base="http://a/v1", served_model="m1", name="a")
         await create_endpoint(db, protocol="anthropic", api_base="http://b", served_model="m2", name="b")
 
-        assert len(await list_endpoints(db)) == 2
+        assert [ep.name for ep in await list_endpoints(db)] == ["b", "a"]
 
     async def test_get_missing_raises_not_found(self):
         with pytest.raises(NotFound):

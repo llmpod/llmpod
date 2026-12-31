@@ -94,7 +94,7 @@ class TestModelListSearch:
         assert resp.status_code == 200, resp.text
         body = resp.json()["data"]
         assert body["total"] == 2
-        assert len(body["items"]) == 2
+        assert [m["id"] for m in body["items"]] == [2, 1]  # 创建时间相同
 
 
 class TestDeploymentListSearch:
@@ -118,8 +118,8 @@ class TestDeploymentListSearch:
         resp = await admin_client.get("/api/v1/admin/model-deployments", params={"keyword": "qwen"})
 
         assert resp.status_code == 200, resp.text
-        names = {d["name"] for d in resp.json()["data"]["items"]}
-        assert names == {"qwen-prod", "chat-demo"}
+        names = [d["name"] for d in resp.json()["data"]["items"]]
+        assert names == ["chat-demo", "qwen-prod"]  # 创建时间相同，按部署 ID 倒序
 
     async def test_empty_keyword_keeps_all(self, admin_client: AsyncClient):
         db = _seed_db()
