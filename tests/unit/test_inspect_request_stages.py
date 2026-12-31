@@ -95,7 +95,7 @@ class TestStageProgression:
         result = await _inspect(s)
         resolved = result["data"]["resolved"]
         assert resolved is not None
-        assert resolved["image"] == "vllm/vllm-openai:v0.35.0"
+        assert resolved["image"] == "vllm/vllm-openai:v0.36.0"
         assert resolved["args"] == [
             "--model",
             "<model-1>",

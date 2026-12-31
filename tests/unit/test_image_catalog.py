@@ -13,11 +13,10 @@ from llmpod.apps.manager.deployment.image_catalog import ImageEntry, resolve_ima
 
 class TestResolve:
     def test_nvidia_picks_by_driver(self):
-        # 2026-09-24 RTX 2080Ti 换驱实测阶梯：
-        # ≥580 cu130 默认；575-579 cu129；570-574 cu128；550-569 cu124；525-549 cu121；<525 无解
+        # 通用镜像按驱动版本选择，特定数据中心卡的兼容镜像另测。
         assert (
             image_catalog.pick_image(engine="vllm", arch="nvidia", driver_version="595.84")
-            == "vllm/vllm-openai:v0.35.0"
+            == "vllm/vllm-openai:v0.36.0"
         )
         assert (
             image_catalog.pick_image(engine="vllm", arch="nvidia", driver_version="575.51")
@@ -39,14 +38,14 @@ class TestResolve:
     def test_nvidia_no_driver_falls_to_default(self):
         # 节点未上报驱动 → 保守放行（不按 driver 过滤）；default 优先（driver 未知时
         # driver-constrained 条目不越过 default，避免误选旧驱动镜像）
-        assert image_catalog.pick_image(engine="vllm", arch="nvidia") == "vllm/vllm-openai:v0.35.0"
+        assert image_catalog.pick_image(engine="vllm", arch="nvidia") == "vllm/vllm-openai:v0.36.0"
 
     def test_sglang_picks_by_driver(self):
         assert (
             image_catalog.pick_image(
                 engine="sglang", arch="nvidia", gpu_model="NVIDIA A100-80G", driver_version="595.84"
             )
-            == "lmsysorg/sglang:v1.0.0"
+            == "lmsysorg/sglang:v1.0.1"
         )
         assert (
             image_catalog.pick_image(
@@ -88,7 +87,7 @@ class TestResolve:
             image_catalog.pick_image(
                 engine="sglang", arch="nvidia", driver_version="595.84", gpu_model="NVIDIA A100-80G"
             )
-            == "lmsysorg/sglang:v1.0.0"
+            == "lmsysorg/sglang:v1.0.1"
         )
 
     def test_llamacpp_copper_ladder(self):
@@ -178,6 +177,22 @@ class TestResolve:
         items = resolve_images(engine="vllm", arch="nvidia", engine_version="0.27.1")
         assert {e.id for e in items} == {"vllm-0271-nvidia-cu130", "vllm-nvidia-cu129"}
 
+    @pytest.mark.parametrize(
+        ("engine", "repo", "old", "current"),
+        [("vllm", "vllm/vllm-openai", "0.35.0", "0.36.0"), ("sglang", "lmsysorg/sglang", "1.0.0", "1.0.1")],
+    )
+    def test_nvidia_default_respects_pinned_images_and_driver(self, engine, repo, old, current):
+        query = dict(engine=engine, arch="nvidia", gpu_model="NVIDIA A100", driver_version="580.173")
+        old_image = f"{repo}:v{old}"
+        assert image_catalog.resolve_image_ref(**query)[0] == f"{repo}:v{current}"
+        for pin in ({"engine_version": old}, {"explicit_image": old_image}):
+            image, entry = image_catalog.resolve_image_ref(**query, **pin)
+            assert image == old_image
+            assert entry is not None and entry.engine_version == old and not entry.default
+        assert (
+            image_catalog.pick_entry(engine=engine, arch="nvidia", driver_version="579", engine_version=current) is None
+        )
+
     def test_added_vllm_versions_use_official_exact_tags(self):
         expected = {
             "0.9.1": "vllm/vllm-openai:v0.9.1",
@@ -219,6 +234,7 @@ class TestResolve:
             "0.32.0": "vllm/vllm-openai:v0.32.0",
             "0.34.0": "vllm/vllm-openai:v0.34.0",
             "0.35.0": "vllm/vllm-openai:v0.35.0",
+            "0.36.0": "vllm/vllm-openai:v0.36.0",
         }
         for version, image in expected.items():
             assert (
@@ -301,6 +317,7 @@ class TestResolve:
             "0.32.0",
             "0.34.0",
             "0.35.0",
+            "0.36.0",
         ):
             vocab = image_catalog.engine_vocab("vllm", version)
             assert vocab is not None and vocab.pooling_flags == "runner_convert" and vocab.multinode is True
@@ -1092,8 +1109,8 @@ class TestRealCatalogCategoryResolution:
     def test_sglang_stt_resolves_to_generic_entry_per_driver_lane(self):
         """STT 走通用镜像：≥580 落 cu130 线，575-579 落 cu129 线（不再有 stt 专属条目）。"""
         cases = {
-            "595.84": "sglang-1000-nvidia-cu130",
-            "580.173": "sglang-1000-nvidia-cu130",
+            "595.84": "sglang-1010-nvidia-cu130",
+            "580.173": "sglang-1010-nvidia-cu130",
             "579.90": "sglang-0519-nvidia-cu129",
             "575.51": "sglang-0519-nvidia-cu129",
         }
@@ -1285,7 +1302,7 @@ class TestSglangLatestVersions:
             assert entry is None, version
 
     def test_default_converges_to_latest_per_driver_lane(self):
-        """默认条目按驱动带各一条：≥580 归 1.0.0，575-579 归 0.5.19-cu129。
+        """默认条目按驱动带各一条：≥580 归 1.0.1，575-579 归 0.5.19-cu129。
 
         此前有 14 条条目都标着 default，排序打平后只有声明最前的 0.5.17 生效，
         其余全是死配置。这条用例锁住「每驱动带恰好一条默认」这件事。
@@ -1301,25 +1318,25 @@ class TestSglangLatestVersions:
             ]
 
         cu130 = defaults_at("580.173")
-        assert [e.id for e in cu130] == ["sglang-1000-nvidia-cu130"]
+        assert [e.id for e in cu130] == ["sglang-1010-nvidia-cu130"]
         assert cu130[0].driver == ">=580"
 
         cu129 = defaults_at("575.51")
         assert [e.id for e in cu129] == ["sglang-0519-nvidia-cu129"]
         # cu129 条目必须带 <580 上界：否则 ≥575 在 595 驱动上同样放行，
-        # 又因声明在前而抢走 1.0.0 的默认。
+        # 又因声明在前而抢走 1.0.1 的默认。
         assert cu129[0].driver == ">=575,<580"
 
     def test_default_lands_on_latest_lane_for_each_driver(self):
-        """不手动选版本时的落点：≥580 拿最新 1.0.0，575-579 拿该线最高的 0.5.19。"""
+        """不手动选版本时的落点：≥580 拿最新 1.0.1，575-579 拿该线最高的 0.5.19。"""
 
         def pick(driver: str):
             return image_catalog.pick_entry(
                 engine="sglang", arch="nvidia", gpu_model="NVIDIA A100-80G", driver_version=driver
             )
 
-        assert pick("595.84").image == "lmsysorg/sglang:v1.0.0"
-        assert pick("580.173").image == "lmsysorg/sglang:v1.0.0"
+        assert pick("595.84").image == "lmsysorg/sglang:v1.0.1"
+        assert pick("580.173").image == "lmsysorg/sglang:v1.0.1"
         # 上界下沿：579 与 575 都必须落在 cu129 线
         assert pick("579.90").image == "lmsysorg/sglang:v0.5.19-cu129"
         assert pick("575.51").image == "lmsysorg/sglang:v0.5.19-cu129"
@@ -1362,54 +1379,13 @@ class TestSglangListedVersions:
         ):
             assert hidden not in visible
 
-    def test_sglang_100_pinned_turing_excluded_and_default(self):
-        """v1.0.0 可按版本精确选中、Turing 被排除，且 ≥580 默认落 1.0.0。"""
-        entry = image_catalog.pick_entry(
-            engine="sglang",
-            arch="nvidia",
-            gpu_model="NVIDIA A100-80G",
-            driver_version="595.84",
-            engine_version="1.0.0",
-        )
-        assert entry is not None and entry.image == "lmsysorg/sglang:v1.0.0"
-        assert (
-            image_catalog.pick_entry(
-                engine="sglang",
-                arch="nvidia",
-                gpu_model="NVIDIA GeForce RTX 2080 Ti",
-                driver_version="595.84",
-                engine_version="1.0.0",
-            )
-            is None
-        )
-        assert (
-            image_catalog.pick_image(
-                engine="sglang", arch="nvidia", gpu_model="NVIDIA A100-80G", driver_version="595.84"
-            )
-            == "lmsysorg/sglang:v1.0.0"
-        )
-
-    def test_sglang_101_pinned_non_default(self):
-        """v1.0.1 可按版本精确选中、Turing 被排除，默认仍为 1.0.0。"""
-        entry = image_catalog.pick_entry(
-            engine="sglang",
-            arch="nvidia",
-            gpu_model="NVIDIA A100-80G",
-            driver_version="595.84",
-            engine_version="1.0.1",
-        )
-        assert entry is not None and entry.image == "lmsysorg/sglang:v1.0.1"
-        assert entry.default is False
-        assert (
-            image_catalog.pick_entry(
-                engine="sglang",
-                arch="nvidia",
-                gpu_model="NVIDIA GeForce RTX 2080 Ti",
-                driver_version="595.84",
-                engine_version="1.0.1",
-            )
-            is None
-        )
+    @pytest.mark.parametrize(("version", "default"), [("1.0.0", False), ("1.0.1", True)])
+    def test_sglang_1x_pinned_turing_excluded(self, version, default):
+        query = dict(engine="sglang", arch="nvidia", driver_version="595.84", engine_version=version)
+        entry = image_catalog.pick_entry(**query, gpu_model="NVIDIA A100-80G")
+        assert entry is not None and entry.image == f"lmsysorg/sglang:v{version}"
+        assert entry.default is default
+        assert image_catalog.pick_entry(**query, gpu_model="NVIDIA GeForce RTX 2080 Ti") is None
 
     def test_listed_default_matches_real_deployment(self):
         """前端预填用的无上下文解析结果，与带真实卡型号/驱动的解析结果是同一个版本。
@@ -1420,7 +1396,7 @@ class TestSglangListedVersions:
         with_card = image_catalog.pick_image(
             engine="sglang", arch="nvidia", gpu_model="NVIDIA A100-80G", driver_version="580.173"
         )
-        assert no_context == with_card == "lmsysorg/sglang:v1.0.0"
+        assert no_context == with_card == "lmsysorg/sglang:v1.0.1"
 
     def test_pinned_version_does_not_fall_back_when_driver_lacks_support(self):
         """手选 0.5.23 但驱动只有 575：精确匹配，无命中而不是悄悄换成 0.5.19。"""

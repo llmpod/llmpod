@@ -225,6 +225,23 @@
       ],
       "pooling_flags": "runner_convert"
     },
+    "vllm:0.36.0": {
+      "tool_parsers": [
+        "hermes",
+        "qwen3_coder",
+        "qwen3_xml",
+        "deepseek_v3",
+        "llama3_json",
+        "mistral",
+        "pythonic"
+      ],
+      "reasoning_parsers": [
+        "deepseek_r1",
+        "granite",
+        "qwen3"
+      ],
+      "pooling_flags": "runner_convert"
+    },
     "llamacpp:b10975": {},
     "mindie:3.1.0": {
       "multinode": false,
@@ -911,13 +928,31 @@
       "driver": ">=580",
       "engine_version": "0.35.0",
       "image": "vllm/vllm-openai:v0.35.0",
-      "default": true,
+      "default": false,
       "params": {
         "env": {
           "HF_HUB_OFFLINE": "1"
         }
       },
       "notes": "驱动 ≥580；仅 CUDA 13 构建；未实测"
+    },
+    {
+      "id": "vllm-0360-nvidia-cu132",
+      "engine": "vllm",
+      "arch": "nvidia",
+      "gpu_model": [
+        "*"
+      ],
+      "driver": ">=580",
+      "engine_version": "0.36.0",
+      "image": "vllm/vllm-openai:v0.36.0",
+      "default": true,
+      "params": {
+        "env": {
+          "HF_HUB_OFFLINE": "1"
+        }
+      },
+      "notes": "驱动 ≥580；CUDA 13.2；未实测"
     },
     {
       "id": "vllm-omni-0340-nvidia-cu130",
@@ -5118,7 +5153,7 @@
         "*k40*",
         "*turing*"
       ],
-      "default": true,
+      "default": false,
       "notes": "驱动 ≥580；仅 CUDA 13 构建"
     },
     {
@@ -5146,8 +5181,8 @@
         "*k40*",
         "*turing*"
       ],
-      "default": false,
-      "notes": "驱动 ≥580；仅 CUDA 13 构建；未实测"
+      "default": true,
+      "notes": "驱动 ≥580；CUDA 13.4；未实测"
     },
     {
       "id": "sglang-0519-nvidia-cu129",

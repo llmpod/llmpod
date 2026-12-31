@@ -1426,7 +1426,7 @@ class TestDeployHandoff:
 class TestReconcilerAdvance:
     """reconciler.advance_deployment：容器阶段 phase 逐步推进（Task 驱动 + 双门判定）。"""
 
-    _default_image = "vllm/vllm-openai:v0.35.0"
+    _default_image = "vllm/vllm-openai:v0.36.0"
 
     def _instance(self, session, dep, status="PENDING", spec_extra=None):
         """单副本单引擎四层预置：replica + engine(full) 行 + 容器行挂引擎。"""

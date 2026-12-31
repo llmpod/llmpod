@@ -157,6 +157,8 @@
 
 新建部署的默认值只在适用的引擎、镜像和任务类型下生效，并尊重显式配置。重启或编辑旧部署时，未修改的参数应沿用原配置。否则一次管理端升级就可能改变启动命令、镜像或设备映射。
 
+NVIDIA 部署指定了 `image` 或 `image_tag` 时，更新[镜像目录](../../llmpod/config/inference_images.json)应保留原镜像或版本。两项都留空表示自动选择，重启或扩容时会按目标设备和驱动重新匹配，可能选用新的默认镜像。更新默认版本时需同时验证旧版本仍可指定、低版本驱动仍能匹配兼容镜像。见[镜像选择测试](../../tests/unit/test_image_catalog.py)。
+
 旧版 Docker 昇腾部署尤其需要区分容器使用的设备顺序和当前资源核算使用的芯片标识。保留原设备绑定，按核实后的芯片 UUID 记账。无法唯一匹配时拒绝猜测，避免在另一张卡上启动实例。
 
 依据见[昇腾兼容处理](../../llmpod/apps/manager/deployment/ascend_compat.py)、[新建默认参数](../../tests/unit/test_sglang_deployment_defaults.py)、[旧镜像和命令](../../tests/unit/test_legacy_ascend_engine.py)及[设备绑定测试](../../tests/unit/test_legacy_ascend_binding.py)。

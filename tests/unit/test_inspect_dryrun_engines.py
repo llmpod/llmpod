@@ -65,14 +65,14 @@ class TestEngineDryRunShapes:
     """各引擎 dry-run 的镜像 / 参数 / 环境变量形状（三层合并后的终态）。"""
 
     async def test_sglang_resolved_shape(self):
-        # 唯一型号已知时按实际硬件选镜像。A100 支持带 auto parser 的 1.0.0。
+        # 唯一型号已知时按实际硬件选镜像。A100 支持带 auto parser 的 1.0.1。
         gpu = _gpu(1, "g1")
         gpu.name = "NVIDIA A100"
         s = _seed(_M, _node("n1"), gpu)
         result = await _inspect(s, engine="sglang")
         resolved = result["data"]["resolved"]
         assert result["data"]["deployable"] is True
-        assert resolved["image"] == "lmsysorg/sglang:v1.0.0"
+        assert resolved["image"] == "lmsysorg/sglang:v1.0.1"
         assert resolved["args"] == [
             "--model-path",
             "<model-1>",
@@ -134,7 +134,7 @@ class TestEngineDryRunShapes:
         result = await _inspect(s, image_tag="0.27.1")
         d = result["data"]
         assert d["resolved"]["image"] == "vllm/vllm-openai:v0.27.1"
-        assert d["recommendation"]["image"] == "vllm/vllm-openai:v0.35.0"  # 推荐层不带 tag 维度
+        assert d["recommendation"]["image"] == "vllm/vllm-openai:v0.36.0"  # 推荐层不带 tag 维度
 
 
 class TestKvParallelScope:
