@@ -858,8 +858,8 @@ async def load_log_window_stats(
                 "SELECT CASE WHEN created_at >= :from_ts THEN TRUE ELSE FALSE END AS cur_side, "
                 f"{aggregates} "
                 "FROM request_log "
-                "WHERE (created_at >= :from_ts AND created_at < :to_ts) "
-                "   OR (created_at >= :prev_from_ts AND created_at < :prev_to_ts)"
+                "WHERE ((created_at >= :from_ts AND created_at < :to_ts) "
+                "   OR (created_at >= :prev_from_ts AND created_at < :prev_to_ts))"
                 f"{log_clause} "
                 "GROUP BY cur_side"
             ),

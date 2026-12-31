@@ -457,7 +457,8 @@ def _content_to_text(content) -> str:
             if isinstance(part, str):
                 out.append(part)
             elif isinstance(part, dict):
-                out.append(part.get("text") or part.get("content") or "")
+                # Anthropic tool_result.content 也可以是一组内容块。
+                out.append(_content_to_text(part.get("text") or part.get("content")))
         return "".join(out)
     return ""
 

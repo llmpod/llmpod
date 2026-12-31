@@ -366,7 +366,7 @@ class Settings(BaseSettings):
     upload_session_ttl_seconds: int = 86400  # 会话 Redis TTL（24h，断点续传窗口）
     upload_session_tombstone_ttl_seconds: int = 300  # abort 取消标记 TTL（5min，拦截迟到的分片）
     upload_sweep_interval_seconds: int = 600  # 后台清理扫描周期（10min，清过期/孤儿分片目录）
-    upload_finalize_stale_seconds: int = 600  # finalizing 态目录 mtime 滞留阈值（合并任务崩溃判死）
+    upload_finalize_stale_seconds: int = 600  # 分片残留和停滞合并的清理阈值，检查目录和临时文件修改时间
 
     # ===== 模型源探测（inspect：抓 config.json / 文件清单，不下载）=====
     # 国内 huggingface.co 默认不可达 → 改 https://hf-mirror.com

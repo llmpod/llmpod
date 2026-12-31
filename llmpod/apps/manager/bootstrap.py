@@ -190,18 +190,19 @@ def setup_callbacks(channel: RpcChannel, hub: NodeHub, lifespan):
             await old.channel.close()
         log.info("Node online: %s (first=%s)", node_id, is_first)
 
-        # 5. 同步 GPU（静态资产写库）。sync_gpus 失败不阻断注册（修复）：
-        # 节点仍 online 并发 $register_ack，GPU 可在下次心跳/重连重试；避免「Node 已入库但 ack 永不发」的幽灵节点。
-        try:
-            await _sync_gpu_inventory(node_id, info.gpus)
-        except Exception as e:
-            retry_inventory = bool(_ascend_inventory(info.gpus))
-            log.error("sync_gpus failed for node %s (non-fatal; ack still sent): %s", node_id, e)
+        # 缺报时保留库存，下一帧即使明确上报空列表也要同步一次。
+        if "gpus" not in info.model_fields_set:
+            retry_inventory = True
+        else:
+            try:
+                await _sync_gpu_inventory(node_id, info.gpus)
+            except Exception as e:
+                retry_inventory = bool(_ascend_inventory(info.gpus))
+                log.error("sync_gpus failed for node %s (non-fatal; ack still sent): %s", node_id, e)
 
-        # 6. 初始化 GPU 实时状态缓冲（首次注册即写入一帧，便于即时查询）
-        gpu_buf = manager_app_mod.gpu_buffer
-        if gpu_buf is not None:
-            gpu_buf.update(node_id, info.gpus)
+            gpu_buf = manager_app_mod.gpu_buffer
+            if gpu_buf is not None:
+                gpu_buf.update(node_id, info.gpus)
 
         # 6b. 初始化节点系统状态缓冲（实时 RAM，feasibility GGUF offload 用）
         sys_buf = manager_app_mod.system_buffer
@@ -263,6 +264,8 @@ def setup_callbacks(channel: RpcChannel, hub: NodeHub, lifespan):
             if node.channel is not channel:
                 return
             if node.info:
+                if "gpus" not in raw_info:
+                    info.gpus = node.info.gpus
                 info.network_mode = node.info.network_mode
                 info.engine_proxy_version = node.info.engine_proxy_version
                 info.data_tunnel_version = node.info.data_tunnel_version

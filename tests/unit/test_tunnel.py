@@ -644,6 +644,8 @@ class TestHelloAckWatchdog:
 
         await asyncio.wait_for(c._serve(), timeout=2)  # 旧实现此处抛 AttributeError
         assert c.channel is None, "断连后 channel 必须清空（online 判定依据）"
+        hello = channel.send_notification.await_args_list[0].args[1]
+        assert "gpus" not in hello["info"]
 
     async def test_collect_info_timeout_falls_back(self, tmp_path):
         """采集器卡死：整体超时回退基础信息，$hello/心跳不因采集悬挂。"""
@@ -658,9 +660,12 @@ class TestHelloAckWatchdog:
         c = self._client(tmp_path, info_collector=stuck_collector)
         report = await asyncio.wait_for(c._collect_info_async(timeout=0.05), timeout=2)
         assert report.hostname != "stuck", "超时必须回退本机基础信息"
+        assert "gpus" not in report.control_payload()
         # 单飞：上一帧仍在途（线程未返回）时不再叠加新任务，继续回退基础信息
         again = await asyncio.wait_for(c._collect_info_async(timeout=5), timeout=2)
         assert again.hostname != "stuck", "in-flight 期间回退基础信息而非叠线程"
+        assert "gpus" not in again.control_payload()
+        assert NodeReport(gpus=[]).control_payload()["gpus"] == []
 
 
 class TestStreamBackpressure:

@@ -218,6 +218,9 @@ def _build_cpu_placement(c: InspectState) -> None:
     # fit=false：空调度结果会被前端第二步硬拦，「强制部署」入口（确认页）就永远够不着；
     # 自动路径容量红天然 picks=None 回空，不受此影响
     pinned_nodes = cpu_lane_pins(c.request.gpu_selector, c.request.offload_preference)
+    if c.memory is None and c.deployable:
+        # 自动选择没有命中集群时，_solve_lane 没有内存估算，仍需返回空调度结果。
+        c.fail("未找到可用于纯 CPU 部署的集群" if not c.cluster_id else "无法估算纯 CPU 部署所需内存")
     pins_offline = pinned_nodes is not None and not c.lane_node_resources
     structural_blocked = not c.deployable and not c.cpu_pins_over
     if pins_offline or structural_blocked:

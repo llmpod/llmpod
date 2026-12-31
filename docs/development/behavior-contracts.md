@@ -131,6 +131,10 @@
 
 ## 部署与节点生命周期
 
+### 清扫上传目录时如何判断合并仍在进行？
+
+大文件追加写入时，目录的修改时间可能保持不变。清扫应检查分片和合并临时文件的修改时间，在 `upload_finalize_stale_seconds` 窗口内仍有写入时跳过该目录。上传会话的暂存路径必须是上传根目录下属于该会话的直接子目录，缺失或不匹配时拒绝合并和删除。见[上传服务测试](../../tests/unit/test_upload_service.py)。
+
 ### 为什么 attempt 很大仍能启动，模型下载失败又不会锁住新部署？
 
 - **任务编号**。同一 `resource_key` 下，新增任务的 `attempt` 取现存历史最大值加一，保证编号唯一。容器任务用 `trailing_fail_count` 计算末尾连续失败数，成功或取消会打断失败链。例如前三次均成功、第四次失败，此时只连续失败了一次。
@@ -156,6 +160,10 @@
 旧版 Docker 昇腾部署尤其需要区分容器使用的设备顺序和当前资源核算使用的芯片标识。保留原设备绑定，按核实后的芯片 UUID 记账。无法唯一匹配时拒绝猜测，避免在另一张卡上启动实例。
 
 依据见[昇腾兼容处理](../../llmpod/apps/manager/deployment/ascend_compat.py)、[新建默认参数](../../tests/unit/test_sglang_deployment_defaults.py)、[旧镜像和命令](../../tests/unit/test_legacy_ascend_engine.py)及[设备绑定测试](../../tests/unit/test_legacy_ascend_binding.py)。
+
+### 心跳缺少 GPU 清单时，能否把旧卡置为离线？
+
+注册和心跳中省略 `gpus` 表示本轮没有取得采样，例如采集超时或采集器抛出异常。管理端保留上次清单，等待下一次采样。显式上报 `gpus: []` 表示本轮清单为空，仍按原规则同步设备移除。见[心跳与设备清单测试](../../tests/unit/test_bootstrap_heartbeat.py)。
 
 ### 控制连接断开后，数据隧道为什么仍能转发？
 

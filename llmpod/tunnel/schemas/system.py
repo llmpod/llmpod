@@ -105,7 +105,7 @@ class GpuInfo(BaseModel):
 class NodeReport(BaseModel):
     """``$hello`` / ``$heartbeat`` 的 info payload + ``NodeService.info()`` 返回值。
 
-    Node 侧 collector 产出此 model → ``.model_dump()`` 序列化为 JSON →
+    Node 侧 collector 产出此 model → ``.control_payload()`` 构造控制消息 →
     Manager 侧 ``NodeReport.model_validate(params["info"])`` 恢复类型。
     """
 
@@ -149,6 +149,10 @@ class NodeReport(BaseModel):
     node_id: str | None = None
     started: float | None = None
     ts: float | None = None
+
+    def control_payload(self) -> dict:
+        """注册和心跳中缺少 gpus 表示本帧无采样，显式空列表表示确认无卡。"""
+        return self.model_dump(exclude=None if "gpus" in self.model_fields_set else {"gpus"})
 
     @property
     def supports_data_tunnel(self) -> bool:

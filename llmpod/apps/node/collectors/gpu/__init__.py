@@ -73,6 +73,11 @@ def clear_gpu_cache() -> None:
 
 
 def collect_gpu_info() -> list[GpuInfo]:
+    """返回可用的 GPU 列表。注册与心跳用 collect_gpu_inventory 区分缺报和空清单。"""
+    return collect_gpu_inventory() or []
+
+
+def collect_gpu_inventory() -> list[GpuInfo] | None:
     """采集 GPU 信息并返回（带 TTL 缓存 + 厂商锁定）。
 
     - 带 TTL 缓存（默认 30 秒）：缓存命中返回副本，不触发实际采集；
@@ -95,13 +100,15 @@ def collect_gpu_info() -> list[GpuInfo]:
         return [g.model_copy() for g in _gpu_cache]
 
     gpus = _collect_gpu_info_uncached()
+    if gpus is None:
+        return None  # 采集异常不缓存为无卡，下一轮可直接重试。
     # 缓存副本（与返回值独立）：调用方修改返回值不影响缓存快照
     _gpu_cache = [g.model_copy() for g in gpus]
     _gpu_cache_ts = now
     return gpus
 
 
-def _collect_gpu_info_uncached() -> list[GpuInfo]:
+def _collect_gpu_info_uncached() -> list[GpuInfo] | None:
     """实际采集逻辑（无缓存）。
 
     未锁定时按 ``REGISTRY`` 顺序探测，第一个可用的厂商锁定并采集，其余
@@ -129,6 +136,7 @@ def _collect_gpu_info_uncached() -> list[GpuInfo]:
             gpus.extend(collector.collect())
         except Exception as e:
             log.warning("%s GPU collection failed: %s", collector.vendor or "?", e)
+            return None
         break
 
     # 未锁定状态下整轮无可用厂商（无卡节点或驱动未就绪）：提示一次，

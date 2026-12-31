@@ -106,10 +106,10 @@ def collect_node_info() -> NodeReport:
     """
     # 延迟导入避免模块初始化期循环依赖
     import llmpod
-    from llmpod.apps.node.collectors.gpu import collect_gpu_info
+    from llmpod.apps.node.collectors.gpu import collect_gpu_inventory
 
     sys_info = collect_system_info()
-    gpu_info = collect_gpu_info()
+    gpu_info = collect_gpu_inventory()
     capabilities = [settings.deployer_type.strip().lower() or "docker", "shell", "inference"]
     if capabilities[0] == "udocker" and os.environ.get("LLMPOD_NATIVE_LAUNCHER") == "1":
         capabilities.extend(("udocker_uninstall", UDOCKER_CLEANUP, UDOCKER_PURGE))
@@ -119,13 +119,15 @@ def collect_node_info() -> NodeReport:
         and os.environ.get("LLMPOD_NODE_IMAGE")
     ):
         capabilities.append(DOCKER_CLEANUP)
-    return NodeReport(
+    report = NodeReport(
         **sys_info.model_dump(),
-        gpus=gpu_info,
         capabilities=capabilities,
         version=llmpod.__version__,
         rollback_versions=_rollback_versions(),
     )
+    if gpu_info is not None:
+        report.gpus = gpu_info
+    return report
 
 
 # ---- 静态信息 ----

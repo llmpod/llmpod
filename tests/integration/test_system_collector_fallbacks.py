@@ -393,10 +393,7 @@ class TestCollectNodeInfo:
         """NodeReport 聚合：GPU 采集打桩为空（本用例不依赖任何 GPU/驱动）。"""
         import llmpod
 
-        async def _no_gpu():
-            return []
-
-        monkeypatch.setattr("llmpod.apps.node.collectors.gpu.collect_gpu_info", lambda: [])
+        monkeypatch.setattr("llmpod.apps.node.collectors.gpu.collect_gpu_inventory", lambda: [])
         report = sys_mod.collect_node_info()
         assert report.cpu_cores == 8
         assert report.gpus == []

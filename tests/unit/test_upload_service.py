@@ -574,6 +574,33 @@ class TestFinalize:
 # ============================================================
 
 
+class TestSessionDirectory:
+    @pytest.mark.parametrize("action", ["abort", "finalize"])
+    @pytest.mark.parametrize("target", ["missing", "root", "outside", "other", "symlink"])
+    async def test_reject_misplaced_staging_dir(self, rds, tmp_path, monkeypatch, target, action):
+        resp = await _declared(rds, files_spec=[_spec(total_parts=1, size=5)])
+        await _send_part(rds, resp, 1, b"hello")
+        key = upl._k_session(resp.sid)
+        staged = Path(resp.staged_path)
+        paths = {
+            "missing": "",
+            "root": str(staged.parent),
+            "outside": str(tmp_path / staged.name),
+            "other": (await _declared(rds)).staged_path,
+            "symlink": str(staged),
+        }
+        if target == "symlink":
+            staged.rename(tmp_path / staged.name)
+            staged.symlink_to(tmp_path / staged.name, target_is_directory=True)
+        await rds.hset(key, "staged_path", paths[target])
+        # 不允许回归测试触发任何真实清理或合并。
+        monkeypatch.setattr(upl.shutil, "rmtree", lambda *_: pytest.fail("unexpected deletion"))
+        monkeypatch.setattr(upl, "_spawn_finalize_task", lambda *_: pytest.fail("unexpected merge"))
+        with pytest.raises(Conflict):
+            await (upl.abort_session if action == "abort" else upl.finalize_session)(sid=resp.sid)
+        assert await rds.hget(key, "status") == "pending"
+
+
 class TestAbort:
     async def test_abort_pending_removes_disk_redis_and_sets_tombstone(self, rds, tmp_path):
         resp = await _declared(rds)
@@ -632,15 +659,33 @@ class TestSweep:
         assert await upl.sweep_expired_sessions(rds, referenced=set()) == 0
         assert Path(resp.staged_path).exists()
 
-    async def test_tmp_residue_cleaned_on_sweep(self, rds, tmp_path):
+    async def test_sweep_keeps_recent_writes_and_reaps_stale_residue(self, rds):
         resp = await _declared(rds)
         residue = Path(resp.staged_path) / "f0.part-00000.tmp"
         residue.write_bytes(b"x")
         merging = Path(resp.staged_path) / "f0.merging"
         merging.write_bytes(b"x")
         await upl.sweep_expired_sessions(rds, referenced=set())
+        assert residue.exists() and merging.exists()
+        for path in (residue, merging):
+            os.utime(path, (1, 1))
+        await upl.sweep_expired_sessions(rds, referenced=set())
         assert not residue.exists()  # 活会话保留，但崩溃残留 .tmp 被清
         assert not merging.exists()  # 合并中间态（崩溃在 rename 前）同样被清
+
+    @pytest.mark.parametrize("redis_expired", [False, True])
+    async def test_recent_merge_writes_keep_old_finalizing_directory_alive(self, rds, redis_expired):
+        resp = await _declared(rds)
+        staged = Path(resp.staged_path)
+        await rds.hset(upl._k_session(resp.sid), "status", "finalizing")
+        merging = staged / "f0.merging"
+        merging.touch()
+        os.utime(staged, (1, 1))
+        merging.write_bytes(b"still merging")
+        if redis_expired:
+            await rds.delete(upl._k_session(resp.sid))
+        assert await upl.sweep_expired_sessions(rds, referenced=set()) == 0
+        assert merging.read_bytes() == b"still merging"
 
     async def test_stale_finalizing_dir_reaped(self, rds, tmp_path, monkeypatch):
         """finalizing 态 + 目录 mtime 滞留超阈值 → 判合并已死：删盘清键写取消标记。"""

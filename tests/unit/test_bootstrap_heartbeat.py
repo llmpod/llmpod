@@ -96,6 +96,40 @@ async def _noop_mark_node_offline(node_id: str, db):
 
 
 class TestHeartbeatGpuBufferWiring:
+    async def test_failed_collection_preserves_inventory_until_explicit_empty_report(self, wired_hub, monkeypatch):
+        import json
+
+        from llmpod.apps.manager import bootstrap
+        from llmpod.tunnel.client import TunnelClient
+        from llmpod.tunnel.core.rpc_channel import _json_default
+
+        hub, channel, buf = wired_hub
+        sync = AsyncMock()
+        monkeypatch.setattr(bootstrap, "_sync_gpu_inventory", sync)
+        await channel.on_heartbeat({"info": {"gpus": [_gpu("GPU-1")]}})
+        sync.reset_mock()
+
+        def failed_collector():
+            raise RuntimeError("collection failed")
+
+        client = TunnelClient("ws://example.test", heartbeat_interval=0, info_collector=failed_collector)
+        client.channel = channel
+        monkeypatch.setattr("llmpod.tunnel.client.random.uniform", lambda *_: 0)
+
+        async def send(method, params):
+            channel.closed = True
+            await channel.on_heartbeat(json.loads(json.dumps(params, default=_json_default)))
+
+        channel.send_notification = send
+        await client._heartbeat()
+        sync.assert_not_awaited()
+        assert buf.gpu_uuids("node-x") == {"GPU-1"}
+        assert hub.get("node-x").info.gpus[0].uuid == "GPU-1"
+
+        await channel.on_heartbeat({"info": {"gpus": []}})
+        sync.assert_awaited_once_with("node-x", [])
+        assert buf.get("node-x") == []
+
     @pytest.mark.parametrize("removed", [False, True])
     async def test_ascend_inventory_change_retries_failed_sync(self, wired_hub, monkeypatch, removed):
         from llmpod.apps.manager import bootstrap
@@ -201,6 +235,16 @@ class TestHelloIpPinning:
         monkeypatch.setattr(bootstrap_mod, "touch_node_heartbeat", _touch)
         monkeypatch.setattr(bootstrap_mod, "sync_gpus", _sync)
         return registered
+
+    async def test_missing_inventory_at_registration_waits_for_first_sample(self, wired_hub, monkeypatch):
+        from llmpod.apps.manager import bootstrap
+
+        sync = AsyncMock()
+        monkeypatch.setattr(bootstrap, "_sync_gpu_inventory", sync)
+        _, channel, _ = await self._hello(wired_hub, monkeypatch, info_extra={}, resolved_ip=None)
+        sync.assert_not_awaited()
+        await channel.on_heartbeat({"info": {"gpus": []}})
+        sync.assert_awaited_once_with("node-x", [])
 
     async def test_concurrent_recovery_cannot_replace_the_winner(self, wired_hub, monkeypatch):
         from llmpod.apps.manager import bootstrap as bootstrap_mod

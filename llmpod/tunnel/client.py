@@ -125,15 +125,16 @@ class TunnelClient:
             await self.channel.start()
 
             # 发送 $hello 通知(首次 node_id 为空,Manager 生成 UUID)
+            info = await self._collect_info_async()
+            if self.network_mode is not None:
+                info.network_mode = self.network_mode
+                info.engine_proxy_version = 1
+                info.data_tunnel_version = DATA_TUNNEL_VERSION
             hello_params: dict = {
                 "token": self.token,
                 "cluster_id": self.cluster_id,
-                "info": await self._collect_info_async(),
+                "info": info.control_payload(),
             }
-            if self.network_mode is not None:
-                hello_params["info"].network_mode = self.network_mode
-                hello_params["info"].engine_proxy_version = 1
-                hello_params["info"].data_tunnel_version = DATA_TUNNEL_VERSION
             if self.node_id:
                 hello_params["node_id"] = self.node_id
             else:
@@ -223,7 +224,7 @@ class TunnelClient:
                     "$heartbeat",
                     {
                         "node_id": self.node_id,
-                        "info": await self._collect_info_async(),
+                        "info": (await self._collect_info_async()).control_payload(),
                     },
                 )
             except Exception as e:

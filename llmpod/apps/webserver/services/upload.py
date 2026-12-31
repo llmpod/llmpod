@@ -2,7 +2,7 @@
 
 与「模型」解耦：纯切片 + 断点续传 + 合并 + 取消，零模型知识，``finalize``
 只合并不 inspect（inspect 是模型层职责）。会话存 Redis（Hash + Set），
-分片落 manager 盘 ``model_store_dir/upload/<name>/``。
+分片落 manager 盘 ``model_store_dir/upload/<name>-<sid>/``。
 
 - 状态机：pending → finalizing → completed / failed（失败即弃）；abort 仅 pending 可用。
 - 删除三层保证：主动 abort 同步删 + TTL 后台扫描删 + 崩溃启动自愈删。
@@ -141,6 +141,15 @@ def upload_root() -> Path:
     布局调整（如按租户分子目录）时只改这里。
     """
     return Path(settings.model_store_dir).expanduser() / "upload"
+
+
+def _session_dir(sid: str, raw: str | None) -> Path:
+    """仅接受 declare 写入的绝对路径，不能把缺失路径退回当前工作目录。"""
+    if raw and sid:
+        path = Path(raw)
+        if path.parent == upload_root().resolve() and path.name.endswith(f"-{sid}") and not path.is_symlink():
+            return path
+    raise _conflict("上传暂存目录与会话不匹配，请重新创建会话", ErrorCode.SESSION_EXPIRED)
 
 
 def _sanitize(name: str | None) -> str:
@@ -429,7 +438,7 @@ async def receive_part(
     staged_path_str = await r.hget(_k_session(sid), "staged_path")
     if not staged_path_str:
         raise _not_found("session", sid, ErrorCode.SESSION_NOT_FOUND)
-    staged_path = Path(staged_path_str)
+    staged_path = await asyncio.to_thread(_session_dir, sid, staged_path_str)
     part_name = _part_filename(file_id, part_no)
     tmp_name = f"{part_name}.tmp"
     await asyncio.to_thread(_atomic_write, staged_path / tmp_name, staged_path / part_name, body)
@@ -535,7 +544,7 @@ async def _rebuild_status_from_disk(sid: str) -> SessionStatusResponse:
 def _list_dirs(root: Path) -> list[Path]:
     if not root.is_dir():
         return []
-    return [p for p in root.iterdir() if p.is_dir()]
+    return [p for p in root.iterdir() if not p.is_symlink() and p.is_dir()]
 
 
 def _scan_received_parts(staged: Path, file_id: str) -> list[int]:
@@ -609,8 +618,8 @@ async def finalize_session(*, sid: str) -> FinalizeResponse:
         file_metas.append({"file_id": fid, **fm, "total_parts": total_parts})
 
     # —— 置 finalizing（拒新 part）+ 后台合并，立即返回 ——
+    staged_path = await asyncio.to_thread(_session_dir, sid, sess.get("staged_path"))
     await r.hset(_k_session(sid), "status", S_FINALIZING)
-    staged_path = Path(sess.get("staged_path", ""))
     _spawn_finalize_task(r, sid, staged_path, file_metas)
 
     log.info("upload session finalize kicked: sid=%s files=%d", sid, len(file_metas))
@@ -695,7 +704,7 @@ def _merge_all_parts(staged: Path, file_metas: list[dict]) -> list[FinalizeFileA
 
 async def _rebuild_finalized_from_disk(r: aioredis.Redis, sid: str, sess: dict) -> FinalizeResponse:
     """completed 态幂等返回：从磁盘重建合并文件清单。"""
-    staged_path = Path(sess.get("staged_path", ""))
+    staged_path = await asyncio.to_thread(_session_dir, sid, sess.get("staged_path"))
     acks: list[FinalizeFileAck] = []
     total_files = int(sess.get("total_files", "0"))
     for i in range(total_files):
@@ -739,7 +748,7 @@ async def abort_session(*, sid: str) -> AbortResponse:
     if status == S_COMPLETED:
         raise _conflict("会话已完成，不可取消", ErrorCode.SESSION_NOT_FINALIZABLE)
 
-    staged_path = Path(sess.get("staged_path", ""))
+    staged_path = await asyncio.to_thread(_session_dir, sid, sess.get("staged_path"))
     # 同步删盘
     await asyncio.to_thread(shutil.rmtree, str(staged_path), True, _ignore_rmtree_err)
     # 删 Redis 全部相关 key
@@ -752,7 +761,7 @@ async def abort_session(*, sid: str) -> AbortResponse:
 
 async def _find_staged_on_disk(sid: str) -> Path | None:
     """Redis 丢了但磁盘还在：扫 upload/* 找匹配 .session.json 的目录。"""
-    root = upload_root()
+    root = await asyncio.to_thread(upload_root().resolve)
     for d in await asyncio.to_thread(_list_dirs, root):
         mirror = d / ".session.json"
         if not mirror.is_file():
@@ -762,7 +771,7 @@ async def _find_staged_on_disk(sid: str) -> Path | None:
         except (OSError, json.JSONDecodeError):
             continue
         if m.get("sid") == sid:
-            return d
+            return await asyncio.to_thread(_session_dir, sid, str(d))
     return None
 
 
@@ -778,7 +787,7 @@ async def sweep_expired_sessions(r: aioredis.Redis, *, referenced: set[str]) -> 
     - Redis 会话还在但 expires_at 已过 → 删盘 + 删 Redis。
     - .session.json 的 sid Redis 无对应会话且已过期 → 删目录。
     - 无 .session.json 的孤儿分片目录，mtime 超 TTL → 删。
-    - 顺手删 .tmp 残留（崩溃在 rename 前的）。
+    - 活跃会话只清理长时间没有写入的分片残留。
     - ``referenced``（必填、关键字传入）：已被 Model.source_url 引用的目录（resolved
       绝对路径集）恒跳过——local 源模型的 canonical 就是 source_url 目录，引擎可能正挂载
       读取，TTL 到点也不删。故意不给默认值：调用方漏传引用集时调用当场报 TypeError，
@@ -808,8 +817,7 @@ async def sweep_expired_sessions(r: aioredis.Redis, *, referenced: set[str]) -> 
 async def _sweep_one_dir(r: aioredis.Redis, d: Path) -> int:
     """处理单个上传目录。返回是否清理（0/1）。
 
-    本地 IO（清 .tmp / stat / 读镜像）合并进一次 ``to_thread(_inspect_dir_sync)``，
-    避免每目录 3-4 次串行线程跳转；仅在确实要删时再跳一次 ``rmtree``。
+    本地检查与 Redis 会话状态分开处理，不能在查明状态前删除分片。
     """
     action, payload = await asyncio.to_thread(_inspect_dir_sync, d)
     if action == "skip":
@@ -827,20 +835,16 @@ async def _sweep_one_dir(r: aioredis.Redis, d: Path) -> int:
     redis_alive = bool(sid and await r.exists(_k_session(sid)))
 
     if redis_alive and expires_at > now:
-        # 会话还在、未过期 → 保留（finalizing 态单独判：后台合并任务崩溃后
-        # 会话永卡 finalizing——重调 409、abort 也拒，只能等 TTL 全删重传。
-        # 合并持续写盘会刷新目录 mtime，mtime 滞留超阈值即合并已死 → 判弃：
-        # 删盘 + 清键 + 取消标记，客户端下次轮询 session_not_found 走重新上传，
-        # 快失败好过挂 409。状态以 Redis 会话哈希为准（镜像只在 declare 时写））
         sess_status = await r.hget(_k_session(sid), "status")
-        if sess_status == S_FINALIZING:
-            dir_age = _now() - int(d.stat().st_mtime)
-            if dir_age > settings.upload_finalize_stale_seconds:
-                log.info("sweep stale finalizing dir: sid=%s (age=%ds)", sid, dir_age)
-                await _purge_session_keys(r, sid)
-                await r.set(_k_tombstone(sid), "1", ex=settings.upload_session_tombstone_ttl_seconds)
-                await asyncio.to_thread(shutil.rmtree, str(d), True, _ignore_rmtree_err)
-                return 1
+        cutoff = now - settings.upload_finalize_stale_seconds
+        if sess_status == S_PENDING:
+            await asyncio.to_thread(_clean_stale_parts, d, cutoff)
+        elif sess_status == S_FINALIZING and await asyncio.to_thread(lambda: d.stat().st_mtime < cutoff):
+            log.info("sweep stale finalizing dir: sid=%s", sid)
+            await _purge_session_keys(r, sid)
+            await r.set(_k_tombstone(sid), "1", ex=settings.upload_session_tombstone_ttl_seconds)
+            await asyncio.to_thread(shutil.rmtree, str(d), True, _ignore_rmtree_err)
+            return 1
         return 0
     if redis_alive and expires_at <= now:
         # Redis 还在但已过期 → 删盘 + 删 Redis
@@ -852,14 +856,17 @@ async def _sweep_one_dir(r: aioredis.Redis, d: Path) -> int:
 
 
 def _inspect_dir_sync(d: Path) -> tuple[str, str | dict | None]:
-    """单个目录的同步本地检查：清 .tmp + stat + 读 .session.json。
+    """单个目录的同步本地检查：stat + 读 .session.json。
 
     返回 ``(action, payload)``：
-    - ``("skip", None)``：无镜像且未过期（保留）
+    - ``("skip", None)``：近期仍有写入或无镜像且未过期（保留）
     - ``("delete_orphan", reason)``：无镜像+过期 / 镜像损坏（直接删）
     - ``("check_redis", mirror_dict)``：有镜像，需异步对账 Redis
     """
-    _clean_tmp_files(d)
+    # 追加大文件只更新文件 mtime。即使目录很旧或合并中途会话过期，也先保留。
+    cutoff = _now() - settings.upload_finalize_stale_seconds
+    if any(p.stat().st_mtime >= cutoff for p in _temp_files(d)):
+        return ("skip", None)
     mirror_path = d / ".session.json"
     if not mirror_path.is_file():
         if _is_orphan_stale(d):
@@ -872,17 +879,20 @@ def _inspect_dir_sync(d: Path) -> tuple[str, str | dict | None]:
     return ("check_redis", mirror)
 
 
-def _clean_tmp_files(d: Path) -> None:
-    """删崩溃残留的 ``.tmp`` 分片与 ``.merging`` 合并中间文件（同语义：写一半的中间态）。"""
-    try:
-        for entry in d.iterdir():
-            if entry.name.endswith(".tmp") or entry.name.endswith(".merging"):
-                try:
-                    entry.unlink()
-                except OSError:
-                    pass
-    except OSError:
-        pass
+def _temp_files(d: Path):
+    for entry in d.iterdir():
+        if re.fullmatch(r"f[0-9]+(?:\.part-[0-9]+\.tmp|\.merging)", entry.name):
+            yield entry
+
+
+def _clean_stale_parts(d: Path, cutoff: int) -> None:
+    """只回收 pending 会话中已停止写入的内部临时文件。"""
+    for entry in _temp_files(d):
+        try:
+            if entry.stat().st_mtime < cutoff:
+                entry.unlink()
+        except FileNotFoundError:
+            pass  # 写入方已完成 rename
 
 
 def _is_orphan_stale(d: Path) -> bool:

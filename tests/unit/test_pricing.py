@@ -189,6 +189,20 @@ class TestEstimateCost:
         payload = {"system": "you are helpful", "messages": [{"role": "user", "content": "hi"}]}
         assert estimate_cost(entry, "anthropic.messages", payload) == Decimal("5") / 1_000_000 * Decimal("2")
 
+    def test_anthropic_tool_result_content_blocks(self):
+        def estimate(content):
+            result = {"type": "tool_result", "tool_use_id": "t1", "content": content}
+            payload = {"messages": [{"role": "user", "content": [result]}]}
+            return estimate_prompt_tokens(payload, "anthropic.messages")
+
+        blocks = [
+            {"type": "text", "text": "结果"},
+            {"type": "image", "source": {"type": "base64", "data": "AAAA"}},
+            {"type": "text", "text": "abcd"},
+        ]
+        assert estimate(blocks) == estimate("结果abcd") == 3
+        assert estimate([]) == 0
+
     def test_estimate_prompt_tokens_shared(self):
         """estimate_prompt_tokens 供配额 precheck 复用（与预扣同口径）。"""
         assert estimate_prompt_tokens({"messages": [{"role": "u", "content": "汉" * 100}]}, OPENAI_CHAT) == 100

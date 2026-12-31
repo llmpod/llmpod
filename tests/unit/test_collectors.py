@@ -584,6 +584,20 @@ class TestVendorPinning:
         assert bad_calls["collect"] == 2  # 锁定厂商每轮重试采集
         assert good_calls["probe"] == 0  # 不因采集失败转扫其它厂商
 
+    def test_failed_sample_does_not_publish_or_cache_empty_inventory(self, monkeypatch):
+        from llmpod.apps.node.collectors import system
+
+        vendor, _ = self._vendor("test", collect_raises=RuntimeError("boom"))
+        monkeypatch.setattr(gpu_mod, "REGISTRY", [vendor])
+        info = SystemInfo(hostname="node-1", ip="127.0.0.1", cpu_cores=1, cpu_arch="x86_64", memory_gb=4)
+        monkeypatch.setattr(system, "collect_system_info", lambda: info)
+        report = system.collect_node_info()
+        assert report.hostname == "node-1"
+        assert "gpus" not in report.control_payload()
+
+        monkeypatch.setattr(vendor, "collect", lambda: [])
+        assert system.collect_node_info().control_payload()["gpus"] == []
+
     def test_pin_logged_once(self, monkeypatch, caplog):
         """锁定事件只记一条 info 日志（用户要求的可观测性）。"""
         from llmpod.apps.node.collectors.gpu import collect_gpu_info

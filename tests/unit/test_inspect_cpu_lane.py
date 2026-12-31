@@ -211,6 +211,15 @@ async def test_cpu_only_placement_pinned_node(patched):
     assert all(p["node_ids"] == ["n1"] for p in rp["replica_plans"])
 
 
+async def test_cpu_only_without_matching_cluster(patched):
+    payload = await route_mod.inspect_deployment(_req(cluster_id=None, offload_preference="cpu_only"), db=_StubDB())
+    body = payload["data"]
+    assert body["deployable"] is False
+    assert any("集群" in issue for issue in body["issues"])
+    assert body["recommended_placement"]["node_ids"] == []
+    assert body["recommended_placement"]["replica_plans"] == []
+
+
 async def test_cpu_only_no_fit_reports_issue_without_placement(patched):
     """显式 cpu_only 但节点内存装不下：报阻断 issue、memory 为 None——调度结果不出（无解可推），
     不是「绿灯 + 空调度结果」的静默放行。"""
